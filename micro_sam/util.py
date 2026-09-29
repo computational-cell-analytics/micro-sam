@@ -23,7 +23,6 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import z5py
 import zarr
 import numpy as np
-import imageio.v3 as imageio
 import segment_anything.utils.amg as amg_utils
 
 from skimage.measure import regionprops
@@ -31,9 +30,6 @@ from skimage.segmentation import find_boundaries
 
 import torch
 from torchvision.ops.boxes import batched_nms
-
-from elf.io import open_file
-import elf.parallel as parallel_impl
 
 from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
@@ -953,8 +949,12 @@ def load_image_data(path: str, key: Optional[str] = None, lazy_loading: bool = F
         The image data.
     """
     if key is None:
+        import imageio.v3 as imageio
+
         image_data = imageio.imread(path)
     else:
+        from elf.io import open_file
+
         with open_file(path, mode="r") as f:
             image_data = f[key]
             if not lazy_loading:
@@ -1470,6 +1470,8 @@ def mask_data_to_segmentation(
     Returns:
         The instance segmentation.
     """
+    import elf.parallel as parallel_impl
+
     masks = sorted(masks, key=(lambda x: x["area"]), reverse=True)
     if shape is None:
         shape = next(iter(masks))["segmentation"].shape
