@@ -53,6 +53,14 @@ COMPLETE = "complete.json"
 # The registry models whose decoder can be searched like a checkpoint: pass the name as '--checkpoint'. The reference
 # of the decoder evaluation is hvit_t_cells (`evaluate_decoder.REFERENCE_ROOT`).
 REGISTRY_MODELS = ("hvit_t_cells",)
+# The datasets with the longest sweeps, longest first (hours per task in the search of the Hiera-U epoch 29
+# checkpoint with 16 tasks per sweep: livecell 16, pnas_arabidopsis 11, dynamicnuclearnet 9, orgline 8,
+# plantseg_root 7, gonuclear 5, tissuenet 4, embedseg_organoid 3, pannuke 2). Their tasks come first in the queue
+# of a search, so that the longest tasks do not start when the others are done.
+LONG_SWEEPS = (
+    "livecell", "pnas_arabidopsis", "dynamicnuclearnet", "orgline", "plantseg_root", "gonuclear", "tissuenet",
+    "embedseg_organoid", "pannuke",
+)
 # With this variable set, the search runs on small grids, to check the pipeline.
 CHECK_ENV = "TUNE_DECODER_CHECK"
 CHECK_GRIDS = {
@@ -263,6 +271,12 @@ def sweep_command(args):
     )
 
 
+def sweep_order(sweep):
+    """The rank of a sweep in the queue: the sweeps of the datasets in LONG_SWEEPS first, in their order."""
+    dataset = sweep["dataset"]
+    return LONG_SWEEPS.index(dataset) if dataset in LONG_SWEEPS else len(LONG_SWEEPS)
+
+
 def make_runner(search, context, staged, threads, slots, max_shards):
     """The queue of `parameter_search.SlurmRunner`, with worker slots in this process instead of Slurm job arrays.
 
@@ -290,6 +304,10 @@ def make_runner(search, context, staged, threads, slots, max_shards):
             if num_shards > 1:
                 command += ["--num_shards", str(num_shards), "--shard_index", str(shard_index)]
             return command
+
+        def add_sweeps(self, sweeps):
+            # The workers take the tasks in the order of the queue. The order of the other sweeps is kept.
+            return super().add_sweeps(sorted(sweeps, key=sweep_order))
 
         def submit_workers(self):
             # A slot ends when it finds no open task, and a later stage adds tasks. Each slot is a thread of its

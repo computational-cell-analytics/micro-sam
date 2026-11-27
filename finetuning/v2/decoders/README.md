@@ -352,6 +352,24 @@ python evaluate_decoder.py report -e <root>/evaluation/<staged checkpoint> --ref
   code folder. Measured for the epoch 29 checkpoint: 3d search 970 core hours (19.7 h with the two jobs, 42 GB peak),
   3d test 2 h per job, dense 5.7 h in total, reference 7.2 h. The 2d search needs 1200 - 1400 core hours (the
   epoch 25 search: 591 in the driver and 568 in its four worker jobs), too much for one job of 32 CPUs in 48 h.
+- `--n_jobs`, `--cpus` and `--mem` change the sizes per setting (`<setting>=<value>`), e.g. for more and smaller
+  jobs. `--max_shards` sets the number of tasks that the search splits the sweep of a dataset into (default 16).
+  Single tasks took up to 16 h (livecell), 11 h (pnas_arabidopsis) and 9 h (dynamicnuclearnet) with 16, which bounds
+  the duration of a search and is lost when a job is preempted. `tune_decoder.LONG_SWEEPS` puts the tasks of these
+  datasets first in the queue.
+- `--after_job <job id>` is for a training that still runs. Nothing is staged at submission: a small job
+  (`decstage_<run>`, `--dependency=afterany:<job id>`) stages the checkpoint when that job has ended and writes
+  the paths of the copy to `staged.env` (`--stage_to`), and the jobs of the settings start when it is done
+  (`afterok`) and read the file. The next training job can then replace `best.pt` without an effect on the
+  evaluation. The frozen code, the scripts, the logs and `jobs.json` are in
+  `<root>/evaluation/submissions/<run>_after<job id>_<time>`, since the name of the staged checkpoint (epoch,
+  checksum) is not known before; the results are in the usual folders, `<root>/tuning/<staged checkpoint>` and
+  `<root>/evaluation/<staged checkpoint>`, where the stage job leaves a copy of `jobs.json`.
+
+```bash
+python submit_checkpoint_evaluation.py --checkpoint <root>/checkpoints/<run>/best.pt --after_job <job id> \
+    --n_jobs 2d=6 3d=4 --cpus 2d=16 3d=16 --mem 2d=40G 3d=48G --max_shards 32 --time 1-00:00:00 --skip_reference
+```
 
 Run for `best.pt` after 29 epochs (2026-11-23; staged as `hiera_u_hvit_t_cells_epoch29_9a812c61`, checksum
 `9a812c61a8bc6bd2859c46dccb157249`, validation loss 0.325), the first run with the tuning pools, the 105 3D crops
@@ -427,6 +445,38 @@ Results: `TUNING_EVALUATION_RESULTS.md`, "Dense rerun of 2026-11-27". The compar
 written by `<root>/param_analysis/zero_label_20261127/compare_rerun.py` (`compare_rerun.csv`), the reports by
 `evaluate_decoder.py report -e <folder>` (reference with the library defaults) and the same with
 `--reference_parameters tuned` (reference with its own search result).
+
+#### C3F2 after training job 17511098 (submitted 2026-11-27 22:46)
+
+Search and test of the C3F2 decoder (`c3f2_hvit_t_cells`, root `decoder_training_a100`), to compare it with
+Hiera-U epoch 29 and the hvit_t reference. Validation loss at submission: 0.3120 after epoch 18 (Hiera-U: 0.3318
+at epoch 18, best 0.3206). The checkpoint is `best.pt` at the end of training job 17511098 (time limit 2026-11-28
+03:09, about epoch 20); the stage job copies it before the next training job (17511100) can write.
+
+```bash
+python submit_checkpoint_evaluation.py --checkpoint <a100 root>/checkpoints/c3f2_hvit_t_cells/best.pt \
+    --after_job 17511098 --n_jobs 2d=6 3d=4 --cpus 2d=16 3d=16 --mem 2d=40G 3d=48G --max_shards 32 \
+    --time 1-00:00:00 --skip_reference
+```
+
+| Job | Steps | Slurm job |
+|---|---|---|
+| `decstage_c3f2_hvit_t_cells` | stage `best.pt`, write `staged.env` (2 CPUs, 30 min) | 17635594 |
+| `deceval_2d_c3f2_hvit_t_cells_0` ... `_5` | 2d: predict + search (`_0`), tasks of the search (others), test of 48 datasets in 6 shards; 16 CPUs / 40 GB each | 17635596 - 17635601 |
+| `deceval_3d_c3f2_hvit_t_cells_0` ... `_3` | 3d: the same for 23 datasets in 4 shards; 16 CPUs / 48 GB each | 17635602 - 17635605 |
+| `deceval_dense_c3f2_hvit_t_cells` | dense: predict, search, test of 15 datasets; 16 CPUs / 40 GB | 17635606 |
+
+All on `grete:preemptible` (`1g.10gb`), 24 h limit, `--requeue`. Folder of the submission (code, scripts, logs,
+`jobs.json`, `staged.env`): `<root>/evaluation/submissions/c3f2_hvit_t_cells_after17511098_20261127_224548`.
+Expected if the jobs of a setting start together: 2d about 17 h, 3d about 19 h, dense about 6 h (basis: 690 / 500 /
+18 task hours of 2 threads in the epoch 29 searches). No reference job: every reference result is current.
+Checked before with the `best.pt` of epoch 18 in a scratch root, from the frozen code on a 10 GB slice: staging,
+predictions, a search with `--check` and one test sample for each of 2d, 3d and dense.
+
+When the jobs are done: `sacct -X -j 17635594,17635596,...`; no `failed.json` in the experiment folder (named in
+`staged.env`); `evaluate_decoder.py report -e <experiment folder>` and the same with
+`--reference_parameters tuned`. A job that ran into its limit continues when the command above is run again with
+the staged checkpoint and without `--after_job` (move `<session>/queue` aside first, see above).
 
 ## Post-processing parameter search: offline analysis
 
