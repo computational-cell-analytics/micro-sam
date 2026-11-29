@@ -3,6 +3,8 @@
     python detect_synapseweb_errors.py spine --output /path/to/spine_flags.npz
     python detect_synapseweb_errors.py apical --view
 
+See view_gt_errors.py for the viewer.
+
 Each volume is annotated densely in a core (a rectangle or a disk) and holds three kinds of errors:
 
     1 stray paint    Small painted areas outside the core: dots, crosses and short strokes, mostly in one section.
@@ -31,6 +33,7 @@ from skimage.morphology import disk
 DATA_ROOT = "/mnt/vast-nhr/projects/cidas/cca/data"
 REGIONS = ("spine", "oblique", "apical")
 FLAG_NAMES = {1: "stray paint", 2: "island", 3: "pinhole", 4: "block edge"}
+RESOLUTION = (50, 2, 2)  # the approximate voxel size in nm (z, y, x)
 
 
 def load_volume(region, data_root=DATA_ROOT):
@@ -178,16 +181,18 @@ def count_reused_ids(labels, core, min_size=5000):
           f"least {min_size} voxels in the core")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("region", choices=REGIONS)
-    parser.add_argument("--data_root", default=DATA_ROOT)
-    parser.add_argument("--output", help="Save the flag volume and the table of the block edges to this npz file.")
-    parser.add_argument("--view", action="store_true", help="Show the volume and the flags in napari.")
-    args = parser.parse_args()
+def detect(labels, raw, name="volume"):
+    """Run the detection on a volume.
 
-    raw, labels, z0 = load_volume(args.region, args.data_root)
-    print(f"{args.region}: annotated sections {z0}-{z0 + len(labels)}, {len(np.unique(labels)) - 1} ids")
+    Args:
+        labels: The label volume.
+        raw: The raw data.
+        name: The name of the volume for the printed summary.
+
+    Returns:
+        The flag volume (uint8, see FLAG_NAMES) and the table of the block edges.
+    """
+    print(f"{name}, {len(np.unique(labels)) - 1} ids")
     core, stray, large = find_islands(labels)
     flags = np.zeros(labels.shape, dtype="uint8")
     flags[large], flags[stray] = 2, 1
@@ -197,16 +202,25 @@ def main():
     flags[edge_mask] = 4
     del edge_mask
     count_reused_ids(labels, core)
+    return flags, edge_table
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("region", choices=REGIONS)
+    parser.add_argument("--data_root", default=DATA_ROOT)
+    parser.add_argument("--output", help="Save the flag volume and the table of the block edges to this npz file.")
+    parser.add_argument("--view", action="store_true", help="Show the volume and the flags in napari.")
+    args = parser.parse_args()
+
+    raw, labels, z0 = load_volume(args.region, args.data_root)
+    flags, edge_table = detect(labels, raw, name=f"{args.region}: annotated sections {z0}-{z0 + len(labels)}")
 
     if args.output:
         np.savez_compressed(args.output, flags=flags, block_edges=edge_table, first_section=z0)
     if args.view:
-        import napari
-        viewer = napari.Viewer()
-        viewer.add_image(raw, scale=(25, 1, 1))
-        viewer.add_labels(labels, scale=(25, 1, 1))
-        viewer.add_labels(flags, scale=(25, 1, 1), name="flags (1 stray paint, 2 island, 3 pinhole, 4 block edge)")
-        napari.run()
+        from view_gt_errors import view_flags
+        view_flags(raw, labels, flags, FLAG_NAMES, RESOLUTION, title=f"synapseweb_{args.region}")
 
 
 if __name__ == "__main__":
