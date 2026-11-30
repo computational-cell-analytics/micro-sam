@@ -107,8 +107,11 @@ def main():
     parser.add_argument("--n_workers", type=int, default=16)
     parser.add_argument("--only_3d_after_first", action="store_true",
                         help="Draw only from the 3D datasets for all but the first number of slices.")
-    parser.add_argument("--output", default=os.path.join(common.SAVE_ROOT, "data_check"))
+    parser.add_argument("--output", default=None,
+                        help="By default 'data_check' ('data_check_<dataset_choice>' for other data than 'all').")
     args = parser.parse_args()
+    if args.output is None:
+        args.output = common.data_check_dir(args.dataset_choice)
     common.set_start_method()
 
     summary = {}

@@ -187,10 +187,11 @@ def data_type(dataset, evaluation_common):
     return "3d" if dataset in evaluation_common.DATASETS_3D else "2d"
 
 
-def load_tuned_parameters(paths, checksum, allow_check=False):
+def load_tuned_parameters(paths, checksum, allow_check=False, allow_other=False):
     """Read the results of the tuning sessions ('best_parameters.json' of tune_decoder.py), keyed by setting.
 
-    They must belong to the checkpoint with the given checksum. The result of a check on small grids is refused
+    They must belong to the checkpoint with the given checksum, unless 'allow_other' is set, e.g. to test a later
+    epoch of a training with the parameters of an earlier one. The result of a check on small grids is refused
     unless 'allow_check' is set.
     """
     tuned = {}
@@ -198,7 +199,9 @@ def load_tuned_parameters(paths, checksum, allow_check=False):
         with open(path) as f:
             entry = json.load(f)
         if entry["checksum"] != checksum:
-            raise RuntimeError(f"{path} was tuned for the checkpoint {entry['checksum']}, not for {checksum}.")
+            if not allow_other:
+                raise RuntimeError(f"{path} was tuned for the checkpoint {entry['checksum']}, not for {checksum}.")
+            print(f"{path}: the parameters were tuned for another checkpoint, {entry['checkpoint']}.")
         if (entry.get("check") or entry.get("n_samples")) and not allow_check:
             raise RuntimeError(f"{path} is the result of a check (small grid or few samples).")
         if entry["data"] in tuned:
@@ -357,7 +360,9 @@ def run(args):
     datasets = args.datasets or [name for name, *_ in evaluation_datasets()]
     tuned = None
     if args.params:
-        tuned = load_tuned_parameters(args.params, checksum, allow_check=args.n_samples is not None)
+        tuned = load_tuned_parameters(
+            args.params, checksum, allow_check=args.n_samples is not None, allow_other=args.params_of_other_checkpoint,
+        )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
     model = load_decoder_model(checkpoint, device)
@@ -782,6 +787,8 @@ def main():
     sub.add_argument("--shard_index", type=int, default=None, help="The shard this array task scores.")
     sub.add_argument("--skip_failed", action="store_true",
                      help="Continue with the next dataset after an error, e.g. out of GPU memory (see failed.json).")
+    sub.add_argument("--params_of_other_checkpoint", action="store_true",
+                     help="Accept '--params' that were tuned for another checkpoint, e.g. an earlier epoch.")
 
     sub = commands.add_parser("report", help="Compare the results with the reference.")
     sub.add_argument("-e", "--experiment_folder", required=True)

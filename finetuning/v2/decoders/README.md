@@ -14,8 +14,11 @@ of a trained uSAM2 model. The encoder is frozen, only the decoder is updated.
 
 ## Set-up
 
-The data and the settings are the ones of the automatic segmentation branch in the joint training of the cells
-model (`finetuning/v2/generalist/train_joint.py`, `micro_sam.v2.training.train_joint_sam2`):
+The data and the settings are the ones of the automatic segmentation branch in the joint training of the model
+that provides the encoder (`finetuning/v2/generalist/train_joint.py` for the cells models,
+`finetuning/v2/generalist/em_organelles/` for the organelle models; `micro_sam.v2.training.train_joint_sam2`).
+The table gives the values for the cells models; the organelle models differ in the data and the epochs, see
+"Other encoders" below.
 
 | Setting | Value |
 |---|---|
@@ -64,6 +67,12 @@ python submit_decoder_training.py train --batch_size_2d <B> --z_slice <Z> --n_jo
   account and environment), with one H100, and run from a frozen copy of this folder. `--gpu` and `--constraint`
   select another GPU, e.g. `--partition kisski-h100,kisski --gpu 1 --constraint "inet&80gb_vram"` for the first
   free H100 or A100 with 80 GB.
+- Since 2026-11-29 the frozen copy also holds `micro_sam`, `torch_em` and `elf` as they are checked out at
+  submission (`frozen_versions.json` in the copy: commit, branch, uncommitted changes), and the jobs import them
+  from there (`PYTHONPATH`). A checkout of another branch or a refactoring no longer changes a pending or running
+  job. `run_info_<job>.json` of a run records where the packages were imported from.
+- `--model_type` takes several models; each one gets its own chain of jobs from the same copy of the code. The
+  training data and the number of epochs follow from the model (`common.dataset_choice`, `common.n_epochs`).
 
 ## Calibration results and runs
 
@@ -105,6 +114,8 @@ Runs:
 | `c3f2_hvit_t_cells` (KISSKI) | the same, in the output folder of the KISSKI account | 17486495 - 17486498 (chain of four 48 h jobs on `kisski-h100`, submitted 2026-11-23) |
 | `c3f2_hvit_t_cells` (A100) | the same, on an A100 with 80 GB, in `decoder_training_a100` | 17511094, 17511096, 17511098, 17511100 (chain of four 48 h jobs on `grete:shared`, submitted 2026-11-24) |
 | `c3f2_hvit_t_cells` (KISSKI, A100) | the same, on an A100 with 80 GB, in `decoder_training_kisski_a100` | 17501954 - 17501957 (chain of four 48 h jobs on `kisski`, submitted 2026-11-23) |
+
+| `hiera_u_hvit_s_cells`, `hiera_u_hvit_l_cells`, `hiera_u_hvit_s_em_mito`, `hiera_u_hvit_s_em_nuclei` | see "Other encoders" | 17661508 -> 17661509, 17661510 -> 17661511, 17661512 -> 17661513, 17661514 -> 17661516 (per run in this order: two chained 48 h jobs on `grete-h100:shared`, submitted 2026-11-29, code `jobs/code_20261129_170302`) |
 
 Job 17348080 ran out of host memory (160 GB) on 2026-11-18 in the validation after its fourth epoch; the
 checkpoints of epoch 3 are kept (validation loss 0.422, 0.374, 0.364). The datasets take about 14 GB in the main
@@ -162,6 +173,67 @@ No separate calibration was run for it. Training steps on random data (local 10 
 about 80 % of the memory of Hiera-U at the same time per step (2D batch 4: 6.7 vs. 8.4 GiB, 3D z = 4: 7.0 vs.
 8.7 GiB), so batch 40 and z = 14 fit on a H100. The same check in the `new-stack` environment (training,
 checkpoint, reloading and resuming with `c3f2`) passed with 6.5 and 6.9 GiB.
+
+### Other encoders (2026-11-29)
+
+Hiera-U gave the better segmentations than C3F2 in the tests of 2026-11-29, although C3F2 has the lower validation
+loss, so Hiera-U is the decoder that is trained for the other models. The C3F2 chain on A100s was stopped (job
+17511100 cancelled on 2026-11-29 16:46, about two epochs after its best checkpoint of epoch 26 with a validation
+loss of 0.3105; the checkpoints are kept in `decoder_training_a100`).
+
+| Run | Encoder | Data (`dataset_choice`) | Training samples 2D / 3D | Iterations per epoch | Validation samples | Epochs |
+|---|---|---|---|---|---|---|
+| `hiera_u_hvit_s_cells` | `hvit_s_cells` | cells (`all`) | 27,225 / 13,594 | 14,275 | 5,159 | 73 |
+| `hiera_u_hvit_l_cells` | `hvit_l_cells` | cells (`all`) | 27,225 / 13,594 | 14,275 | 5,159 | 79 |
+| `hiera_u_hvit_s_em_mito` | `hvit_s_em_mito` | mitochondria (`em_mito`) | 13,695 / 8,392 | 8,735 | 1,110 | 140 |
+| `hiera_u_hvit_s_em_nuclei` | `hvit_s_em_nuclei` | nuclei (`em_nucleus`) | 8,135 / 7,105 | 7,309 | 760 | 160 |
+
+All other settings are the ones of `hiera_u_hvit_t_cells`: 2D batch 40, z = 14, 3D batch 1, lr 1e-4, scheduler
+patience 10, 8 workers with 6 label threads, 48 CPUs, 250 GB. The epochs are the ones of the joint training of the
+respective model (organelle models: the hvit_s values in `em_organelles/run_training.py`).
+
+```bash
+python submit_decoder_training.py train --batch_size_2d 40 --z_slice 14 --n_jobs 2 \
+    --model_type hvit_s_cells hvit_l_cells hvit_s_em_mito hvit_s_em_nuclei
+
+# Append a job to a chain: one model per call.
+python submit_decoder_training.py train --batch_size_2d 40 --z_slice 14 --model_type <model> --resume \
+    --after <last job of its chain>
+```
+
+Batch size and slices were not reduced. No calibration job was run on a H100 for these encoders; the basis is a
+measurement on a 10 GiB slice of an A100 (2026-11-29, random data, bfloat16, the training step of
+`calibrate_decoder.py`):
+
+| Encoder | Parameters [M] | Encoder only [ms / image] | Encoder only, peak per image [GiB] | Step 2D batch 2 [s] | Step 2D batch 3 [s] | Step 3D z = 3 [s] | Reserved, 2D batch 2 / 3, 3D z = 3 [GiB] |
+|---|---|---|---|---|---|---|---|
+| `hvit_t_cells` | 27.2 | 44 | 0.24 | 0.353 | 0.519 | 0.585 | 4.28 / 6.32 / 6.57 |
+| `hvit_s_cells` | 34.3 | 50 | 0.24 | 0.367 | 0.539 | 0.605 | 4.31 / 6.37 / 6.60 |
+| `hvit_l_cells` | 212.7 | 180 | 0.32 | 0.635 | 0.935 | 1.001 | 5.06 / 7.11 / 7.29 |
+
+- Memory: the encoder is frozen and runs without gradients in chunks of at most 32 images, so the training
+  memory is the one of the decoder, which is the same for all encoders (all feature levels have 256 channels):
+  1.61 GiB per additional slice for all three. hvit_s needs 0.03 GiB more than hvit_t and hvit_l 0.7 - 0.8 GiB
+  more (its weights). With the 68.4 GiB of `hiera_u_hvit_t_cells` for 2D batch 40 on a H100 this gives about
+  69 GiB for hvit_l, below the 74.5 GiB limit of the calibration (80 % of 93 GiB). The encoder alone peaks at
+  about 11 GiB for a chunk of 32 images with hvit_l. The two organelle models (hvit_s) give the numbers of
+  `hvit_s_cells`.
+- Time: a training step takes 1.04 times as long as with hvit_t for hvit_s and 1.7 - 1.8 times for hvit_l on the
+  slice. Estimates for a H100 from this and from `hiera_u_hvit_t_cells` (2.1 h per epoch; they assume the same
+  share of the encoder in a step as on the slice and a 2D loader that is as slow as for the cells data):
+
+| Run | Estimated h / epoch | Epochs in two 48 h jobs | All epochs [h] |
+|---|---|---|---|
+| `hiera_u_hvit_s_cells` | 2.2 | about 44 of 73 | 160 |
+| `hiera_u_hvit_l_cells` | 3.1 | about 31 of 79 | 245 |
+| `hiera_u_hvit_s_em_mito` | 1.2 | about 80 of 140 | 165 |
+| `hiera_u_hvit_s_em_nuclei` | 0.9 | about 107 of 160 | 140 |
+
+- Data check for z = 14 (`check_data.py --dataset_choice em_mito` / `em_nucleus`, 2026-11-29): no failed dataset
+  (results in `data_check_em_mito/` and `data_check_em_nucleus/`).
+- Tests on the slice from a frozen copy of the code (2D batch 2, z = 3, real data): `calibrate_decoder.py loop` for
+  both organelle models (training and validation steps) and the start of `train_decoder.py` for
+  `hvit_s_em_nuclei` (240 iterations). All four models load; `hvit_s_cells` was downloaded for it.
 
 ## Evaluation
 
@@ -466,6 +538,12 @@ python submit_checkpoint_evaluation.py --checkpoint <a100 root>/checkpoints/c3f2
 | `deceval_3d_c3f2_hvit_t_cells_0` ... `_3` | 3d: the same for 23 datasets in 4 shards; 16 CPUs / 48 GB each | 17635602 - 17635605 |
 | `deceval_dense_c3f2_hvit_t_cells` | dense: predict, search, test of 15 datasets; 16 CPUs / 40 GB | 17635606 |
 
+Added 2026-11-28 16:55: a second job for the 2d search, `deceval_2d_c3f2_hvit_t_cells_0b` (17649096,
+`afterany:17635596`, 12 h limit, copy of the `_0` script). Five jobs were preempted around noon, and the 2d
+search was then expected to end close to the limit of its first job (03:32 on 2026-11-29). The claims of a
+job that is preempted and started again are not taken over by the other jobs (the job id runs again), so 18
+tasks of 17635597-99 were released by hand (`queue/claims/<i>.stale.manual.<time>`).
+
 All on `grete:preemptible` (`1g.10gb`), 24 h limit, `--requeue`. Folder of the submission (code, scripts, logs,
 `jobs.json`, `staged.env`): `<root>/evaluation/submissions/c3f2_hvit_t_cells_after17511098_20261127_224548`.
 Expected if the jobs of a setting start together: 2d about 17 h, 3d about 19 h, dense about 6 h (basis: 690 / 500 /
@@ -477,6 +555,23 @@ When the jobs are done: `sacct -X -j 17635594,17635596,...`; no `failed.json` in
 `staged.env`); `evaluate_decoder.py report -e <experiment folder>` and the same with
 `--reference_parameters tuned`. A job that ran into its limit continues when the command above is run again with
 the staged checkpoint and without `--after_job` (move `<session>/queue` aside first, see above).
+
+#### Best checkpoints of 2026-11-29, test only
+
+Hiera-U epoch 57 (`hiera_u_hvit_t_cells_epoch57_d922e2b3`, validation loss 0.3206) against C3F2 epoch 26
+(`c3f2_hvit_t_cells_epoch26_90da75ca`, 0.3105), without a new search: each decoder is tested with the parameters of
+its earlier search (`--params_of`: Hiera-U epoch 29, C3F2 epoch 18), which `evaluate_decoder.py run` accepts with
+`--params_of_other_checkpoint`. No dense datasets, and the 2d and 3d test datasets without the ten slowest:
+
+```bash
+python submit_checkpoint_evaluation.py --checkpoint <tuning>/checkpoints/<new checkpoint>.pt \
+    --params_of <tuning>/checkpoints/<earlier checkpoint>.pt --data 2d 3d --n_jobs 2d=1 3d=1 --cpus 2d=8 3d=8 \
+    --mem 2d=32G 3d=32G --time 04:00:00 --skip_reference --exclude_datasets livecell dynamicnuclearnet micro_bench \
+    pannuke tissuenet bac_mother plantseg_ovules pnas_arabidopsis plantseg_root blastospim
+```
+
+Jobs: C3F2 17657131 (2d, 42 datasets) and 17657132 (3d, 19 datasets), Hiera-U 17657135 and 17657138. Comparison of
+the four checkpoints and the reference: `<root>/param_analysis/best_checkpoints_20261129/compare.py`.
 
 ## Post-processing parameter search: offline analysis
 

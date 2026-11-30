@@ -83,9 +83,9 @@ def measure(step, x, y, n_warmup=3, n_steps=20):
     }
 
 
-def eligible_z_slices(output):
+def eligible_z_slices(dataset_choice):
     """The numbers of slices for which all datasets could be sampled, according to check_data.py."""
-    path = os.path.join(common.SAVE_ROOT, "data_check", "summary.json")
+    path = os.path.join(common.data_check_dir(dataset_choice), "summary.json")
     if not os.path.exists(path):
         return None
     with open(path) as f:
@@ -131,7 +131,7 @@ def sweep(args):
         ]
         return max(fitting) if fitting else None
 
-    eligible = eligible_z_slices(args.output)
+    eligible = eligible_z_slices(args.dataset_choice)
     results["eligible_z_slices"] = eligible
     results["selected"] = {"batch_size_2d": select("2d"), "z_slice": select("3d", eligible)}
     print("Selected:", results["selected"], "- eligible z:", eligible)
@@ -206,7 +206,7 @@ def loop(args, batch_size_2d, z_slice):
     epoch_seconds = sum(
         group["batches_per_epoch"] * (group["step_seconds"] + group["wait_seconds"]) for group in per_group.values()
     ) + val_seconds
-    n_epochs = common.N_EPOCHS[args.model_type[:6]]
+    n_epochs = common.n_epochs(args.model_type)
     result = {
         "batch_size_2d": batch_size_2d, "z_slice": z_slice, "n_workers": args.n_workers,
         "label_trafo_threads": args.label_trafo_threads, "iterations": args.iterations,
@@ -232,11 +232,13 @@ def main():
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--max_val_batches", type=int, default=None, help="Limit the validation pass, for tests.")
-    parser.add_argument("--dataset_choice", default="all")
+    parser.add_argument("--dataset_choice", default=None, help="By default the training data of the model.")
     parser.add_argument("--n_workers", type=int, default=8)
     parser.add_argument("--label_trafo_threads", type=int, default=6)
     parser.add_argument("--output", default=os.path.join(common.SAVE_ROOT, "calibration"))
     args = parser.parse_args()
+    if args.dataset_choice is None:
+        args.dataset_choice = common.dataset_choice(args.model_type)
     common.set_start_method()
 
     selected = {"batch_size_2d": args.batch_size_2d, "z_slice": args.z_slice}

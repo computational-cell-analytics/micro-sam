@@ -132,17 +132,26 @@ def stage_command(args):
     os.replace(args.stage_to + ".tmp", args.stage_to)
 
 
-def setting_commands(checkpoint, experiment_folder, data, datasets, job_index, session=None, max_shards=None):
+def setting_commands(
+    checkpoint, experiment_folder, data, datasets, job_index, session=None, max_shards=None, params_of=None,
+):
     """The commands of one job of a setting: predictions, search (or tasks of the search) and test.
 
     'session' is the folder of the search if it is not the one of the checkpoint, e.g. a shell variable for a
     checkpoint that is staged later. 'max_shards' is the number of tasks that the search splits a sweep into.
+    With 'params_of', the staged copy of another checkpoint, there is no search: the job only tests, with the
+    parameters that the search of that checkpoint found.
     """
     cpus, n_jobs = JOBS[data]["cpus"], JOBS[data]["n_jobs"]
-    session = session or tune_decoder.session_folder(checkpoint, data)
+    session = session or tune_decoder.session_folder(params_of or checkpoint, data)
     result = os.path.join(session, "best_parameters.json")
     session_args = f"--checkpoint {checkpoint} --data {data} -e {session}"
-    if job_index == 0:
+    other = ""
+    if params_of:
+        if not os.path.exists(result):
+            raise SystemExit(f"The search of {params_of} has no result for '{data}': {result}")
+        commands, other = [], " --params_of_other_checkpoint"
+    elif job_index == 0:
         shards = f" --max_shards {max_shards}" if max_shards else ""
         commands = [
             f"python tune_decoder.py predict {session_args}",
@@ -160,8 +169,8 @@ def setting_commands(checkpoint, experiment_folder, data, datasets, job_index, s
     # first and then the others, which only fills in what another job left open.
     for shard in [(job_index + offset) % n_jobs for offset in range(n_jobs)]:
         commands.append(
-            f"python evaluate_decoder.py run --checkpoint {checkpoint} -e {experiment_folder} --params {result} "
-            f"--n_shards {n_jobs} --shard_index {shard} --skip_failed --datasets {' '.join(datasets)}"
+            f"python evaluate_decoder.py run --checkpoint {checkpoint} -e {experiment_folder} --params {result}"
+            f"{other} --n_shards {n_jobs} --shard_index {shard} --skip_failed --datasets {' '.join(datasets)}"
         )
     return commands
 
@@ -252,11 +261,22 @@ def main():
         "--max_shards", type=int, default=None,
         help="Split the sweep of a dataset into this many tasks (default: the one of tune_decoder.py, 16).",
     )
+    parser.add_argument(
+        "--params_of", default=None,
+        help="Do not search: only test, with the parameters of the searches of this staged checkpoint, e.g. an "
+        "earlier epoch of the same training.",
+    )
+    parser.add_argument("--exclude_datasets", nargs="+", default=[], help="Test datasets to leave out.")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run", help="Only write the scripts.")
     args = parser.parse_args()
 
     if args.stage_to:
         return stage_command(args)
+    if args.params_of and args.after_job:
+        parser.error("--params_of needs a staged checkpoint, so it does not go with --after_job.")
+    unknown = set(args.exclude_datasets) - {dataset for dataset, *_ in evaluate_decoder.evaluation_datasets()}
+    if unknown:
+        parser.error(f"--exclude_datasets: not a test dataset: {sorted(unknown)}")
     for field, values, convert in (("n_jobs", args.n_jobs, int), ("cpus", args.cpus, int), ("mem", args.mem, str)):
         for value in values:
             key, _, new = value.partition("=")
@@ -302,7 +322,7 @@ def main():
     def setting_datasets(data):
         return [
             dataset for dataset, *_ in evaluate_decoder.evaluation_datasets()
-            if evaluate_decoder.data_type(dataset, evaluation_common) == data
+            if evaluate_decoder.data_type(dataset, evaluation_common) == data and dataset not in args.exclude_datasets
         ]
 
     jobs = {}
@@ -334,11 +354,14 @@ def main():
             commands = setting_commands(
                 checkpoint, experiment_folder, data, datasets, job_index,
                 session=session_root and os.path.join(session_root, data), max_shards=args.max_shards,
+                params_of=args.params_of,
             )
             path = write(job_name, data, logs, commands, setup=setup)
             # A job that takes tasks of a search starts once the job of the search has started. All jobs wait for
             # the staged checkpoint, if a job stages it.
-            dependencies = ([f"afterok:{stage_job}"] if stage_job else []) + ([f"after:{first}"] if job_index else [])
+            dependencies = ([f"afterok:{stage_job}"] if stage_job else []) + (
+                [f"after:{first}"] if job_index and not args.params_of else []
+            )
             jobs[job_name] = sbatch(path, dependency=",".join(dependencies) or None, dry_run=args.dry_run)
             first = first or jobs[job_name]
             print(f"{job_name}: job {jobs[job_name]}, {len(datasets)} test datasets")
