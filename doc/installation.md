@@ -12,13 +12,14 @@ You can find more information on the installation and how to troubleshoot it in 
 
 `pip` is the default python package manager. You can install `micro_sam` via pip with the command:
 ```bash
-pip install micro_sam
+pip install "micro_sam[all]"
 ```
+The `all` extra installs the annotation tools, training, tracking and model export. Without it, `pip install micro_sam` installs only what is needed for the CLI and for prompt-based inference from python, without napari, Qt or torch-em.
 Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
 [uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
 ```bash
 uv venv --python 3.12
-uv pip install micro_sam
+uv pip install "micro_sam[all]"
 ```
 
 Check these points for your system before you install via pip:

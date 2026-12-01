@@ -8,7 +8,6 @@ from glob import glob
 from pathlib import Path
 from typing import Optional, Sequence, Tuple, Union
 
-import h5py
 import numpy as np
 from segment_anything.predictor import SamPredictor
 
@@ -112,6 +111,8 @@ def cache_is_state(
     Returns:
         The instance segmentation class with the cached state.
     """
+    import h5py
+
     from .v1 import instance_segmentation
 
     is_tiled = image_embeddings["input_size"] is None
