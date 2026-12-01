@@ -23,8 +23,8 @@ def test_classifier_shortcuts_and_button_labels(make_napari_viewer_proxy, classi
 
     buttons = annotator._train_and_predict_widget.native.findChildren(QtWidgets.QPushButton)
     button_labels = {button.text() for button in buttons}
-    assert "Train and predict" in button_labels
-    assert "Clear" in button_labels
+    assert "Train and Predict [Shift + T]" in button_labels
+    assert "Clear Annotations [Shift + C]" in button_labels
 
     for key, name in (("Alt-A", "annotations"), ("Alt-P", "prediction")):
         toggle = viewer.keymap[coerce_keybinding(key)]

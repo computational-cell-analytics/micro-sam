@@ -56,10 +56,14 @@ def _select_layer(viewer, layer_name):
 # Display names for parameters whose attribute name does not read well as a label.
 _LABEL_NAMES = {
     "n_iter": "Iterations",
-    "dt": "Step size",
+    "dt": "Step Size",
     "n_threads": "Threads",
-    "multimasking": "Multimask output",
+    "multimasking": "Multimask Output",
 }
+
+# Words that title case keeps in lower case (except as the first word) or in upper case.
+MINOR_LABEL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "per", "the", "to", "with"}
+UPPER_LABEL_WORDS = {"id", "xy"}
 
 # Margins of the bordered section boxes. All layouts inside a section have no margins.
 _GROUP_MARGINS = (8, 8, 8, 8)
@@ -75,17 +79,20 @@ _PATH_BUTTON_TEXTS = {
 }
 
 
-def _sentence_case(text):
-    """Return a label in sentence case without a trailing colon.
+def _title_case(text):
+    """Return a label in title case without a trailing colon.
 
-    Words with inner capitals or all capitals (for example 'AnyUp' or 'SAM') keep their case.
+    Short connecting words stay lower case, except as the first word. Words that already contain
+    capitals (for example 'AnyUp' or 'SAM') keep their case.
     """
     words = text.replace("_", " ").strip().rstrip(":").strip().split(" ")
     for i, word in enumerate(words):
-        if i == 0:
-            words[i] = word[:1].upper() + word[1:]
-        elif len(word) > 1 and word[0].isupper() and word[1:].islower():
+        if word.lower() in UPPER_LABEL_WORDS:
+            words[i] = word.upper()
+        elif i > 0 and word.lower() in MINOR_LABEL_WORDS:
             words[i] = word.lower()
+        elif word.islower():
+            words[i] = word[:1].upper() + word[1:]
     return " ".join(words)
 
 
@@ -93,7 +100,7 @@ def _label_text(name, title=None):
     """Return the row label for a parameter, from its title or its attribute name."""
     if title is None:
         title = _LABEL_NAMES.get(name, name.replace("_", " "))
-    return _sentence_case(title)
+    return _title_case(title)
 
 
 def _make_icon_button(button, directory):
@@ -153,13 +160,15 @@ def _polish_panel(root):
     Group boxes keep a small margin and all layouts inside them have none. Every row that starts with
     a label gets the same label column width, so the fields of all sections start at the same x and
     stretch to the right edge. Browse buttons become icon buttons. The function can be called again
-    after a section is rebuilt.
+    after a section is rebuilt. Widgets with the property 'micro_sam_keep_margins' keep their margins.
     """
     for widget in [root, *root.findChildren(QtWidgets.QWidget)]:
         layout = widget.layout()
         if layout is None:
             continue
-        if isinstance(widget, QtWidgets.QGroupBox):
+        if widget.property("micro_sam_keep_margins"):
+            pass
+        elif isinstance(widget, QtWidgets.QGroupBox):
             layout.setContentsMargins(*_GROUP_MARGINS)
         elif widget is root:
             layout.setContentsMargins(4, 4, 4, 4)
@@ -180,7 +189,7 @@ def _polish_panel(root):
         width = max(label.sizeHint().width() for label, _ in rows)
         size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
         for label, layout in rows:
-            label.setText(_sentence_case(label.text()))
+            label.setText(_title_case(label.text()))
             label.setMinimumWidth(width)
             label.setSizePolicy(size_policy.Fixed, size_policy.Preferred)
             layout.setSpacing(8)
@@ -741,7 +750,7 @@ class _WidgetBase(QtWidgets.QWidget):
             "model_size",
             self.model_size,
             self.model_size_options,
-            title="Model size",
+            title="Model Size",
             tooltip=get_tooltip("embedding", "model_size"),
         )
         self.model_size_dropdown.currentTextChanged.connect(
@@ -919,7 +928,7 @@ def _reset_tracking_state(viewer):
 #
 
 
-@magic_factory(call_button="Clear")
+@magic_factory(call_button="Clear Annotations [Shift + C]")
 def clear(viewer: "napari.viewer.Viewer") -> None:
     """Widget for clearing the current annotations.
 
@@ -932,7 +941,7 @@ def clear(viewer: "napari.viewer.Viewer") -> None:
     gc.collect()
 
 
-@magic_factory(call_button="Clear")
+@magic_factory(call_button="Clear Annotations [Shift + C]")
 def clear_volume(
     viewer: "napari.viewer.Viewer", all_slices: bool = True
 ) -> None:
@@ -959,7 +968,7 @@ def clear_volume(
     gc.collect()
 
 
-@magic_factory(call_button="Clear")
+@magic_factory(call_button="Clear Annotations [Shift + C]")
 def clear_track(
     viewer: "napari.viewer.Viewer", all_frames: bool = True
 ) -> None:
@@ -1282,7 +1291,7 @@ def _call_button_tooltip(widget_type, name):
 
 
 @magic_factory(
-    call_button="Commit",
+    call_button="Commit [C]",
     widget_init=_call_button_tooltip("commit", "commit_button"),
     layer={
         "choices": ["current_object", "auto_segmentation"],
@@ -1340,7 +1349,7 @@ def commit(
 
 
 @magic_factory(
-    call_button="Commit",
+    call_button="Commit [C]",
     widget_init=_call_button_tooltip("commit", "commit_button"),
     layer={
         "choices": ["current_object", "auto_segmentation"],
@@ -1517,7 +1526,7 @@ def create_prompt_menu(
 
 
 @magic_factory(
-    call_button="Update settings",
+    call_button="Update Settings",
     cache_directory={"mode": "d"},  # choose a directory
 )
 def settings_widget(
@@ -1581,7 +1590,7 @@ def _ask_load_or_recompute(message: str) -> str:
 def _validate_embeddings(viewer: "napari.viewer.Viewer"):
     state = AnnotatorState()
     if state.image_embeddings is None:
-        msg = "Image embeddings are not yet computed. Press 'Compute embeddings' to compute them for your image."
+        msg = "Image embeddings are not yet computed. Press 'Compute Embeddings' to compute them for your image."
         return _generate_message("error", msg)
     else:
         return False
@@ -1887,7 +1896,7 @@ def _segment_object_2d(viewer, batched=False):
     viewer.layers["current_object"].refresh()
 
 
-@magic_factory(call_button="Segment object")
+@magic_factory(call_button="Segment Object [S]")
 def segment(viewer: "napari.viewer.Viewer", batched: bool = False) -> None:
     """Segment object(s) for the current prompts.
 
@@ -1979,14 +1988,14 @@ class EmbeddingWidget(_WidgetBase):
         self._set_default_tiling()
 
         # Section 3: The button to trigger the embedding computation.
-        self.run_button = QtWidgets.QPushButton("Compute embeddings")
+        self.run_button = QtWidgets.QPushButton("Compute Embeddings")
         self.run_button.clicked.connect(self.__call__)
         self.run_button.setToolTip(get_tooltip("embedding", "run_button"))
         self.layout().addWidget(self.run_button)
 
     def _create_image_section(self):
         image_section = QtWidgets.QHBoxLayout()
-        layer_label = "Timeseries layer" if self.is_timeseries else "Image layer"
+        layer_label = "Timeseries Layer" if self.is_timeseries else "Image Layer"
         self.image_layer_label = QtWidgets.QLabel(layer_label)
         # self.image_layer_label.setToolTip(get_tooltip("embedding", "image")) #  this adds tooltip to label
         image_section.addWidget(self.image_layer_label)
@@ -2073,7 +2082,7 @@ class EmbeddingWidget(_WidgetBase):
         if self.ndim_choice:
             self.image_ndim_mode = "auto"
             self.image_ndim_dropdown, ndim_layout = self._add_choice_param(
-                "image_ndim_mode", self.image_ndim_mode, ["auto", "2d", "3d"], title="Image dimensions",
+                "image_ndim_mode", self.image_ndim_mode, ["auto", "2d", "3d"], title="Image Dimensions",
                 tooltip=get_tooltip("embedding", "image_ndim"),
             )
             # Forcing '2d' on a volume removes the slices the batch would span.
@@ -2169,7 +2178,7 @@ class EmbeddingWidget(_WidgetBase):
             "embeddings_save_path",
             self.embeddings_save_path,
             "directory",
-            title="Embeddings save path",
+            title="Embeddings Save Path",
             tooltip=get_tooltip("embedding", "embeddings_save_path"),
         )
         setting_values.layout().addLayout(save_layout)
@@ -2180,7 +2189,7 @@ class EmbeddingWidget(_WidgetBase):
             "custom_weights",
             self.custom_weights,
             "file",
-            title="Custom weights path",
+            title="Custom Weights Path",
             tooltip=get_tooltip("embedding", "custom_weights"),
         )
         setting_values.layout().addLayout(weights_layout)
@@ -2201,7 +2210,7 @@ class EmbeddingWidget(_WidgetBase):
         self._add_extra_model_settings(setting_values.layout())
 
         settings = _make_collapsible(
-            setting_values, title="Embedding settings", tooltip=get_tooltip("embedding", "settings"),
+            setting_values, title="Embedding Settings", tooltip=get_tooltip("embedding", "settings"),
         )
         return settings
 
@@ -3061,15 +3070,15 @@ class UnifiedSegmentWidget(_WidgetBase):
         """Get dynamic button text based on current mode."""
         if self.tracking:
             return (
-                "Segment all frames"
+                "Segment All Frames [S]"
                 if self.apply_to_volume
-                else "Segment frame"
+                else "Segment Frame [S]"
             )
         else:
             return (
-                "Segment volume"
+                "Segment Volume [S]"
                 if self.apply_to_volume
-                else "Segment slice"
+                else "Segment Slice [S]"
             )
 
     def __call__(self, viewer=None):
@@ -3599,11 +3608,11 @@ class InteractiveSegmentationWidget(_WidgetBase):
         # Prompt label menu.
         self.layout().addWidget(self._prompt_widget.native)
 
-        self.clear_button = QtWidgets.QPushButton("Clear")
+        self.clear_button = QtWidgets.QPushButton("Clear Annotations [Shift + C]")
         self.clear_button.setToolTip(get_tooltip("unified_segment", "clear_button"))
         self.clear_button.clicked.connect(lambda: self.clear())
 
-        self.segment_button = QtWidgets.QPushButton("Segment object")
+        self.segment_button = QtWidgets.QPushButton("Segment Object [S]")
         self.segment_button.setToolTip(get_tooltip("unified_segment", "segment_button"))
         self.segment_button.clicked.connect(lambda: self.segment())
 
@@ -3717,7 +3726,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
 
         # The labeled range slider collapses to zero height when sharing a row with a text label,
         # so it gets its own full-width row with the caption above it and a minimum height.
-        z_range_label = QtWidgets.QLabel("Propagation z-range")
+        z_range_label = QtWidgets.QLabel("Propagation Z-Range")
         z_range_label.setToolTip(get_tooltip("segmentnd", "z_range"))
         container.layout().addWidget(z_range_label)
         self.z_range_slider = QLabeledRangeSlider(Qt.Orientation.Horizontal)
@@ -3733,7 +3742,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.z_range_slider.valueChanged.connect(self._sync_propagation_settings)
 
         return _make_collapsible(
-            container, title="Volume propagation settings", tooltip=get_tooltip("segmentnd", "settings"),
+            container, title="Volume Propagation Settings", tooltip=get_tooltip("segmentnd", "settings"),
         )
 
     def _on_full_z_range_changed(self, state):
@@ -3863,10 +3872,10 @@ class InteractiveTrackingWidget(_WidgetBase):
         self.layout().addWidget(self.apply_to_volume_checkbox)
 
         # 'Segment Object' / 'Clear Annotations' side by side.
-        self.segment_button = QtWidgets.QPushButton("Segment object")
+        self.segment_button = QtWidgets.QPushButton("Segment Object [S]")
         self.segment_button.setToolTip(get_tooltip("unified_segment", "segment_button"))
         self.segment_button.clicked.connect(lambda: self.segment())
-        self.clear_button = QtWidgets.QPushButton("Clear")
+        self.clear_button = QtWidgets.QPushButton("Clear Annotations [Shift + C]")
         self.clear_button.setToolTip(get_tooltip("unified_segment", "clear_button"))
         self.clear_button.clicked.connect(lambda: self.clear())
         button_row = QtWidgets.QHBoxLayout()
@@ -4088,7 +4097,7 @@ class AutoSegmentWidget(_WidgetBase):
         self.layout().addWidget(self.settings)
 
         # Run button. It is only active with a decoder, since every mode needs one.
-        self.run_button = QtWidgets.QPushButton("Automatic segmentation")
+        self.run_button = QtWidgets.QPushButton("Automatic Segmentation")
         self.run_button.clicked.connect(self.__call__)
         self.layout().addWidget(self.run_button)
         self._update_run_button()
@@ -4155,7 +4164,7 @@ class AutoSegmentWidget(_WidgetBase):
         settings.layout().setContentsMargins(0, 0, 0, 0)
         advanced_tooltip = get_tooltip("autosegment", "advanced_settings")
         settings.layout().addWidget(
-            _make_collapsible(advanced, title="Advanced settings", tooltip=advanced_tooltip)
+            _make_collapsible(advanced, title="Advanced Settings", tooltip=advanced_tooltip)
         )
         return settings
 
@@ -4173,12 +4182,12 @@ class AutoSegmentWidget(_WidgetBase):
         if not self.volumetric or self._is_tracking:
             return
         self.tile_z_param, tile_row = self._add_int_param(
-            "tile_z", self.tile_z, min_val=1, max_val=512, title="Tile z",
+            "tile_z", self.tile_z, min_val=1, max_val=512, title="Tile Z",
             tooltip=get_tooltip("autosegment", "tile_z"),
         )
         settings.layout().addLayout(tile_row)
         self.halo_z_param, halo_row = self._add_int_param(
-            "halo_z", self.halo_z, min_val=0, max_val=128, title="Overlap z",
+            "halo_z", self.halo_z, min_val=0, max_val=128, title="Overlap Z",
             tooltip=get_tooltip("autosegment", "halo_z"),
         )
         settings.layout().addLayout(halo_row)
@@ -4808,7 +4817,7 @@ class AutoTrackWidget(AutoSegmentWidget):
         self.apply_to_volume_checkbox = self._add_boolean_param(
             "apply_to_volume",
             self.apply_to_volume,
-            title="Track timeseries",
+            title="Track Timeseries",
             tooltip=get_tooltip("autotrack", "run_tracking"),
         )
         self.layout().addWidget(self.apply_to_volume_checkbox)
@@ -4817,7 +4826,7 @@ class AutoTrackWidget(AutoSegmentWidget):
         self.layout().addWidget(self.settings)
 
         # The run button is only active with a decoder, since every mode needs one.
-        self.run_button = QtWidgets.QPushButton("Automatic tracking")
+        self.run_button = QtWidgets.QPushButton("Automatic Tracking")
         self.run_button.clicked.connect(self.__call__)
         self.layout().addWidget(self.run_button)
         self._update_run_button()

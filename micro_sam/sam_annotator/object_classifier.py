@@ -91,7 +91,7 @@ class ObjectClassifier(_ClassifierBase):
     rf_attr = "object_rf"
     features_attr = "object_features"
     aux_attr = "seg_ids"
-    label_widget_title = "Object label names"
+    label_widget_title = "Object Label Names"
     max_components = N_OBJECT_FEATURES
     tool_key = "object"
     classical_feature_choices = OBJECT_FEATURES
