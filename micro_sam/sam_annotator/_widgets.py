@@ -1774,6 +1774,9 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
 
 
 class EmbeddingWidget(_WidgetBase):
+    # Emitted only after a successful computation.
+    embeddings_computed = Signal()
+
     # Whether to show the CPU info popup for expensive (many-tile / 3D) computations.
     warn_on_cpu = True
 
@@ -1895,6 +1898,10 @@ class EmbeddingWidget(_WidgetBase):
             update_batched = getattr(widget, "_update_batched_visibility", None)
             if callable(update_batched):
                 update_batched()
+            # The cached volume segmentation comes from the previous embeddings.
+            segment_widget = getattr(widget, "_segment_widget", None)
+            if segment_widget is not None:
+                segment_widget.reset_last_volume_run()
 
     def _create_settings_widget(self):
         setting_values = QtWidgets.QWidget()
@@ -2445,13 +2452,10 @@ class EmbeddingWidget(_WidgetBase):
         # Update the image embeddings:
         state = AnnotatorState()
         if self._validate_existing_embeddings(state):
-            # Whether embeddings already exist to control existing objects in layers.
-            state.skip_recomputing_embeddings = True
             return
 
-        state.skip_recomputing_embeddings = False
-        # Reset the state.
-        state.reset_state()
+        # The annotator decides whether to keep the annotations, see '_on_embeddings_computed'.
+        state.reset_state(keep_annotations=True)
 
         # Get image dimensions.
         state.image_shape = self._selected_image_shape()
@@ -2545,6 +2549,7 @@ class EmbeddingWidget(_WidgetBase):
         compute_image_embedding()
         self._clear_autosegment_cache(state)
         self._update_model(state)
+        self.embeddings_computed.emit()
         # worker = compute_image_embedding()
         # worker.returned.connect(self._update_model)
         # worker.start()
