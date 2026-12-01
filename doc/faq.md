@@ -146,7 +146,7 @@ You can find more information on model choice [here](#choosing-a-model).
 ### 3. I have high-resolution microscopy images, `micro_sam` does not seem to work.
 The model resizes every input to 1024 x 1024 pixels. Applying it to a much larger image shrinks the objects and leads to inferior results. To address this, `micro_sam` implements tiling: it cuts the input image into tiles of a fixed size (with a fixed overlap) and runs the model on the individual tiles.
 Tiling is turned on by default for images that are larger than 768 pixels, with a tile shape of 512 x 512 and an overlap (halo) of 128 pixels. You can change the tiling with the `tile_shape` and `halo` parameters:
-- In the annotation tools, set `tile_x`, `tile_y`, `halo_x` and `halo_y` in the `Embedding Settings`.
+- In the annotation tools, set `Tiling` to `yes` and adjust `Tile X`, `Tile Y`, `Overlap X` and `Overlap Y` in the `Embedding Settings`.
 - In a python script, pass them as tuples, e.g. `tile_shape=(1024, 1024), halo=(256, 256)`. See also the [wholeslide annotator example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/annotator_2d.py).
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
@@ -155,7 +155,7 @@ Tiling is turned on by default for images that are larger than 768 pixels, with 
 ### 4. The computation of image embeddings takes very long in napari.
 `micro_sam` pre-computes the image embeddings produced by the image encoder, and (optionally) stores them on disc. If you are using a CPU, this step can take a while for 3d data or time-series (you will see a progress bar on the bottom right of napari). If you have access to a GPU without graphical interface (e.g. via a local computer cluster or a cloud provider), you can also pre-compute the embeddings there and then copy them over to your laptop / local machine to speed this up.
 - You can use the command `micro_sam precompute-embeddings` for this (it is installed with the rest of the software). You can specify the location of the pre-computed embeddings via the `-e` / `--embedding_path` argument.
-- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `embeddings_save_path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
+- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `Embeddings Save Path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
 
 
 ### 5. Can I use `micro_sam` on a CPU?
@@ -203,7 +203,7 @@ The expected shape of a 3D volume with channels is `(Z, Y, X, C)`, with the chan
 
 
 ### 15. I want to use a model stored in a different directory than the `micro_sam` cache. How can I do this?
-The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `custom weights path` option. In python, pass it as `checkpoint_path`.
+The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `Custom Weights Path` option. In python, pass it as `checkpoint_path`.
 
 The model size is read from the checkpoint, so you do not have to match it with the model type.
 
@@ -264,7 +264,7 @@ You need instance segmentation labels, i.e. each object of interest in your micr
 
 
 ### 4. I have finetuned Segment Anything on my microscopy data. How can I use it for annotating new images?
-You can load your finetuned model by entering the path to its checkpoint in the `custom weights path` field in the `Embedding Settings` drop-down menu.
+You can load your finetuned model by entering the path to its checkpoint in the `Custom Weights Path` field in the `Embedding Settings` drop-down menu.
 If you are using the python library you can specify this path with the `checkpoint_path` parameter, and in the command line with `-c` / `--checkpoint`.
 A model that you trained in the `interactive` mode has no decoder, so you can use it for interactive segmentation, but not for automatic segmentation.
 

@@ -279,6 +279,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Each container keeps the height of its contents. Without this the leftover space of the
         # dock is spread over the containers, which pulls their rows apart.
         annotator_widget.layout().addStretch()
+        widgets._make_panel(annotator_widget)
 
         self._annotator_widget = annotator_widget
         # Allow widget to resize within scroll area.
@@ -464,7 +465,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     rf_attr = None  # state attribute holding the trained classifier
     features_attr = None  # state attribute caching the features
     aux_attr = None  # state attribute caching the per-tool aux data (grid_shape | seg_ids)
-    label_widget_title = "Label names:"
+    label_widget_title = "Label Names"
     max_components = 256  # PCA upper bound (256 pixel channels, 257 object features)
     tool_key = None  # "pixel" | "object", selects the tool-specific tooltips
     classical_feature_choices = ()  # the classical features this tool supports
@@ -735,7 +736,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         header = QtWidgets.QLabel(self.label_widget_title)
         header.setToolTip(get_tooltip("classification", "label_names"))
         layout.addWidget(header)
-        layout.addWidget(QtWidgets.QLabel("Previous / next class [Alt + Left / Right]"))
         layout.addLayout(self._class_layout)
         layout.addWidget(add_button)
         return layout
@@ -980,7 +980,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _create_classifier_io_widget(self):
         # Optional PCA dimensionality reduction. Off by default (all features used); checking it reveals
         # a number box for the count of top PCA components to reduce the features to before training.
-        use_top_features = CheckBox(value=False, text="Choose top feature channels")
+        use_top_features = CheckBox(value=False, text="Choose Top Feature Channels")
         use_top_features.native.setToolTip(get_tooltip("classification", f"use_top_features_{self.tool_key}"))
 
         # Optional AnyUp upsampling. When checked, the SAM/SAM2 embedding is upsampled with AnyUp using
@@ -989,13 +989,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         use_anyup = CheckBox(value=False, text="Upsample with AnyUp")
         use_anyup.native.setToolTip(get_tooltip("classification", "use_anyup"))
 
-        checkbox_row = Container(layout="horizontal", widgets=[use_top_features, use_anyup], labels=False)
+        checkbox_row = Container(widgets=[use_top_features, use_anyup], labels=False)
         checkbox_row.native.layout().setContentsMargins(0, 0, 0, 0)
-        checkbox_row.native.layout().addStretch(1)
 
         # Optional classical features, appended to the embedding features. Checking it reveals a
         # dropdown to select the features. Both change the features, so they clear the cached ones.
-        use_classical = CheckBox(value=False, text="Add classical features")
+        use_classical = CheckBox(value=False, text="Add Classical Features")
         use_classical.native.setToolTip(get_tooltip("classification", f"use_classical_features_{self.tool_key}"))
         classical_tooltip = get_tooltip("classification", f"classical_features_{self.tool_key}")
         classical_features = widgets.CheckableComboBox(
@@ -1017,7 +1016,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         top_features = SpinBox(value=10, min=1, max=self.max_components, step=1)
         top_features.native.setToolTip(top_features_tooltip)
         self._top_features_spinbox = top_features
-        top_features_label = Label(value="top feature channels:")
+        top_features_label = Label(value="Top Feature Channels")
         top_features_label.native.setToolTip(top_features_tooltip)
         top_features_row = Container(
             layout="horizontal", widgets=[top_features_label, top_features], labels=False,
@@ -1036,7 +1035,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         random_seed.native.setToolTip(random_seed_tooltip)
         # Let the dropdown expand to fill the row width (no trailing stretch), matching the path widgets.
         random_seed.native.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
-        random_seed_label = Label(value="random seed:")
+        random_seed_label = Label(value="Random Seed")
         random_seed_label.native.setToolTip(random_seed_tooltip)
         random_seed_row = Container(
             layout="horizontal", widgets=[random_seed_label, random_seed], labels=False,
@@ -1083,13 +1082,13 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         load_path = FileEdit(label="load classifier path:", mode="r", filter="*.joblib")
         load_path.line_edit.native.setPlaceholderText("/path/to/stored_model.joblib")
         load_path.native.setToolTip(get_tooltip("classification", "load_path"))
-        load_button = PushButton(text="Load classifier")
+        load_button = PushButton(text="Load Classifier")
         load_button.native.setToolTip(get_tooltip("classification", "load_button"))
         load_button.clicked.connect(lambda: self._load_rf(load_path.value))
 
         export_dir = FileEdit(label="export classifier folder:", mode="d", value=os.getcwd())
         export_dir.native.setToolTip(get_tooltip("classification", "export_dir"))
-        export_button = PushButton(text="Export classifier")
+        export_button = PushButton(text="Export Classifier")
         export_button.native.setToolTip(get_tooltip("classification", "export_button"))
         export_button.clicked.connect(lambda: self._save_rf(export_dir.value))
 
@@ -1183,6 +1182,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # Each container keeps the height of its contents. Without this the leftover space of the
         # dock is spread over the containers, which pulls their rows apart.
         self._annotator_widget.layout().addStretch()
+        widgets._make_panel(self._annotator_widget)
 
         # Connect the label layer and the refresh function.
         self._refresh_label_widget()

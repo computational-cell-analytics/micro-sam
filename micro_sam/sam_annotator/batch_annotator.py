@@ -392,10 +392,9 @@ class BatchAnnotator(widgets._WidgetBase):
 
         self.task = "Segmentation"
         self.task_dropdown, task_layout = self._add_choice_param(
-            "task", self.task, TASKS, title="Task:", tooltip=get_tooltip("batch_annotator", "task"),
+            "task", self.task, TASKS, title="Task", tooltip=get_tooltip("batch_annotator", "task"),
         )
-        # Let the dropdown absorb the row's extra width so the 'Task:' label hugs it (otherwise the
-        # label expands and leaves a gap between the text and the dropdown).
+        # The dropdown takes the extra width of the row.
         size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
         self.task_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         self._content.layout().addLayout(task_layout)
@@ -451,21 +450,17 @@ class BatchAnnotator(widgets._WidgetBase):
 
         # Relocate the model-family dropdown into the model row (above Task), then hide the now-empty
         # image / model row at the top of the embedding widget.
-        self._model_label = QtWidgets.QLabel("Model:")
+        self._model_label = QtWidgets.QLabel("Model")
         self._relocated_model_dropdown = self._embedding_widget.model_family_dropdown
-        # Expanding so the 'Model:' label hugs the dropdown (matching the Task field).
+        # The dropdown takes the extra width of the row, as in the Task row.
         size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
         self._relocated_model_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         self._model_row.addWidget(self._model_label)
         self._model_row.addWidget(self._relocated_model_dropdown)
         _hide_layout_widgets(self._embedding_widget.layout().itemAt(0))
 
-        # Uniform label widths so the input / segmentation / output / pattern fields and the model /
-        # task dropdowns all start at the same x and span the same width.
-        self._align_widths([
-            self._folder_label, self._pattern_label, self._seg_folder_label, self._output_label,
-            self._task_label, self._model_label,
-        ])
+        # One label column for the launcher rows and the embedded embedding settings.
+        widgets._make_panel(self._content)
 
         self._update_default_tiling()
 

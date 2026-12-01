@@ -56,10 +56,10 @@ The tool uses the following napari layers:
 
 The tool has the following menus:
 - The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device.
-- The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `prompt` dropdown) to switch the next point or scribble between positive and negative.
+- The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `Prompt` dropdown) to switch the next point or scribble between positive and negative.
     - With `Batched`, several objects are segmented at once: one object per box or per positive point. `Batched` is not available for tiled embeddings or with scribble prompts.
     - For 3d data, `Apply to Volume` extends the segmentation of the current object through the whole volume. Otherwise only the current slice is segmented.
-- The menu for automatic segmentation. `Automatic Segmentation` segments all objects and shows them in `auto_segmentation`. The `mode` selects the method: `apg`, or AIS with the `sparse` or `dense` post-processing (see [APG](#apg)). Use `sparse` for cells and nuclei in light microscopy and `dense` for neurites in electron microscopy. `apg` refines the decoder predictions with automatically generated prompts and can be used for both. Automatic segmentation needs a model with a decoder, for example one of the `micro-sam2` models.
+- The menu for automatic segmentation. `Automatic Segmentation` segments all objects and shows them in `auto_segmentation`. The `Mode` selects the method: `apg`, or AIS with the `sparse` or `dense` post-processing (see [APG](#apg)). Use `sparse` for cells and nuclei in light microscopy and `dense` for neurites in electron microscopy. `apg` refines the decoder predictions with automatically generated prompts and can be used for both. Automatic segmentation needs a model with a decoder, for example one of the `micro-sam2` models.
     - The `Advanced Settings` are post-processing parameters. The model predictions are computed only once, so changing them and running again is fast.
     - For 3d data, `Apply to Volume` segments the whole volume. Otherwise only the current slice is segmented.
 - The menu for committing the segmentation. `Commit` (or `C`) transfers the result of the selected layer (`current_object` or `auto_segmentation`) to `committed_objects`. The layer of the last segmentation is selected automatically, but you can change it.
@@ -78,7 +78,7 @@ The tracking annotator is used for 2d timeseries. It can be started by
 Most elements are the same as in the [segmentation annotator](#segmentation-annotator):
 - The tracking settings: `track_state` marks that the object you are tracking divides in the current frame, and `track_id` selects which of the tracks after a division you are following.
 - The menu for interactive tracking: `Segment Object` (or `S`) segments the object in the current frame. With `Apply to Volume`, the object is tracked through the whole timeseries.
-- The menu for automatic tracking: `Automatic Tracking` segments each frame and links the objects across frames with [trackastra](https://github.com/weigertlab/trackastra). Keep the segmentation `mode` at `sparse` for cells. Automatic tracking can take quite long without a GPU.
+- The menu for automatic tracking: `Automatic Tracking` segments each frame and links the objects across frames with [trackastra](https://github.com/weigertlab/trackastra). Keep the segmentation `Mode` at `sparse` for cells. Automatic tracking can take quite long without a GPU.
 - `Commit` stores the tracks in `committed_objects` and shows them in the `tracks` layer. `Export` saves the tracking results in the Cell Tracking Challenge (CTC), GEFF or TrackMate XML format.
 
 To track a cell that divides, use point prompts:

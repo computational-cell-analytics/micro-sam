@@ -20,6 +20,7 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._titles import get_dock_title
+from ._tooltips import get_tooltip
 from ..util import prepare_annotation_image
 
 
@@ -76,6 +77,7 @@ def _embed_navigation(viewer, annotator, nav_container):
     group_layout.setContentsMargins(8, 14, 8, 8)
     group_layout.addWidget(nav_container.native)
     group.setLayout(group_layout)
+    group.setProperty("micro_sam_keep_margins", True)
     # Pin to the top of the annotator panel so it stays visible (the task annotators are tall and
     # the navigation would otherwise sit below the fold at the bottom of the scroll area).
     inner.layout().insertWidget(0, group)
@@ -316,6 +318,7 @@ def run_batch(
     # own widgets.
     state = AnnotatorState()
     next_button = PushButton(text="Next Image [N]")
+    next_button.native.setToolTip(get_tooltip("batch_annotator", "next_image"))
     next_button.clicked.connect(lambda: _do_next())
     state.widgets["batch_next"] = _do_next
 
@@ -323,6 +326,7 @@ def run_batch(
     prev_button = None
     if task.supports_previous:
         prev_button = PushButton(text="Previous Image [Shift + N]", enabled=current_index > 0)
+        prev_button.native.setToolTip(get_tooltip("batch_annotator", "previous_image"))
         prev_button.clicked.connect(lambda: _do_previous())
         state.widgets["batch_previous"] = _do_previous
         nav_buttons.insert(0, prev_button)
