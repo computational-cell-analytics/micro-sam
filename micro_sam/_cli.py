@@ -38,7 +38,7 @@ def _require_napari():
     from importlib.util import find_spec
 
     if find_spec("napari") is None:
-        raise click.ClickException('This needs napari. Install it with: pip install "micro_sam[all]"')
+        raise click.ClickException('napari is required to start the annotation tool. Install it with: pip install "micro_sam[all]"')
 
 
 @click.group(context_settings=dict(help_option_names=["-h", "--help"]), epilog=CLI_EPILOG)

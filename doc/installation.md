@@ -20,7 +20,7 @@ For a headless installation, for example on a server or a cluster, install `micr
 ```bash
 pip install micro_sam
 ```
-The headless installation contains the command line interface and the python library for interactive and automatic segmentation, tracking, classification, training and model export. It does not contain the annotation tools.
+The headless installation contains the command line interface and the python library for promptable and automatic segmentation, tracking, classification, training and model export. It does not contain the annotation tools.
 
 Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
 [uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
