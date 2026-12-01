@@ -14,7 +14,14 @@ You can find more information on the installation and how to troubleshoot it in 
 ```bash
 pip install "micro_sam[all]"
 ```
-The `all` extra installs the napari annotation tools. Without it, `pip install micro_sam` installs everything else, without napari or Qt: the command line interface and the python library for interactive and automatic segmentation, tracking, classification, training and model export.
+This includes the napari annotation tools.
+
+For a headless installation, for example on a server or a cluster, install `micro_sam` without napari and Qt:
+```bash
+pip install micro_sam
+```
+The headless installation contains the command line interface and the python library for interactive and automatic segmentation, tracking, classification, training and model export. It does not contain the annotation tools.
+
 Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
 [uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
 ```bash
