@@ -968,6 +968,7 @@ class PromptableSegmentation3D:
         seen_frames=None,
         mask_threshold=0.0,
         return_logits=False,
+        verbose=True,
     ):
         """Run SAM2 propagation in one temporal direction, optionally stopping early.
 
@@ -990,6 +991,7 @@ class PromptableSegmentation3D:
                 so a frame processed in both (the conditioning frame) advances 'update_progress' once.
             mask_threshold: The logit threshold that binarizes the masks. Early stopping uses it too.
             return_logits: Return the float32 mask logits instead of the boolean masks.
+            verbose: Whether to show a terminal progress bar over the frames.
 
         Returns:
             Mapping from frame index to per-object boolean masks (or logits), in the order frames were yielded.
@@ -998,6 +1000,7 @@ class PromptableSegmentation3D:
         consecutive_empty = 0
         for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
             self.inference_state, reverse=reverse, release_stale_mask_memory=self.release_stale_mask_memory,
+            verbose=verbose,
         ):
             # Hard z-range bound: stop once propagation would leave the user-selected slice range.
             if z_range is not None and not (z_range[0] <= out_frame_idx <= z_range[1]):
@@ -1031,7 +1034,8 @@ class PromptableSegmentation3D:
         return video_segments
 
     def propagate_prompts(
-        self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0, return_logits=False
+        self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0,
+        return_logits=False, verbose=None,
     ):
         """Propagate the pushed prompts through the volume, one pass per conditioned slice.
 
@@ -1054,14 +1058,18 @@ class PromptableSegmentation3D:
             mask_threshold: The logit threshold that binarizes the masks. Early stopping uses it too.
             return_logits: Return the float32 mask logits instead of the boolean masks. This keeps
                 4 bytes per pixel, object and slice, so use it only for a few objects.
+            verbose: Whether to show a terminal progress bar over the frames. By default ('None'), the bar
+                shows only without an 'update_progress' callback. A caller with a callback shows its own progress.
 
         Returns:
             Mapping from slice index to {object id: mask (1, H, W)}. The video predictor pads non-square
             slices to a square, so crop each mask to '[:, :H, :W]' of the original slice shape.
         """
+        if verbose is None:
+            verbose = update_progress is None
         propagate_kwargs = dict(
             update_progress=update_progress, early_stop_patience=early_stop_patience, z_range=z_range,
-            mask_threshold=mask_threshold, return_logits=return_logits,
+            mask_threshold=mask_threshold, return_logits=return_logits, verbose=verbose,
         )
         groups = {}
         for object_id, frame in self._anchor_per_object().items():
