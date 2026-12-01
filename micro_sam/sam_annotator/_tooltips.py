@@ -66,7 +66,8 @@ tooltips = {
     },
     "autotrack": {
         "run_button": "Run the automatic tracking.",
-        "run_tracking": "Track all frames, or segment only the current frame.",
+        "run_tracking": "Segment all frames and link the objects across frames.",
+        "all_frames": "Segment each frame on its own, without tracking. Clear: current frame only.",
     },
     "prompt_menu": {
         "labels": "Positive prompts add to the object. Negative prompts remove from it. Shortcut: T.",

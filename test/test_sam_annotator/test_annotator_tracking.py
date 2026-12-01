@@ -275,9 +275,72 @@ def test_automatic_tracking_reports_missing_trackastra_before_segmenting(make_na
     monkeypatch.setattr(_widgets, "_require_trackastra", missing_trackastra)
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, text: messages.append((kind, text)))
     monkeypatch.setattr(
-        _widgets.AutoTrackWidget, "_track_timeseries", lambda *args: pytest.fail("The frames were segmented.")
+        _widgets.AutoTrackWidget, "_segment_timeseries", lambda *args: pytest.fail("The frames were segmented.")
     )
 
     widget()
     assert messages == [("error", "Automatic tracking requires trackastra.")]
     viewer.close()
+
+
+@pytest.fixture
+def tracking_viewer(make_napari_viewer_proxy, monkeypatch):
+    from micro_sam.sam_annotator import _widgets
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    state = AnnotatorState()
+    state.reset_state()
+    state.image_shape = (3, 32, 32)
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros(state.image_shape, dtype="uint8"), name="image")
+    annotator = AnnotatorTracking(viewer, reset_state=False)
+    annotator._update_image()
+    widget = annotator._widgets["autosegment"]
+    widget._reset_segmentation_mode(True)
+    widget.mode_dropdown.setCurrentText("sparse")
+    monkeypatch.setattr(state, "decoder", object())
+    monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
+
+    frame = np.zeros((32, 32), dtype="uint32")
+    frame[2:6, 2:6] = 1
+    frame[10:14, 10:14] = 2
+    monkeypatch.setattr(widget, "_run_unisam2", lambda *args, **kwargs: frame.copy())
+    yield viewer, widget, frame
+    viewer.close()
+    state.reset_state()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_segmentation_of_all_frames_without_tracking(tracking_viewer, monkeypatch):
+    from micro_sam.sam_annotator import _widgets
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    viewer, widget, frame = tracking_viewer
+    monkeypatch.setattr(_widgets, "_require_trackastra", lambda: pytest.fail("Tracking was required."))
+    monkeypatch.setattr(_widgets, "track_across_frames", lambda *args, **kwargs: pytest.fail("Frames were tracked."))
+    widget.all_frames_checkbox.setChecked(True)
+    widget()
+
+    segmentation = viewer.layers["auto_segmentation"].data
+    assert [sorted(np.unique(seg[seg != 0])) for seg in segmentation] == [[1, 2], [3, 4], [5, 6]]
+    assert AnnotatorState().auto_lineages is None
+    assert widget.commit_settings()["all_frames"] is True
+
+    # Tracking includes all frames, so the switch is disabled while it is on.
+    widget.apply_to_volume_checkbox.setChecked(True)
+    assert not widget.all_frames_checkbox.isEnabled()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_segmentation_of_single_frames_keeps_ids_unique(tracking_viewer):
+    viewer, widget, frame = tracking_viewer
+    for z in (0, 2, 2):
+        viewer.dims.set_point(0, z)
+        widget()
+
+    segmentation = viewer.layers["auto_segmentation"].data
+    assert sorted(np.unique(segmentation[0][segmentation[0] != 0])) == [1, 2]
+    assert sorted(np.unique(segmentation[2][segmentation[2] != 0])) == [3, 4]
+    assert not segmentation[1].any()
