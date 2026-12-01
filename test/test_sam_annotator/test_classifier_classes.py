@@ -158,3 +158,25 @@ def test_class_names(annotator):
     annotator._restore_from_spec({"class_names": {"3": "stroma"}})
     assert annotator._classes[3]["name"] == "stroma"
     assert annotator._class_rows[3][2].text() == "stroma"
+
+
+@both
+def test_resolve_feature_inputs_uses_selected_image_layer(annotator, monkeypatch):
+    annotator, viewer = annotator
+    target = np.full((32, 32), 7, dtype="uint8")
+    viewer.add_image(np.zeros((32, 32), dtype="uint8"), name="other")
+    viewer.add_image(target, name="T33")
+    monkeypatch.setattr(AnnotatorState(), "image_name", "T33")
+
+    upsampler = object()
+    monkeypatch.setattr(annotator, "_get_cached_upsampler", lambda: upsampler)
+    annotator._set_options(False, None, True, "fixed", None)
+    image, resolved_upsampler, classical, ok = annotator._resolve_feature_inputs()
+    assert ok and resolved_upsampler is upsampler and classical is None
+    np.testing.assert_array_equal(image, target)
+
+    choices = list(annotator.classical_feature_choices)[:1]
+    annotator._set_options(False, None, False, "fixed", choices)
+    image, resolved_upsampler, classical, ok = annotator._resolve_feature_inputs()
+    assert ok and resolved_upsampler is None and classical == choices
+    np.testing.assert_array_equal(image, target)

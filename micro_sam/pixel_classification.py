@@ -62,6 +62,9 @@ def get_anyup_upsampler(checkpoint_path: Optional[Union[str, os.PathLike]] = Non
         ) from e
 
     device = util.get_device(device)
+    # AnyUp's adaptive pooling fails on MPS for non-divisible sizes, and it runs faster on the CPU anyway.
+    if torch.device(device).type == "mps":
+        device = "cpu"
     checkpoint_path = checkpoint_path or os.environ.get("MICROSAM_ANYUP_CHECKPOINT")
     if checkpoint_path is not None:
         state_dict = torch.load(checkpoint_path, map_location=device)
