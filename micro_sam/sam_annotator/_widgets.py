@@ -1528,6 +1528,7 @@ def create_prompt_menu(
 @magic_factory(
     call_button="Update Settings",
     cache_directory={"mode": "d"},  # choose a directory
+    widget_init=lambda widget: _make_panel(widget.native),
 )
 def settings_widget(
     cache_directory: Optional[Path] = util.get_cache_directory(),
