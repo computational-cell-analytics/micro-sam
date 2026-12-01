@@ -1204,3 +1204,75 @@ def test_decoder_width_check_skips_models_without_out_conv():
     from micro_sam.v2.instance_segmentation import _check_decoder_width
 
     _check_decoder_width(types.SimpleNamespace(), 32)
+
+
+def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):
+    from micro_sam.v2 import automatic_segmentation
+
+    def missing_trackastra():
+        raise RuntimeError("Automatic tracking requires trackastra.")
+
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation._require_trackastra", missing_trackastra)
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation",
+        lambda **kwargs: pytest.fail("The frames were segmented."),
+    )
+
+    with pytest.raises(RuntimeError, match="requires trackastra"):
+        automatic_segmentation.automatic_tracking(
+            predictor=None, segmenter=None, input_path=np.zeros((2, 8, 8), dtype="float32"), verbose=False,
+        )
+
+
+@pytest.fixture
+def failed_trackastra_import(monkeypatch):
+    """The state of the module after its import of trackastra failed. The fixture restores the state after the test."""
+    import micro_sam.v1.multi_dimensional_segmentation as mds
+
+    for name in ("Trackastra", "graph_to_ctc", "graph_to_napari_tracks"):
+        monkeypatch.setattr(mds, name, None)
+    monkeypatch.setattr(mds, "TRACKASTRA_IMPORT_ERROR", ModuleNotFoundError("No module named 'trackastra'"))
+    return mds
+
+
+def test_require_trackastra_retries_a_failed_import(failed_trackastra_import, monkeypatch):
+    # For example, the user installed trackastra while napari was open.
+    import sys
+    import types
+
+    mds = failed_trackastra_import
+    model, tracking = types.ModuleType("trackastra.model"), types.ModuleType("trackastra.tracking")
+    model.Trackastra = object()
+    tracking.graph_to_ctc = tracking.graph_to_napari_tracks = lambda *args: None
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", model)
+    monkeypatch.setitem(sys.modules, "trackastra.tracking", tracking)
+
+    mds._require_trackastra()
+    assert mds.Trackastra is model.Trackastra
+    assert mds.TRACKASTRA_IMPORT_ERROR is None
+
+
+def test_require_trackastra_reports_a_missing_package(failed_trackastra_import, monkeypatch):
+    import sys
+
+    for name in ("trackastra", "trackastra.model", "trackastra.tracking"):
+        monkeypatch.setitem(sys.modules, name, None)
+    with pytest.raises(RuntimeError, match="pip install trackastra"):
+        failed_trackastra_import._require_trackastra()
+
+
+def test_require_trackastra_reports_a_broken_dependency(failed_trackastra_import, monkeypatch):
+    import sys
+    import types
+
+    def raise_numpy_error(name):
+        raise RuntimeError("Numpy is not available")
+
+    broken = types.ModuleType("trackastra.model")
+    broken.__getattr__ = raise_numpy_error
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", broken)
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation.find_spec", lambda name: object())
+    with pytest.raises(RuntimeError, match="fails to import: Numpy is not available"):
+        failed_trackastra_import._require_trackastra()

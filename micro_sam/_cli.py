@@ -679,8 +679,11 @@ def inference_tracking(
     """
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
+    from .v1.multi_dimensional_segmentation import _require_trackastra
     from .v2.automatic_segmentation import get_predictor_and_segmenter, automatic_tracking
 
+    # Check before the model is downloaded and loaded.
+    _require_trackastra()
     model_type = model_type or DEFAULT_MODEL
     tile_shape = _parse_shape(tile_shape)
     halo = _parse_shape(halo)
