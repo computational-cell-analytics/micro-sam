@@ -4825,11 +4825,16 @@ class AutoSegmentWidget(_WidgetBase):
             pbar_signals.pbar_stop.emit()
             restore_activity_dock()
 
+        layer = self._viewer.layers["auto_segmentation"]
         if z is None:
-            self._viewer.layers["auto_segmentation"].data = seg
+            layer.data = seg
         else:
-            self._viewer.layers["auto_segmentation"].data[z] = seg
-        self._viewer.layers["auto_segmentation"].refresh()
+            if self._is_tracking:
+                # Each id is one track, so the ids must not repeat in other frames.
+                layer.data[z] = 0
+                seg[seg != 0] += int(layer.data.max())
+            layer.data[z] = seg
+        layer.refresh()
         _select_layer(self._viewer, "auto_segmentation")
         self.segmentation_finished.emit()
 
@@ -4857,7 +4862,18 @@ class AutoTrackWidget(AutoSegmentWidget):
             title="Track Timeseries",
             tooltip=get_tooltip("autotrack", "run_tracking"),
         )
-        self.layout().addWidget(self.apply_to_volume_checkbox)
+        self.all_frames = False
+        self.all_frames_checkbox = self._add_boolean_param(
+            "all_frames", self.all_frames, title="All Frames", tooltip=get_tooltip("autotrack", "all_frames"),
+        )
+        # Tracking always segments all frames, so 'All Frames' only applies without it.
+        self.apply_to_volume_checkbox.stateChanged.connect(
+            lambda state: self.all_frames_checkbox.setEnabled(not state)
+        )
+        checkbox_row = QtWidgets.QHBoxLayout()
+        checkbox_row.addWidget(self.apply_to_volume_checkbox)
+        checkbox_row.addWidget(self.all_frames_checkbox)
+        self.layout().addLayout(checkbox_row)
 
         self.settings = self._make_settings_widget()
         self.layout().addWidget(self.settings)
@@ -4896,7 +4912,17 @@ class AutoTrackWidget(AutoSegmentWidget):
             return 1
         return Blocking([0, 0], list(raw.shape[1:3]), list(tile_shape)).number_of_blocks
 
-    def _track_timeseries(self, state, raw):
+    def commit_settings(self):
+        """The parameters of the current automatic tracking, for the commit history.
+
+        Returns:
+            A json-serializable dict with the mode and the parameters that mode runs with.
+        """
+        settings = super().commit_settings()
+        settings["all_frames"] = bool(self.all_frames)
+        return settings
+
+    def _segment_timeseries(self, state, raw, track):
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
         restore_activity_dock = _show_activity_dock(self._viewer)
         pbar, pbar_signals = _create_pbar_for_threadworker()
@@ -4944,14 +4970,17 @@ class AutoTrackWidget(AutoSegmentWidget):
                 self._viewer.layers["auto_segmentation"].refresh()
                 return self._empty_tracking_warning()
 
-            pbar_signals.pbar_reset.emit()
-            segmentation, lineages = track_across_frames(
-                raw,
-                segmentation,
-                verbose=True,
-                pbar_init=tracking_pbar_init,
-                pbar_update=tracking_pbar_update,
-            )
+            # Without tracking, each object is a track of its own.
+            lineages = None
+            if track:
+                pbar_signals.pbar_reset.emit()
+                segmentation, lineages = track_across_frames(
+                    raw,
+                    segmentation,
+                    verbose=True,
+                    pbar_init=tracking_pbar_init,
+                    pbar_update=tracking_pbar_update,
+                )
         finally:
             pbar_signals.pbar_stop.emit()
             restore_activity_dock()
@@ -4974,19 +5003,21 @@ class AutoTrackWidget(AutoSegmentWidget):
             if apg_error is not None:
                 return _generate_message("error", apg_error)
 
-        if not (self.volumetric and getattr(self, "apply_to_volume", False)):
+        track = self.volumetric and self.apply_to_volume
+        if not (track or (self.volumetric and self.all_frames)):
             return super().__call__()
         # The segmentation of all frames can take minutes, so check for trackastra first.
-        try:
-            _require_trackastra()
-        except RuntimeError as e:
-            # The traceback only helps when trackastra is installed but one of its dependencies is broken.
-            if find_spec("trackastra") is not None:
-                traceback.print_exc()
-            return _generate_message("error", str(e))
+        if track:
+            try:
+                _require_trackastra()
+            except RuntimeError as e:
+                # The traceback only helps when trackastra is installed but one of its dependencies is broken.
+                if find_spec("trackastra") is not None:
+                    traceback.print_exc()
+                return _generate_message("error", str(e))
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return None
-        if state.committed_lineages:
+        if track and state.committed_lineages:
             return _generate_message(
                 "error",
                 "Automatic tracking can only be called if you have not committed interactive tracking results yet.",
@@ -4996,4 +5027,4 @@ class AutoTrackWidget(AutoSegmentWidget):
         raw = np.asarray(self._viewer.layers[image_name].data)
         if raw.ndim != 3:
             return _generate_message("error", "Automatic tracking expects a 2d timeseries.")
-        return self._track_timeseries(state, raw)
+        return self._segment_timeseries(state, raw, track)

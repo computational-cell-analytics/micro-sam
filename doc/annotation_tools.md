@@ -78,7 +78,7 @@ The tracking annotator is used for 2d timeseries. It can be started by
 Most elements are the same as in the [segmentation annotator](#segmentation-annotator):
 - The tracking settings: `track_state` marks that the object you are tracking divides in the current frame, and `track_id` selects which of the tracks after a division you are following.
 - The menu for interactive tracking: `Segment Object` (or `S`) segments the object in the current frame. With `Apply to Volume`, the object is tracked through the whole timeseries.
-- The menu for automatic tracking: `Automatic Tracking` segments each frame and links the objects across frames with [trackastra](https://github.com/weigertlab/trackastra). Keep the segmentation `Mode` at `sparse` for cells. Automatic tracking can take quite long without a GPU.
+- The menu for automatic tracking: `Automatic Tracking` segments each frame and links the objects across frames with [trackastra](https://github.com/weigertlab/trackastra). Keep the segmentation `Mode` at `sparse` for cells. Automatic tracking can take quite long without a GPU. With `All Frames` and without `Track Timeseries`, each frame is segmented on its own, without linking objects across frames. Without both, only the current frame is segmented.
 - `Commit` stores the tracks in `committed_objects` and shows them in the `tracks` layer. `Export` saves the tracking results in the Cell Tracking Challenge (CTC), GEFF or TrackMate XML format.
 
 To track a cell that divides, use point prompts:
