@@ -11,6 +11,7 @@ from micro_sam.v2.prompt_based_segmentation import (
     PromptableSegmentation3D,
     ReplicatedPromptableSegmentation3D,
     TiledPromptableSegmentation3D,
+    _stitch_tile_segmentations,
     promptable_segmentation_2d,
 )
 
@@ -905,3 +906,161 @@ def test_replicated_propagation_returns_the_jobs_in_order():
     jobs = list(range(6))
 
     assert pool.map_passes(jobs, lambda segmenter, job: job * 2) == [job * 2 for job in jobs]
+
+
+# A 16 x 16 plane in four 8 x 8 tiles with a halo of 2. Tile 0 covers the outer block [0:10, 0:10],
+# tile 1 the outer block [0:10, 6:16], whose inner block starts at x = 8.
+STITCH_TILING = Blocking([0, 0], [16, 16], [8, 8])
+STITCH_HALO = (2, 2)
+
+
+def _stitch(tile_results, shape=(16, 16)):
+    out = np.zeros(shape, dtype="uint32")
+    found = _stitch_tile_segmentations(out, tile_results, STITCH_TILING, STITCH_HALO)
+    return out, found
+
+
+def test_stitching_keeps_the_halo_prediction():
+    # The object crosses the inner edge of tile 0 at x = 8 and ends in its halo.
+    tile_0 = np.zeros((10, 10), dtype="uint32")
+    tile_0[2:5, 5:10] = 1
+
+    out, found = _stitch([(0, tile_0)])
+
+    assert found
+    assert np.array_equal(np.argwhere(out == 1), np.argwhere(np.pad(tile_0, ((0, 6), (0, 6))) == 1))
+
+
+def test_stitching_gives_the_inner_block_priority_over_a_neighbours_halo():
+    tile_0 = np.zeros((10, 10), dtype="uint32")
+    tile_0[2:5, 5:10] = 1  # Reaches x = 8, 9, which tile 1 holds in its inner block.
+    tile_1 = np.zeros((10, 10), dtype="uint32")
+    tile_1[2:5, 2:4] = 2  # Global x = 8, 9.
+
+    out, _ = _stitch([(0, tile_0), (1, tile_1)])
+
+    assert (out[2:5, 5:8] == 1).all()
+    assert (out[2:5, 8:10] == 2).all()
+
+
+def test_stitching_unions_one_object_over_its_tiles():
+    tile_0 = np.zeros((10, 10), dtype="uint32")
+    tile_0[2:5, 5:10] = 1
+    tile_1 = np.zeros((10, 10), dtype="uint32")
+    tile_1[3:4, 0:6] = 1  # Global x = 6 .. 11, only one row of the object.
+
+    out, _ = _stitch([(0, tile_0), (1, tile_1)])
+
+    expected = np.zeros((16, 16), dtype="uint32")
+    expected[2:5, 5:10] = 1
+    expected[3, 6:12] = 1
+    assert np.array_equal(out, expected)
+
+
+def test_stitching_drops_halo_parts_without_a_link_to_the_inner_block():
+    tile_0 = np.zeros((10, 10), dtype="uint32")
+    tile_0[2:5, 3:6] = 1
+    tile_0[7:9, 9] = 1  # Only in the halo, and not connected to the object.
+
+    out, _ = _stitch([(0, tile_0)])
+
+    assert (out[2:5, 3:6] == 1).all()
+    assert out[7:9, 9].sum() == 0
+
+
+def test_stitching_returns_false_without_results():
+    out, found = _stitch([(0, None)])
+
+    assert not found
+    assert not out.any()
+
+
+def test_stitching_follows_an_object_into_the_halo_across_slices():
+    # A tile column: the object starts in the inner block and drifts fully into the halo.
+    tile_0 = np.zeros((3, 10, 10), dtype="uint64")
+    tile_0[0, 2:4, 6:8] = 3
+    tile_0[1, 2:4, 7:9] = 3
+    tile_0[2, 2:4, 8:10] = 3
+
+    out, _ = _stitch([(0, tile_0)], shape=(3, 16, 16))
+
+    assert np.array_equal(out[:, :10, :10], tile_0)
+
+
+class FakeTileColumn:
+    """The persistent state of a tile column, with a fixed propagation result."""
+
+    def __init__(self, seg):
+        self.seg = seg
+
+    def predict(self, **kwargs):
+        return self.seg
+
+
+def _tiled_segmenter(columns):
+    segmenter = TiledPromptableSegmentation3D.__new__(TiledPromptableSegmentation3D)
+    segmenter.shape = (4, 16, 16)
+    segmenter.halo = STITCH_HALO
+    segmenter.tiling = STITCH_TILING
+    segmenter._predictor_devices = [(None, torch.device("cpu"))]
+    segmenter._active_worker = threading.local()
+    segmenter._tile_workers = {tile_id: 0 for tile_id in columns}
+    segmenter._segmenters = {(tile_id, 0): column for tile_id, column in columns.items()}
+    return segmenter
+
+
+def test_tiled_3d_predict_stitches_the_halo():
+    # The object reaches x = 8, in the halo of tile 0.
+    seg = np.zeros((4, 10, 10), dtype="uint64")
+    seg[:, 2:5, 5:9] = 1
+
+    segmenter = _tiled_segmenter({0: FakeTileColumn(seg)})
+    output = segmenter.predict()
+
+    assert (output[:, 2:5, 5:9] == 1).all()
+    assert output.sum() == 4 * 3 * 4
+
+
+def _disk_across_a_tile_edge(n_slices=None):
+    # A blurred disk on a 128 x 128 plane that crosses x = 64, where 64 x 64 tiles meet.
+    yy, xx = np.mgrid[0:128, 0:128]
+    disk = gaussian_filter((((yy - 64) ** 2 + (xx - 70) ** 2) < 20 ** 2).astype("float32"), sigma=2)
+    rng = np.random.default_rng(0)
+    if n_slices is None:
+        return (disk * 200 + 20 + rng.normal(0, 10, disk.shape)).astype("float32")
+    return np.stack([disk * 200 + 20 + rng.normal(0, 10, disk.shape) for _ in range(n_slices)]).astype("float32")
+
+
+@pytest.mark.slow
+def test_tiled_2d_segmentation_keeps_the_object_past_the_tile_edge():
+    from micro_sam.v2.prompt_based_segmentation import tiled_promptable_segmentation_2d
+    from micro_sam.v2.util import DEFAULT_MODEL, get_sam2_image_predictor, get_sam2_model, precompute_image_embeddings
+
+    image = _disk_across_a_tile_edge()
+    predictor = get_sam2_image_predictor(get_sam2_model(model_type=DEFAULT_MODEL, device="cpu"))
+    embeddings = precompute_image_embeddings(
+        predictor, image, ndim=2, tile_shape=(64, 64), halo=(32, 32), verbose=False,
+    )
+    # The point is in the inner block of the tile right of x = 64.
+    seg = tiled_promptable_segmentation_2d(
+        predictor, embeddings, points=np.array([[64, 75]]), labels=np.array([1]), devices="cpu",
+    )
+
+    assert seg is not None
+    assert seg[60:68, 56:64].any()
+
+
+@pytest.mark.slow
+def test_tiled_3d_segmentation_keeps_the_object_past_the_tile_edge():
+    from micro_sam.v2.util import DEFAULT_MODEL, get_sam2_model, precompute_image_embeddings
+
+    volume = _disk_across_a_tile_edge(n_slices=3)
+    predictor = get_sam2_model(model_type=DEFAULT_MODEL, input_type="videos", device="cpu")
+    embeddings = precompute_image_embeddings(
+        predictor, volume, ndim=3, tile_shape=(3, 64, 64), halo=(0, 32, 32), verbose=False,
+    )
+    segmenter = TiledPromptableSegmentation3D(predictor, volume, embeddings, devices="cpu")
+    segmenter.add_point_prompts(frame_ids=1, points=np.array([[64, 75]]), point_labels=np.array([1]))
+    seg = segmenter.predict()
+
+    assert all(seg[z, 60:68, 56:64].any() for z in range(3))

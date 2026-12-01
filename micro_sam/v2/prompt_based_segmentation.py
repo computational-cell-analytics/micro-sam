@@ -156,14 +156,6 @@ def _tile_index_for(tiling, halo, y, x):
     return 0
 
 
-def _inner_block_slices(tiling, halo, tile_id):
-    """Return the (local, global) inner-block slices for placing a tile result into the full array."""
-    block = tiling.get_block_with_halo(tile_id, list(halo))
-    local = tuple(slice(b, e) for b, e in zip(block.inner_block_local.begin, block.inner_block_local.end))
-    glob = tuple(slice(b, e) for b, e in zip(block.inner_block.begin, block.inner_block.end))
-    return local, glob
-
-
 def _box_to_tiles(tiling, halo, box):
     """Assign a box to every tile whose inner block it overlaps, clipped to the tile's outer block.
 
@@ -196,6 +188,91 @@ def _crop_mask_to_tile(tiling, halo, tile_id, mask):
     y0, x0 = int(outer.begin[0]), int(outer.begin[1])
     y1, x1 = int(outer.end[0]), int(outer.end[1])
     return np.asarray(mask)[y0:y1, x0:x1]
+
+
+def _drop_parts_outside_inner_block(seg, inner_local):
+    """Zero the connected foreground parts of a tile result that do not reach its inner block.
+
+    Connectivity is computed on the foreground of all objects together, within the bounding box of
+    the foreground, and over every axis of 'seg' (so across slices for a tile column).
+
+    Args:
+        seg: The tile's label array over its outer block. The last two axes are in-plane.
+        inner_local: The in-plane slices of the inner block, relative to the outer block.
+
+    Returns:
+        'seg', with the dropped parts zeroed in place.
+    """
+    from scipy import ndimage
+
+    foreground = seg != 0
+    # The bounding box of the foreground, from its projection onto each axis.
+    bbox = []
+    for axis in range(seg.ndim):
+        hits = np.flatnonzero(foreground.any(axis=tuple(a for a in range(seg.ndim) if a != axis)))
+        if len(hits) == 0:
+            return seg
+        bbox.append(slice(hits[0], hits[-1] + 1))
+    bbox = tuple(bbox)
+    # Foreground only in the inner block: nothing can be cut off from it.
+    if all(s.start <= b.start and b.stop <= s.stop for s, b in zip(inner_local, bbox[-2:])):
+        return seg
+    components, n_components = ndimage.label(foreground[bbox])
+
+    # The inner block in the coordinates of the bounding box, clipped to it.
+    inner = tuple(
+        slice(max(s.start - b.start, 0), max(min(s.stop, b.stop) - b.start, 0))
+        for s, b in zip(inner_local, bbox[-2:])
+    )
+    # Lookup table over the component ids. The background (0) is always kept.
+    keep = np.zeros(n_components + 1, dtype=bool)
+    keep[components[(Ellipsis,) + inner]] = True
+    keep[0] = True
+    if keep.all():
+        return seg
+    seg[bbox][~keep[components]] = 0
+    return seg
+
+
+def _stitch_tile_segmentations(out, tile_results, tiling, halo):
+    """Paste per-tile label arrays, each covering its tile's outer (halo-included) block, into 'out'.
+
+    A tile's inner-block labels overwrite 'out', and its halo labels fill only the pixels that are
+    still background. The inner blocks are disjoint, so they never conflict, and they take priority
+    over the halo of any other tile, whatever the order of the tiles. An object predicted by several
+    tiles under the same id is the union of their masks. Parts of a tile's prediction that do not
+    connect to its inner block are dropped first, so a stray halo prediction does not leak into the
+    neighbouring tile.
+
+    Args:
+        out: The full label array. Its last two axes are the in-plane axes the tiling covers, the
+            leading axes (e.g. z) are pasted as they are.
+        tile_results: (tile_id, seg) pairs, where 'seg' covers the tile's outer block in-plane.
+            The parts outside the inner block are zeroed in 'seg' in place.
+        tiling: The in-plane tiling.
+        halo: The in-plane halo of the tiling.
+
+    Returns:
+        Whether any tile had a result to paste.
+    """
+    lead = (slice(None),) * (out.ndim - 2)
+    found = False
+    for tile_id, seg in tile_results:
+        if seg is None:
+            continue
+        block = tiling.get_block_with_halo(tile_id, list(halo))
+        inner_local, outer = (
+            tuple(slice(b, e) for b, e in zip(bl.begin, bl.end)) for bl in (block.inner_block_local, block.outer_block)
+        )
+
+        seg = _drop_parts_outside_inner_block(seg, inner_local)
+        # An inner block overwrites earlier halo fills, a halo only fills background.
+        target = out[lead + outer]
+        free = target == 0
+        free[lead + inner_local] = True
+        np.copyto(target, seg, where=free & (seg != 0))
+        found = True
+    return found
 
 
 def _clone_image_predictor(predictor, model: torch.nn.Module):
@@ -509,23 +586,15 @@ def tiled_promptable_segmentation_2d(
             for task in tasks:
                 results.extend(task.result())
 
-    out = np.zeros(shape, dtype="uint32")
-    found = False
-    for tile_id, tile_seg in sorted(results):
-        if tile_seg is None:
-            continue
-
-        local, glob = _inner_block_slices(tiling, halo, tile_id)
-        region = tile_seg[local]
+    tile_results = []
+    for tile_id, tile_seg in sorted(results, key=lambda result: result[0]):
         # The tile counts its boxes from 1, so map them back to the global box ids.
-        if not batched and tile_id in tile_box_ids:
-            region = np.array([0] + tile_box_ids[tile_id], dtype="uint32")[region]
-        # Unioned by id, so an object spanning tiles is merged across the boundary.
-        sub = out[glob]
-        positive = region > 0
-        sub[positive] = region[positive]
-        found = True
+        if tile_seg is not None and not batched and tile_id in tile_box_ids:
+            tile_seg = np.array([0] + tile_box_ids[tile_id], dtype="uint32")[tile_seg]
+        tile_results.append((tile_id, tile_seg))
 
+    out = np.zeros(shape, dtype="uint32")
+    found = _stitch_tile_segmentations(out, tile_results, tiling, halo)
     return out if found else None
 
 
@@ -1472,13 +1541,6 @@ class TiledPromptableSegmentation3D:
             )
         return self._segmenters[key]
 
-    def _inner_slices(self, tile_id):
-        """Return the (local, global) inner-block slices for placing a tile result into the volume."""
-        block = self.tiling.get_block_with_halo(tile_id, list(self.halo))
-        local = tuple(slice(b, e) for b, e in zip(block.inner_block_local.begin, block.inner_block_local.end))
-        glob = tuple(slice(b, e) for b, e in zip(block.inner_block.begin, block.inner_block.end))
-        return local, glob
-
     def map_tiles(
         self, tile_ids: List[int], function: Callable, update_progress: Optional[Callable[[int], None]] = None,
     ) -> List[Tuple]:
@@ -1663,17 +1725,9 @@ class TiledPromptableSegmentation3D:
             )
 
         out = np.zeros(self.shape[1:], dtype="uint32")
-        found = False
-        for tile_id, tile_seg in self.map_tiles(sorted(tile_jobs), segment_tile):
-            if tile_seg is None:
-                continue
-            local, glob = self._inner_slices(tile_id)
-            region = tile_seg[local]
-            sub = out[glob]
-            positive = region > 0
-            sub[positive] = region[positive]
-            found = True
-
+        found = _stitch_tile_segmentations(
+            out, self.map_tiles(sorted(tile_jobs), segment_tile), self.tiling, self.halo,
+        )
         return out if found else None
 
     def add_point_prompts(self, frame_ids, points, point_labels, object_id=None, multiple_objects=False):
@@ -1746,8 +1800,9 @@ class TiledPromptableSegmentation3D:
     def predict(self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0):
         """Propagate the prompts in every active tile and stitch the results into the full volume.
 
-        Object ids are preserved across tiles (the inner blocks are disjoint), so an object that was
-        prompted in several tiles keeps one id and is merged across the tile boundaries.
+        Each tile predicts over its outer (halo-included) block, and `_stitch_tile_segmentations`
+        combines the tiles. Object ids are kept across tiles, so an object that was prompted in several
+        tiles keeps one id and is merged across the tile boundaries.
         'mask_threshold' is the logit threshold that binarizes the masks.
         """
         segmentation = np.zeros(self.shape, dtype="uint64")
@@ -1758,12 +1813,6 @@ class TiledPromptableSegmentation3D:
                 mask_threshold=mask_threshold,
             )
 
-        for tile_id, tile_seg in self.map_tiles(
-            self.active_tiles, predict_tile, update_progress=update_progress,
-        ):
-            local, glob = self._inner_slices(tile_id)
-            inner = tile_seg[(slice(None),) + local]
-            region = segmentation[(slice(None),) + glob]
-            positive = inner != 0
-            region[positive] = inner[positive]
+        tile_results = self.map_tiles(self.active_tiles, predict_tile, update_progress=update_progress)
+        _stitch_tile_segmentations(segmentation, tile_results, self.tiling, self.halo)
         return segmentation
