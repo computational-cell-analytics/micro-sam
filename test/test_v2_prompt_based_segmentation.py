@@ -566,10 +566,13 @@ def test_propagation_shows_a_terminal_bar_only_without_a_progress_callback(monke
     # A caller with a progress callback, e.g. the napari annotator, shows its own progress bar.
     segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
     verbose_per_call = []
+
+    def propagate_both_directions(**kwargs):
+        verbose_per_call.append(kwargs["verbose"])
+        return {}
+
     monkeypatch.setattr(segmenter, "_anchor_per_object", lambda: {1: 0}, raising=False)
-    monkeypatch.setattr(
-        segmenter, "_propagate_both_directions", lambda *args: verbose_per_call.append(args[-1]) or {}, raising=False,
-    )
+    monkeypatch.setattr(segmenter, "_propagate_both_directions", propagate_both_directions, raising=False)
 
     segmenter.propagate_prompts()
     segmenter.propagate_prompts(update_progress=lambda n: None)
@@ -632,7 +635,7 @@ class LogitPropagationPredictor:
     def __init__(self, logits):
         self.logits = logits  # (Z, n_objects, 1, H, W)
 
-    def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False):
+    def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False, verbose=True):
         frames = range(len(self.logits))
         for frame_idx in (reversed(frames) if reverse else frames):
             yield frame_idx, [1, 2], torch.as_tensor(self.logits[frame_idx])
