@@ -506,18 +506,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 return None, None, None, False
         classical_features = self._get_classical_features()
         use_image = upsampler is not None or classical_features is not None
-        image = None
-        if use_image:
-            state = AnnotatorState()
-            try:
-                image_name = state.get_image_name(self._viewer)
-            except RuntimeError as e:
-                widgets._generate_message("error", str(e))
-                return None, None, None, False
-            if image_name not in self._viewer.layers:
-                widgets._generate_message("error", f"Could not find image layer '{image_name}' in viewer.")
-                return None, None, None, False
-            image = self._viewer.layers[image_name].data
+        image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data if use_image else None
         return image, upsampler, classical_features, True
 
     def _feature_settings(self):
@@ -1279,8 +1268,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _resolve_export_path(self, export_dir, rf):
         # Auto-generated name: <image>_<nclasses>classes_<date>_<time>_<hash>.joblib in the chosen folder.
-        state = AnnotatorState()
-        name = state.image_name or (self._viewer.layers["image"].name if "image" in self._viewer.layers else "image")
+        name = AnnotatorState().get_image_name(self._viewer)
         name = os.path.splitext(os.path.basename(str(name)))[0]
         n_classes = len(rf.classes_)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
