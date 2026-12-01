@@ -47,8 +47,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     The annotators differ in their data dimensionality and the widgets.
     """
 
-    # The data signature of the image the layers were last reset for.
-    _annotated_signature = None
+    _annotated_signature = None  # data signature of the image the layers were last reset for
 
     def _require_layers(self, layer_choices: Optional[List[str]] = None):
 
@@ -345,7 +344,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             if layer_name in self._viewer.layers:
                 del self._viewer.layers[layer_name]
         self._require_layers()
-        # The new layers are empty placeholders, so the next embeddings have to reset them.
+        # The new layers are empty placeholders, so the next embeddings must reset them.
         self._annotated_signature = None
 
         # The prompt widget is bound to the point prompt layer, so it is recreated alongside it.
@@ -443,9 +442,12 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
         layers = [self._viewer.layers[name] for name in ("current_object", "auto_segmentation", "committed_objects")]
-        if _is_annotated_image(self._annotated_signature, layers):
+        if not _is_annotated_image(self._annotated_signature, layers):
+            self._update_image()
             return
-        self._update_image()
+        scale = AnnotatorState().image_scale
+        for name in ("current_object", "auto_segmentation", "committed_objects", "point_prompts", "prompts"):
+            self._viewer.layers[name].scale = scale
 
 
 class _ClassifierBase(QtWidgets.QScrollArea):
@@ -692,10 +694,15 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()
             return
-        # The features come from the embeddings, so they have to be recomputed. The prediction is
-        # kept but marked as stale until the classifier is trained again.
+        # The features and the classifier come from the old embeddings. The prediction is kept but stale.
         self._invalidate_features()
+        self._set_rf(None)
         self._trained_annotations = None
+        state = AnnotatorState()
+        if state.image_scale is not None:
+            scale = tuple(state.image_scale)[:self._ndim]
+            self._viewer.layers["annotations"].scale = scale
+            self._viewer.layers["prediction"].scale = scale
 
     #
     # Class widget.

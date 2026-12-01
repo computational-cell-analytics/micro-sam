@@ -1774,8 +1774,7 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
 
 
 class EmbeddingWidget(_WidgetBase):
-    # Emitted after the embeddings were computed or loaded. It is not emitted when the user cancels,
-    # when the validation fails or when the computation raises.
+    # Emitted only after a successful computation.
     embeddings_computed = Signal()
 
     # Whether to show the CPU info popup for expensive (many-tile / 3D) computations.
@@ -1895,11 +1894,11 @@ class EmbeddingWidget(_WidgetBase):
 
         # Now that the (possibly tiled) embeddings are known, refresh the 'Batched' control on the
         # segment/track widgets: batched prompting is unsupported with tiling, so it is hidden then.
-        # The cached volume segmentation was computed with the previous embeddings, so drop it.
         for widget in state.widgets.values():
             update_batched = getattr(widget, "_update_batched_visibility", None)
             if callable(update_batched):
                 update_batched()
+            # The cached volume segmentation comes from the previous embeddings.
             segment_widget = getattr(widget, "_segment_widget", None)
             if segment_widget is not None:
                 segment_widget.reset_last_volume_run()
@@ -2455,8 +2454,7 @@ class EmbeddingWidget(_WidgetBase):
         if self._validate_existing_embeddings(state):
             return
 
-        # Reset the state. The tracking state belongs to the annotations, which the annotator keeps
-        # when the embeddings are recomputed for the same image.
+        # The annotator decides whether to keep the annotations, see '_on_embeddings_computed'.
         state.reset_state(keep_annotations=True)
 
         # Get image dimensions.

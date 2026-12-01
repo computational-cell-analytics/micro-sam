@@ -150,12 +150,14 @@ def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_com
     viewer.layers["annotations"].data = scribbles
     state = AnnotatorState()
     state.pixel_features = np.zeros((1,))
+    state.pixel_rf = object()
     annotator._trained_annotations = (scribbles.copy(), annotator._training_settings())
 
     embeddings()
     np.testing.assert_array_equal(viewer.layers["annotations"].data, scribbles)
-    # The features come from the old embeddings, so they are discarded and the prediction is stale.
+    # The features and the classifier come from the old embeddings, so they are discarded.
     assert state.pixel_features is None
+    assert state.pixel_rf is None
     assert annotator.is_prediction_stale()
     viewer.close()
 

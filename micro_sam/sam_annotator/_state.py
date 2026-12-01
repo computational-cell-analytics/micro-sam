@@ -22,8 +22,8 @@ from micro_sam.util import _get_sam_model
 from micro_sam.precompute_state import cache_autoseg_state
 
 
-# The tracking state describes the annotations in the layers. It does not depend on the embeddings.
-_ANNOTATION_ATTRIBUTES = ("current_track_id", "lineage", "committed_lineages", "auto_lineages")
+# The tracking state belongs to the annotations, not to the embeddings.
+ANNOTATION_ATTRIBUTES = ("current_track_id", "lineage", "committed_lineages", "auto_lineages")
 
 
 class Singleton(type):
@@ -370,11 +370,9 @@ class AnnotatorState(metaclass=Singleton):
         """Reset state, clear all attributes.
 
         Args:
-            keep_annotations: Whether to keep the tracking state (track ids and lineages). The embedding
-                widget keeps it when it recomputes the embeddings, so that the annotator can keep the
-                annotations of the same image.
+            keep_annotations: Whether to keep the tracking state (track ids and lineages).
         """
-        kept = {name: getattr(self, name) for name in _ANNOTATION_ATTRIBUTES} if keep_annotations else {}
+        kept = {name: getattr(self, name) for name in ANNOTATION_ATTRIBUTES} if keep_annotations else {}
         self._cleanup_embedding_tmpdir()
         self.image_embeddings = None
         self.predictor = None
