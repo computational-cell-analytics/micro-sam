@@ -1525,29 +1525,31 @@ class TiledPromptableSegmentation3D:
         outer = self.tiling.get_block_with_halo(tile_id, list(self.halo)).outer_block
         return int(outer.begin[0]), int(outer.begin[1])
 
+    def _build_segmenter(self, tile_id, worker_id):
+        """Create a `PromptableSegmentation3D` for one tile column on one worker's device."""
+        from micro_sam.v2.util import _load_list_datasets
+
+        outer = self.tiling.get_block_with_halo(tile_id, list(self.halo)).outer_block
+        bb = (slice(int(outer.begin[0]), int(outer.end[0])), slice(int(outer.begin[1]), int(outer.end[1])))
+        sub_volume = np.ascontiguousarray(self.volume[:, bb[0], bb[1]])
+
+        feats = self.volume_embeddings["features"]
+        tile_dataset = feats[str(tile_id)]
+        # Lazy, so the tile-column is streamed a frame at a time rather than materialised.
+        tile_embeddings = {
+            "features": tile_dataset,
+            "pos_enc": _load_list_datasets(self.volume_embeddings["pos_enc"], str(tile_id), lazy_loading=True),
+            "fpn": _load_list_datasets(self.volume_embeddings["fpn"], str(tile_id), lazy_loading=True),
+            "input_size": tile_dataset.attrs["input_size"],
+            "original_size": tile_dataset.attrs["original_size"],
+        }
+        predictor, device = self._predictor_devices[worker_id]
+        return PromptableSegmentation3D(predictor, sub_volume, tile_embeddings, device=device, **self._kwargs)
+
     def _get_segmenter(self, tile_id):
         key = (tile_id, self._worker_id(tile_id))
         if key not in self._segmenters:
-            from micro_sam.v2.util import _load_list_datasets
-
-            outer = self.tiling.get_block_with_halo(tile_id, list(self.halo)).outer_block
-            bb = (slice(int(outer.begin[0]), int(outer.end[0])), slice(int(outer.begin[1]), int(outer.end[1])))
-            sub_volume = np.ascontiguousarray(self.volume[:, bb[0], bb[1]])
-
-            feats = self.volume_embeddings["features"]
-            tile_dataset = feats[str(tile_id)]
-            # Lazy, so the tile-column is streamed a frame at a time rather than materialised.
-            tile_embeddings = {
-                "features": tile_dataset,
-                "pos_enc": _load_list_datasets(self.volume_embeddings["pos_enc"], str(tile_id), lazy_loading=True),
-                "fpn": _load_list_datasets(self.volume_embeddings["fpn"], str(tile_id), lazy_loading=True),
-                "input_size": tile_dataset.attrs["input_size"],
-                "original_size": tile_dataset.attrs["original_size"],
-            }
-            predictor, device = self._predictor_devices[key[1]]
-            self._segmenters[key] = PromptableSegmentation3D(
-                predictor, sub_volume, tile_embeddings, device=device, **self._kwargs
-            )
+            self._segmenters[key] = self._build_segmenter(*key)
         return self._segmenters[key]
 
     def map_tiles(
@@ -1831,7 +1833,8 @@ class TiledPromptableSegmentation3D:
 
         Each tile predicts over its outer (halo-included) block, and `_stitch_tile_segmentations`
         combines the tiles. Object ids are kept across tiles, so an object that was prompted in several
-        tiles keeps one id and is merged across the tile boundaries.
+        tiles keeps one id and is merged across the tile boundaries. An object that a tile tracks up to
+        the edge of its outer block is continued in the neighbouring tile, see `_hand_off_objects`.
         'mask_threshold' is the logit threshold that binarizes the masks.
         """
         segmentation = np.zeros(self.shape, dtype="uint64")
@@ -1844,4 +1847,137 @@ class TiledPromptableSegmentation3D:
 
         tile_results = self.map_tiles(self.active_tiles, predict_tile, update_progress=update_progress)
         _stitch_tile_segmentations(segmentation, tile_results, self.tiling, self.halo)
+        self._hand_off_objects(segmentation, tile_results, early_stop_patience, z_range, mask_threshold)
         return segmentation
+
+    def _edge_contacts(self, tile_id, seg, z_offset):
+        """Find the slices where the objects of a tile result touch the edge of the tile's outer block.
+
+        Edges on the border of the volume are skipped. A pixel on the outer edge lies in the inner
+        block of a neighbouring tile, which is the tile that can continue the object.
+
+        Args:
+            tile_id: The tile.
+            seg: The label stack over the tile's outer block, (Z, H, W).
+            z_offset: The slice index of the first slice of 'seg'.
+
+        Returns:
+            Mapping from (label, neighbour tile id) to the sorted slice indices of the contacts.
+        """
+        outer = self.tiling.get_block_with_halo(tile_id, list(self.halo)).outer_block
+        (y0, x0), (y1, x1) = outer.begin, outer.end
+        ys, xs = np.arange(y0, y1), np.arange(x0, x1)
+        edges = []
+        if y0 > 0:
+            edges.append((seg[:, 0, :], np.full_like(xs, y0), xs))
+        if y1 < self.shape[1]:
+            edges.append((seg[:, -1, :], np.full_like(xs, y1 - 1), xs))
+        if x0 > 0:
+            edges.append((seg[:, :, 0], ys, np.full_like(ys, x0)))
+        if x1 < self.shape[2]:
+            edges.append((seg[:, :, -1], ys, np.full_like(ys, x1 - 1)))
+
+        # The tiling starts at the origin and numbers its tiles row by row.
+        block_shape, n_columns = self.tiling.block_shape, self.tiling.blocks_per_axis[1]
+        contacts = {}
+        for edge, edge_ys, edge_xs in edges:
+            zs, positions = np.nonzero(edge)
+            neighbours = (edge_ys[positions] // block_shape[0]) * n_columns + edge_xs[positions] // block_shape[1]
+            for label, neighbour, z in set(zip(edge[zs, positions].tolist(), neighbours.tolist(), zs.tolist())):
+                contacts.setdefault((int(label), int(neighbour)), set()).add(z + z_offset)
+        return {key: sorted(slices) for key, slices in contacts.items()}
+
+    def _hand_off_objects(self, segmentation, tile_results, early_stop_patience, z_range, mask_threshold):
+        """Continue the objects that leave the view of their tile in the neighbouring tile.
+
+        A tile only sees its outer block. When it tracks an object up to the edge of that block, the
+        neighbouring tile across the edge is seeded with the object's mask on the slice before the
+        first contact, where the tile still sees the whole object. The neighbour propagates it away
+        from the slice the object was prompted on, until it loses the object, and can hand it on in
+        turn. A tile never receives an object it already holds. The handed-off masks fill only
+        background voxels of 'segmentation', so the tiles' own predictions take priority.
+
+        Args:
+            segmentation: The stitched label volume, updated in place.
+            tile_results: The (tile_id, seg) pairs of the active tiles, as filtered by the stitching.
+                The list is emptied, so the tile results are freed before the hand-off passes run.
+            early_stop_patience: The early stopping of the handed-off passes. If None, they stop after
+                two empty slices, because the object has then left the neighbour's view.
+            z_range: The optional inclusive slice range to propagate in.
+            mask_threshold: The logit threshold that binarizes the masks.
+        """
+        lo, hi = (0, self.shape[0] - 1) if z_range is None else (int(z_range[0]), int(z_range[1]))
+        patience = 2 if early_stop_patience is None else early_stop_patience
+
+        # Each source is (tile_id, label stack, first slice, anchor slice per label, slice range,
+        # object id of all labels or None if the labels are the object ids).
+        sources, held = [], set()
+        for tile_id, seg in tile_results:
+            anchors = self._get_segmenter(tile_id)._anchor_per_object()
+            held.update((object_id, tile_id) for object_id in anchors)
+            sources.append((tile_id, seg, 0, anchors, (lo, hi), None))
+        tile_results.clear()
+
+        def run(worker_id, job):
+            tile_id, object_id, seed, mask, job_range = job
+            segmenter = self._build_segmenter(tile_id, worker_id)
+            try:
+                segmenter.add_mask_prompts(frame_ids=seed, masks=[mask], object_id=object_id, refine=False)
+                return segmenter.propagate_prompts(
+                    early_stop_patience=patience, z_range=job_range, mask_threshold=mask_threshold,
+                )
+            finally:
+                segmenter.release()
+
+        devices = [device for _, device in self._predictor_devices]
+        while sources:
+            jobs = []
+            for tile_id, seg, z_offset, anchors, (start, stop), fixed_id in sources:
+                outer = self.tiling.get_block_with_halo(tile_id, list(self.halo)).outer_block
+                outer = tuple(slice(b, e) for b, e in zip(outer.begin, outer.end))
+                for (label, neighbour), slices in self._edge_contacts(tile_id, seg, z_offset).items():
+                    object_id = label if fixed_id is None else fixed_id
+                    if (object_id, neighbour) in held or label not in anchors:
+                        continue
+                    anchor = anchors[label]
+                    after = [z for z in slices if z >= anchor]
+                    before = [z for z in slices if z <= anchor]
+                    # Seed slice -> slice range of the pass. Both directions share a seed on the anchor.
+                    seeds = {}
+                    if after:
+                        seed = max(after[0] - 1, anchor)
+                        seeds[seed] = (seed, stop)
+                    if before:
+                        seed = min(before[-1] + 1, anchor)
+                        seeds[seed] = (start, stop) if seed in seeds else (start, seed)
+
+                    for seed, job_range in seeds.items():
+                        if job_range[0] == job_range[1]:
+                            continue
+                        plane = np.zeros(self.shape[1:], dtype=bool)
+                        plane[outer] = seg[seed - z_offset] == label
+                        mask = _crop_mask_to_tile(self.tiling, self.halo, neighbour, plane)
+                        if mask.any():
+                            jobs.append((neighbour, object_id, seed, mask, job_range))
+                            held.add((object_id, neighbour))
+
+            sources = []
+            for (tile_id, object_id, seed, mask, job_range), frames in zip(
+                jobs, map_jobs_over_devices(devices, jobs, run)
+            ):
+                if not frames:
+                    continue
+                first = min(frames)
+                stack = np.zeros((max(frames) - first + 1,) + mask.shape, dtype=bool)
+                for z, masks in frames.items():
+                    stack[z - first] = _crop_to_original_shape(masks[object_id].squeeze(), mask.shape)
+
+                block = self.tiling.get_block_with_halo(tile_id, list(self.halo))
+                inner_local = tuple(
+                    slice(b, e) for b, e in zip(block.inner_block_local.begin, block.inner_block_local.end)
+                )
+                stack = _drop_parts_outside_inner_block(stack, inner_local)
+                outer = tuple(slice(b, e) for b, e in zip(block.outer_block.begin, block.outer_block.end))
+                target = segmentation[(slice(first, first + len(stack)),) + outer]
+                target[stack & (target == 0)] = object_id
+                sources.append((tile_id, stack.view("uint8"), first, {1: seed}, job_range, object_id))

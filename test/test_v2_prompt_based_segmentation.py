@@ -989,16 +989,41 @@ def test_stitching_follows_an_object_into_the_halo_across_slices():
 
 
 class FakeTileColumn:
-    """The persistent state of a tile column, with a fixed propagation result."""
+    """The persistent state of a tile column, with a fixed propagation result and anchors."""
 
-    def __init__(self, seg):
+    def __init__(self, seg, anchors):
         self.seg = seg
+        self.anchors = anchors
 
     def predict(self, **kwargs):
         return self.seg
 
+    def _anchor_per_object(self):
+        return dict(self.anchors)
 
-def _tiled_segmenter(columns):
+
+class FakeHandoffState:
+    """A transient tile state that records its mask prompt and returns fixed frames."""
+
+    def __init__(self, frames):
+        self.frames = frames
+        self.calls = {}
+
+    def add_mask_prompts(self, frame_ids, masks, object_id, refine):
+        self.calls.update(frame_ids=frame_ids, mask=masks[0], object_id=object_id, refine=refine)
+
+    def propagate_prompts(self, early_stop_patience=None, z_range=None, mask_threshold=0.0):
+        self.calls.update(early_stop_patience=early_stop_patience, z_range=z_range)
+        object_id = self.calls["object_id"]
+        return {
+            z: {object_id: mask[None]} for z, mask in self.frames.items() if z_range[0] <= z <= z_range[1]
+        }
+
+    def release(self):
+        self.calls["released"] = True
+
+
+def _tiled_segmenter(columns, build=None):
     segmenter = TiledPromptableSegmentation3D.__new__(TiledPromptableSegmentation3D)
     segmenter.shape = (4, 16, 16)
     segmenter.halo = STITCH_HALO
@@ -1007,19 +1032,58 @@ def _tiled_segmenter(columns):
     segmenter._active_worker = threading.local()
     segmenter._tile_workers = {tile_id: 0 for tile_id in columns}
     segmenter._segmenters = {(tile_id, 0): column for tile_id, column in columns.items()}
+    segmenter._build_segmenter = build
     return segmenter
 
 
 def test_tiled_3d_predict_stitches_the_halo():
-    # The object reaches x = 8, in the halo of tile 0.
+    # The object reaches x = 8 in the halo of tile 0, but not the edge of its outer block.
     seg = np.zeros((4, 10, 10), dtype="uint64")
     seg[:, 2:5, 5:9] = 1
 
-    segmenter = _tiled_segmenter({0: FakeTileColumn(seg)})
+    def build(tile_id, worker_id):
+        raise AssertionError("An object inside the outer block must not be handed off.")
+
+    segmenter = _tiled_segmenter({0: FakeTileColumn(seg, {1: 0})}, build)
     output = segmenter.predict()
 
     assert (output[:, 2:5, 5:9] == 1).all()
     assert output.sum() == 4 * 3 * 4
+
+
+def test_tiled_3d_predict_hands_off_an_object_leaving_the_outer_block():
+    # Prompted on slice 0 in tile 0, the object moves right and hits its outer edge (x = 9) on slice 2.
+    seg = np.zeros((4, 10, 10), dtype="uint64")
+    for z, (x0, x1) in enumerate([(4, 8), (5, 9), (6, 10), (7, 10)]):
+        seg[z, 2:5, x0:x1] = 1
+
+    # Tile 1 continues it, in the coordinates of its outer block, which starts at x = 6.
+    frames = {}
+    for z, (x0, x1) in zip(range(1, 4), [(0, 3), (0, 5), (2, 7)]):
+        frames[z] = np.zeros((10, 10), dtype=bool)
+        frames[z][2:5, x0:x1] = True
+    states = []
+
+    def build(tile_id, worker_id):
+        assert tile_id == 1
+        states.append(FakeHandoffState(frames))
+        return states[-1]
+
+    segmenter = _tiled_segmenter({0: FakeTileColumn(seg, {1: 0})}, build)
+    output = segmenter.predict()
+
+    # One hand-off, seeded with the whole object on the slice before the contact.
+    assert len(states) == 1
+    calls = states[0].calls
+    assert calls["frame_ids"] == 1 and calls["object_id"] == 1 and not calls["refine"]
+    assert calls["z_range"] == (1, 3) and calls["early_stop_patience"] == 2 and calls["released"]
+    expected_seed = np.zeros((10, 10), dtype=bool)
+    expected_seed[2:5, 0:3] = True
+    assert np.array_equal(calls["mask"], expected_seed)
+
+    assert np.array_equal(np.unique(np.nonzero(output[2])[1]), np.arange(6, 11))
+    assert np.array_equal(np.unique(np.nonzero(output[3])[1]), np.arange(7, 13))
+    assert set(np.unique(output)) == {0, 1}
 
 
 def test_negative_points_go_to_every_tile_whose_outer_block_holds_them():
