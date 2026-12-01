@@ -258,13 +258,14 @@ def test_auto_tracking_does_not_offer_amg(qtbot, monkeypatch, device):
 
 
 @pytest.mark.gui
-def test_automatic_tracking_reports_missing_trackastra_before_segmenting(qtbot, monkeypatch):
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_tracking_reports_missing_trackastra_before_segmenting(make_napari_viewer_proxy, monkeypatch):
     from micro_sam.sam_annotator import _widgets
     from micro_sam.sam_annotator._state import AnnotatorState
 
-    widget = _widgets.AutoTrackWidget.__new__(_widgets.AutoTrackWidget)
-    widget.with_decoder, widget.mode, widget.volumetric, widget.apply_to_volume = True, "sparse", True, True
-    widget._viewer = None
+    viewer = make_napari_viewer_proxy()
+    widget = AnnotatorTracking(viewer)._widgets["autosegment"]
+    widget.with_decoder, widget.mode, widget.apply_to_volume = True, "sparse", True
     monkeypatch.setattr(AnnotatorState(), "decoder", object())
 
     def missing_trackastra():
@@ -274,8 +275,9 @@ def test_automatic_tracking_reports_missing_trackastra_before_segmenting(qtbot, 
     monkeypatch.setattr(_widgets, "_require_trackastra", missing_trackastra)
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, text: messages.append((kind, text)))
     monkeypatch.setattr(
-        _widgets.AutoTrackWidget, "_track_timeseries", lambda *args: pytest.fail("The frames were segmented."),
+        _widgets.AutoTrackWidget, "_track_timeseries", lambda *args: pytest.fail("The frames were segmented.")
     )
 
     widget()
     assert messages == [("error", "Automatic tracking requires trackastra.")]
+    viewer.close()

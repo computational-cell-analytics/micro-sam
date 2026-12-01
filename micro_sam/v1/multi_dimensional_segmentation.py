@@ -504,7 +504,8 @@ def _require_trackastra():
     try:
         from trackastra.model import Trackastra
         from trackastra.tracking import graph_to_ctc, graph_to_napari_tracks
-    except ImportError as e:
+    # A broken dependency can raise more than ImportError, e.g. AttributeError or RuntimeError from numpy.
+    except Exception as e:
         Trackastra = graph_to_ctc = graph_to_napari_tracks = None
         TRACKASTRA_IMPORT_ERROR = e
     else:
@@ -520,7 +521,8 @@ def _require_trackastra():
         message = (
             f"Automatic tracking requires trackastra, which is installed but fails to import: {cause}. "
             "One of its dependencies is missing or incompatible, so reinstalling trackastra will not "
-            "fix this. See the traceback in the terminal for the failing import."
+            "fix this. See the traceback in the terminal for the failing import. If you installed or "
+            "updated packages after starting napari, restart it first."
         )
     raise RuntimeError(message) from TRACKASTRA_IMPORT_ERROR
 

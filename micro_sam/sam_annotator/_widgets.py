@@ -2,12 +2,13 @@
 
 import gc
 import os
-import traceback
 import json
 import hashlib
+import traceback
 from pathlib import Path
 from typing import Optional
 import multiprocessing as mp
+from importlib.util import find_spec
 
 import z5py
 import numpy as np
@@ -4949,7 +4950,9 @@ class AutoTrackWidget(AutoSegmentWidget):
         try:
             _require_trackastra()
         except RuntimeError as e:
-            traceback.print_exc()
+            # The traceback only helps when trackastra is installed but one of its dependencies is broken.
+            if find_spec("trackastra") is not None:
+                traceback.print_exc()
             return _generate_message("error", str(e))
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return None
