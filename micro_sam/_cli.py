@@ -34,6 +34,13 @@ Examples:
 """
 
 
+def _require_napari():
+    from importlib.util import find_spec
+
+    if find_spec("napari") is None:
+        raise click.ClickException('This needs napari. Install it with: pip install "micro_sam[all]"')
+
+
 @click.group(context_settings=dict(help_option_names=["-h", "--help"]), epilog=CLI_EPILOG)
 @click.version_option(package_name="micro_sam", prog_name="micro_sam")
 def cli():
@@ -140,6 +147,7 @@ def annotator_segmentation(
     segmentation_result, segmentation_key, ndim, precompute_autoseg_state, prefer_decoder,
 ):
     """Interactively segment a 2d or 3d image."""
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.annotator import annotator
     from .v2.util import DEFAULT_MODEL
@@ -169,6 +177,7 @@ def annotator_tracking(
     input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo,
 ):
     """Interactively track cells in a timeseries."""
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.annotator_tracking import annotator_tracking as run_annotator_tracking
     from .v2.util import DEFAULT_MODEL
@@ -200,6 +209,7 @@ def annotator_pixel_classification(
     This tool is well suited to segment different tissue types or
     other areas.
     """
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.pixel_classifier import pixel_classifier
     from .v2.util import DEFAULT_MODEL
@@ -239,6 +249,7 @@ def annotator_object_classification(
     This tool enables classification of already segmented objects into
     different categories.
     """
+    _require_napari()
     import numpy as np
     from .v2.util import DEFAULT_MODEL
     from .util import load_image_data, prepare_annotation_image
@@ -336,6 +347,7 @@ def annotator_batch(
     The tools 'segmentation' 'tracking' 'pixel-classification', and 'object-classification'
     are supported.
     """
+    _require_napari()
     import os
     from glob import glob
 
@@ -562,6 +574,9 @@ def inference_segmentation(
     from .util import load_image_data
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
+
+    if view:
+        _require_napari()
     from .v1.automatic_segmentation import _get_inputs_from_paths
     from .v2.automatic_segmentation import get_predictor_and_segmenter, automatic_instance_segmentation
 

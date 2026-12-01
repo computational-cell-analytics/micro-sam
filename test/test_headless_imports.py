@@ -1,4 +1,4 @@
-"""Import checks for the dependency-light inference installation."""
+"""Import checks for the installation without the napari annotation tools."""
 
 import re
 import sys
@@ -8,26 +8,9 @@ from pathlib import Path
 from configparser import ConfigParser
 
 
-OPTIONAL_DEPENDENCIES = (
-    "bioimageio-core", "h5py", "imagecodecs", "imageio", "joblib", "kornia", "magicgui", "matplotlib", "napari",
-    "natsort", "networkx", "pandas", "pyqt6", "python-elf", "scikit-learn", "superqt", "torch-em", "trackastra",
-    "xarray",
-)
+GUI_DEPENDENCIES = ("magicgui", "napari", "pyqt6", "superqt")
 
-HEADLESS_MODULES = (
-    "micro_sam._cli",
-    "micro_sam.precompute_state",
-    "micro_sam.util",
-    "micro_sam.v1.util",
-    "micro_sam.v1.prompt_based_segmentation",
-    "micro_sam.v2.util",
-    "micro_sam.v2.prompt_based_segmentation",
-)
-
-UNAVAILABLE_PACKAGES = (
-    "bioimageio", "elf", "h5py", "imageio", "kornia", "magicgui", "napari", "natsort", "networkx", "pandas", "PyQt5",
-    "PyQt6", "PySide6", "qtpy", "sklearn", "superqt", "torch_em", "trackastra", "xarray",
-)
+GUI_PACKAGES = ("magicgui", "napari", "PyQt5", "PyQt6", "PySide2", "PySide6", "qtpy", "superqt", "vispy")
 
 
 def _requirement_names(requirements):
@@ -41,27 +24,27 @@ def _requirement_names(requirements):
     return names
 
 
-def test_application_dependencies_are_optional():
-    """The base installation leaves out the dependencies of the annotation tools, training and tracking."""
+def test_gui_dependencies_are_optional():
+    """The base installation leaves out only the dependencies of the napari annotation tools."""
     config = ConfigParser()
     config.read(Path(__file__).parents[1] / "setup.cfg")
     base = _requirement_names(config["options"]["install_requires"])
     extra = _requirement_names(config["options.extras_require"]["all"])
 
-    # Used by the CLI, including 'micro_sam info'.
-    assert {"click", "psutil", "rich"} <= base
-    assert not base & set(OPTIONAL_DEPENDENCIES)
-    assert set(OPTIONAL_DEPENDENCIES) <= extra
+    assert {"click", "psutil", "python-elf", "rich", "sam2", "torch-em", "trackastra"} <= base
+    assert not base & extra
+    assert extra == set(GUI_DEPENDENCIES)
 
 
-def test_inference_imports_without_optional_packages():
-    """The CLI and the prompt-based inference modules import when the optional packages are absent."""
+def test_modules_import_without_gui_packages():
+    """Every module outside of the annotation tools imports when the GUI packages are absent."""
     script = textwrap.dedent(
         f"""
+        import pkgutil
         import builtins
         import importlib
 
-        unavailable = {UNAVAILABLE_PACKAGES!r}
+        unavailable = {GUI_PACKAGES!r}
         original_import = builtins.__import__
 
         def headless_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -70,7 +53,9 @@ def test_inference_imports_without_optional_packages():
             return original_import(name, globals, locals, fromlist, level)
 
         builtins.__import__ = headless_import
-        for module in {HEADLESS_MODULES!r}:
+        import micro_sam
+        modules = [m.name for m in pkgutil.walk_packages(micro_sam.__path__, "micro_sam.")]
+        for module in sorted(m for m in modules if ".sam_annotator" not in m):
             importlib.import_module(module)
         """
     )

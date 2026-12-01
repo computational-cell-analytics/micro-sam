@@ -14,7 +14,7 @@ You can find more information on the installation and how to troubleshoot it in 
 ```bash
 pip install "micro_sam[all]"
 ```
-The `all` extra installs the annotation tools, training, tracking and model export. Without it, `pip install micro_sam` installs only what is needed for the CLI and for prompt-based inference from python, without napari, Qt or torch-em.
+The `all` extra installs the napari annotation tools. Without it, `pip install micro_sam` installs everything else, without napari or Qt: the command line interface and the python library for interactive and automatic segmentation, tracking, classification, training and model export.
 Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
 [uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
 ```bash

@@ -44,11 +44,11 @@ jobs:
       - name: Check dependency consistency
         run: python -m pip check
 
-      - name: Check that no optional package is installed
+      - name: Check that no GUI package is installed
         run: |
           optional=$(python -m pip list --format=freeze | cut -d= -f1 | tr 'A-Z_.' 'a-z--' \
-            | grep -xE 'bioimageio-core|magicgui|napari|pyqt5|pyqt6|pyside6|python-elf|superqt|torch-em|trackastra' || true)
-          if [ -n "$optional" ]; then echo "Optional packages installed: $optional"; exit 1; fi
+            | grep -xE 'magicgui|napari|pyqt5|pyqt6|pyqt6-qt6|pyside6|qtpy|superqt|vispy' || true)
+          if [ -n "$optional" ]; then echo "GUI packages installed: $optional"; exit 1; fi
 
       - name: Run headless tests
         run: python -m pytest -o addopts="" test/test_headless_imports.py
