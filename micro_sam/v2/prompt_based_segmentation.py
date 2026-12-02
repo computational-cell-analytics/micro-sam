@@ -156,6 +156,23 @@ def _tile_index_for(tiling, halo, y, x):
     return 0
 
 
+def _tiles_for_point(tiling, halo, y, x, label):
+    """Return the tiles a point prompt (y, x) goes to, starting with the tile whose inner block holds it.
+
+    A negative point also goes to every other tile whose outer block holds it. Such a tile can predict
+    into its halo, so a negative point there must reach it to remove that part of its prediction.
+    """
+    owner = _tile_index_for(tiling, halo, y, x)
+    tiles = [owner]
+    if label == 1:
+        return tiles
+    for tile_id in range(tiling.number_of_blocks):
+        outer = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
+        if tile_id != owner and outer.begin[0] <= y < outer.end[0] and outer.begin[1] <= x < outer.end[1]:
+            tiles.append(tile_id)
+    return tiles
+
+
 def _box_to_tiles(tiling, halo, box):
     """Assign a box to every tile whose inner block it overlaps, clipped to the tile's outer block.
 
@@ -526,9 +543,9 @@ def tiled_promptable_segmentation_2d(
     tile_points, tile_labels, tile_boxes, tile_masks, tile_box_ids = {}, {}, {}, {}, {}
     if have_points:
         for point, label in zip(np.asarray(points), np.asarray(labels)):
-            tid = _tile_index_for(tiling, halo, int(round(point[0])), int(round(point[1])))
-            tile_points.setdefault(tid, []).append(point)
-            tile_labels.setdefault(tid, []).append(label)
+            for tid in _tiles_for_point(tiling, halo, int(round(point[0])), int(round(point[1])), label):
+                tile_points.setdefault(tid, []).append(point)
+                tile_labels.setdefault(tid, []).append(label)
     if have_boxes:
         for bidx, box in enumerate(boxes):
             box_mask = masks[bidx] if masks is not None else None
@@ -1476,14 +1493,6 @@ class TiledPromptableSegmentation3D:
         """Return tile-slice propagation steps for the currently active tiles."""
         return sum(segmenter.get_progress_total(z_range) for segmenter in self._segmenters.values())
 
-    def _tile_index(self, y, x):
-        """Return the id of the tile whose inner (halo-free) block contains the point (y, x)."""
-        for tile_id in range(self.tiling.number_of_blocks):
-            inner = self.tiling.get_block_with_halo(tile_id, list(self.halo)).inner_block
-            if inner.begin[0] <= y < inner.end[0] and inner.begin[1] <= x < inner.end[1]:
-                return tile_id
-        return 0
-
     def _worker_id(self, tile_id):
         """Return the device a tile is bound to, assigned round-robin when the tile is first used.
 
@@ -1685,9 +1694,11 @@ class TiledPromptableSegmentation3D:
         tile_points, tile_labels, tile_boxes, tile_masks = {}, {}, {}, {}
         if have_points:
             for point, label in zip(np.asarray(points), np.asarray(labels)):
-                tid = self._tile_index(int(round(point[1])), int(round(point[0])))  # (y, x) from (x, y)
-                tile_points.setdefault(tid, []).append(point)
-                tile_labels.setdefault(tid, []).append(label)
+                # (y, x) from (x, y).
+                y, x = int(round(point[1])), int(round(point[0]))
+                for tid in _tiles_for_point(self.tiling, self.halo, y, x, label):
+                    tile_points.setdefault(tid, []).append(point)
+                    tile_labels.setdefault(tid, []).append(label)
         if have_boxes:
             for bidx, box in enumerate(boxes):
                 box = np.asarray(box)  # (x0, y0, x1, y1)
@@ -1732,24 +1743,42 @@ class TiledPromptableSegmentation3D:
 
     def add_point_prompts(self, frame_ids, points, point_labels, object_id=None, multiple_objects=False):
         """Add point prompts. Points are in (y, x) order. Each is routed to the tile it falls in, so
-        an object with prompts in several tiles is added to each of those tiles."""
+        an object with prompts in several tiles is added to each of those tiles. A negative point also
+        goes to the other tiles whose outer block holds it, but only to those that already hold its
+        object or get another point of it in this call."""
         if points is None or len(points) == 0:
             return
         if object_id is None:
             object_id = 1
 
-        tile_points, tile_labels = {}, {}
-        for point, label in zip(np.asarray(points), np.asarray(point_labels)):
-            tid = self._tile_index(int(round(point[0])), int(round(point[1])))
-            tile_points.setdefault(tid, []).append(point)
-            tile_labels.setdefault(tid, []).append(label)
+        points, point_labels = np.asarray(points), np.asarray(point_labels)
+        # One frame and object id per point, so a tile gets the ids of just its points.
+        frame_ids, object_ids = (
+            np.broadcast_to(np.asarray(ids), (len(points),)).tolist() for ids in (frame_ids, object_id)
+        )
+        routes = [
+            _tiles_for_point(self.tiling, self.halo, int(round(y)), int(round(x)), label)
+            for (y, x), label in zip(points, point_labels)
+        ]
+        owned = {(route[0], obj_id) for route, obj_id in zip(routes, object_ids)}
 
-        for tile_id, tpoints in tile_points.items():
+        def holds(tile_id, obj_id):
+            return (tile_id, obj_id) in owned or any(
+                key[0] == tile_id and obj_id in state._anchor_per_object() for key, state in self._segmenters.items()
+            )
+
+        tile_prompts = {}
+        for point, label, frame_id, obj_id, route in zip(points, point_labels, frame_ids, object_ids, routes):
+            for tid in route:
+                if tid == route[0] or holds(tid, obj_id):
+                    tile_prompts.setdefault(tid, []).append((point, label, frame_id, obj_id))
+
+        for tile_id, prompts in tile_prompts.items():
+            tpoints, tlabels, tframes, tobjects = zip(*prompts)
             y0, x0 = self._outer_offset(tile_id)
-            local_points = np.asarray(tpoints) - np.array([y0, x0])
             self._get_segmenter(tile_id).add_point_prompts(
-                frame_ids=frame_ids, points=local_points, point_labels=np.asarray(tile_labels[tile_id]),
-                object_id=object_id, multiple_objects=multiple_objects,
+                frame_ids=list(tframes), points=np.asarray(tpoints) - np.array([y0, x0]),
+                point_labels=np.asarray(tlabels), object_id=list(tobjects), multiple_objects=multiple_objects,
             )
 
     def add_box_prompts(self, frame_ids, boxes=None, object_id=None):

@@ -12,6 +12,7 @@ from micro_sam.v2.prompt_based_segmentation import (
     ReplicatedPromptableSegmentation3D,
     TiledPromptableSegmentation3D,
     _stitch_tile_segmentations,
+    _tiles_for_point,
     promptable_segmentation_2d,
 )
 
@@ -1019,6 +1020,46 @@ def test_tiled_3d_predict_stitches_the_halo():
 
     assert (output[:, 2:5, 5:9] == 1).all()
     assert output.sum() == 4 * 3 * 4
+
+
+def test_negative_points_go_to_every_tile_whose_outer_block_holds_them():
+    # (3, 9) is in the inner block of tile 1 and in the halo of tile 0. (9, 9) is in the inner block of
+    # tile 3 and in the halo of the other three tiles.
+    assert _tiles_for_point(STITCH_TILING, STITCH_HALO, 3, 9, 1) == [1]
+    assert _tiles_for_point(STITCH_TILING, STITCH_HALO, 3, 9, 0) == [1, 0]
+    assert _tiles_for_point(STITCH_TILING, STITCH_HALO, 9, 9, 0) == [3, 0, 1, 2]
+    assert _tiles_for_point(STITCH_TILING, STITCH_HALO, 3, 3, 0) == [0]
+
+
+class FakePointTile:
+    """The persistent state of a tile column that records its point prompts."""
+
+    def __init__(self, object_ids):
+        self.object_ids = object_ids
+        self.points = []
+
+    def add_point_prompts(self, frame_ids, points, point_labels, object_id, multiple_objects):
+        self.points.extend(zip(frame_ids, points.tolist(), point_labels.tolist(), object_id))
+
+    def _anchor_per_object(self):
+        return {object_id: 0 for object_id in self.object_ids}
+
+
+def test_tiled_3d_negative_point_reaches_a_neighbour_only_for_an_object_it_holds():
+    tiles = {0: FakePointTile([1]), 1: FakePointTile([1, 2])}
+    segmenter = _tiled_segmenter(tiles)
+
+    # A negative point at (3, 9), in the inner block of tile 1 and in the halo of tile 0.
+    segmenter.add_point_prompts(frame_ids=2, points=np.array([[3, 9], [3, 9]]), point_labels=np.array([0, 0]),
+                                object_id=[1, 2])
+    assert tiles[1].points == [(2, [3, 3], 0, 1), (2, [3, 3], 0, 2)]
+    assert tiles[0].points == [(2, [3, 9], 0, 1)]
+
+    # Tile 0 gets a new object 3 from its own positive point, so it takes the negative point for 3 too.
+    segmenter.add_point_prompts(frame_ids=2, points=np.array([[3, 9], [3, 3]]), point_labels=np.array([0, 1]),
+                                object_id=3)
+    assert tiles[0].points[1:] == [(2, [3, 9], 0, 3), (2, [3, 3], 1, 3)]
+    assert sorted(segmenter._segmenters) == [(0, 0), (1, 0)]
 
 
 def _disk_across_a_tile_edge(n_slices=None):
