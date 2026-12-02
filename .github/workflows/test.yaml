@@ -21,6 +21,9 @@ jobs:
     name: ${{ matrix.os }} ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # A fixed cache directory inside the workspace, so that the model cache steps find it on every OS.
+    env:
+      MICROSAM_CACHEDIR: ${{ github.workspace }}/.micro_sam_cache
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +86,15 @@ jobs:
         shell: bash -l {0}
         run: pip install --no-deps -e .
 
+      # The tests download the models into this folder. The cache avoids the downloads in later runs.
+      - name: Restore the model cache
+        id: model-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .micro_sam_cache/models
+          key: models-${{ runner.os }}-${{ hashFiles('micro_sam/v1/util.py', 'micro_sam/v2/util.py') }}
+          restore-keys: models-${{ runner.os }}-
+
       # The tests run in two parts: the SAM1 tests (vit_t / vit_t_lm), marked with 'pytest.mark.v1',
       # and everything else, i.e. the SAM2 tests (hvit_t / hvit_t_cells) and the annotator.
       # The v2 part also runs when the v1 part fails, and appends to the v1 coverage.
@@ -100,6 +112,15 @@ jobs:
         with:
           shell: bash -l {0}
           run: pytest -m "not v1" --cov-append
+
+      # A cache entry cannot be updated later. Save it only after all tests passed,
+      # so that it holds all models that the tests use.
+      - name: Save the model cache
+        if: ${{ success() && steps.model-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .micro_sam_cache/models
+          key: ${{ steps.model-cache.outputs.cache-primary-key }}
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v7
