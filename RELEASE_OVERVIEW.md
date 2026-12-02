@@ -1,5 +1,9 @@
 # Release Overview
 
+**New in version 1.9.1**
+
+Download the finetuned light microscopy and electron microscopy models from a new location. The previous download location is not available anymore, so earlier versions cannot download these models.
+
 **New in version 1.9.0**
 
 This is the final release of `micro_sam` 1.x. Development continues in `micro_sam` 2.0. Support napari 0.10, and cap all dependencies that can break `micro_sam` at their tested versions, so that new installations of 1.9 keep working. Pin MobileSAM to a fixed commit.

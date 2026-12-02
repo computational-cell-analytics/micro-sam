@@ -4,7 +4,7 @@ on:
   push:
     # branches to consider in the event; optional, defaults to all
     branches:
-      - main
+      - v1.x
   # # pull_request event is required only for autolabeler
   # pull_request:
   #   # Only following types are handled by the action, but one can default to all as well
@@ -42,23 +42,20 @@ jobs:
           version-command: |
             grep -Eo '^__version__ = \"(.*)\"$' micro_sam/__version__.py | cut -d\" -f2
 
-      - name: Push tag
+      # This step creates the tag and the GitHub release for the 1.x maintenance branch.
+      # It does not use release-drafter, which is built around the default branch.
+      # '--latest=false' keeps the 2.x release marked as the latest release.
+      - name: Create the tag and the release
         id: tag-version
         if: steps.check-version.outputs.previous-version != steps.check-version.outputs.current-version
-        uses: mathieudutour/github-tag-action@v6.1
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          custom_tag: ${{ steps.check-version.outputs.current-version }}
-
-      # Drafts your next Release notes as Pull Requests are merged into "main"
-      - name: Publish the release notes
-        uses: release-drafter/release-drafter@v6.0.0
-        with:
-          config-name: release_config.yaml
-          publish: "${{ steps.tag-version.outputs.new_tag != '' }}"
-          tag: "${{ steps.tag-version.outputs.new_tag }}"
         env:
-          GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: v${{ steps.check-version.outputs.current-version }}
+          PREVIOUS_TAG: v${{ steps.check-version.outputs.previous-version }}
+        run: |
+          gh release create "$NEW_TAG" --target "$GITHUB_SHA" --title "$NEW_TAG 🌈" \
+            --latest=false --generate-notes --notes-start-tag "$PREVIOUS_TAG"
+          echo "new_tag=$NEW_TAG" >> "$GITHUB_OUTPUT"
 
   deploy:
     # Publish the package to PyPI when update_release_draft created a new tag/release.
