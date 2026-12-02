@@ -7,7 +7,9 @@ import requests
 import torch
 import zarr
 
+from requests.adapters import HTTPAdapter
 from skimage.data import binary_blobs
+from urllib3.util.retry import Retry
 from skimage.measure import label
 from micro_sam.util import VIT_T_SUPPORT, SamPredictor, get_cache_directory, get_sam_model, set_precomputed
 
@@ -26,20 +28,22 @@ class TestUtil(unittest.TestCase):
     def test_model_registry(self):
         from micro_sam.util import models
 
-        def check_url(url):
-            try:
-                # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
-                with requests.get(url, stream=True, allow_redirects=True, timeout=60) as response:
-                    # Check if the HTTP status code is one that indicates availability (200 <= code < 400).
-                    return response.status_code < 400
-            except requests.RequestException:
-                # Handle connection exceptions
-                return False
+        # The model hosts can respond slowly or drop connections under load.
+        # Retry before the test reports a URL as unavailable.
+        retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+        session = requests.Session()
+        session.mount("https://", HTTPAdapter(max_retries=retries))
 
         registry = models()
         for name in registry.registry.keys():
-            url_exists = check_url(registry.get_url(name))
-            self.assertTrue(url_exists)
+            url = registry.get_url(name)
+            try:
+                # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
+                with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
+                    status_code = response.status_code
+            except requests.RequestException as e:
+                self.fail(f"The URL for '{name}' is not reachable: {url} ({type(e).__name__}: {e})")
+            self.assertLess(status_code, 400, f"The URL for '{name}' returned HTTP {status_code}: {url}")
 
     def test_get_sam_model(self):
         from micro_sam.util import get_sam_model
