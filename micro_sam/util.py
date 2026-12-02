@@ -910,6 +910,7 @@ def load_image_data(
     Args:
         path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
             e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
+            It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
         key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
             It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
             ome-zarr file, or the single array of a zarr or n5 file is loaded.

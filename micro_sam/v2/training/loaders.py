@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from elf.io import open_file
 
-from ..._io import is_container, resolve_container_key
+from ..._io import is_container, is_remote, resolve_container_key
 
 FilePath = Union[str, os.PathLike]
 
@@ -59,13 +59,16 @@ def resolve_data_paths(
         The list of inputs, and the key for them.
 
     Raises:
-        ValueError: If a folder with a glob pattern contains no matching file.
+        ValueError: If a folder with a glob pattern contains no matching file, or if a path is a remote URL.
     """
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]
     paths = list(paths)
     if len(paths) > 0 and isinstance(paths[0], (np.ndarray, torch.Tensor)):
         return paths, None
+    remote_paths = [path for path in paths if is_remote(path)]
+    if remote_paths:
+        raise ValueError(f"The training does not support remote data: '{remote_paths[0]}'. Use local data.")
     if not _is_pattern(key):
         paths = [str(path) for path in paths]
         if paths and is_container(paths[0]):

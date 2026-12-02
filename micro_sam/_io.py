@@ -11,6 +11,12 @@ An output path that ends with '.ome.zarr' stores a result as an ome-zarr label i
 - In a new file, as the root image, with a single scale level.
 Any other output path stores a result as an image file, by default a tif.
 
+An input can be a remote ome-zarr file, given as a URL with the protocol 's3', 'http' or 'https':
+- Remote data must be ome-zarr. A zarr file without ome-zarr metadata is not supported.
+- The access is anonymous.
+- Remote data is read-only: an output path must be local.
+zarr reads remote data with the optional packages fsspec and aiohttp (http) or s3fs (s3).
+
 clearscale reads and writes the ome-zarr metadata. z5py writes the data.
 """
 
@@ -21,6 +27,7 @@ import shutil
 from glob import glob
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import urlsplit
 
 import clearscale as cs
 import numpy as np
@@ -36,8 +43,59 @@ ZARR_METADATA_FILES = ("zarr.json", ".zgroup", ".zarray")
 MAX_LISTED_KEYS = 10
 DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
+REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
 
 PathLike = Union[str, os.PathLike]
+
+
+def is_remote(path) -> bool:
+    """Check if a path is a remote URL.
+
+    Args:
+        path: The path to check. Only a string can be a URL: a `pathlib.Path` does not keep the '//' of a URL.
+
+    Returns:
+        Whether the path is a URL with the protocol 's3', 'http' or 'https'.
+    """
+    return isinstance(path, str) and path.lower().startswith(REMOTE_PROTOCOLS)
+
+
+def _storage_options(path: str) -> Optional[Dict[str, Any]]:
+    # s3fs needs 'anon' to read a public bucket without credentials. The http file system rejects this option.
+    return {"anon": True} if path.lower().startswith("s3://") else None
+
+
+def is_same_path(path: PathLike, other: PathLike) -> bool:
+    """Check if two paths point to the same local file. A remote URL is never the same as another path.
+
+    Args:
+        path: The first path.
+        other: The second path.
+
+    Returns:
+        Whether the paths point to the same local file.
+    """
+    if is_remote(path) or is_remote(other):
+        return False
+    return os.path.realpath(str(path)) == os.path.realpath(str(other))
+
+
+def check_output(input_path, output_path) -> None:
+    """Check an output path against the rules for remote data.
+
+    Args:
+        input_path: The input path or array.
+        output_path: The output path, or None if the result is not stored.
+
+    Raises:
+        ValueError: If the output path is remote, or if the input is remote and there is no output path.
+    """
+    if is_remote(output_path):
+        raise ValueError(
+            f"Cannot store the result in '{output_path}': remote data is read-only. Use a local output path."
+        )
+    if is_remote(input_path) and output_path is None:
+        raise ValueError(f"The remote input '{input_path}' needs an output path. Pass a local output path.")
 
 
 def _is_n5(path: PathLike) -> bool:
@@ -54,14 +112,17 @@ def _is_n5(path: PathLike) -> bool:
 
 
 def is_container(path) -> bool:
-    """Check if a path is a folder container (zarr, ome-zarr or n5).
+    """Check if a path is a folder container (zarr, ome-zarr or n5) or a remote URL.
 
     Args:
-        path: The path to check.
+        path: The path to check. A remote URL is not accessed here: `open_container` and
+            `resolve_container_key` check that it holds ome-zarr data.
 
     Returns:
-        Whether the path is a folder container.
+        Whether the path is a folder container or a remote URL.
     """
+    if is_remote(path):
+        return True
     if not isinstance(path, (str, os.PathLike)) or not os.path.isdir(path):
         return False
     if str(path).rstrip("/").lower().endswith(CONTAINER_EXTENSIONS):
@@ -71,15 +132,33 @@ def is_container(path) -> bool:
     return _is_n5(path)
 
 
+def _open_remote(path: str):
+    try:
+        return zarr.open(path, mode="r", storage_options=_storage_options(path))
+    except ImportError as e:
+        raise ImportError(
+            f"Cannot open '{path}': remote data needs the packages 'fsspec' and 'aiohttp' for an http URL, "
+            f"or 'fsspec' and 's3fs' for an s3 URL ({e})."
+        ) from e
+    # A missing file raises a zarr error. A failed connection or a denied access raises an OSError.
+    except (zarr.errors.BaseZarrError, OSError) as e:
+        raise ValueError(f"Cannot open '{path}' as an ome-zarr file: {e}") from e
+
+
 def open_container(path: PathLike):
-    """Open a folder container in read mode.
+    """Open a folder container or a remote ome-zarr file in read mode.
 
     Args:
-        path: The path to the container.
+        path: The path to the container, or the URL of the remote ome-zarr file.
 
     Returns:
         The root group, or the array if the path points to a zarr array.
+
+    Raises:
+        ValueError: If a remote URL cannot be opened.
     """
+    if is_remote(path):
+        return _open_remote(path)
     if _is_n5(path):
         return z5py.N5File(str(path), mode="r")
     return zarr.open(str(path), mode="r")
@@ -114,6 +193,8 @@ def _resolve_group(path, group, prefix: str, resolve_labels: bool) -> str:
     ome = cs.OmeZarrGroup.from_group(group)
 
     if ome.kind is None:  # A zarr or n5 group without ome-zarr metadata.
+        if is_remote(path):
+            raise ValueError(f"{location} has no ome-zarr metadata. Remote data must be an ome-zarr file.")
         keys = _list_arrays(group, prefix)
         if len(keys) != 1:
             found = f"{len(keys)} arrays ({_format_keys(keys)})" if keys else "no arrays"
@@ -155,21 +236,43 @@ def _resolve_group(path, group, prefix: str, resolve_labels: bool) -> str:
     )
 
 
+def _check_remote_array(path, root, key: str) -> None:
+    """Check that a remote array is a scale level of an ome-zarr image."""
+    group_key, _, name = key.rpartition("/")
+    group = root[group_key] if group_key else root
+    multiscales = () if _is_array(group) else cs.OmeZarrGroup.from_group(group).multiscales
+    if not any(name in multiscale for multiscale in multiscales):
+        raise ValueError(
+            f"The key '{key}' in '{path}' is not a scale level of an ome-zarr image. "
+            "Remote data must be an ome-zarr file."
+        )
+
+
 def _resolve_key(path, root, key: Optional[str], is_segmentation: bool) -> Optional[str]:
     key = key.strip("/") if key else None
+    if is_remote(path) and _is_array(root):
+        raise ValueError(
+            f"'{path}' is a zarr array. Remote data must be an ome-zarr file: "
+            "pass the URL of the ome-zarr file, and select the array with the key."
+        )
     if key is None:
         return None if _is_array(root) else _resolve_group(path, root, "", resolve_labels=is_segmentation)
     if key not in root:
         raise KeyError(f"The key '{key}' does not exist in '{path}'.")
     node = root[key]
-    return key if _is_array(node) else _resolve_group(path, node, key, resolve_labels=False)
+    if not _is_array(node):
+        return _resolve_group(path, node, key, resolve_labels=False)
+    if is_remote(path):
+        _check_remote_array(path, root, key)
+    return key
 
 
 def resolve_container_key(path: PathLike, key: Optional[str] = None, is_segmentation: bool = False) -> Optional[str]:
-    """Resolve the key of the array to load from a folder container.
+    """Resolve the key of the array to load from a folder container or a remote ome-zarr file.
 
     Args:
-        path: The path to the container.
+        path: The path to the container, or the URL of the remote ome-zarr file. For remote data,
+            the array must be a scale level of an ome-zarr image.
         key: The internal key. If it points to an array, it is used as given. If it points to an ome-zarr image
             or label group, the highest resolution is selected. If it points to another group, the group must
             contain a single array. If None, the rules of this module select the array.
@@ -185,10 +288,10 @@ def resolve_container_key(path: PathLike, key: Optional[str] = None, is_segmenta
 def load_container_data(
     path: PathLike, key: Optional[str] = None, lazy_loading: bool = False, is_segmentation: bool = False,
 ):
-    """Load an array from a folder container.
+    """Load an array from a folder container or a remote ome-zarr file.
 
     Args:
-        path: The path to the container.
+        path: The path to the container, or the URL of the remote ome-zarr file.
         key: The internal key, see `resolve_container_key`.
         lazy_loading: Whether to return the array without loading it into memory.
         is_segmentation: Whether to load a segmentation, see `resolve_container_key`.
@@ -224,7 +327,8 @@ def get_input_paths(paths: Union[PathLike, Sequence[PathLike]], pattern: Optiona
     """Get the input paths from files, containers and folders.
 
     Args:
-        paths: The input path(s). A file or a container is one input. Any other folder is searched with `pattern`.
+        paths: The input path(s). A file, a container or a remote URL is one input.
+            Any other folder is searched with `pattern`.
         pattern: The glob pattern for searching folders. It selects files and containers.
             By default all files are selected, but no containers: a folder can also hold zarr files
             that are not inputs, for example cached embeddings.
@@ -257,7 +361,12 @@ def get_input_name(path: PathLike) -> str:
     Returns:
         The input name.
     """
-    name = Path(str(path).rstrip("/")).name
+    path = str(path)
+    if is_remote(path):
+        # Without the query of the URL. The URL of a bucket has no path: the name of the bucket is used.
+        url = urlsplit(path)
+        path = url.path.rstrip("/") or url.netloc
+    name = Path(path.rstrip("/")).name
     for extension in CONTAINER_EXTENSIONS:
         if name.lower().endswith(extension):
             return name[:-len(extension)]
@@ -432,8 +541,9 @@ def output_exists(output_path: PathLike, label_name: str) -> bool:
         Whether the output file exists, or the label image is stored with its metadata in the ome-zarr output.
 
     Raises:
-        ValueError: If the ome-zarr output exists, but cannot store the label image.
+        ValueError: If the ome-zarr output exists, but cannot store the label image, or if the output is remote.
     """
+    check_output(None, output_path)
     if not is_ome_zarr_path(output_path):
         return os.path.exists(output_path)
     return _get_ome_zarr_target(str(output_path), label_name)[2]
@@ -481,9 +591,7 @@ def load_output(
     if not is_ome_zarr_path(output_path):
         return imageio.imread(output_path)
     label_key, _, _ = _get_ome_zarr_target(str(output_path), label_name)
-    is_same_file = isinstance(input_path, (str, os.PathLike)) and (
-        os.path.realpath(str(input_path)) == os.path.realpath(str(output_path))
-    )
+    is_same_file = isinstance(input_path, (str, os.PathLike)) and is_same_path(input_path, output_path)
     if label_key is not None and is_same_file:
         root = open_container(output_path)
         scale_key = f"{label_key}/{_resolve_key(input_path, root, key, is_segmentation=False).rpartition('/')[2]}"
@@ -610,7 +718,7 @@ def write_segmentation(
     Any other output path stores the segmentation with imageio, a tif with zlib compression.
 
     Args:
-        output_path: The output path.
+        output_path: The output path. It must be local.
         segmentation: The segmentation. An ome-zarr output supports 2d and 3d segmentations without a time axis.
         label_name: The name of the label image for an ome-zarr output, see `get_label_name`.
         overwrite: Whether to replace a stored result. The incomplete result of a write that failed
@@ -620,6 +728,7 @@ def write_segmentation(
         provenance: The steps that produced the segmentation, see `micro_sam._provenance.make_step`.
             They are stored in the attributes of an ome-zarr label image. Other outputs do not store them.
     """
+    check_output(None, output_path)
     output_path = str(output_path)
     is_ome_zarr = is_ome_zarr_path(output_path)
     if is_ome_zarr:

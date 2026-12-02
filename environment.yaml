@@ -2,11 +2,14 @@ name: sam2
 channels:
     - conda-forge
 dependencies:
+    # aiohttp, fsspec and s3fs are optional. They read remote OME-Zarr files.
+    - aiohttp
     - bioimage-cpp >=0.7
     - bioimage-py >=0.2.2
     - bioimageio.core >=0.11
     - clearscale >=0.9,<0.10
     - click
+    - fsspec
     - imagecodecs
     - magicgui
     - napari >=0.7.1,<0.11
@@ -27,6 +30,7 @@ dependencies:
     # or, to enforce a CPU installation, change to
     # - "pytorch=*=cpu*"
     - pytorch >=2.5
+    - s3fs
     - segment-anything >=1.0.1
     - tensordict
     - torchvision

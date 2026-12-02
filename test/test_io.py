@@ -1,4 +1,7 @@
 import os
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import h5py
 import numpy as np
@@ -8,8 +11,9 @@ import zarr
 import imageio.v3 as imageio
 
 from micro_sam._io import (
-    check_unique_input_names, get_image_shape, get_input_name, get_input_paths, get_label_name, get_output_path,
-    is_container, load_output, resolve_container_key, skip_existing_output, write_segmentation,
+    _storage_options, check_output, check_unique_input_names, get_image_shape, get_input_name, get_input_paths,
+    get_label_name, get_output_path, is_container, is_remote, is_same_path, load_output, output_exists,
+    resolve_container_key, skip_existing_output, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
 from micro_sam.util import load_image_data
@@ -457,3 +461,117 @@ def test_skip_and_overwrite_output(tmp_path, raw, labels, output, capsys):
     if output == "image.ome.zarr":
         assert _ome_attrs(path, "labels")["labels"] == ["cells"]
         np.testing.assert_array_equal(load_image_data(path, key="labels/cells/s1"), (labels + 1)[::2, ::2])
+
+
+# Remote ome-zarr files. A local http server takes the place of the remote storage.
+
+
+class _QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def server(tmp_path):
+    """Serve the temporary folder over http. The fixture gives the URL of the folder."""
+    pytest.importorskip("fsspec")
+    pytest.importorskip("aiohttp")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_QuietHandler, directory=str(tmp_path)))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join()
+
+
+def test_remote_paths():
+    for url in ("s3://bucket/data/image.ome.zarr", "https://a.org/image.ome.zarr/", "HTTP://a.org/image.zarr?x=1"):
+        assert is_remote(url) and is_container(url)
+        assert get_input_paths(url) == [url]
+        assert get_input_name(url) == "image"
+    assert get_input_name("s3://bucket") == "bucket"
+    for path in ("image.ome.zarr", "/data/s3/image.tif", "file:///image.ome.zarr", None, np.zeros(2)):
+        assert not is_remote(path)
+
+    # The access is anonymous. Only s3 has an option for it.
+    assert _storage_options("s3://bucket/image.ome.zarr") == {"anon": True}
+    assert _storage_options("https://a.org/image.ome.zarr") is None
+
+    assert is_same_path("image.tif", os.path.abspath("image.tif"))
+    assert not is_same_path("s3://bucket/image.ome.zarr", "s3://bucket/image.ome.zarr")
+
+
+@pytest.mark.parametrize("version", ["0.4", "0.5"])
+def test_remote_ome_zarr(tmp_path, server, raw, labels, version):
+    write_ome_zarr(str(tmp_path / "image.ome.zarr"), raw, labels, version=version, n_scales=2)
+    url = f"{server}/image.ome.zarr"
+    full_res, low_res = ("s0", "s1") if version == "0.5" else ("0", "1")
+
+    np.testing.assert_array_equal(load_image_data(url), raw)
+    np.testing.assert_array_equal(load_image_data(url + "/"), raw)
+    np.testing.assert_array_equal(load_image_data(url, key=low_res), raw[::2, ::2])
+    np.testing.assert_array_equal(load_image_data(url, is_segmentation=True), labels)
+    np.testing.assert_array_equal(load_image_data(url, key="labels"), labels)
+    np.testing.assert_array_equal(load_image_data(url, key=f"labels/cells/{low_res}"), labels[::2, ::2])
+    lazy = load_image_data(url, lazy_loading=True)
+    assert isinstance(lazy, zarr.Array) and lazy.shape == SHAPE
+
+    assert resolve_container_key(url) == full_res
+    assert get_image_shape(url) == SHAPE
+    assert get_image_shape(url, key=low_res) == (16, 16)
+    assert get_label_name(url) == "image_segmentation"
+    with pytest.raises(KeyError, match="does not exist"):
+        load_image_data(url, key="missing")
+
+
+def test_remote_data_must_be_ome_zarr(tmp_path, server, raw):
+    root = zarr.open_group(str(tmp_path / "plain.zarr"), mode="w")
+    root.create_array("raw", data=raw)
+    with pytest.raises(ValueError, match="no ome-zarr metadata"):
+        load_image_data(f"{server}/plain.zarr")
+    with pytest.raises(ValueError, match="not a scale level"):
+        load_image_data(f"{server}/plain.zarr", key="raw")
+    with pytest.raises(ValueError, match="is a zarr array"):
+        load_image_data(f"{server}/plain.zarr/raw")
+
+    # An array in an ome-zarr file that is not a scale level of an image.
+    write_ome_zarr(str(tmp_path / "image.ome.zarr"), raw)
+    zarr.open_group(str(tmp_path / "image.ome.zarr"), mode="a").create_array("other", data=raw)
+    with pytest.raises(ValueError, match="not a scale level"):
+        load_image_data(f"{server}/image.ome.zarr", key="other")
+    np.testing.assert_array_equal(load_image_data(f"{server}/image.ome.zarr", key="s0"), raw)
+
+    imageio.imwrite(tmp_path / "image.tif", raw)
+    for name in ("missing.ome.zarr", "image.tif"):
+        with pytest.raises(ValueError, match="Cannot open"):
+            load_image_data(f"{server}/{name}")
+    # The server is not reachable.
+    with pytest.raises(ValueError, match="Cannot open"):
+        load_image_data("http://127.0.0.1:1/image.ome.zarr")
+
+
+def test_remote_output_rules(tmp_path, labels):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, automatic_tracking
+
+    url = "https://example.invalid/image.ome.zarr"
+    check_output(url, str(tmp_path / "seg.tif"))
+    check_output(str(tmp_path / "image.tif"), None)
+    check_output(np.zeros(2), None)
+
+    # Remote data is read-only.
+    for check in (
+        lambda: check_output(None, url),
+        lambda: output_exists(url, "cells"),
+        lambda: skip_existing_output(url, "cells", overwrite=False),
+        lambda: write_segmentation(url, labels, overwrite=True),
+    ):
+        with pytest.raises(ValueError, match="read-only"):
+            check()
+
+    # A remote input needs an output path. The check runs before the input is loaded.
+    with pytest.raises(ValueError, match="needs an output path"):
+        check_output(url, None)
+    for function in (automatic_instance_segmentation, automatic_tracking):
+        with pytest.raises(ValueError, match="needs an output path"):
+            function(predictor=None, segmenter=None, input_path=url)

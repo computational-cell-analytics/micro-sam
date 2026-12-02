@@ -127,6 +127,12 @@ def test_zarr_without_key(tmp_path):
         resolve_data_paths(path, None)
 
 
+def test_remote_data_is_not_supported():
+    for paths, key in (("s3://bucket/image.ome.zarr", None), (["a.tif", "https://a.org/image.ome.zarr"], "*.tif")):
+        with pytest.raises(ValueError, match="does not support remote data"):
+            resolve_data_paths(paths, key)
+
+
 def test_tif_volume(data_folder):
     raw, labels = str(data_folder / "volume.tif"), str(data_folder / "volume_labels.tif")
     _check_sample(default_sam2_dataset(raw, None, labels, None, PATCH_2D, "semantic", num_classes=2), "semantic", 1)

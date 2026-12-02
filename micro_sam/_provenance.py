@@ -4,6 +4,7 @@ The metadata follows the provenance zarr convention, version 0.2.0:
 https://github.com/BioImageTools/zarr-convention-provenance/blob/v0.2.0/README.md
 
 A local file is recorded by its file name and not by its path, so that no directory names are stored in the output.
+A remote input is recorded by its URL.
 """
 
 import os
@@ -102,7 +103,8 @@ def image_reference(
     """Get the data reference for the input data of a result.
 
     Args:
-        input_path: The input path. Any other object, for example a numpy array, has no reference.
+        input_path: The input path or the URL of a remote input. Any other object, for example a numpy array,
+            has no reference.
         key: The key of the array in a container file.
         output_path: The output path. An input in the output zarr file is recorded by the path of its group
             and the key of its array in this file.
@@ -115,9 +117,12 @@ def image_reference(
     """
     if not isinstance(input_path, (str, os.PathLike)):
         return None
-    if os.path.realpath(str(input_path)) != os.path.realpath(str(output_path)):
+    from ._io import is_remote, is_same_path, resolve_container_key  # '_io' imports this module.
+
+    if is_remote(input_path):
+        return _add_key_and_type({"uri": input_path, "name": name}, key, type)
+    if not is_same_path(input_path, output_path):
         return local_reference(input_path, name, key=key, type=type)
-    from ._io import resolve_container_key  # '_io' imports this module.
 
     # The path of the group that holds the array. The spec does not define the path of the root: we use '.'.
     array_key = resolve_container_key(input_path, key, is_segmentation=is_segmentation)

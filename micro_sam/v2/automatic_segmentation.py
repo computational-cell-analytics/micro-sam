@@ -260,6 +260,8 @@ def automatic_instance_segmentation(
             use it to precompute the image embeddings.
         segmenter: The automatic instance segmentation generator (see `get_predictor_and_segmenter`).
         input_path: The input image, either a filepath (e.g. tif or a container with `key`) or an array.
+            A filepath can be the URL of a remote ome-zarr file ('s3', 'http' or 'https').
+            A remote input needs an `output_path`.
         output_path: Optional path to save the segmentation. A path that ends with '.ome.zarr' saves it as an
             ome-zarr label image: as 'labels/<label_name>' with the scale levels of an existing ome-zarr image,
             which can be the input itself, or at the root of a new file. Any other path saves it as an image file,
@@ -309,14 +311,15 @@ def automatic_instance_segmentation(
     import warnings
 
     from .._io import (
-        describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output, skip_existing_output,
-        write_segmentation,
+        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output,
+        skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
     from ..util import load_image_data, make_temp_embedding_path, prepare_annotation_image
     from .util import precompute_image_embeddings
     from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
+    check_output(input_path, output_path)
     if output_path is not None:
         output_path = get_output_path(output_path)
         label_name = get_label_name(input_path, key=key, label_name=label_name)
@@ -483,6 +486,8 @@ def automatic_tracking(
         predictor: The SAM2 predictor (see `get_predictor_and_segmenter`).
         segmenter: The automatic instance segmentation generator (see `get_predictor_and_segmenter`).
         input_path: The input timeseries, a filepath (tif / container with `key`) or a (T, Y, X) array.
+            A filepath can be the URL of a remote ome-zarr file ('s3', 'http' or 'https').
+            A remote input needs an `output_path`.
         output_path: Optional folder to save the tracking result in CTC format.
         key: The key for opening `input_path` with `elf.io.open_file` (container files or image stacks).
         tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x). By default frames
@@ -502,10 +507,12 @@ def automatic_tracking(
     """
     from tqdm import trange
 
+    from .._io import check_output
     from ..util import load_image_data
     from ..v1.multi_dimensional_segmentation import track_across_frames
     from .instance_segmentation import retile_instance_segmentation_generator
 
+    check_output(input_path, output_path)
     timeseries = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
     if timeseries.ndim != 3:
         raise ValueError(f"Automatic tracking expects a (T, Y, X) timeseries, got shape {timeseries.shape}.")

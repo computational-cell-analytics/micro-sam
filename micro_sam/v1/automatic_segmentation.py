@@ -11,8 +11,8 @@ from torch_em.data.datasets.util import split_kwargs
 
 from .. import util
 from .._io import (
-    check_unique_input_names, describe_output, get_input_name, get_input_paths, get_label_name, is_ome_zarr_path,
-    load_output, skip_existing_output, write_segmentation,
+    check_output, check_unique_input_names, describe_output, get_input_name, get_input_paths, get_label_name,
+    is_ome_zarr_path, load_output, skip_existing_output, write_segmentation,
 )
 from .._provenance import (
     IMAGE_ANALYSIS, SEGMENTATION_MAP, default_parameters, image_reference, local_reference, make_step, timestamp,
@@ -173,7 +173,8 @@ def automatic_tracking(
         predictor: The Segment Anything model.
         segmenter: The automatic instance segmentation class.
         input_path: input_path: The input image file(s). Can either be a single image file (e.g. tif or png),
-            or a container file (e.g. hdf5 or zarr).
+            or a container file (e.g. hdf5 or zarr). It can be the URL of a remote ome-zarr file
+            ('s3', 'http' or 'https'). A remote input needs an `output_path`.
         output_path: The folder where the tracking outputs will be saved in CTC format.
         embedding_path: The path where the embeddings are cached already / will be saved.
         key: The key to the input file. This is needed for container files (eg. hdf5 or zarr)
@@ -196,6 +197,8 @@ def automatic_tracking(
         The tracking result as a timeseries, where each object is labeled by its track id.
         The lineages representing cell divisions, stored as a dictionary.
     """
+    check_output(input_path, output_path)
+
     # Load the input image file.
     # We assume that it has to be read from file if it is a str or pathlike.
     # Otherwise we assume it is a numpy array like object.
@@ -259,7 +262,8 @@ def automatic_instance_segmentation(
         predictor: The Segment Anything model.
         segmenter: The automatic instance segmentation class.
         input_path: input_path: The input image file(s). Can either be a single image file (e.g. tif or png),
-            or a container file (e.g. hdf5 or zarr).
+            or a container file (e.g. hdf5 or zarr). It can be the URL of a remote ome-zarr file
+            ('s3', 'http' or 'https'). A remote input needs an `output_path`.
         output_path: The output path where the instance segmentations will be saved. A path that ends with
             '.ome.zarr' saves them as an ome-zarr label image: as 'labels/<label_name>' with the scale levels of
             an existing ome-zarr image, which can be the input itself, or at the root of a new file.
@@ -293,6 +297,7 @@ def automatic_instance_segmentation(
         The segmentation result. If `return_embeddings` is True, also the image embeddings,
             which are None if the result exists already.
     """
+    check_output(input_path, output_path)
     if output_path is not None:
         if not is_ome_zarr_path(output_path):
             output_path = Path(output_path).with_suffix(".tif")

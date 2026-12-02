@@ -306,6 +306,33 @@ def test_inference_segmentation_ome_zarr_output(monkeypatch, tmp_path, container
         _resolve_output_paths([path, path], output_path)
 
 
+def test_inference_segmentation_remote_input(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    from micro_sam._cli import cli
+    import micro_sam.v2.automatic_segmentation as automatic_segmentation
+
+    calls = []
+    monkeypatch.setattr(automatic_segmentation, "get_predictor_and_segmenter", lambda **kwargs: (None, None))
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.chdir(tmp_path)
+
+    # The label name is given, so that the command does not read the name of the image from the URL.
+    url, out = "https://example.invalid/data/image.ome.zarr", str(tmp_path / "out.tif")
+    command = ["inference", "segmentation", "-i", url, "-k", "s1", "--label_name", "cells"]
+    result = CliRunner().invoke(cli, [*command, "-o", out])
+    assert result.exit_code == 0, result.output
+    assert [(call["input_path"], call["key"], call["output_path"]) for call in calls] == [(url, "s1", out)]
+
+    # Remote data is read-only, and the URL must not become a local folder.
+    calls.clear()
+    result = CliRunner().invoke(cli, [*command, "-o", url])
+    assert result.exit_code != 0 and "read-only" in result.output
+    assert not calls and os.listdir(tmp_path) == []
+
+
 def _fail_to_load_model(*args, **kwargs):
     raise AssertionError("The model must not be loaded if all results exist.")
 

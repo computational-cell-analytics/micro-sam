@@ -52,6 +52,11 @@ def test_image_reference(tmp_path):
     reference = image_reference(image, None, image, name="segmentation", type=None, is_segmentation=True)
     assert reference == expected
 
+    # A remote input is recorded by its URL.
+    url = "https://a.org/data/image.ome.zarr"
+    assert image_reference(url, "s0", output) == {"uri": url, "name": "image", "micro_sam:key": "s0", "type": IMAGE}
+    assert image_reference(url, None, output, type=None) == {"uri": url, "name": "image"}
+
 
 def test_step_matches_the_schema(tmp_path):
     jsonschema = pytest.importorskip("jsonschema")
@@ -65,13 +70,16 @@ def test_step_matches_the_schema(tmp_path):
     parameters = {"tile_shape": (16, 16), "threshold": np.float32(0.5), "sizes": np.arange(2), "function": len}
     step = make_step(
         "Automatic instance segmentation", "Segmentation", "micro_sam.test", parameters,
-        [image_reference(image, "s0", image), None, registry_reference("https://a.org/m", "ab", "model")],
+        [
+            image_reference(image, "s0", image), None, registry_reference("https://a.org/m", "ab", "model"),
+            image_reference("s3://bucket/mask.ome.zarr", "s0", image, name="mask"),
+        ],
         started=timestamp(),
     )
     assert step["parameters"] == {
         "tile_shape": [16, 16], "threshold": 0.5, "sizes": [0, 1], "function": repr(len)
     }
-    assert len(step["inputs"]) == 2
+    assert len(step["inputs"]) == 3
 
     attributes = json.loads(json.dumps({"zarr_conventions": [CONVENTION], "provenance:steps": [step]}))
     jsonschema.validate(attributes, schema, format_checker=jsonschema.FormatChecker())

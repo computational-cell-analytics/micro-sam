@@ -24,11 +24,21 @@ The commands read these input data:
 - Image files, for example tif or png.
 - Container files: hdf5, zarr, OME-Zarr or n5. Use `-k` / `--key` to select the data in the file.
 - Folders with image or container files. Use `--pattern` to select the files, for example `--pattern '*.ome.zarr'`. Without a pattern, the commands use all image files in the folder, but no container files.
+- Remote OME-Zarr files, given as a URL that starts with `s3://`, `http://` or `https://`.
 
 The key is optional for zarr, OME-Zarr and n5 files:
 - For an OME-Zarr file, the commands use the highest resolution of the image. For a segmentation input, for example `--segmentation_key`, they use the single label image in `labels/`, or the image if the file has no `labels/` group.
 - For a zarr or n5 file, the commands use the single array in the file.
 - If a file has more than one image or array, the command shows an error that lists them. Then give the key, for example `-k labels/nuclei`.
+
+These rules apply to a remote OME-Zarr file:
+- The data must be OME-Zarr. The commands do not read a remote zarr file without OME-Zarr metadata.
+- The access is anonymous. The commands do not support credentials yet.
+- The commands load the full array. Use `-k` / `--key` to select a lower resolution of a large image, for example `-k s5`.
+- Remote data is read-only. Give a local path with `-o` / `--output`. The python functions `automatic_instance_segmentation` and `automatic_tracking` need an `output_path` for a remote input.
+- An `s3://` URL uses the AWS endpoint. For another S3 server, use its `https://` URL, or set the environment variable `FSSPEC_S3_ENDPOINT_URL`.
+- Install the optional packages `fsspec` and `aiohttp` for an `http(s)://` URL, and `fsspec` and `s3fs` for an `s3://` URL.
+- The training does not support remote data.
 
 The commands `micro_sam inference segmentation`, `pixel-classification` and `object-classification` write these outputs with `-o` / `--output`:
 - A tif file for a single input. A path without an extension also writes a tif file.
@@ -44,7 +54,7 @@ An OME-Zarr label image also stores how the command made it. The commands write 
 - `provenance:steps` holds one step for the command. The python function `automatic_instance_segmentation` writes the same step.
 - `software` gives the `micro_sam` version and the function or command.
 - `parameters` gives the model, the segmentation mode, the tiling and the parameters of the segmentation, with the default values.
-- `inputs` gives the image, the model, and the decoder or classifier. A model from the model registry has its download URL and checksum. A local file has only its file name, and a local model or classifier also has its checksum. The metadata does not contain folder names.
+- `inputs` gives the image, the model, and the decoder or classifier. A model from the model registry has its download URL and checksum. A local file has only its file name, and a local model or classifier also has its checksum. A remote input has its URL. The metadata does not contain folder names.
 
 A tif file does not store this metadata.
 

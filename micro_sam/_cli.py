@@ -45,7 +45,8 @@ SEGMENTATION_KEY_HELP = (
     "and a zarr / n5 file loads its single array."
 )
 INPUTS_HELP = (
-    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5) or folders, together with '--pattern'"
+    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), folders, together with '--pattern', "
+    "or URLs of remote ome-zarr files ('s3', 'http' or 'https')"
 )
 PATTERN_HELP = (
     "Glob pattern to select files in a folder, e.g. '*.tif' or '*.ome.zarr'. "
@@ -492,7 +493,12 @@ def _resolve_output_paths(input_paths, output_path):
     A single input maps to a tif or an ome-zarr file, multiple inputs to a folder of tifs.
     """
     import os
-    from ._io import check_unique_input_names, get_input_name, is_ome_zarr_path
+    from ._io import check_output, check_unique_input_names, get_input_name, is_ome_zarr_path
+
+    try:
+        check_output(None, output_path)
+    except ValueError as e:
+        raise click.UsageError(str(e))
 
     if is_ome_zarr_path(output_path):
         if len(input_paths) != 1:
