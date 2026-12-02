@@ -1,6 +1,7 @@
 import os
 import unittest
 from shutil import rmtree
+from urllib.parse import urlparse
 
 import zarr
 import z5py
@@ -34,22 +35,38 @@ class TestUtil(unittest.TestCase):
     def test_model_registry(self):
         from micro_sam.v1.util import models
 
-        # The model hosts can respond slowly or drop connections under load.
-        # Retry before the test reports a URL as unavailable.
+        # The model hosts can respond slowly or drop connections under load, so the requests are retried.
         retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
         session = requests.Session()
         session.mount("https://", HTTPAdapter(max_retries=retries))
 
+        # The test fails only for a client error, for example HTTP 404 for a wrong URL.
+        # A host that does not respond is not an error in the registry, so the test is skipped then.
+        invalid_urls, unchecked_urls, unavailable_hosts = [], [], set()
         registry = models()
         for name in registry.registry.keys():
             url = registry.get_url(name)
+            host = urlparse(url).netloc
+            if host in unavailable_hosts:
+                unchecked_urls.append(f"{name}: {url} (host unavailable)")
+                continue
             try:
                 # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
                 with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
                     status_code = response.status_code
             except requests.RequestException as e:
-                self.fail(f"The URL for '{name}' is not reachable: {url} ({type(e).__name__}: {e})")
-            self.assertLess(status_code, 400, f"The URL for '{name}' returned HTTP {status_code}: {url}")
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} ({type(e).__name__})")
+                continue
+            if status_code >= 500:
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} (HTTP {status_code})")
+            elif status_code >= 400:
+                invalid_urls.append(f"{name}: {url} (HTTP {status_code})")
+
+        self.assertEqual(invalid_urls, [], "The registry contains invalid model URLs.")
+        if unchecked_urls:
+            self.skipTest("Could not check all model URLs:\n" + "\n".join(unchecked_urls))
 
     @pytest.mark.v1
     def test_get_sam_model(self):
