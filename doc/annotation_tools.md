@@ -68,15 +68,15 @@ The tool has the following menus:
 Point, box and scribble prompts can be combined.
 You can also combine automatic and interactive segmentation: commit the result of `Automatic Segmentation`, and then segment the missing objects interactively and commit them.
 
-You can also start from an existing segmentation, for example from Cellpose:
-- Compute the embeddings. Then select the label layer in `Mask Inputs`. The layer must have the shape of the image.
+You can also start from an existing segmentation, for example from Cellpose, `auto_segmentation` or `committed_objects`:
+- Compute the embeddings. Then check `Mask Refinement` and select the label layer. The layer must have the shape of the image.
 - `Segment Object` refines each object of the layer with SAM2. It shows the result in `current_object`. For 3d data, it refines each object in each slice that contains it.
 - To correct an object, add positive or negative points, scribbles or a box. Then press `Segment Object` again. A box replaces the box of the object.
-- With `Object` set to `auto`, a prompt corrects the object that contains it, or the nearest object. Set `Object` to an id to refine only this object with all prompts.
-- `Use Masks Unchanged` copies the objects to `current_object` and does not refine them.
-- Commit the objects as usual.
+- With `Object` set to `auto`, a prompt corrects the object that contains it, or the nearest object. Set `Object` to an id to refine only this object with all prompts. Press `Pick` and click on an object to set its id.
+- `Keep Masks` copies the objects to `current_object` and does not refine them. With `Object` set to an id, it copies only this object.
+- Commit the objects as usual. Commit also writes the corrected objects back to the label layer.
 
-SAM2 reduces each mask to 256 x 256 pixels, so it can lose fine structures. If the masks are already correct, use them unchanged.
+SAM2 reduces each mask to 256 x 256 pixels, so it can lose fine structures. If the masks are already correct, use `Keep Masks`.
 
 ## Tracking Annotator
 

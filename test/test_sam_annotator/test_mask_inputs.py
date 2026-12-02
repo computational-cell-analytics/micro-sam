@@ -32,6 +32,20 @@ def test_merge_label_layers():
         vutil.merge_label_layers([Labels(first)], (8, 9))
 
 
+def test_checkable_combobox_summary(qtbot):
+    box = _widgets.CheckableComboBox(["a", "b", "c"], labels=["A", "B", "C"], noun="layers")
+    qtbot.addWidget(box)
+    assert box.summary() == "all layers"
+    box.set_selected(["c", "a"])
+    assert box.summary() == "A, C"
+    box.set_selected([])
+    assert box.summary() == "no layers"
+    box = _widgets.CheckableComboBox(["a", "b", "c", "d"], noun="layers")
+    qtbot.addWidget(box)
+    box.set_selected(["a", "b", "c"])
+    assert box.summary() == "3 of 4 layers"
+
+
 def test_assign_prompts():
     boxes = {(1, None): [0, 0, 10, 10], (2, None): [2, 2, 5, 5], (3, None): [20, 20, 30, 30]}
     points, labels = np.array([[3, 3], [8, 8], [15, 26]]), np.array([0, 1, 1])
@@ -134,11 +148,12 @@ def test_mask_inputs_2d(make_napari_viewer_proxy):
     )
     viewer.add_labels(labels, name="cellpose")
     widget = AnnotatorState().widgets["interactive"]
-    assert widget._mask_layer_names() == ["cellpose"]
+    assert widget._mask_layer_names() == ["auto_segmentation", "committed_objects", "cellpose"]
+    widget.mask_refinement_checkbox.setChecked(True)
     widget.mask_layers.update_items()
     widget.mask_layers.set_selected(["cellpose"])
 
-    widget.use_masks_unchanged()
+    widget.keep_masks()
     np.testing.assert_array_equal(viewer.layers["current_object"].data, labels)
 
     widget.segment()
@@ -148,6 +163,12 @@ def test_mask_inputs_2d(make_napari_viewer_proxy):
         target[lo:hi, lo:hi] = True
         assert iou(seg == object_id, target) > 0.8
     assert set(np.unique(seg)) == {0, 7, 300}
+
+    # Commit writes the refined objects back to the label layer.
+    seg = seg.copy()
+    AnnotatorState().widgets["commit"](viewer)
+    np.testing.assert_array_equal(viewer.layers["cellpose"].data, seg)
+    assert viewer.layers["committed_objects"].data.max() > 0
     viewer.close()
 
 
@@ -165,6 +186,7 @@ def test_mask_inputs_3d(make_napari_viewer_proxy):
     )
     viewer.add_labels(masks, name="cellpose")
     widget = AnnotatorState().widgets["interactive"]
+    widget.mask_refinement_checkbox.setChecked(True)
     widget.mask_layers.update_items()
     widget.mask_layers.set_selected(["cellpose"])
 
@@ -193,6 +215,7 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     )
     viewer.add_labels(labels, name="cellpose")
     widget = AnnotatorState().widgets["interactive"]
+    widget.mask_refinement_checkbox.setChecked(True)
     widget.mask_layers.update_items()
     widget.mask_layers.set_selected(["cellpose"])
     widget.segment()
@@ -211,4 +234,116 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     seg = viewer.layers["current_object"].data
     assert iou(seg == 7, target) > 0.8
     np.testing.assert_array_equal(seg == 300, object_300)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
+def test_a_new_object_id_with_the_same_prompts_restores_the_last_object(make_napari_viewer_proxy, monkeypatch):
+    from micro_sam.sam_annotator.annotator import Annotator
+
+    def _refine_masks(masks, prompts, object_id, seg, *args):
+        seg = seg.copy()
+        seg[seg == object_id] = 0
+        seg[100:110, 10 * object_id:10 * object_id + 10] = object_id
+        return seg
+
+    monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
+    monkeypatch.setattr(_widgets, "_refine_masks", _refine_masks)
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((256, 256), dtype="float32"))
+    widget = Annotator(viewer)._widgets["interactive"]
+    labels = np.zeros((256, 256), dtype="uint32")
+    labels[10:20, 10:20] = 5
+    labels[50:60, 50:60] = 7
+    viewer.add_labels(labels, name="cellpose")
+    widget.mask_refinement_checkbox.setChecked(True)
+    widget.mask_layers.update_items()
+    widget.mask_layers.set_selected(["cellpose"])
+    widget.keep_masks()
+    current = viewer.layers["current_object"]
+
+    viewer.layers["point_prompts"].data = np.array([[15.0, 15.0]])
+    widget.mask_object_id_param.setValue(5)
+    widget.segment()
+    assert not (current.data[labels == 5] == 5).any()
+
+    # The same prompts with the right id: object 5 goes back to its mask.
+    widget.mask_object_id_param.setValue(7)
+    widget.segment()
+    np.testing.assert_array_equal(current.data == 5, labels == 5)
+    refined_7 = current.data == 7
+
+    # New prompts with another id: object 7 keeps its refinement.
+    viewer.layers["point_prompts"].data = np.array([[12.0, 12.0]])
+    widget.mask_object_id_param.setValue(5)
+    widget.segment()
+    np.testing.assert_array_equal(current.data == 7, refined_7)
+
+    # With an id, only this object is copied unchanged.
+    refined_5 = current.data == 5
+    widget.mask_object_id_param.setValue(7)
+    widget.keep_masks()
+    np.testing.assert_array_equal(current.data == 7, labels == 7)
+    np.testing.assert_array_equal(current.data == 5, refined_5)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
+def test_pick_mode_selects_the_object_id(make_napari_viewer_proxy, qtbot):
+    from micro_sam.sam_annotator.annotator import Annotator
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((256, 256), dtype="float32"))
+    widget = Annotator(viewer)._widgets["interactive"]
+    labels = np.zeros((256, 256), dtype="uint32")
+    labels[50:60, 50:60] = 7
+    layer = viewer.add_labels(labels, name="cellpose")
+    layer.mode = "paint"
+    active = viewer.layers["point_prompts"]
+    viewer.layers.selection.active = active
+    widget.mask_refinement_checkbox.setChecked(True)
+    widget.mask_layers.update_items()
+    widget.mask_layers.set_selected(["cellpose"])
+
+    widget.mask_pick_button.setChecked(True)
+    assert viewer.layers.selection.active == layer
+    assert layer.mode == "pan_zoom"
+    event = SimpleNamespace(position=(55.0, 55.0), view_direction=None, dims_displayed=[0, 1])
+    widget._pick_mask_object(layer, event)
+    qtbot.waitUntil(lambda: not widget.mask_pick_button.isChecked())
+
+    assert widget.mask_object_id_param.value() == 7
+    assert widget._pick_mask_object not in layer.mouse_drag_callbacks
+    assert layer.mode == "paint"
+    assert viewer.layers.selection.active == active
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
+def test_refining_the_committed_objects_replaces_them(make_napari_viewer_proxy, monkeypatch):
+    from micro_sam.sam_annotator.annotator import Annotator
+
+    def _refine_masks(masks, prompts, object_id, seg, *args):
+        return np.roll(masks, 2, axis=1)
+
+    monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
+    monkeypatch.setattr(_widgets, "_refine_masks", _refine_masks)
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((256, 256), dtype="float32"))
+    annotator = Annotator(viewer)
+    widget = annotator._widgets["interactive"]
+    labels = np.zeros((256, 256), dtype="uint32")
+    labels[10:20, 10:20] = 5
+    labels[50:60, 50:60] = 7
+    viewer.layers["committed_objects"].data = labels
+    widget.mask_refinement_checkbox.setChecked(True)
+    widget.mask_layers.update_items()
+    widget.mask_layers.set_selected(["committed_objects"])
+
+    widget.segment()
+    AnnotatorState().widgets["commit"](viewer)
+    np.testing.assert_array_equal(viewer.layers["committed_objects"].data, np.roll(labels, 2, axis=1))
     viewer.close()
