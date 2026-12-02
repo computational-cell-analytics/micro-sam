@@ -3636,15 +3636,72 @@ class UnifiedSegmentWidget(_WidgetBase):
 #
 
 
-def _refine_masks(masks, update_progress=None):
-    """Refine each object of a segmentation with SAM2, using its mask and box as prompts.
+def _object_boxes(masks, object_id=None):
+    """Return the box (y0, x0, y1, x1) of each object in each slice, keyed by (object_id, z). z is None for 2d."""
+    boxes = {}
+    for this_id, bb in enumerate(find_objects(masks), start=1):
+        if bb is None or (object_id is not None and this_id != object_id):
+            continue
+        for z in (range(bb[0].start, bb[0].stop) if masks.ndim == 3 else [None]):
+            plane = masks if z is None else masks[z]
+            ys, xs = np.nonzero(plane[bb[-2:]] == this_id)
+            if len(ys) > 0:
+                y0, x0 = bb[-2].start, bb[-1].start
+                boxes[(this_id, z)] = np.array([y0 + ys.min(), x0 + xs.min(), y0 + ys.max() + 1, x0 + xs.max() + 1])
+    return boxes
 
-    The objects are refined one by one and keep their ids. A 3d object is refined in each slice that
+
+def _nearest_object(boxes, keys, point):
+    """Return the object whose box contains the point, the smallest box first, or else the nearest box."""
+    def distance(key):
+        y0, x0, y1, x1 = boxes[key]
+        dy, dx = max(y0 - point[0], 0, point[0] - y1), max(x0 - point[1], 0, point[1] - x1)
+        return np.hypot(dy, dx), (y1 - y0) * (x1 - x0)
+    return min(keys, key=distance)
+
+
+def _assign_prompts(boxes, prompts):
+    """Assign each point to the nearest object, see `_nearest_object`, and each box via its center.
+
+    Args:
+        boxes: The object boxes, from `_object_boxes`.
+        prompts: The points (y, x), labels and boxes (y0, x0, y1, x1) of each slice, keyed by z. z is None for 2d.
+
+    Returns:
+        The points, labels and boxes of each object, keyed like the object boxes.
+    """
+    assigned = {}
+    for z, (points, labels, user_boxes) in prompts.items():
+        keys = [key for key in boxes if key[1] == z]
+        if not keys:
+            continue
+        for point, label in zip(points, labels):
+            object_prompts = assigned.setdefault(_nearest_object(boxes, keys, point), ([], [], []))
+            object_prompts[0].append(point)
+            object_prompts[1].append(label)
+        for box in user_boxes:
+            center = (np.asarray(box[:2]) + np.asarray(box[2:])) / 2
+            assigned.setdefault(_nearest_object(boxes, keys, center), ([], [], []))[2].append(box)
+    return {
+        key: (np.array(points).reshape(-1, 2), np.array(labels, dtype=int), user_boxes)
+        for key, (points, labels, user_boxes) in assigned.items()
+    }
+
+
+def _refine_masks(masks, prompts, object_id=None, seg=None, pbar_init=None, pbar_update=None):
+    """Refine the objects of a segmentation with SAM2, using their mask and box, and the prompts.
+
+    Each object is refined on its own and keeps its id. A 3d object is refined in each slice that
     contains it. SAM2 reduces each mask prompt to 256 x 256 pixels, so fine structures can get lost.
 
     Args:
         masks: The segmentation.
-        update_progress: Optional function that is called after each refined mask.
+        prompts: The points (y, x), labels and boxes (y0, x0, y1, x1) of each slice, keyed by z. z is None
+            for 2d. Each point corrects the object it lies in, or the nearest one. A box replaces the box of an object.
+        object_id: Refine only this object, with all prompts.
+        seg: The segmentation to write the result to. Only the refined objects change in it.
+        pbar_init: Optional function that is called with the number of masks to refine.
+        pbar_update: Optional function that is called after each refined mask.
 
     Returns:
         The refined segmentation.
@@ -3652,33 +3709,45 @@ def _refine_masks(masks, update_progress=None):
     from micro_sam.v2.prompt_based_segmentation import promptable_segmentation_2d, tiled_promptable_segmentation_2d
 
     state = AnnotatorState()
-    seg = np.zeros_like(masks)
-    for object_id, bb in enumerate(find_objects(masks), start=1):
-        if bb is None:
-            continue
-        for z in (range(bb[0].start, bb[0].stop) if masks.ndim == 3 else [None]):
-            plane, out = (masks, seg) if z is None else (masks[z], seg[z])
-            ys, xs = np.nonzero(plane[bb[-2:]] == object_id)
-            if len(ys) > 0:
-                mask = plane == object_id
-                y0, x0 = bb[-2].start, bb[-1].start
-                box = np.array([y0 + ys.min(), x0 + xs.min(), y0 + ys.max() + 1, x0 + xs.max() + 1])
-                if z is not None:
-                    pred = state.interactive_segmenter.segment_slice(
-                        frame_idx=z, boxes=[box[[1, 0, 3, 2]]], masks=[mask]
-                    )
-                elif _embeddings_are_tiled(state):
-                    pred = tiled_promptable_segmentation_2d(
-                        state.predictor, state.image_embeddings, boxes=[box], masks=[mask],
-                        devices=state.inference_devices,
-                    )
-                else:
-                    pred = promptable_segmentation_2d(state.predictor, boxes=[box], masks=[mask])
-                # An object does not overwrite an object with a lower id.
-                if pred is not None:
-                    out[(np.asarray(pred).squeeze() > 0) & (out == 0)] = object_id
-            if update_progress is not None:
-                update_progress(1)
+    seg = np.zeros_like(masks) if seg is None else seg.copy()
+    boxes = _object_boxes(masks, object_id)
+    if pbar_init is not None:
+        pbar_init(len(boxes))
+    if object_id is None:
+        object_prompts = _assign_prompts(boxes, prompts)
+    else:
+        seg[seg == object_id] = 0
+        object_prompts = {(object_id, z): object_prompt for z, object_prompt in prompts.items()}
+
+    for (this_id, z), box in boxes.items():
+        plane, out = (masks, seg) if z is None else (masks[z], seg[z])
+        points, labels, user_boxes = object_prompts.get((this_id, z), (np.zeros((0, 2)), np.zeros(0, dtype=int), []))
+        if len(user_boxes) > 0:
+            box = np.asarray(user_boxes[-1])
+        # The box must contain the positive points, so that they can grow the object.
+        positive = points[labels == 1]
+        if len(positive) > 0:
+            lower, upper = np.minimum(box[:2], positive.min(axis=0)), np.maximum(box[2:], positive.max(axis=0) + 1)
+            box = np.concatenate([lower, upper])
+        if z is not None:
+            pred = state.interactive_segmenter.segment_slice(
+                frame_idx=z, points=points[:, ::-1].copy(), labels=labels, boxes=[box[[1, 0, 3, 2]]],
+                masks=[plane == this_id],
+            )
+        elif _embeddings_are_tiled(state):
+            pred = tiled_promptable_segmentation_2d(
+                state.predictor, state.image_embeddings, points=points, labels=labels, boxes=[box],
+                masks=[plane == this_id], devices=state.inference_devices,
+            )
+        else:
+            pred = promptable_segmentation_2d(
+                state.predictor, points=points, labels=labels, boxes=[box], masks=[plane == this_id]
+            )
+        # An object does not overwrite an object with a lower id.
+        if pred is not None:
+            out[(np.asarray(pred).squeeze() > 0) & (out == 0)] = this_id
+        if pbar_update is not None:
+            pbar_update(1)
     return seg
 
 
@@ -3816,6 +3885,14 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.mask_layers.setToolTip(get_tooltip("mask_inputs", "layers"))
         container.layout().addWidget(self.mask_layers)
 
+        # 0 ('auto') refines all objects, each with the prompts in it. An id refines only this object, with all prompts.
+        self.mask_object_id_param, layout = self._add_int_param(
+            "mask_object_id", 0, min_val=0, max_val=2**31 - 1, title="Object",
+            tooltip=get_tooltip("mask_inputs", "object_id"),
+        )
+        self.mask_object_id_param.setSpecialValueText("auto")
+        container.layout().addLayout(layout)
+
         self.use_masks_button = QtWidgets.QPushButton("Use Masks Unchanged")
         self.use_masks_button.setToolTip(get_tooltip("mask_inputs", "use_masks_button"))
         self.use_masks_button.clicked.connect(lambda: self.use_masks_unchanged())
@@ -3853,25 +3930,44 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.segment_requested.emit()
         self._viewer.layers["current_object"].data = masks
 
+    def _get_mask_prompts(self):
+        """Return the points (y, x), labels and boxes (y0, x0, y1, x1) of the prompts in each slice, keyed by z."""
+        point_layer, shape_layer = self._viewer.layers["point_prompts"], self._viewer.layers["prompts"]
+        if self._ndim == 2:
+            slices = [None]
+        else:
+            z_values = np.concatenate([np.round(point_layer.data[:, 0]), [shape[0, 0] for shape in shape_layer.data]])
+            slices = [int(z) for z in np.unique(z_values)]
+        shape = self._viewer.layers["current_object"].data.shape[-2:]
+        prompts = {}
+        for z in slices:
+            frame = vutil.collect_frame_prompts(point_layer, shape_layer, shape, i=z, with_stop_annotation=False)
+            if len(frame.points) > 0 or len(frame.boxes) > 0:
+                prompts[z] = (frame.points.reshape(-1, 2), frame.labels, frame.boxes)
+        return prompts
+
     def _segment_masks(self):
         """Refine the objects of the selected mask inputs and show them in the current object."""
         masks = self._get_mask_inputs()
         if masks is None:
             return
-        if len(self._viewer.layers["point_prompts"].data) > 0 or len(self._viewer.layers["prompts"].data) > 0:
-            show_info("The prompts are not used when a layer is selected in 'Mask Inputs'.")
+        object_id = self.mask_object_id_param.value() or None
+        if object_id is not None and not np.any(masks == object_id):
+            return _generate_message("error", f"The object {object_id} is not in the layers of 'Mask Inputs'.")
 
         pbar, pbar_signals = _create_pbar_for_threadworker("Refine masks")
-        n_masks = sum(1 if masks.ndim == 2 else bb[0].stop - bb[0].start for bb in find_objects(masks) if bb)
-        pbar_signals.pbar_total.emit(n_masks)
 
-        def update_progress(update):
+        def pbar_update(update):
             pbar_signals.pbar_update.emit(update)
             QtWidgets.QApplication.processEvents()
 
+        # Refining one object keeps the other objects of the current result.
+        current = None if object_id is None else self._viewer.layers["current_object"].data
         self._is_refining = True
         try:
-            seg = _refine_masks(masks, update_progress)
+            seg = _refine_masks(
+                masks, self._get_mask_prompts(), object_id, current, pbar_signals.pbar_total.emit, pbar_update
+            )
         finally:
             self._is_refining = False
             pbar_signals.pbar_stop.emit()
