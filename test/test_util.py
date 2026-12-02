@@ -34,10 +34,10 @@ class TestUtil(unittest.TestCase):
 
         def check_url(url):
             try:
-                # Make a HEAD request to the URL, which fetches HTTP headers but no content.
-                response = requests.head(url, allow_redirects=True)
-                # Check if the HTTP status code is one that indicates availability (200 <= code < 400).
-                return response.status_code < 400
+                # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
+                with requests.get(url, stream=True, allow_redirects=True, timeout=60) as response:
+                    # Check if the HTTP status code is one that indicates availability (200 <= code < 400).
+                    return response.status_code < 400
             except requests.RequestException:
                 # Handle connection exceptions
                 return False
