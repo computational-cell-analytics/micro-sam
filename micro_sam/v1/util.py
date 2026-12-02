@@ -120,6 +120,8 @@ def models():
         base_url="",
         registry=registry,
         urls=urls,
+        # The model hosts can fail temporarily. pooch waits 1 s to 10 s between the attempts.
+        retry_if_failed=10,
     )
     return models
 
