@@ -1088,6 +1088,10 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
     # SAM1 models. 'sam1_display' holds the labeled names shown in the panel (the '(v2/v3/v4)' suffixes
     # refer to the BioImageIO ModelZoo upload version, not the SAM version); 'sam1_names' holds the bare
     # names accepted by the downloader.
+    bioimageio_versions = {
+        "vit_l_lm": "v4", "vit_b_lm": "v4", "vit_t_lm": "v3",
+        "vit_l_em_organelles": "v4", "vit_b_em_organelles": "v4", "vit_t_em_organelles": "v2",
+    }
     sam1_display, sam1_names = [], []
     for model_name, model_path in models().urls.items():  # We filter out the decoder models.
         if model_name.endswith("decoder"):
@@ -1103,16 +1107,9 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
             else:
                 sam1_display.append(f"{model_name} (v1)")
 
-        # Now for our models, the BioImageIO ModelZoo upload structure is such that:
-        # '/1/files' corresponds to v2 models.
-        # '/1.1/files' corresponds to v3 models.
-        # '/1.2/files' corresponds to v4 models.
-        if "/1/files" in model_path:
-            sam1_display.append(f"{model_name} (v2)")
-        if "/1.1/files" in model_path:
-            sam1_display.append(f"{model_name} (v3)")
-        if "/1.2/files" in model_path:
-            sam1_display.append(f"{model_name} (v4)")
+        # The models hosted on BioImageIO. The URL does not encode the upload version.
+        if model_name in bioimageio_versions:
+            sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)
