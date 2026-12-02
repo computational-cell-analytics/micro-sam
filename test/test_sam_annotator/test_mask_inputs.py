@@ -5,13 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 import numpy as np
+
 from napari.layers import Labels
 
 from micro_sam.v2.util import DEFAULT_MODEL
-from micro_sam.sam_annotator import _widgets
-from micro_sam.sam_annotator import util as vutil
-from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.annotator import annotator
+from micro_sam.sam_annotator._state import AnnotatorState
+from micro_sam.sam_annotator import _widgets, util as vutil
 
 SQUARES = {7: (48, 88), 300: (168, 208)}
 
@@ -105,7 +105,7 @@ def test_refine_masks_refines_each_slice_of_a_3d_object(monkeypatch):
     prompts = {2: (np.array([[3, 4]]), np.array([0]), []), 3: (np.array([[3, 4]]), np.array([0]), [])}
     seg = _widgets._refine_masks(masks, prompts)
 
-    # The points are passed as (x, y). The point in slice 3 has no object to correct.
+    # SAM2 gets the points as (x, y). The point in slice 3 has no object to correct.
     assert frames == [(1, []), (2, [[4, 3]])]
     np.testing.assert_array_equal(seg, masks)
 

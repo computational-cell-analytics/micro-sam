@@ -73,7 +73,7 @@ tooltips = {
         "labels": "Positive prompts add to the object. Negative prompts remove from it. Shortcut: T.",
     },
     "mask_inputs": {
-        "settings": "Use label layers, for example from Cellpose, instead of the prompts.",
+        "settings": "Refine label layers, for example from Cellpose, with SAM2.",
         "layers": "The label layers. 'Segment Object' refines their objects with the prompts.",
         "object_id": "auto: refine all objects, each with the prompts in it. An id: refine only this object.",
         "use_masks_button": "Copy the objects of the layers to the current object, without refining them.",

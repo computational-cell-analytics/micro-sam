@@ -267,8 +267,8 @@ class CheckableComboBox(QtWidgets.QComboBox):
         items: The item names.
         labels: Optional display text per item. By default the item names are shown.
         noun: The name of the items in the summary of the selection.
-        get_items: Optional function that returns the current item names. It is called when the
-            dropdown opens, so the items can change. The items are unchecked by default then.
+        get_items: Optional function that returns the current item names. The dropdown calls it when it
+            opens, so the items can change. With this function, the items are not checked at the start.
         parent: The parent widget.
     """
     selection_changed = Signal()
@@ -3689,10 +3689,11 @@ def _assign_prompts(boxes, prompts):
 
 
 def _refine_masks(masks, prompts, object_id=None, seg=None, pbar_init=None, pbar_update=None):
-    """Refine the objects of a segmentation with SAM2, using their mask and box, and the prompts.
+    """Refine the objects of a segmentation with SAM2, with their mask, their box and the prompts.
 
-    Each object is refined on its own and keeps its id. A 3d object is refined in each slice that
-    contains it. SAM2 reduces each mask prompt to 256 x 256 pixels, so fine structures can get lost.
+    The function refines each object on its own, and the object keeps its id. It refines a 3d object
+    in each slice that contains it. SAM2 reduces each mask prompt to 256 x 256 pixels, so it can lose
+    fine structures.
 
     Args:
         masks: The segmentation.
@@ -3876,7 +3877,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.batched_checkbox.setToolTip(get_tooltip("unified_segment", tooltip_key))
 
     def _create_mask_input_widget(self):
-        """Build the controls for using label layers, for example from Cellpose, as mask inputs."""
+        """Build the controls that use label layers, for example from Cellpose, as mask inputs."""
         container = QtWidgets.QWidget()
         container.setLayout(QtWidgets.QVBoxLayout())
 
@@ -3885,7 +3886,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.mask_layers.setToolTip(get_tooltip("mask_inputs", "layers"))
         container.layout().addWidget(self.mask_layers)
 
-        # 0 ('auto') refines all objects, each with the prompts in it. An id refines only this object, with all prompts.
+        # The value 0 shows as 'auto'.
         self.mask_object_id_param, layout = self._add_int_param(
             "mask_object_id", 0, min_val=0, max_val=2**31 - 1, title="Object",
             tooltip=get_tooltip("mask_inputs", "object_id"),
@@ -3908,7 +3909,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         ]
 
     def _get_mask_inputs(self):
-        """Merge the selected mask input layers. Returns None and shows an error if this is not possible."""
+        """Merge the selected layers of the mask inputs. If this is not possible, show an error and return None."""
         if _validate_embeddings(self._viewer):
             return None
         layers = [self._viewer.layers[name] for name in self.mask_layers.selected()]
@@ -3953,7 +3954,8 @@ class InteractiveSegmentationWidget(_WidgetBase):
             return
         object_id = self.mask_object_id_param.value() or None
         if object_id is not None and not np.any(masks == object_id):
-            return _generate_message("error", f"The object {object_id} is not in the layers of 'Mask Inputs'.")
+            msg = f"The object {object_id} is not in the layers of 'Mask Inputs'. Select one of their ids, or 'auto'."
+            return _generate_message("error", msg)
 
         pbar, pbar_signals = _create_pbar_for_threadworker("Refine masks")
 
@@ -3961,7 +3963,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
             pbar_signals.pbar_update.emit(update)
             QtWidgets.QApplication.processEvents()
 
-        # Refining one object keeps the other objects of the current result.
+        # With an object id, the other objects of the current result do not change.
         current = None if object_id is None else self._viewer.layers["current_object"].data
         self._is_refining = True
         try:
@@ -4072,7 +4074,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
 
     def segment(self, viewer=None):
         """Run interactive segmentation for the current prompts, or refine the selected mask inputs."""
-        # The progress bar of the mask refinement pumps the Qt event loop, so a key press could start another run.
+        # The progress bar of the mask refinement processes the Qt events, so a key press can start a second run.
         if self._is_refining:
             show_info("The segmentation is still running. Wait until it finishes.")
             return
