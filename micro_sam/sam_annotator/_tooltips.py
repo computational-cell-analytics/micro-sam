@@ -32,7 +32,7 @@ tooltips = {
         "apply_to_volume": "Segment the current slice or the full volume.",
         "batched": "Segment one object per positive point and per box.",
         "batched_scribble_disabled": "Not available with scribble prompts. Remove the scribbles to use it.",
-        "segment_button": "Segment the object from the prompts. Shortcut: S.",
+        "segment_button": "Segment the object from the prompts, or refine the mask inputs. Shortcut: S.",
         "clear_button": "Clear the prompts and the current object. Shortcut: Shift + C.",
     },
     "autosegment": {
@@ -71,6 +71,11 @@ tooltips = {
     },
     "prompt_menu": {
         "labels": "Positive prompts add to the object. Negative prompts remove from it. Shortcut: T.",
+    },
+    "mask_inputs": {
+        "settings": "Use label layers, for example from Cellpose, instead of the prompts.",
+        "layers": "The label layers. 'Segment Object' refines each of their objects.",
+        "use_masks_button": "Copy the objects of the layers to the current object, without refining them.",
     },
     "annotator_tracking": {
         "track_id": "The track that you annotate.",

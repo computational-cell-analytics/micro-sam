@@ -68,6 +68,8 @@ The tool has the following menus:
 Point, box and scribble prompts can be combined.
 You can also combine automatic and interactive segmentation: commit the result of `Automatic Segmentation`, and then segment the missing objects interactively and commit them.
 
+You can also start from an existing segmentation, for example from Cellpose. Select its label layer in `Mask Inputs`, after computing the embeddings. Then `Segment Object` refines each of its objects with SAM2 and shows the result in `current_object`; the prompts are not used. For 3d data each object is refined in each slice that contains it. `Use Masks Unchanged` copies the objects to `current_object` without refining them. Then commit the objects as usual. The layer must have the same shape as the image. SAM2 reduces each mask to 256 x 256 pixels, so it can lose fine structures. Use the masks unchanged if they are already correct.
+
 ## Tracking Annotator
 
 The tracking annotator is used for 2d timeseries. It can be started by

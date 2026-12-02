@@ -12,6 +12,7 @@ from importlib.util import find_spec
 
 import z5py
 import numpy as np
+from scipy.ndimage import find_objects
 
 import napari
 # We have disabled the thread workers for now because they result in a
@@ -265,21 +266,19 @@ class CheckableComboBox(QtWidgets.QComboBox):
     Args:
         items: The item names.
         labels: Optional display text per item. By default the item names are shown.
+        noun: The name of the items in the summary of the selection.
+        get_items: Optional function that returns the current item names. It is called when the
+            dropdown opens, so the items can change. The items are unchecked by default then.
         parent: The parent widget.
     """
     selection_changed = Signal()
 
-    def __init__(self, items, labels=None, parent=None):
+    def __init__(self, items, labels=None, noun="features", get_items=None, parent=None):
         super().__init__(parent)
-        self._items = list(items)
-        labels = self._items if labels is None else list(labels)
+        self._noun = noun
+        self._get_items = get_items
         self._model = QStandardItemModel(self)
-        for label in labels:
-            item = QStandardItem(label)
-            # The click handler toggles the state, so the item itself is not user-checkable.
-            item.setFlags(Qt.ItemIsEnabled)
-            item.setData(Qt.Checked, Qt.CheckStateRole)
-            self._model.appendRow(item)
+        self._set_items(items, labels, checked=items if get_items is None else ())
         self.setModel(self._model)
         self.view().pressed.connect(self._toggle)
         self._keep_open = False
@@ -287,6 +286,26 @@ class CheckableComboBox(QtWidgets.QComboBox):
         self.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(12)
         self.view().setMinimumWidth(self.view().sizeHintForColumn(0) + 40)
+
+    def _set_items(self, items, labels=None, checked=()):
+        self._items = list(items)
+        labels = self._items if labels is None else list(labels)
+        self._model.clear()
+        for name, label in zip(self._items, labels):
+            item = QStandardItem(label)
+            # The click handler toggles the state, so the item itself is not user-checkable.
+            item.setFlags(Qt.ItemIsEnabled)
+            item.setData(Qt.Checked if name in checked else Qt.Unchecked, Qt.CheckStateRole)
+            self._model.appendRow(item)
+
+    def update_items(self):
+        """Get the current items, and keep the checked items that still exist."""
+        if self._get_items is not None:
+            self._set_items(self._get_items(), checked=self.selected())
+
+    def showPopup(self):
+        self.update_items()
+        super().showPopup()
 
     def _toggle(self, index):
         item = self._model.itemFromIndex(index)
@@ -320,12 +339,12 @@ class CheckableComboBox(QtWidgets.QComboBox):
     def paintEvent(self, event):
         # Show a summary of the selection instead of the current item.
         n_selected = len(self.selected())
-        if n_selected == len(self._items):
-            text = "all features"
-        elif n_selected == 0:
-            text = "no features"
+        if n_selected == 0:
+            text = f"no {self._noun}"
+        elif n_selected == len(self._items):
+            text = f"all {self._noun}"
         else:
-            text = f"{n_selected} of {len(self._items)} features"
+            text = f"{n_selected} of {len(self._items)} {self._noun}"
         painter = QtWidgets.QStylePainter(self)
         option = QtWidgets.QStyleOptionComboBox()
         self.initStyleOption(option)
@@ -3617,6 +3636,52 @@ class UnifiedSegmentWidget(_WidgetBase):
 #
 
 
+def _refine_masks(masks, update_progress=None):
+    """Refine each object of a segmentation with SAM2, using its mask and box as prompts.
+
+    The objects are refined one by one and keep their ids. A 3d object is refined in each slice that
+    contains it. SAM2 reduces each mask prompt to 256 x 256 pixels, so fine structures can get lost.
+
+    Args:
+        masks: The segmentation.
+        update_progress: Optional function that is called after each refined mask.
+
+    Returns:
+        The refined segmentation.
+    """
+    from micro_sam.v2.prompt_based_segmentation import promptable_segmentation_2d, tiled_promptable_segmentation_2d
+
+    state = AnnotatorState()
+    seg = np.zeros_like(masks)
+    for object_id, bb in enumerate(find_objects(masks), start=1):
+        if bb is None:
+            continue
+        for z in (range(bb[0].start, bb[0].stop) if masks.ndim == 3 else [None]):
+            plane, out = (masks, seg) if z is None else (masks[z], seg[z])
+            ys, xs = np.nonzero(plane[bb[-2:]] == object_id)
+            if len(ys) > 0:
+                mask = plane == object_id
+                y0, x0 = bb[-2].start, bb[-1].start
+                box = np.array([y0 + ys.min(), x0 + xs.min(), y0 + ys.max() + 1, x0 + xs.max() + 1])
+                if z is not None:
+                    pred = state.interactive_segmenter.segment_slice(
+                        frame_idx=z, boxes=[box[[1, 0, 3, 2]]], masks=[mask]
+                    )
+                elif _embeddings_are_tiled(state):
+                    pred = tiled_promptable_segmentation_2d(
+                        state.predictor, state.image_embeddings, boxes=[box], masks=[mask],
+                        devices=state.inference_devices,
+                    )
+                else:
+                    pred = promptable_segmentation_2d(state.predictor, boxes=[box], masks=[mask])
+                # An object does not overwrite an object with a lower id.
+                if pred is not None:
+                    out[(np.asarray(pred).squeeze() > 0) & (out == 0)] = object_id
+            if update_progress is not None:
+                update_progress(1)
+    return seg
+
+
 class InteractiveSegmentationWidget(_WidgetBase):
     """Interactive segmentation widget combining the prompt menu, segmentation and clearing.
 
@@ -3643,6 +3708,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.apply_to_volume = False
         self._segment_widget = None
         self._propagation_settings = None
+        self._is_refining = False
         self._create_widget()
 
     def _create_widget(self):
@@ -3715,6 +3781,8 @@ class InteractiveSegmentationWidget(_WidgetBase):
         button_row.addWidget(self.clear_button)
         self.layout().addLayout(button_row)
 
+        self.layout().addWidget(self._create_mask_input_widget())
+
         # Scribbles describe corrections for one object and cannot be assigned unambiguously to
         # separate objects in batched mode. Keep the control in sync as scribbles are added or
         # removed from the shared prompt layer.
@@ -3737,6 +3805,77 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.batched_checkbox.setEnabled(not have_scribbles)
         tooltip_key = "batched_scribble_disabled" if have_scribbles else "batched"
         self.batched_checkbox.setToolTip(get_tooltip("unified_segment", tooltip_key))
+
+    def _create_mask_input_widget(self):
+        """Build the controls for using label layers, for example from Cellpose, as mask inputs."""
+        container = QtWidgets.QWidget()
+        container.setLayout(QtWidgets.QVBoxLayout())
+
+        # The layers are read when the dropdown opens, so no layer events need to be connected.
+        self.mask_layers = CheckableComboBox([], noun="layers", get_items=self._mask_layer_names)
+        self.mask_layers.setToolTip(get_tooltip("mask_inputs", "layers"))
+        container.layout().addWidget(self.mask_layers)
+
+        self.use_masks_button = QtWidgets.QPushButton("Use Masks Unchanged")
+        self.use_masks_button.setToolTip(get_tooltip("mask_inputs", "use_masks_button"))
+        self.use_masks_button.clicked.connect(lambda: self.use_masks_unchanged())
+        container.layout().addWidget(self.use_masks_button)
+
+        return _make_collapsible(container, title="Mask Inputs", tooltip=get_tooltip("mask_inputs", "settings"))
+
+    def _mask_layer_names(self):
+        internal_layers = ("current_object", "auto_segmentation", "committed_objects")
+        return [
+            layer.name for layer in self._viewer.layers
+            if isinstance(layer, napari.layers.Labels) and layer.name not in internal_layers
+        ]
+
+    def _get_mask_inputs(self):
+        """Merge the selected mask input layers. Returns None and shows an error if this is not possible."""
+        if _validate_embeddings(self._viewer):
+            return None
+        layers = [self._viewer.layers[name] for name in self.mask_layers.selected()]
+        if not layers:
+            _generate_message("error", "Select a layer in 'Mask Inputs' first.")
+            return None
+        try:
+            return vutil.merge_label_layers(layers, self._viewer.layers["current_object"].data.shape)
+        except ValueError as e:
+            _generate_message("error", str(e))
+            return None
+
+    def use_masks_unchanged(self):
+        """Copy the selected mask inputs to the current object, without refining them."""
+        self.mask_layers.update_items()
+        masks = self._get_mask_inputs()
+        if masks is None:
+            return
+        self.segment_requested.emit()
+        self._viewer.layers["current_object"].data = masks
+
+    def _segment_masks(self):
+        """Refine the objects of the selected mask inputs and show them in the current object."""
+        masks = self._get_mask_inputs()
+        if masks is None:
+            return
+        if len(self._viewer.layers["point_prompts"].data) > 0 or len(self._viewer.layers["prompts"].data) > 0:
+            show_info("The prompts are not used when a layer is selected in 'Mask Inputs'.")
+
+        pbar, pbar_signals = _create_pbar_for_threadworker("Refine masks")
+        n_masks = sum(1 if masks.ndim == 2 else bb[0].stop - bb[0].start for bb in find_objects(masks) if bb)
+        pbar_signals.pbar_total.emit(n_masks)
+
+        def update_progress(update):
+            pbar_signals.pbar_update.emit(update)
+            QtWidgets.QApplication.processEvents()
+
+        self._is_refining = True
+        try:
+            seg = _refine_masks(masks, update_progress)
+        finally:
+            self._is_refining = False
+            pbar_signals.pbar_stop.emit()
+        self._viewer.layers["current_object"].data = seg
 
     def _create_propagation_settings(self):
         """Build the SAM2 volume-mode propagation controls (early stopping + z-range slider).
@@ -3836,9 +3975,16 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self._segment_widget.batched = self.batched
 
     def segment(self, viewer=None):
-        """Run interactive segmentation for the current prompts."""
+        """Run interactive segmentation for the current prompts, or refine the selected mask inputs."""
+        # The progress bar of the mask refinement pumps the Qt event loop, so a key press could start another run.
+        if self._is_refining:
+            show_info("The segmentation is still running. Wait until it finishes.")
+            return
         self.segment_requested.emit()
-        if self._ndim == 2:
+        self.mask_layers.update_items()
+        if self.mask_layers.selected():
+            self._segment_masks()
+        elif self._ndim == 2:
             _segment_object_2d(self._viewer, batched=bool(self.batched))
         else:
             self._sync_propagation_settings()
