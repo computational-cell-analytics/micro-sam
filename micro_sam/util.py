@@ -23,7 +23,6 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import z5py
 import zarr
 import numpy as np
-import imageio.v3 as imageio
 import segment_anything.utils.amg as amg_utils
 
 from skimage.measure import regionprops
@@ -31,9 +30,6 @@ from skimage.segmentation import find_boundaries
 
 import torch
 from torchvision.ops.boxes import batched_nms
-
-from elf.io import open_file
-import elf.parallel as parallel_impl
 
 from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
@@ -177,6 +173,46 @@ def _get_default_device():
     else:
         device = "cpu"
     return device
+
+
+def _has_nvidia_gpu() -> bool:
+    gpu_dir = "/proc/driver/nvidia/gpus"
+    if os.path.isdir(gpu_dir):
+        return len(os.listdir(gpu_dir)) > 0
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None:
+        return False
+    import subprocess
+    try:
+        result = subprocess.run([nvidia_smi, "-L"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and "GPU" in result.stdout
+
+
+def get_gpu_setup_warning() -> Optional[str]:
+    """Check if the computer has an NVIDIA GPU that PyTorch cannot use.
+
+    Package managers sometimes install a CPU-only PyTorch on computers with an NVIDIA GPU.
+    micro_sam then runs on the CPU without an error, which is much slower.
+
+    Returns:
+        A warning that explains the problem and the fix, or None if PyTorch can use the GPU or there is no NVIDIA GPU.
+    """
+    if torch.cuda.is_available() or not _has_nvidia_gpu():
+        return None
+    if torch.version.cuda is None:
+        return (
+            "This computer has an NVIDIA GPU, but the installed PyTorch is a CPU-only build, so micro_sam runs on the "
+            "CPU. To use the GPU, install micro_sam with a CUDA build of PyTorch, e.g. by adding \"pytorch=*=cuda*\" "
+            "to the conda / mamba command. See https://computational-cell-analytics.github.io/micro-sam for details."
+        )
+    return (
+        f"This computer has an NVIDIA GPU, but PyTorch (built for CUDA {torch.version.cuda}) cannot use it, so "
+        "micro_sam runs on the CPU. The NVIDIA driver may be too old for this PyTorch build. Update the driver, or "
+        "install a PyTorch build for an older CUDA version, e.g. by adding \"cuda-version=12\" to the conda / mamba "
+        "command."
+    )
 
 
 def device_type(device: Union[str, torch.device]) -> str:
@@ -913,8 +949,12 @@ def load_image_data(path: str, key: Optional[str] = None, lazy_loading: bool = F
         The image data.
     """
     if key is None:
+        import imageio.v3 as imageio
+
         image_data = imageio.imread(path)
     else:
+        from elf.io import open_file
+
         with open_file(path, mode="r") as f:
             image_data = f[key]
             if not lazy_loading:
@@ -1048,6 +1088,10 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
     # SAM1 models. 'sam1_display' holds the labeled names shown in the panel (the '(v2/v3/v4)' suffixes
     # refer to the BioImageIO ModelZoo upload version, not the SAM version); 'sam1_names' holds the bare
     # names accepted by the downloader.
+    bioimageio_versions = {
+        "vit_l_lm": "v4", "vit_b_lm": "v4", "vit_t_lm": "v3",
+        "vit_l_em_organelles": "v4", "vit_b_em_organelles": "v4", "vit_t_em_organelles": "v2",
+    }
     sam1_display, sam1_names = [], []
     for model_name, model_path in models().urls.items():  # We filter out the decoder models.
         if model_name.endswith("decoder"):
@@ -1063,16 +1107,9 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
             else:
                 sam1_display.append(f"{model_name} (v1)")
 
-        # Now for our models, the BioImageIO ModelZoo upload structure is such that:
-        # '/1/files' corresponds to v2 models.
-        # '/1.1/files' corresponds to v3 models.
-        # '/1.2/files' corresponds to v4 models.
-        if "/1/files" in model_path:
-            sam1_display.append(f"{model_name} (v2)")
-        if "/1.1/files" in model_path:
-            sam1_display.append(f"{model_name} (v3)")
-        if "/1.2/files" in model_path:
-            sam1_display.append(f"{model_name} (v4)")
+        # The models hosted on BioImageIO. The URL does not encode the upload version.
+        if model_name in bioimageio_versions:
+            sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)
@@ -1141,6 +1178,9 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
         device_lines.append(f"[bold]Device count:[/bold] {torch.xpu.device_count()}")
     else:
         device_lines.append("[bold]Backend:[/bold] CPU (no GPU acceleration detected)")
+        gpu_warning = get_gpu_setup_warning()
+        if gpu_warning is not None:
+            device_lines.append(f"[bold red]Warning:[/bold red] {gpu_warning}")
     console.print(Panel("\n".join(device_lines), title="Accelerator Information"))
 
     # The section allowing to download models.
@@ -1427,6 +1467,8 @@ def mask_data_to_segmentation(
     Returns:
         The instance segmentation.
     """
+    import elf.parallel as parallel_impl
+
     masks = sorted(masks, key=(lambda x: x["area"]), reverse=True)
     if shape is None:
         shape = next(iter(masks))["segmentation"].shape

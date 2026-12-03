@@ -44,8 +44,8 @@ def test_classifier_shortcuts_and_button_labels(make_napari_viewer_proxy, classi
         selected.append(viewer.layers["annotations"].selected_label)
     assert selected == [3, 1, 3, 1]
     assert annotator._class_group.checkedId() == 1
-    label_texts = {label.text() for label in annotator.findChildren(QtWidgets.QLabel)}
-    assert "Previous / next class [Alt + Left / Right]" in label_texts
+    tooltips = {label.toolTip() for label in annotator.findChildren(QtWidgets.QLabel)}
+    assert any("Alt + Left / Right" in tooltip for tooltip in tooltips)
 
     viewer.layers.remove("annotations")
     next_class(viewer)

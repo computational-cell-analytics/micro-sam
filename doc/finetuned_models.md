@@ -3,7 +3,7 @@
 In addition to the original SAM2 models, we provide `micro-sam2` models that are finetuned on microscopy data.
 They are downloaded automatically the first time you use them.
 
-In the [annotation tools](#annotation-tools), you can select the model in the embedding menu: the `Model` dropdown selects the kind of model, and the model size dropdown (in the `Embedding Settings`) selects its size.
+In the [annotation tools](#annotation-tools), you can select the model in the embedding menu: the `Model` dropdown selects the kind of model, and the `Model Size` dropdown (in the `Embedding Settings`) selects its size.
 
 If you are using the [CLI](#using-the-command-line-interface-cli) or the [python library](#using-the-python-library), then you can specify the model via the `model_type` parameter (`-m` in the CLI), which is a single name composed of the model size and the kind of model, for example `hvit_t_cells`.
 

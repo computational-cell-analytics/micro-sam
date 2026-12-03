@@ -122,6 +122,26 @@ echo 'export PYOPENGL_PLATFORM=glx' > "$CONDA_PREFIX/etc/conda/activate.d/pyopen
 ```
 
 
+### 11. The installation hangs at "Solving environment".
+`conda` and `mamba` have to select compatible versions for several hundred packages to install `micro_sam`. How long this takes depends on the tool:
+- `mamba` (version 2, part of [Miniforge](https://conda-forge.org/download/) 25.3.1 or newer) and `micromamba` need about 1 GB of memory and less than a minute.
+- `conda` needs about 5 GB of memory and several minutes. On a computer with 8 GB of memory this can take much longer, so that it seems to hang.
+- The old "classic" solver of `conda` (the default before conda 23.10, or if `conda config --show solver` shows `classic`) does not finish at all.
+
+So please use `mamba` from a recent Miniforge or `micromamba`, and follow the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda). Note that `mamba` version 1 (from Miniforge before 25.3.1) is as slow as `conda`.
+
+
+### 12. I have an NVIDIA GPU, but `micro_sam` runs on the CPU.
+Check the output of `micro_sam info`. If it shows a warning that PyTorch cannot use the GPU, `conda` / `mamba` installed a PyTorch version that only supports the CPU, or a version that does not support your NVIDIA driver. Create a new environment with the command for your system from the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), which contains `"pytorch=*=cuda*"`.
+If you installed via pip on Windows, install PyTorch for your GPU from [pytorch.org](https://pytorch.org/get-started/locally/), see the [pip installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip).
+
+
+### 13. The installation succeeded, but I have an old version of `micro_sam`.
+Check your version with `micro_sam --version`. `conda` / `mamba` install an older version without an error if the current version cannot be installed together with the other packages. This happens for example if you install `micro_sam` in an existing environment with Python 3.10 (`micro_sam` 2 needs Python 3.11 or newer).
+Create a new environment with the commands from the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda). They contain `"micro_sam>=2"`, which gives you an error instead of an old version.
+Note: `micro_sam` 2 cannot be installed from conda-forge on Linux with an ARM CPU (e.g. NVIDIA Grace) yet.
+
+
 ## Usage questions
 
 <!---
@@ -146,7 +166,7 @@ You can find more information on model choice [here](#choosing-a-model).
 ### 3. I have high-resolution microscopy images, `micro_sam` does not seem to work.
 The model resizes every input to 1024 x 1024 pixels. Applying it to a much larger image shrinks the objects and leads to inferior results. To address this, `micro_sam` implements tiling: it cuts the input image into tiles of a fixed size (with a fixed overlap) and runs the model on the individual tiles.
 Tiling is turned on by default for images that are larger than 768 pixels, with a tile shape of 512 x 512 and an overlap (halo) of 128 pixels. You can change the tiling with the `tile_shape` and `halo` parameters:
-- In the annotation tools, set `tile_x`, `tile_y`, `halo_x` and `halo_y` in the `Embedding Settings`.
+- In the annotation tools, set `Tiling` to `yes` and adjust `Tile X`, `Tile Y`, `Overlap X` and `Overlap Y` in the `Embedding Settings`.
 - In a python script, pass them as tuples, e.g. `tile_shape=(1024, 1024), halo=(256, 256)`. See also the [wholeslide annotator example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/annotator_2d.py).
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
@@ -155,7 +175,7 @@ Tiling is turned on by default for images that are larger than 768 pixels, with 
 ### 4. The computation of image embeddings takes very long in napari.
 `micro_sam` pre-computes the image embeddings produced by the image encoder, and (optionally) stores them on disc. If you are using a CPU, this step can take a while for 3d data or time-series (you will see a progress bar on the bottom right of napari). If you have access to a GPU without graphical interface (e.g. via a local computer cluster or a cloud provider), you can also pre-compute the embeddings there and then copy them over to your laptop / local machine to speed this up.
 - You can use the command `micro_sam precompute-embeddings` for this (it is installed with the rest of the software). You can specify the location of the pre-computed embeddings via the `-e` / `--embedding_path` argument.
-- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `embeddings_save_path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
+- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `Embeddings Save Path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
 
 
 ### 5. Can I use `micro_sam` on a CPU?
@@ -203,7 +223,7 @@ The expected shape of a 3D volume with channels is `(Z, Y, X, C)`, with the chan
 
 
 ### 15. I want to use a model stored in a different directory than the `micro_sam` cache. How can I do this?
-The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `custom weights path` option. In python, pass it as `checkpoint_path`.
+The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `Custom Weights Path` option. In python, pass it as `checkpoint_path`.
 
 The model size is read from the checkpoint, so you do not have to match it with the model type.
 
@@ -222,10 +242,11 @@ The SAM1 models of the previous version are available in the `micro_sam.v1` subp
 `micro_sam v1 evaluate` computes the mean segmentation accuracy (introduced in the Pascal VOC challenge) of predicted instance segmentations with the corresponding ground-truth annotations. It works for segmentations from any method. Please see our paper (`Methods` -> `Inference and Evaluation` for more details about it) and `micro_sam v1 evaluate --help` for more details.
 
 
-### 19. I get `RuntimeError: GET was unable to find an engine to execute this computation` on a V100 GPU (*"or any older GPU"*).
-This is a known issue for a combination of older generation GPUs (eg. V100s) and pytorch compiled with the latest CUDA Toolkit (eg. CUDA 12.9 and PyTorch 2.8 has been tested to throw this error on V100s).
+### 19. I get `RuntimeError: GET was unable to find an engine to execute this computation` or `CUDA error: no kernel image is available for execution on the device` on a V100 GPU (*"or any older GPU"*).
+PyTorch versions built for CUDA 13 (and the PyTorch packages for CUDA 13 on PyPI) do not support older GPUs such as the V100 any more.
 Here's what you can do to solve this issue:
-- Use a PyTorch/CUDA build that is known to work with V100, for example CUDA 12.1 or 11.8 with a compatible PyTorch version (please check your installed CUDA drivers).
+- conda / mamba: create the environment with `"pytorch=*=cuda*" "cuda-version=12"`, see the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda).
+- pip: install PyTorch from the `cu126` index before installing `micro_sam`: `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126`.
 - Run on CPU (slower, but works).
 
 ### 20. The automatic instance segmentation does a very poor job for my microscopy images.
@@ -264,7 +285,7 @@ You need instance segmentation labels, i.e. each object of interest in your micr
 
 
 ### 4. I have finetuned Segment Anything on my microscopy data. How can I use it for annotating new images?
-You can load your finetuned model by entering the path to its checkpoint in the `custom weights path` field in the `Embedding Settings` drop-down menu.
+You can load your finetuned model by entering the path to its checkpoint in the `Custom Weights Path` field in the `Embedding Settings` drop-down menu.
 If you are using the python library you can specify this path with the `checkpoint_path` parameter, and in the command line with `-c` / `--checkpoint`.
 A model that you trained in the `interactive` mode has no decoder, so you can use it for interactive segmentation, but not for automatic segmentation.
 

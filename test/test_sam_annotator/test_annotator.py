@@ -1645,7 +1645,7 @@ def test_tracking_progress_handles_apg_stages(monkeypatch, mode):
         _n_inplane_tiles=lambda state, raw: 1, _run_frame_segmentation=segment,
         _empty_tracking_warning=lambda: None,
     )
-    _widgets.AutoTrackWidget._track_timeseries(widget, SimpleNamespace(), raw)
+    _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)
     assert bar.closed
     if mode == "apg":
         assert "Frame 2/2 - APG: prompting batches" in descriptions

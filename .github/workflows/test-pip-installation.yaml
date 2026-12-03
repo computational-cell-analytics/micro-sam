@@ -17,10 +17,52 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  test-headless:
+    name: headless base installation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # sam2 is a micro-sam dependency with only a source distribution on PyPI.
+      # Build it against the torch installed here: an isolated build downloads a second torch that overflows /tmp.
+      - name: Install PyTorch and SAM2
+        run: |
+          python -m pip install setuptools torch torchvision
+          python -m pip install --no-build-isolation sam2==1.1.0
+
+      - name: Install base package
+        run: python -m pip install . pytest
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Check that no GUI package is installed
+        run: |
+          optional=$(python -m pip list --format=freeze | cut -d= -f1 | tr 'A-Z_.' 'a-z--' \
+            | grep -xE 'magicgui|napari|pyqt5|pyqt6|pyqt6-qt6|pyside6|qtpy|superqt|vispy' || true)
+          if [ -n "$optional" ]; then echo "GUI packages installed: $optional"; exit 1; fi
+
+      - name: Run headless tests
+        run: python -m pytest -o addopts="" test/test_headless_imports.py
+
+      - name: Check the CLI
+        run: micro_sam --help
+
   test-pip:
     name: pip-install ubuntu-latest ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # A fixed cache directory inside the workspace, so that the model cache steps find it on every OS.
+    env:
+      MICROSAM_CACHEDIR: ${{ github.workspace }}/.micro_sam_cache
     strategy:
       fail-fast: false
       matrix:
@@ -41,17 +83,19 @@ jobs:
       - name: Install dev requirements
         run: python -m pip install -r requirements-dev.txt
 
-      - name: Install micro-sam via pip (with dependencies)
-        run: python -m pip install -e .
+      # sam2 (hvit_* backend) is a micro-sam dependency with only a source distribution on PyPI.
+      # Build it against the torch installed here: an isolated build downloads a second torch that overflows /tmp.
+      - name: Install PyTorch and SAM2
+        run: |
+          python -m pip install setuptools torch torchvision
+          python -m pip install --no-build-isolation sam2==1.1.0
+
+      - name: Install micro-sam with all dependencies via pip
+        run: python -m pip install -e ".[all]"
 
       # MobileSAM (vit_t backend) is not on PyPI; install it from GitHub to keep vit_t coverage.
       - name: Install MobileSAM
         run: python -m pip install git+https://github.com/ChaoningZhang/MobileSAM.git
-
-      # SAM2 (hvit_* backend) is not on PyPI; install it from GitHub to keep SAM2 coverage.
-      # Reuse the installed torch: an isolated build downloads a second torch that overflows /tmp.
-      - name: Install SAM2
-        run: python -m pip install --no-build-isolation git+https://github.com/facebookresearch/sam2.git
 
       # A standalone mask prompt is build-dependent with the PyPI torch wheels used here;
       # MICRO_SAM_SKIP_STANDALONE_MASK_PROMPT skips that single assertion (see the test).
@@ -59,6 +103,15 @@ jobs:
       - name: Configure test environment
         id: configure
         run: echo "MICRO_SAM_SKIP_STANDALONE_MASK_PROMPT=1" >> "$GITHUB_ENV"
+
+      # The tests download the models into this folder. The cache avoids the downloads in later runs.
+      - name: Restore the model cache
+        id: model-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .micro_sam_cache/models
+          key: models-pip-${{ runner.os }}-${{ hashFiles('micro_sam/v1/util.py', 'micro_sam/v2/util.py') }}
+          restore-keys: models-pip-${{ runner.os }}-
 
       # The non-gui tests run in two parts: the SAM1 tests (marked with 'pytest.mark.v1') and the
       # SAM2 and annotator tests. The v2 part also runs when the v1 part fails.
@@ -72,3 +125,12 @@ jobs:
         uses: aganders3/headless-gui@v2
         with:
           run: pytest -m "not v1 and not gui"
+
+      # A cache entry cannot be updated later. Save it only after all tests passed,
+      # so that it holds all models that the tests use.
+      - name: Save the model cache
+        if: ${{ success() && steps.model-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .micro_sam_cache/models
+          key: ${{ steps.model-cache.outputs.cache-primary-key }}

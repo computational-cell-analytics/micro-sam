@@ -23,12 +23,31 @@ from ..__version__ import __version__ as micro_sam_version
 PLACEHOLDER_SHAPE = {2: (256, 256), 3: (16, 256, 256)}
 
 
+def _is_annotated_image(annotated_signature, layers):
+    """Whether the layers hold the annotations of the image the embeddings were computed for.
+
+    Args:
+        annotated_signature: The data signature of the image the layers were last reset for.
+        layers: The label layers holding the annotations.
+
+    Returns:
+        Whether the image is the same and every layer matches its shape.
+    """
+    state = AnnotatorState()
+    if state.image_shape is None or state.data_signature is None or state.data_signature != annotated_signature:
+        return False
+    shape = tuple(state.image_shape)[:state.ndim]
+    return all(layer.data.shape == shape for layer in layers)
+
+
 class _AnnotatorBase(QtWidgets.QScrollArea):
     """Base class for micro_sam annotation plugins.
 
     Implements the logic for the 2d, 3d and tracking annotator.
     The annotators differ in their data dimensionality and the widgets.
     """
+
+    _annotated_signature = None  # data signature of the image the layers were last reset for
 
     def _require_layers(self, layer_choices: Optional[List[str]] = None):
 
@@ -146,8 +165,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         self._viewer.layers.events.removed.connect(
             self._embedding_widget.image_selection.reset_choices
         )
-        # Connect the run button with the function to update the image.
-        self._embedding_widget.run_button.clicked.connect(self._update_image)
+        # Update the layers once new embeddings are available.
+        self._embedding_widget.embeddings_computed.connect(self._on_embeddings_computed)
 
         # Create the prompt widget. (The same for all plugins.)
         # Child plugins decide whether to expose it as a separate group (e.g. tracking) or to
@@ -260,6 +279,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Each container keeps the height of its contents. Without this the leftover space of the
         # dock is spread over the containers, which pulls their rows apart.
         annotator_widget.layout().addStretch()
+        widgets._make_panel(annotator_widget)
 
         self._annotator_widget = annotator_widget
         # Allow widget to resize within scroll area.
@@ -325,6 +345,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             if layer_name in self._viewer.layers:
                 del self._viewer.layers[layer_name]
         self._require_layers()
+        # The new layers are empty placeholders, so the next embeddings must reset them.
+        self._annotated_signature = None
 
         # The prompt widget is bound to the point prompt layer, so it is recreated alongside it.
         shape_prompt_layer = self._viewer.layers["prompts"]
@@ -371,10 +393,6 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     def _update_image(self, segmentation_result=None):
         state = AnnotatorState()
 
-        # Whether embeddings already exist and avoid clearing objects in layers.
-        if state.skip_recomputing_embeddings:
-            return
-
         # This is encountered when there is no image layer available / selected.
         # In this case, we need not update the image shape or check for changes.
         # NOTE: On code-level, this happens when '__init__' method is called by '_AnnotatorBase',
@@ -420,6 +438,17 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
 
         vutil.clear_annotations(self._viewer, clear_segmentations=False)
         self._set_commit_layer("current_object")
+        self._annotated_signature = state.data_signature
+
+    def _on_embeddings_computed(self):
+        """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
+        layers = [self._viewer.layers[name] for name in ("current_object", "auto_segmentation", "committed_objects")]
+        if not _is_annotated_image(self._annotated_signature, layers):
+            self._update_image()
+            return
+        scale = AnnotatorState().image_scale
+        for name in ("current_object", "auto_segmentation", "committed_objects", "point_prompts", "prompts"):
+            self._viewer.layers[name].scale = scale
 
 
 class _ClassifierBase(QtWidgets.QScrollArea):
@@ -436,11 +465,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     rf_attr = None  # state attribute holding the trained classifier
     features_attr = None  # state attribute caching the features
     aux_attr = None  # state attribute caching the per-tool aux data (grid_shape | seg_ids)
-    label_widget_title = "Label names:"
+    label_widget_title = "Label Names"
     max_components = 256  # PCA upper bound (256 pixel channels, 257 object features)
     tool_key = None  # "pixel" | "object", selects the tool-specific tooltips
     classical_feature_choices = ()  # the classical features this tool supports
     supports_apply_to_volume = True  # if False the tool always runs over the full image/volume
+    _annotated_signature = None  # data signature of the image the layers were last reset for
 
     #
     # Hooks the subclasses implement.
@@ -506,7 +536,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 return None, None, None, False
         classical_features = self._get_classical_features()
         use_image = upsampler is not None or classical_features is not None
-        image = self._viewer.layers["image"].data if use_image else None
+        image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data if use_image else None
         return image, upsampler, classical_features, True
 
     def _feature_settings(self):
@@ -631,10 +661,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _update_image(self, segmentation_result=None):
         state = AnnotatorState()
 
-        # Whether embeddings already exist and avoid clearing objects in layers.
-        if state.skip_recomputing_embeddings:
-            return
-
         if state.image_shape is None:
             return
 
@@ -659,6 +685,23 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._viewer.layers["annotations"].data = np.zeros(self._shape, dtype="uint32")
         self._viewer.layers["prediction"].data = np.zeros(self._shape, dtype="uint32")
         if scale is not None:
+            self._viewer.layers["annotations"].scale = scale
+            self._viewer.layers["prediction"].scale = scale
+        self._annotated_signature = state.data_signature
+
+    def _on_embeddings_computed(self):
+        """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
+        layers = [self._viewer.layers[name] for name in ("annotations", "prediction")]
+        if not _is_annotated_image(self._annotated_signature, layers):
+            self._update_image()
+            return
+        # The features and the classifier come from the old embeddings. The prediction is kept but stale.
+        self._invalidate_features()
+        self._set_rf(None)
+        self._trained_annotations = None
+        state = AnnotatorState()
+        if state.image_scale is not None:
+            scale = tuple(state.image_scale)[:self._ndim]
             self._viewer.layers["annotations"].scale = scale
             self._viewer.layers["prediction"].scale = scale
 
@@ -693,7 +736,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         header = QtWidgets.QLabel(self.label_widget_title)
         header.setToolTip(get_tooltip("classification", "label_names"))
         layout.addWidget(header)
-        layout.addWidget(QtWidgets.QLabel("Previous / next class [Alt + Left / Right]"))
         layout.addLayout(self._class_layout)
         layout.addWidget(add_button)
         return layout
@@ -938,7 +980,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _create_classifier_io_widget(self):
         # Optional PCA dimensionality reduction. Off by default (all features used); checking it reveals
         # a number box for the count of top PCA components to reduce the features to before training.
-        use_top_features = CheckBox(value=False, text="Choose top feature channels")
+        use_top_features = CheckBox(value=False, text="Choose Top Feature Channels")
         use_top_features.native.setToolTip(get_tooltip("classification", f"use_top_features_{self.tool_key}"))
 
         # Optional AnyUp upsampling. When checked, the SAM/SAM2 embedding is upsampled with AnyUp using
@@ -947,13 +989,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         use_anyup = CheckBox(value=False, text="Upsample with AnyUp")
         use_anyup.native.setToolTip(get_tooltip("classification", "use_anyup"))
 
-        checkbox_row = Container(layout="horizontal", widgets=[use_top_features, use_anyup], labels=False)
+        checkbox_row = Container(widgets=[use_top_features, use_anyup], labels=False)
         checkbox_row.native.layout().setContentsMargins(0, 0, 0, 0)
-        checkbox_row.native.layout().addStretch(1)
 
         # Optional classical features, appended to the embedding features. Checking it reveals a
         # dropdown to select the features. Both change the features, so they clear the cached ones.
-        use_classical = CheckBox(value=False, text="Add classical features")
+        use_classical = CheckBox(value=False, text="Add Classical Features")
         use_classical.native.setToolTip(get_tooltip("classification", f"use_classical_features_{self.tool_key}"))
         classical_tooltip = get_tooltip("classification", f"classical_features_{self.tool_key}")
         classical_features = widgets.CheckableComboBox(
@@ -975,7 +1016,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         top_features = SpinBox(value=10, min=1, max=self.max_components, step=1)
         top_features.native.setToolTip(top_features_tooltip)
         self._top_features_spinbox = top_features
-        top_features_label = Label(value="top feature channels:")
+        top_features_label = Label(value="Top Feature Channels")
         top_features_label.native.setToolTip(top_features_tooltip)
         top_features_row = Container(
             layout="horizontal", widgets=[top_features_label, top_features], labels=False,
@@ -994,7 +1035,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         random_seed.native.setToolTip(random_seed_tooltip)
         # Let the dropdown expand to fill the row width (no trailing stretch), matching the path widgets.
         random_seed.native.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
-        random_seed_label = Label(value="random seed:")
+        random_seed_label = Label(value="Random Seed")
         random_seed_label.native.setToolTip(random_seed_tooltip)
         random_seed_row = Container(
             layout="horizontal", widgets=[random_seed_label, random_seed], labels=False,
@@ -1041,13 +1082,13 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         load_path = FileEdit(label="load classifier path:", mode="r", filter="*.joblib")
         load_path.line_edit.native.setPlaceholderText("/path/to/stored_model.joblib")
         load_path.native.setToolTip(get_tooltip("classification", "load_path"))
-        load_button = PushButton(text="Load classifier")
+        load_button = PushButton(text="Load Classifier")
         load_button.native.setToolTip(get_tooltip("classification", "load_button"))
         load_button.clicked.connect(lambda: self._load_rf(load_path.value))
 
         export_dir = FileEdit(label="export classifier folder:", mode="d", value=os.getcwd())
         export_dir.native.setToolTip(get_tooltip("classification", "export_dir"))
-        export_button = PushButton(text="Export classifier")
+        export_button = PushButton(text="Export Classifier")
         export_button.native.setToolTip(get_tooltip("classification", "export_button"))
         export_button.clicked.connect(lambda: self._save_rf(export_dir.value))
 
@@ -1062,7 +1103,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._embedding_widget = widgets.ClassificationEmbeddingWidget()
         self._viewer.layers.events.inserted.connect(self._embedding_widget.image_selection.reset_choices)
         self._viewer.layers.events.removed.connect(self._embedding_widget.image_selection.reset_choices)
-        self._embedding_widget.run_button.clicked.connect(self._update_image)
+        self._embedding_widget.embeddings_computed.connect(self._on_embeddings_computed)
 
         self._train_and_predict_widget, self._apply_to_volume = self._create_train_widget()
         if self._apply_to_volume is not None:
@@ -1141,6 +1182,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # Each container keeps the height of its contents. Without this the leftover space of the
         # dock is spread over the containers, which pulls their rows apart.
         self._annotator_widget.layout().addStretch()
+        widgets._make_panel(self._annotator_widget)
 
         # Connect the label layer and the refresh function.
         self._refresh_label_widget()
@@ -1268,8 +1310,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _resolve_export_path(self, export_dir, rf):
         # Auto-generated name: <image>_<nclasses>classes_<date>_<time>_<hash>.joblib in the chosen folder.
-        state = AnnotatorState()
-        name = state.image_name or (self._viewer.layers["image"].name if "image" in self._viewer.layers else "image")
+        name = AnnotatorState().get_image_name(self._viewer)
         name = os.path.splitext(os.path.basename(str(name)))[0]
         n_classes = len(rf.classes_)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
