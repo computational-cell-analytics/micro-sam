@@ -1115,7 +1115,11 @@ MIN_SECONDS_LEFT = 600
 # every RUNNING_MIN_AGE seconds to judge a claim written after the last fetch.
 RUNNING_TTL = 300
 RUNNING_MIN_AGE = 30
-SCHEDULER = {"end_time": None, "running_time": 0.0, "running_jobs": set()}
+# A claim counts as written in the current run of its job if it is at most this many seconds older than the start
+# of the run. This allows for clocks that differ; a requeued job starts again much later than that.
+START_MARGIN = 30
+# The running jobs are stored with the start time of their current run (None if the scheduler does not give it).
+SCHEDULER = {"end_time": None, "running_time": 0.0, "running_jobs": {}}
 SCHEDULER_LOCK = threading.Lock()
 
 
@@ -1710,19 +1714,41 @@ def seconds_left():
         return SCHEDULER["end_time"] - time.time()
 
 
+def parse_running_jobs(out):
+    """The running jobs from the lines '<job> <start time>' of squeue, with the start times in seconds."""
+    jobs = {}
+    for line in out.splitlines():
+        job_id, _, start = line.strip().partition(" ")
+        if not job_id:
+            continue
+        try:
+            jobs[job_id] = datetime.strptime(start.strip(), "%Y-%m-%dT%H:%M:%S").timestamp()
+        except ValueError:
+            jobs[job_id] = None
+    return jobs
+
+
 def job_is_running(job_id, since=0.0):
-    """Whether a job of this user runs. The list only counts if it is newer than 'since', the time of the claim."""
+    """Whether the run of a job of this user that wrote a claim at the time 'since' is still going.
+
+    The list of running jobs only counts if it is newer than 'since'. A job that was requeued (e.g. after a
+    preemption) runs again with the same id, but the worker that wrote the claim is gone. Hence the job only counts
+    as running if its current run started before the claim was written.
+    """
     with SCHEDULER_LOCK:
         age = time.time() - SCHEDULER["running_time"]
         if age > RUNNING_TTL or (SCHEDULER["running_time"] <= since and age > RUNNING_MIN_AGE):
-            out = squeue("-u", os.environ.get("USER", ""), "-t", "RUNNING,COMPLETING", "-o", "%i")
+            out = squeue("-u", os.environ.get("USER", ""), "-t", "RUNNING,COMPLETING", "-o", "%i %S")
             if not out.strip():
                 return True  # No answer: keep the claim rather than run the task twice.
-            SCHEDULER["running_jobs"] = set(out.split())
+            SCHEDULER["running_jobs"] = parse_running_jobs(out)
             SCHEDULER["running_time"] = time.time()
         if SCHEDULER["running_time"] <= since:
             return True
-        return job_id in SCHEDULER["running_jobs"]
+        if job_id not in SCHEDULER["running_jobs"]:
+            return False
+        start = SCHEDULER["running_jobs"][job_id]
+        return start is None or since >= start - START_MARGIN
 
 
 def process_is_alive(pid):
@@ -1736,7 +1762,10 @@ def process_is_alive(pid):
 
 
 def claim_is_stale(owner_line, written):
-    """Whether the worker that wrote a claim ('<job> <host> <pid>') at time 'written' is gone."""
+    """Whether the worker that wrote a claim ('<job> <host> <pid>') at time 'written' is gone.
+
+    This also holds for the claims of an earlier run of a job that was requeued and runs again.
+    """
     job, host, pid = owner_line.split()
     if job != (my_job_id() or "local"):
         return not job_is_running(job, since=written)

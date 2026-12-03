@@ -661,3 +661,86 @@ def test_per_dataset_min_size_keeps_the_winner_unless_another_value_scores_highe
     best, compared = parameter_search.per_dataset_min_size(scores, winner)
     assert best == {"a": 50, "b": 25, "c": 50}
     assert compared["b"] == {"global": 0.6, "per_dataset": 0.7}
+
+
+def _stage_scheduler(monkeypatch, running, my_job="100"):
+    """Replace squeue by the lines '<job> <start time>' of 'running', a dict that the test may change."""
+    from datetime import datetime
+
+    def start_time(start):
+        return start if isinstance(start, str) else datetime.fromtimestamp(start).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def fake_squeue(*args):
+        assert args[-1] == "%i %S"
+        return "".join(f"{job} {start_time(start)}\n" for job, start in running.items())
+
+    monkeypatch.setattr(parameter_search, "squeue", fake_squeue)
+    monkeypatch.setattr(parameter_search, "SCHEDULER", {"end_time": None, "running_time": 0.0, "running_jobs": {}})
+    monkeypatch.setattr(parameter_search, "my_job_id", lambda: my_job)
+
+
+def test_claim_of_a_requeued_job_is_stale_for_the_other_jobs(monkeypatch):
+    import time
+
+    now = time.time()
+    written = now - 3600
+    host = os.uname().nodename
+    running = {"200": now - 7200}
+    _stage_scheduler(monkeypatch, running)
+
+    # The job runs since before the claim.
+    assert not parameter_search.claim_is_stale(f"200 {host} 1", written)
+    # A clock that is a few seconds off does not release the claim of a job that has just started.
+    running["200"] = written + 5
+    parameter_search.SCHEDULER["running_time"] = 0.0
+    assert not parameter_search.claim_is_stale(f"200 {host} 1", written)
+    # The job was requeued and runs again under its id: the worker that wrote the claim is gone.
+    running["200"] = now - 600
+    parameter_search.SCHEDULER["running_time"] = 0.0
+    assert parameter_search.claim_is_stale(f"200 {host} 1", written)
+    # A claim of the new run is not stale.
+    assert not parameter_search.claim_is_stale(f"200 {host} 1", now - 60)
+    # The job does not run (it ended, or it is pending after a preemption).
+    assert parameter_search.claim_is_stale(f"300 {host} 1", written)
+
+
+def test_claim_is_kept_without_a_clear_answer_of_the_scheduler(monkeypatch):
+    import time
+
+    now = time.time()
+    host = os.uname().nodename
+    running = {"200": "N/A", "400_3": now - 7200}
+    _stage_scheduler(monkeypatch, running)
+
+    # A start time that cannot be read, and the task of an array job.
+    assert not parameter_search.claim_is_stale(f"200 {host} 1", now - 3600)
+    assert not parameter_search.claim_is_stale(f"400_3 {host} 1", now - 3600)
+    assert parameter_search.claim_is_stale(f"400_4 {host} 1", now - 3600)
+    # The scheduler does not answer.
+    running.clear()
+    parameter_search.SCHEDULER["running_time"] = 0.0
+    assert not parameter_search.claim_is_stale(f"300 {host} 1", now - 3600)
+    # The claims of this job depend on the worker process, not on the scheduler.
+    assert not parameter_search.claim_is_stale(f"100 {host} {os.getpid()}", now - 3600)
+    assert parameter_search.claim_is_stale(f"100 another-node {os.getpid()}", now - 3600)
+
+
+def test_try_claim_takes_over_the_claim_of_a_requeued_job(tmp_path, monkeypatch):
+    import time
+
+    now = time.time()
+    host = os.uname().nodename
+    running = {"200": now - 7200}
+    _stage_scheduler(monkeypatch, running)
+
+    claim = tmp_path / "0"
+    claim.mkdir()
+    (claim / "owner").write_text(f"200 {host} 1\n")
+    os.utime(claim / "owner", (now - 3600, now - 3600))
+    assert not parameter_search.try_claim(str(claim))
+
+    running["200"] = now - 600
+    parameter_search.SCHEDULER["running_time"] = 0.0
+    assert parameter_search.try_claim(str(claim))
+    assert (claim / "owner").read_text() == f"100 {host} {os.getpid()}\n"
+    assert len(list(tmp_path.glob("0.stale.*"))) == 1

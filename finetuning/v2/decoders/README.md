@@ -542,7 +542,9 @@ Added 2026-11-28 16:55: a second job for the 2d search, `deceval_2d_c3f2_hvit_t_
 `afterany:17635596`, 12 h limit, copy of the `_0` script). Five jobs were preempted around noon, and the 2d
 search was then expected to end close to the limit of its first job (03:32 on 2026-11-29). The claims of a
 job that is preempted and started again are not taken over by the other jobs (the job id runs again), so 18
-tasks of 17635597-99 were released by hand (`queue/claims/<i>.stale.manual.<time>`).
+tasks of 17635597-99 were released by hand (`queue/claims/<i>.stale.manual.<time>`). This is fixed since
+2026-12-03: a claim that is older than the start of the current run of its job is taken over
+(`parameter_search.job_is_running`).
 
 All on `grete:preemptible` (`1g.10gb`), 24 h limit, `--requeue`. Folder of the submission (code, scripts, logs,
 `jobs.json`, `staged.env`): `<root>/evaluation/submissions/c3f2_hvit_t_cells_after17511098_20261127_224548`.
