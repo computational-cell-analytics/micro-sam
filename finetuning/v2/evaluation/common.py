@@ -117,8 +117,8 @@ LIVECELL_TRAIN_VAL_OVERLAP = frozenset({
 
 
 # CartoCell ships only two small validation volumes (44 and 51 slices of about 100 x 100 px), so six of its 60 test
-# volumes tune instead, one per culture condition and two of the 10 day cysts, drawn with a fixed seed (user,
-# 2026-11-19). They are dropped from the scored test split, which keeps 54 volumes.
+# volumes tune instead, one per culture condition and two of the 10 day cysts, drawn with a fixed seed. They are
+# dropped from the scored test split, which keeps 54 volumes.
 CARTOCELL_TUNING_TEST_VOLUMES = (
     "10d.1B.23.2.tif", "10d.1B.41.2.tif", "4d.3B.3_2.tif", "4d.5C.3_1.tif", "7d.1.B.10_3.tif", "7d.4C.11_2.tif",
 )
@@ -533,24 +533,24 @@ DATASETS_3D = DATASETS_3D_LM + DATASETS_3D_EM
 
 # The neurite datasets need the dense (multicut) pipeline and are ranked by the CREMI score. The EM cell datasets
 # segment separable objects, so they stay on the sparse (flow) pipeline and mSA ranking. The exceptions are
-# platynereis_cells and synapsenet_compartments (user, 2026-11-20): their objects fill the volume like neurites,
-# and their labels hold many small objects next to the large ones, which mSA counts like the large ones and the
-# voxel-weighted CREMI score hardly sees.
+# platynereis_cells and synapsenet_compartments: their objects fill the volume like neurites, and their labels hold
+# many small objects next to the large ones, which mSA counts like the large ones and the voxel-weighted CREMI score
+# hardly sees.
 DATASETS_DENSE = (
     DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
     + ["platynereis_cells", "synapsenet_compartments"]
 )
-# Sparse datasets that are ranked and reported by SA50, the segmentation accuracy at an IoU of 0.5, instead of mSA
-# (user, 2026-11-21). The cartocell cells are thin (about 12 x 17 x 17 voxels): shrinking the ground truth by one
-# voxel already scores mSA 0.01, so the higher IoU thresholds of mSA measure the voxel grid, not the segmentation.
+# Sparse datasets that are ranked and reported by SA50, the segmentation accuracy at an IoU of 0.5, instead of mSA.
+# The cartocell cells are thin (about 12 x 17 x 17 voxels): shrinking the ground truth by one voxel already scores
+# mSA 0.01, so the higher IoU thresholds of mSA measure the voxel grid, not the segmentation.
 # The result tables hold both columns; this set selects the one that is tuned for and compared.
 DATASETS_SA50 = {"cartocell"}
-# The volumetric datasets that are scored without slivers, in the parameter search and in the test (user,
-# 2026-11-23), see `exclude_slivers`. Their volumes are scored on crops of 32 slices, which cut almost every object
-# (99 % of the plantseg_root cells), and a part of the pieces is a sliver of a cell that lies outside the crop: a
-# quarter of the plantseg_root test objects had fewer than 500 voxels, the smallest whole cell of its tuning volumes
-# has 31000. These are the light microscopy volumes and densecell, i.e. the volumes the cells models segment with
-# the flow-based post-processing. The EM organelle volumes keep the scoring of their reported results.
+# The volumetric datasets that are scored without slivers, in the parameter search and in the test, see
+# `exclude_slivers`. Their volumes are scored on crops of 32 slices, which cut almost every object (99 % of the
+# plantseg_root cells), and a part of the pieces is a sliver of a cell that lies outside the crop: a quarter of the
+# plantseg_root test objects has fewer than 500 voxels, the smallest whole cell of its tuning volumes has 31000.
+# These are the light microscopy volumes and densecell, i.e. the volumes the cells models segment with the
+# flow-based post-processing. The EM organelle volumes keep the scoring of their reported results.
 SLIVER_DATASETS = frozenset(DATASETS_3D_LM + ["densecell"])
 # An object that a crop face cuts is a sliver if it is smaller than this fraction of the median object of its
 # dataset: the median over the ground-truth objects in all crops of the split, measured by
@@ -559,13 +559,12 @@ SLIVER_DATASETS = frozenset(DATASETS_3D_LM + ["densecell"])
 # single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000 voxels, and a
 # tenth of that is more than the smallest whole cell.
 SLIVER_FRACTION = 0.1
-# The label that the CREMI score does not score, for every dense dataset (user, 2026-11-27), see `cremi_metrics`.
+# The label that the CREMI score does not score, for every dense dataset, see `cremi_metrics`.
 # Zero marks voxels without annotation: the unlabelled parts of a partially annotated volume (up to half of the
 # liconn and xpress crops, a fifth of the zebrafinch_j0126 and snemi crops), the neuropil and the left-out cells of
 # platynereis_cells, the padding around a volume. The dense segmentation has no background, so its segments in
 # these voxels would count as splits of one large object if zero were scored like a segment. Ignoring zero changes
-# nothing for a volume without it. Before 2026-11-27 only platynereis_cells and synapsenet_compartments were
-# scored this way; their results are the same as before.
+# nothing for a volume without it.
 CREMI_IGNORE_LABEL = 0
 
 # Everything outside the main in-domain and OOD panels: supplementary, held-out platform and reserve sets.
@@ -3256,7 +3255,7 @@ def postprocess_unisam2(out, dataset_name, model_type, params=None):
     return seg.astype("uint32")
 
 
-def cremi_metrics(seg, labels, with_zero=False):
+def cremi_metrics(seg, labels):
     """Compute the CREMI score of a dense segmentation and its components, without the voxels of label zero.
 
     Label zero of the ground truth is the ignore label of every dense dataset (CREMI_IGNORE_LABEL): its voxels are
@@ -3266,9 +3265,6 @@ def cremi_metrics(seg, labels, with_zero=False):
     Args:
         seg: The segmentation.
         labels: The ground truth.
-        with_zero: Also compute 'cremi_with_zero', the score that counts label zero as an object. Results from
-            before 2026-11-27 were scored this way (except platynereis_cells and synapsenet_compartments), so it
-            tells whether a recomputation reproduces them.
 
     Returns:
         The metrics 'cremi', 'vi_split', 'vi_merge' and 'adapted_rand', and 'ignored_fraction', the share of the
@@ -3277,25 +3273,21 @@ def cremi_metrics(seg, labels, with_zero=False):
     from elf.evaluation import cremi_score
 
     vi_split, vi_merge, adapted_rand, cremi = cremi_score(seg, labels, ignore_gt=[CREMI_IGNORE_LABEL])
-    metrics = {
+    return {
         "cremi": float(cremi),
         "vi_split": float(vi_split),
         "vi_merge": float(vi_merge),
         "adapted_rand": float(adapted_rand),
         "ignored_fraction": float(np.mean(np.asarray(labels) == CREMI_IGNORE_LABEL)),
     }
-    if with_zero:
-        metrics["cremi_with_zero"] = float(cremi_score(seg, labels)[3])
-    return metrics
 
 
 def run_dataset_evaluation(gt_paths, prediction_paths, dataset_name: str, save_path: str):
     """Score a dataset and write the results to 'save_path'.
 
     The instance segmentations report the symmetric best Dice (SBD) next to mSA. Neuron segmentation in EM is
-    ranked by the CREMI score instead of mSA. Those datasets report the VI and adapted-Rand components instead,
-    the share of voxels with the ignore label zero ('ignored_fraction') and the score from before 2026-11-27, which
-    counted label zero as an object ('cremi_with_zero'), see `cremi_metrics`.
+    ranked by the CREMI score instead of mSA. Those datasets report the VI and adapted-Rand components instead, and
+    the share of voxels with the ignore label zero ('ignored_fraction'), see `cremi_metrics`.
 
     Args:
         gt_paths: The ground-truth label arrays, or the paths to them.
@@ -3324,7 +3316,7 @@ def run_dataset_evaluation(gt_paths, prediction_paths, dataset_name: str, save_p
 
     import pandas as pd
 
-    rows = [cremi_metrics(seg, gt, with_zero=True) for gt, seg in zip(gt_paths, prediction_paths)]
+    rows = [cremi_metrics(seg, gt) for gt, seg in zip(gt_paths, prediction_paths)]
     results = pd.DataFrame(rows).mean().to_frame().T
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     results.to_csv(save_path, index=False)
@@ -3359,8 +3351,8 @@ def evaluate_samples(
     Every metric is a mean over the samples, so the mean of the rows equals the score of one run over all samples.
 
     The volumes of the datasets in SLIVER_DATASETS are scored without the slivers of cut objects, see
-    `exclude_slivers`. Their results also hold the number of ground-truth slivers left out ('gt_slivers') and the mSA
-    with them ('mSA_with_slivers'). A stored result or sample row of these datasets from before is computed again.
+    `exclude_slivers`. Their results also hold the number of ground-truth slivers left out ('gt_slivers'). A stored
+    result or sample row without it is computed again, see `result_is_current`.
 
     Args:
         segment_fn: The function that maps one image or volume to its instance segmentation.
@@ -3380,7 +3372,6 @@ def evaluate_samples(
         The results as a DataFrame, or None while the rows of other samples are missing.
     """
     import pandas as pd
-    from elf.evaluation import mean_segmentation_accuracy
     from tqdm import tqdm
 
     ndim = 3 if dataset_name in DATASETS_3D else 2
@@ -3437,11 +3428,9 @@ def evaluate_samples(
             seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
         else:
             if sample_slivers is not None:
-                # The slivers of cut objects are scored neither in the ground truth nor in the segmentation. The
-                # score with them is kept next to it, to compare with the results from before 2026-11-23.
-                msa_with_slivers = float(mean_segmentation_accuracy(seg, labels))
+                # The slivers of cut objects are scored neither in the ground truth nor in the segmentation.
                 labels, seg, n_slivers = exclude_slivers(labels, seg, sample_slivers)
-                slivers.append((n_slivers, msa_with_slivers))
+                slivers.append(n_slivers)
             misses.append(genuine_misses(labels, seg))
 
         if per_row:
@@ -3453,7 +3442,7 @@ def evaluate_samples(
             if misses:
                 row["unmatched"], row["genuine_misses"] = misses.pop()
             if slivers:
-                row["gt_slivers"], row["mSA_with_slivers"] = slivers.pop()
+                row["gt_slivers"] = slivers.pop()
             row.to_csv(tmp_path, index=False)
             os.replace(tmp_path, row_path)
         else:
@@ -3468,8 +3457,7 @@ def evaluate_samples(
             results["unmatched"] = sum(count[0] for count in misses)
             results["genuine_misses"] = sum(count[1] for count in misses)
         if dataset_name in SLIVER_DATASETS and ndim == 3:
-            results["gt_slivers"] = sum(count for count, _ in slivers)
-            results["mSA_with_slivers"] = float(np.mean([msa for _, msa in slivers])) if slivers else np.nan
+            results["gt_slivers"] = sum(slivers)
     else:
         row_paths = [sample_row_path(save_path, index) for index in range(n_samples(dataset_name, data_root))]
         missing = [path for path in row_paths if not result_is_current(path, dataset_name)]
@@ -3495,36 +3483,6 @@ def evaluate_samples(
     os.replace(tmp_path, save_path)
     print(results)
     return results
-
-
-def read_search_params(path, dataset_name, checkpoint_id, allow_check=False):
-    """Return the parameters of a dataset from the result of a search over the datasets of a setting.
-
-    The file is the 'best_parameters.json' of a session of `decoders/tune_decoder.py`: the best parameters over the
-    tuning datasets of one setting (2d, 3d or dense) and the 'min_size' per tuning dataset.
-
-    Args:
-        path: The file with the result of the search.
-        dataset_name: The dataset to segment.
-        checkpoint_id: The checksum of the weights that are evaluated. The search must be of the same weights.
-        allow_check: Accept the result of a check of the search (small grid or few samples).
-
-    Returns:
-        The parameters.
-    """
-    with open(path) as f:
-        entry = json.load(f)
-    setting = "dense" if dataset_name in DATASETS_DENSE else ("3d" if dataset_name in DATASETS_3D else "2d")
-    if entry["data"] != setting:
-        raise ValueError(f"'{path}' holds the parameters of '{entry['data']}', '{dataset_name}' needs '{setting}'.")
-    if entry["checksum"] != checkpoint_id:
-        raise ValueError(f"'{path}' was searched for the weights {entry['checksum']}, not for {checkpoint_id}.")
-    if (entry.get("check") or entry.get("n_samples")) and not allow_check:
-        raise ValueError(f"'{path}' is the result of a check (small grid or few samples).")
-    params = dict(entry["params"])
-    if dataset_name in entry.get("min_size_per_dataset", {}):
-        params["min_size"] = int(entry["min_size_per_dataset"][dataset_name])
-    return params
 
 
 def read_tuned_params(
@@ -4001,22 +3959,30 @@ def exclude_slivers(labels, seg, slivers):
     return labels, seg, n_slivers
 
 
+def scoring_marker(dataset_name):
+    """Return the result column that only the current scoring of a dataset writes, or None.
+
+    The datasets in SLIVER_DATASETS are scored without slivers and report the number of ground-truth slivers left out
+    ('gt_slivers'). The CREMI score of the datasets in DATASETS_DENSE ignores label zero and reports the share of
+    ignored voxels ('ignored_fraction', see `cremi_metrics`). A stored result or sweep without the column was scored
+    with the slivers, or with label zero as an object, and is computed again.
+    """
+    if dataset_name in SLIVER_DATASETS:
+        return "gt_slivers"
+    if dataset_name in DATASETS_DENSE:
+        return "ignored_fraction"
+    return None
+
+
 def result_is_current(path, dataset_name):
     """Return whether a result CSV, of a dataset or of one of its samples, is stored and scored like the dataset is now.
 
-    The results of the datasets in SLIVER_DATASETS hold the column 'gt_slivers' (the number of ground-truth slivers
-    left out) since they are scored without slivers, and 'mSA_with_slivers', the score from before. A result without
-    'gt_slivers' was scored with the slivers and is computed again.
-    The results of the datasets in DATASETS_DENSE hold the column 'ignored_fraction' since their CREMI score ignores
-    label zero (`cremi_metrics`). A result without it counted label zero as an object and is computed again.
+    See `scoring_marker` for the results that are computed again.
     """
     if not os.path.exists(path):
         return False
-    if dataset_name in SLIVER_DATASETS:
-        marker = "gt_slivers"
-    elif dataset_name in DATASETS_DENSE:
-        marker = "ignored_fraction"
-    else:
+    marker = scoring_marker(dataset_name)
+    if marker is None:
         return True
     with open(path) as f:
         columns = f.readline().strip().split(",")
@@ -4242,32 +4208,6 @@ def interactive_sample_ids_3d(dataset_name, data_root, limit=None):
         return list(range(total))
     step = (total - 1) / (INTERACTIVE_MAX_CROPS_3D - 1)
     return [round(i * step) for i in range(INTERACTIVE_MAX_CROPS_3D)]
-
-
-def legacy_test_sample_ids(dataset_name, data_root):
-    """The positions that the current test samples had before test volumes moved into tuning, or None.
-
-    Results written before the move (e.g. the hvit_t reference runs) index their per-sample rows by the old
-    positions. Only CartoCell moved volumes, see CARTOCELL_TUNING_TEST_VOLUMES.
-
-    Args:
-        dataset_name: The dataset.
-        data_root: The root the data lives in.
-
-    Returns:
-        The old sample positions of the current test samples in their order, or None if the split did not change.
-    """
-    if dataset_name != "cartocell":
-        return None
-    paths = sorted(glob(os.path.join(data_root, "cartocell", "CartoCell", CARTOCELL_TEST_FOLDER, "x", "*.tif")))
-    ids, position = [], 0
-    for path in paths:
-        name = os.path.basename(path)
-        n_crops = len(EVAL_CROPS["cartocell"][1][name]) if "cartocell" in EVAL_CROPS else 1
-        if name not in CARTOCELL_TUNING_TEST_VOLUMES:
-            ids.extend(range(position, position + n_crops))
-        position += n_crops
-    return ids
 
 
 def has_val_split(dataset_name: str) -> bool:

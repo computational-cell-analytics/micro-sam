@@ -71,7 +71,7 @@ from common import (
     check_data_download, dataset_slivers, drop_severed_objects, em_roi, exclude_slivers, has_scored_objects,
     cut_objects, get_data_paths, has_val_split, keep_labelled_objects, load_data, load_evaluation_sample_2d,
     object_sizes,
-    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_unisam2,
+    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_unisam2, scoring_marker,
     read_tuned_params, resolve_checkpoint_identity, sorted_path_pairs, use_tmpdir_for_embeddings, val_z_range,
     _read_crops, _read_window,
 )
@@ -306,10 +306,8 @@ def tuning_config(dataset_name, mode, criterion=None, crop_shape=None, grid_over
         "criterion": criterion or default_criterion(dataset_name),
         # Only set for the volumes with no split of their own.
         "z_range": VAL_Z_RANGE.get(dataset_name),
-        # Whether the slivers of cut objects are left out of the scoring, see `common.exclude_slivers`.
-        "slivers": dataset_name in SLIVER_DATASETS,
-        # Whether the CREMI score ignores label zero, see `common.cremi_metrics`.
-        "ignore_zero": is_dense,
+        # The column of a stored sweep that marks the current scoring of the dataset, if it has one.
+        "scoring_marker": scoring_marker(dataset_name),
     }
 
 
@@ -753,15 +751,12 @@ def report_best(df, dataset_name, config):
 def sweep_cache_is_current(csv_path, config):
     """Return whether a cached sweep contains every parameter in the current grid and the metric it is ranked by.
 
-    A sweep of a dataset that is scored without slivers (`common.SLIVER_DATASETS`) must have been scored that way,
-    and a sweep of a dense dataset with a CREMI score that ignores label zero (`common.cremi_metrics`).
+    It must also be scored like the dataset is now, see `common.scoring_marker`.
     """
     columns = set(pd.read_csv(csv_path, nrows=0).columns)
-    if config.get("slivers") and "gt_slivers_mean" not in columns:
-        print(f"Ignoring the cached sweep at '{csv_path}'. It was scored with the slivers of cut objects.")
-        return False
-    if config.get("ignore_zero") and "ignored_fraction_mean" not in columns:
-        print(f"Ignoring the cached sweep at '{csv_path}'. Its CREMI score counted label zero as an object.")
+    marker = config.get("scoring_marker")
+    if marker is not None and f"{marker}_mean" not in columns:
+        print(f"Ignoring the cached sweep at '{csv_path}'. It lacks '{marker}', so it was scored the old way.")
         return False
     missing = [key for key in config["grid"] if key not in columns]
     if missing:
@@ -1058,10 +1053,8 @@ IN_DOMAIN_CELLS = {
         "embedseg_mouse_skull", "embedseg_platy_nuclei", "nis3d", "celegans_atlas", "gonuclear", "nucverse3d",
         "densecell", "embedseg_platy_ish",
     ],
-    # The last two are segmented and scored like the neurites, see `common.DATASETS_DENSE`. liconn (expansion
-    # microscopy) and xpress (X-ray) were out of the pool from 2026-11-23 to 2026-11-27: they decided the dense
-    # parameters at the cost of the EM datasets. That came from the scoring, not from the data: about half of their
-    # tuning crops has label zero, which the CREMI score counted as an object until 2026-11-27.
+    # The last two are segmented and scored like the neurites, see `common.DATASETS_DENSE`. About half of the tuning
+    # crops of liconn (expansion microscopy) and xpress (X-ray) has label zero, which the CREMI score ignores.
     "dense": [
         "cremi", "fafb", "hemibrain", "zebrafinch_j0126", "liconn", "xpress", "platynereis_cells",
         "synapsenet_compartments",
@@ -1200,22 +1193,18 @@ def sweep_csv(context, sweep, root=None):
 
 
 def sweep_is_done(context, sweep):
-    """Whether a sweep is stored, with the current scoring and for the combinations it is asked for.
-
-    A sweep that was scored with slivers does not count for a dataset that is scored without them, and neither does
-    a sweep of a dense dataset whose CREMI score counted label zero as an object.
+    """Whether a sweep is stored, with the current scoring (`common.scoring_marker`) and for the combinations it is
+    asked for.
     """
     csv_path = sweep_csv(context, sweep)
     if not (os.path.exists(csv_path) and os.path.exists(per_image_path(csv_path))):
         return False
-    columns = pd.read_csv(csv_path, nrows=0).columns
-    if sweep["dataset"] in SLIVER_DATASETS and "gt_slivers_mean" not in columns:
-        return False
-    if sweep["dataset"] in DATASETS_DENSE and "ignored_fraction_mean" not in columns:
+    marker = scoring_marker(sweep["dataset"])
+    if marker is not None and f"{marker}_mean" not in pd.read_csv(csv_path, nrows=0).columns:
         return False
     if sweep["params_file"] is None:
         return True
-    # A stage that was swept for other combinations, e.g. before the datasets of the search changed, runs again.
+    # A stage that was swept for other combinations, e.g. for other datasets of the search, runs again.
     with open(sweep["params_file"]) as f:
         return sweep_has_params(csv_path, json.load(f))
 
@@ -1498,7 +1487,7 @@ def search(context, runner, model, mode, data):
         roots.append(run_params_stage(context, runner, model, mode, data, "boundary", new, options))
 
     # The sparse winner with every 'min_size', from which each dataset takes its best one.
-    per_dataset = mode == "ais" and data in MIN_SIZE_VALUES and context.get("min_size_stage", True)
+    per_dataset = mode == "ais" and data in MIN_SIZE_VALUES
     if per_dataset:
         _, summary = select_combos(load_scores(context, roots, mode, model, datasets), lower_is_better)
         winner = summary["params"]
@@ -1876,7 +1865,7 @@ def run_command(args):
         "experiment_folder": os.path.abspath(args.experiment_folder), "data_root": args.input_path,
         "datasets": datasets, "n_samples": args.n_samples, "edge_rounds": args.edge_rounds,
         "crop_3d": args.crop_3d, "n_threads": args.n_threads, "identities": {}, "lock": threading.Lock(),
-        "boundary_top": args.boundary_top, "min_size_stage": not args.no_min_size_stage,
+        "boundary_top": args.boundary_top,
         "weights": {model: registry_weights(model) for model in args.model_type},
     }
     searches = [
@@ -2099,16 +2088,21 @@ def place_tuning_crops(dataset_name, data_root, ndim):
     return {"crop_shape": list(crop_shape), "note": note, "starts": starts}
 
 
+def _update_json(path, update):
+    """Apply 'update' to the content of a JSON file and replace the file in one step."""
+    with open(path) as f:
+        content = json.load(f)
+    update(content)
+    tmp_path = f"{path}.tmp{os.getpid()}"
+    with open(tmp_path, "w") as f:
+        json.dump(content, f, indent=1)
+        f.write("\n")
+    os.replace(tmp_path, path)
+
+
 def write_tuning_crops(placed):
     """Add the placed crops to tuning_crops.json and to the crops this process loads with."""
-    with open(TUNING_CROPS_PATH) as f:
-        crops = json.load(f)
-    crops["datasets"].update(placed)
-    tmp_path = f"{TUNING_CROPS_PATH}.tmp{os.getpid()}"
-    with open(tmp_path, "w") as f:
-        json.dump(crops, f, indent=1)
-        f.write("\n")
-    os.replace(tmp_path, TUNING_CROPS_PATH)
+    _update_json(TUNING_CROPS_PATH, lambda crops: crops["datasets"].update(placed))
     TUNING_CROPS.update(_read_crops(TUNING_CROPS_PATH.name))
 
 
@@ -2172,16 +2166,12 @@ def write_sliver_sizes(datasets, data_root, n_workers=1, dry=False):
             )
     if dry:
         return measured
-    with open(SLIVER_SIZES_PATH) as f:
-        stored = json.load(f)
-    stored["rule"] = SLIVER_RULE.format(fraction=SLIVER_FRACTION)
-    stored["datasets"].update(measured)
-    stored["datasets"] = dict(sorted(stored["datasets"].items()))
-    tmp_path = f"{SLIVER_SIZES_PATH}.tmp{os.getpid()}"
-    with open(tmp_path, "w") as f:
-        json.dump(stored, f, indent=1)
-        f.write("\n")
-    os.replace(tmp_path, SLIVER_SIZES_PATH)
+
+    def update(stored):
+        stored["rule"] = SLIVER_RULE.format(fraction=SLIVER_FRACTION)
+        stored["datasets"] = dict(sorted({**stored["datasets"], **measured}.items()))
+
+    _update_json(SLIVER_SIZES_PATH, update)
     SLIVER_SIZES.update(measured)
     print(f"Written to {SLIVER_SIZES_PATH}")
     return measured
@@ -2277,10 +2267,6 @@ def add_run_arguments(parser):
     parser.add_argument(
         "--boundary_top", type=int, default=None,
         help="AIS: the best combos that the boundary stage starts from. Defaults to BOUNDARY_TOP, 0 skips the stage.",
-    )
-    parser.add_argument(
-        "--no_min_size_stage", action="store_true",
-        help="AIS: do not sweep 'min_size' for the winner, which gives the best value per dataset.",
     )
     parser.add_argument("--crop_3d", type=int, nargs=3, default=PIPELINE_CROP_3D, help="The crop of the volumes.")
     parser.add_argument("--n_threads", type=int, default=POSTPROC_THREADS, help="Threads for the postprocessing.")

@@ -151,9 +151,10 @@ ND_SEGMENT_SETTINGS = {
 
 # Defaults per model family and backbone from the 2026-10 parameter searches, see
 # `micro_sam.v2.postprocessing.default_postprocessing`.
-# 'dense' is for neurite EM volumes, so only the cells models have it. The dense defaults of 'hvit_t' are from the
-# search of 2026-11-27, which leaves label zero out of the CREMI score; the ones of the other backbones are from
-# the 2026-10 search, which scored it as an object.
+# 'dense' is for neurite EM volumes, so only the cells models have it. The dense defaults of 'hvit_t' are from a
+# later search whose CREMI score leaves out the voxels without annotation (label zero); on the test data they score
+# a mean CREMI of 0.450 (in-domain) and 0.532 (out-of-domain neurites), the defaults before 0.488 and 0.562. The
+# dense defaults of the other backbones are from the 2026-10 search, which scored label zero as an object.
 DEFAULT_POSTPROCESSING = {
     "cells": {
         "hvit_t": {
