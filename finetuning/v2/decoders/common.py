@@ -4,8 +4,6 @@ import json
 import os
 import subprocess
 
-import torch
-
 DATA_ROOT = "/mnt/vast-nhr/projects/cidas/cca/data"
 SAVE_ROOT = os.environ.get(
     "DECODER_SAVE_ROOT", "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/decoder_training"
@@ -36,6 +34,8 @@ JOINT_BATCH_SETTINGS = {"hvit_t": (14, 14), "hvit_s": (12, 14), "hvit_b": (10, 1
 
 def set_start_method():
     """Use fork for the loader workers. Python 3.14 changed the default, which the datasets do not support."""
+    import torch
+
     torch.multiprocessing.set_start_method("fork", force=True)
 
 
@@ -43,14 +43,11 @@ def run_name(model_type, decoder):
     return f"{decoder}_{model_type}"
 
 
-def model_family(model_type):
-    """The family of a model, e.g. 'cells' for 'hvit_t_cells' or 'hvit_t' and 'em_mito' for 'hvit_s_em_mito'."""
-    return model_type[7:] or "cells"
-
-
 def dataset_choice(model_type):
     """The training data of a model: the data its encoder was trained on in the joint training."""
-    return DATASET_CHOICES[model_family(model_type)]
+    from micro_sam.v2.util import parameter_family
+
+    return DATASET_CHOICES[parameter_family(model_type)]
 
 
 def data_check_dir(choice):
@@ -60,7 +57,9 @@ def data_check_dir(choice):
 
 def n_epochs(model_type):
     """The number of epochs of the joint training of a model."""
-    return N_EPOCHS[model_family(model_type)][model_type[:6]]
+    from micro_sam.v2.util import parameter_family
+
+    return N_EPOCHS[parameter_family(model_type)][model_type[:6]]
 
 
 def build_loaders(batch_size_2d, z_slice, batch_size_3d=1, dataset_choice="all", n_workers=8, label_trafo_threads=6):
@@ -94,9 +93,9 @@ def build_loaders(batch_size_2d, z_slice, batch_size_3d=1, dataset_choice="all",
 def _without_persistent_workers(loader):
     """Rebuild a loader so that its workers are restarted in every epoch.
 
-    The host memory of the workers grows while they draw samples (the datasets take about 14 GB in the main
-    process, which the forked workers copy step by step, plus per-dataset state). With persistent workers this
-    accumulates over the epochs: the first training job ran out of memory (160 GB) in its fourth epoch.
+    The host memory of the workers grows while they draw samples (the forked workers copy the datasets of the main
+    process step by step, plus per-dataset state). With persistent workers this accumulates over the epochs until
+    the job runs out of host memory.
     """
     import torch
 
@@ -203,6 +202,7 @@ def freeze_packages(code):
 def code_versions():
     """The versions of the code that runs: the frozen copies of a job, otherwise the working trees."""
     import micro_sam
+    import torch
     import torch_em
 
     versions = {"torch": torch.__version__}

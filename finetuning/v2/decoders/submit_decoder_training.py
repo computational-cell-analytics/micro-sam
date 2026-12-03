@@ -17,10 +17,8 @@ data follows from the model: the data of the cells models, of the mitochondria m
 'calibrate' checks the data (check_data.py) and then runs calibrate_decoder.py. 'train' submits a chain of
 '--n_jobs' jobs: the first one starts the training (or resumes it with '--resume'), each further job resumes from
 the latest checkpoint after the previous job ended. A job that finds a finished training exits immediately.
-Use '--dry-run' to only write the scripts.
-
-A job that requests an A100 ('--gpu A100:1') writes to '<root>_a100' instead of '<root>', so that a chain on A100s
-and a chain on H100s with otherwise the same arguments can be pending or running at the same time.
+Use '--dry-run' to only write the scripts. Two chains of the same run, e.g. on different GPU types, need different
+output folders ('--root').
 """
 
 import argparse
@@ -70,15 +68,6 @@ def freeze_code(root):
     return code, stamp
 
 
-def get_root(root, gpu):
-    """Get the output folder for a GPU request: '<root>_a100' for A100s, 'root' otherwise (H100s)."""
-    gpu_type = gpu.split(":")[0].lower()
-    suffix = "_a100"
-    if gpu_type == "a100" and not root.rstrip("/").endswith(suffix):
-        return root.rstrip("/") + suffix
-    return root
-
-
 def submit(
     root, code, job_name, commands, time_limit, cpus, mem, extra="", dry_run=False,
     partition="grete-h100:shared", account="nim00007", env="new-stack", gpu="H100:1", constraint="inet",
@@ -114,7 +103,7 @@ def main():
     parser.add_argument("--scheduler_patience", type=int, default=None,
                         help="The patience of ReduceLROnPlateau for the training. Default: see common.py.")
     parser.add_argument("--partition", default="grete-h100:shared",
-                        help="E.g. 'kisski-h100'. Several partitions (comma-separated): the first one with a free GPU.")
+                        help="Several partitions (comma-separated): the first one with a free GPU.")
     parser.add_argument("--gpu", default="H100:1",
                         help="The GPU request, e.g. 'A100:1', or '1' for any GPU type that fulfills the constraint.")
     parser.add_argument("--constraint", default="inet",
@@ -131,11 +120,9 @@ def main():
     parser.add_argument("--resume", action="store_true", help="Let the first training job resume.")
     parser.add_argument("--after", default=None, help="A job that has to end before the first job starts.")
     parser.add_argument("--skip_data_check", action="store_true")
-    parser.add_argument("--root", default=common.SAVE_ROOT,
-                        help="The output folder. A request for an A100 ('--gpu A100:1') writes to '<root>_a100'.")
+    parser.add_argument("--root", default=common.SAVE_ROOT, help="The output folder.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    args.root = get_root(args.root, args.gpu)
     print(f"Output folder: {args.root}")
 
     os.makedirs(os.path.join(args.root, "jobs"), exist_ok=True)

@@ -1,4 +1,4 @@
-"""Check that the training data of the cells model is available and yields valid targets for the decoder training.
+"""Check that the training data of a model is available and yields valid targets for the decoder training.
 
 For each number of slices the loaders of the joint training are built, the datasets per group are counted and
 samples are drawn from every dataset of the training and validation split.
