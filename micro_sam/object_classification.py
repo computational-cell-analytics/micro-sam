@@ -119,7 +119,8 @@ def _create_seg_and_embed_generator(segmentation, image_embeddings, is_tiled, is
     if is_tiled:
         tile_embeds = image_embeddings["features"]
         tile_shape, halo = tile_embeds.attrs["tile_shape"], tile_embeds.attrs["halo"]
-        tiling = Blocking([0, 0], tile_embeds.attrs["shape"], tile_shape)
+        # The tiles are in-plane. The embeddings of SAM2 store the shape of a volume with its z axis.
+        tiling = Blocking([0, 0], list(tile_embeds.attrs["shape"])[-2:], list(tile_shape)[-2:])
         length = tiling.number_of_blocks * segmentation.shape[0] if is_3d else tiling.number_of_blocks
     else:
         tiling = None
