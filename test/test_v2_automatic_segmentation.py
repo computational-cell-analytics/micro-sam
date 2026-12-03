@@ -60,6 +60,23 @@ def test_run_multicut_uses_dense_defaults():
         assert default_postprocessing(backbone, "dense") == modes["dense"]
 
 
+def test_run_multicut_reports_slice_progress_to_callbacks(capsys):
+    rng = np.random.default_rng(0)
+    boundary_map = rng.random((3, 16, 16)).astype("float32")
+    distances = rng.standard_normal((2, 3, 16, 16)).astype("float32")
+    calls = []
+
+    run_multicut(
+        boundary_map, distances, n_threads=2,
+        pbar_init=lambda total, description: calls.append(("init", total)),
+        pbar_update=lambda n: calls.append(("update", n)),
+    )
+
+    assert calls[0] == ("init", 3)
+    assert sum(n for kind, n in calls if kind == "update") == 3
+    assert "Slice-wise oversegmentation" not in capsys.readouterr().err
+
+
 class _FakeSAM2Model:
     """Mimics SAM2's `_prepare_backbone_features` (flatten + permute, no encoder), for model-free tests."""
 
@@ -351,16 +368,33 @@ def test_decoder_autocast_follows_the_device_precision(monkeypatch):
     assert calls == [("cuda", torch.bfloat16)]
 
 
-@pytest.mark.parametrize("device_type", ("cpu", "mps"))
-def test_decoder_autocast_is_disabled_outside_cuda(device_type, monkeypatch):
+def test_decoder_autocast_is_disabled_on_cpu(monkeypatch):
     from micro_sam.v2.util import autocast
 
     def fail_autocast(*args, **kwargs):
-        pytest.fail(f"Decoder inference on {device_type} must not enable autocast.")
+        pytest.fail("Decoder inference on cpu must not enable autocast.")
 
     monkeypatch.setattr(torch, "autocast", fail_autocast)
-    with autocast(torch.device(device_type)):
+    with autocast(torch.device("cpu")):
         pass
+
+
+def test_inference_runs_in_fp16_on_mps(monkeypatch):
+    from micro_sam.v2.util import autocast, precision_name
+
+    calls = []
+
+    def fake_autocast(device_type, dtype):
+        calls.append((device_type, dtype))
+        return nullcontext()
+
+    monkeypatch.setattr(torch, "autocast", fake_autocast)
+    with autocast(torch.device("mps")):
+        pass
+
+    assert calls == [("mps", torch.float16)]
+    # The cache signature records the encoder precision.
+    assert precision_name(torch.device("mps")) == "fp16"
 
 
 def test_full_inference_uses_decoder_autocast(monkeypatch):
@@ -1257,3 +1291,75 @@ def test_decoder_width_check_skips_models_without_out_conv():
     from micro_sam.v2.instance_segmentation import _check_decoder_width
 
     _check_decoder_width(types.SimpleNamespace(), 32)
+
+
+def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):
+    from micro_sam.v2 import automatic_segmentation
+
+    def missing_trackastra():
+        raise RuntimeError("Automatic tracking requires trackastra.")
+
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation._require_trackastra", missing_trackastra)
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation",
+        lambda **kwargs: pytest.fail("The frames were segmented."),
+    )
+
+    with pytest.raises(RuntimeError, match="requires trackastra"):
+        automatic_segmentation.automatic_tracking(
+            predictor=None, segmenter=None, input_path=np.zeros((2, 8, 8), dtype="float32"), verbose=False,
+        )
+
+
+@pytest.fixture
+def failed_trackastra_import(monkeypatch):
+    """The state of the module after its import of trackastra failed. The fixture restores the state after the test."""
+    import micro_sam.v1.multi_dimensional_segmentation as mds
+
+    for name in ("Trackastra", "graph_to_ctc", "graph_to_napari_tracks"):
+        monkeypatch.setattr(mds, name, None)
+    monkeypatch.setattr(mds, "TRACKASTRA_IMPORT_ERROR", ModuleNotFoundError("No module named 'trackastra'"))
+    return mds
+
+
+def test_require_trackastra_retries_a_failed_import(failed_trackastra_import, monkeypatch):
+    # For example, the user installed trackastra while napari was open.
+    import sys
+    import types
+
+    mds = failed_trackastra_import
+    model, tracking = types.ModuleType("trackastra.model"), types.ModuleType("trackastra.tracking")
+    model.Trackastra = object()
+    tracking.graph_to_ctc = tracking.graph_to_napari_tracks = lambda *args: None
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", model)
+    monkeypatch.setitem(sys.modules, "trackastra.tracking", tracking)
+
+    mds._require_trackastra()
+    assert mds.Trackastra is model.Trackastra
+    assert mds.TRACKASTRA_IMPORT_ERROR is None
+
+
+def test_require_trackastra_reports_a_missing_package(failed_trackastra_import, monkeypatch):
+    import sys
+
+    for name in ("trackastra", "trackastra.model", "trackastra.tracking"):
+        monkeypatch.setitem(sys.modules, name, None)
+    with pytest.raises(RuntimeError, match="pip install trackastra"):
+        failed_trackastra_import._require_trackastra()
+
+
+def test_require_trackastra_reports_a_broken_dependency(failed_trackastra_import, monkeypatch):
+    import sys
+    import types
+
+    def raise_numpy_error(name):
+        raise RuntimeError("Numpy is not available")
+
+    broken = types.ModuleType("trackastra.model")
+    broken.__getattr__ = raise_numpy_error
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", broken)
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation.find_spec", lambda name: object())
+    with pytest.raises(RuntimeError, match="fails to import: Numpy is not available"):
+        failed_trackastra_import._require_trackastra()

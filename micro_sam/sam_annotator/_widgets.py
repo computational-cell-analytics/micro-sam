@@ -4,9 +4,11 @@ import gc
 import os
 import json
 import hashlib
-import multiprocessing as mp
+import traceback
 from pathlib import Path
 from typing import Optional
+import multiprocessing as mp
+from importlib.util import find_spec
 
 import z5py
 import numpy as np
@@ -20,7 +22,7 @@ from napari.utils import progress
 from napari.utils.notifications import show_info
 
 from qtpy import QtWidgets
-from qtpy.QtCore import QObject, Signal, Qt
+from qtpy.QtCore import QEvent, QObject, Signal, Qt
 from qtpy.QtGui import QStandardItem, QStandardItemModel
 
 from magicgui import magic_factory
@@ -42,6 +44,7 @@ from ..v1.multi_dimensional_segmentation import (
     export_tracking_result_to_trackmate_xml,
     get_napari_track_data,
     track_across_frames,
+    _require_trackastra,
 )
 
 #
@@ -53,10 +56,196 @@ def _select_layer(viewer, layer_name):
     viewer.layers.selection.select_only(viewer.layers[layer_name])
 
 
+# Display names for parameters whose attribute name does not read well as a label.
+_LABEL_NAMES = {
+    "n_iter": "Iterations",
+    "dt": "Step Size",
+    "n_threads": "Threads",
+    "multimasking": "Multimask Output",
+}
+
+# Words that title case keeps in lower case (except as the first word) or in upper case.
+MINOR_LABEL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "per", "the", "to", "with"}
+UPPER_LABEL_WORDS = {"id", "xy"}
+
+# Margins of the bordered section boxes. All layouts inside a section have no margins.
+_GROUP_MARGINS = (8, 8, 8, 8)
+
+# Texts of the browse buttons from QFileDialog helpers and magicgui's FileEdit.
+_PATH_BUTTON_TEXTS = {
+    "select directory": True,
+    "choose directory": True,
+    "select file": False,
+    "choose file": False,
+    "select files": False,
+    "choose files": False,
+}
+
+
+def _title_case(text):
+    """Return a label in title case without a trailing colon.
+
+    Short connecting words stay lower case, except as the first word. Words that already contain
+    capitals (for example 'AnyUp' or 'SAM') keep their case.
+    """
+    words = text.replace("_", " ").strip().rstrip(":").strip().split(" ")
+    for i, word in enumerate(words):
+        if word.lower() in UPPER_LABEL_WORDS:
+            words[i] = word.upper()
+        elif i > 0 and word.lower() in MINOR_LABEL_WORDS:
+            words[i] = word.lower()
+        elif word.islower():
+            words[i] = word[:1].upper() + word[1:]
+    return " ".join(words)
+
+
+def _label_text(name, title=None):
+    """Return the row label for a parameter, from its title or its attribute name."""
+    if title is None:
+        title = _LABEL_NAMES.get(name, name.replace("_", " "))
+    return _title_case(title)
+
+
+def _make_icon_button(button, directory):
+    """Turn a browse button into a small folder or file icon button."""
+    style = button.style()
+    icon = QtWidgets.QStyle.SP_DirOpenIcon if directory else QtWidgets.QStyle.SP_FileIcon
+    button.setText("")
+    button.setIcon(style.standardIcon(icon))
+    if not button.toolTip():
+        button.setToolTip("Select a folder" if directory else "Select a file")
+    button.setProperty("micro_sam_icon_button", True)
+    button.setFixedWidth(28)
+
+
+def _match_line_edit_height(button):
+    """Give an icon button the height of the text field next to it, so path rows match other rows."""
+    parent = button.parentWidget()
+    if parent is None or parent.layout() is None:
+        return
+    for layout in _iter_layouts(parent.layout()):
+        if layout.indexOf(button) < 0:
+            continue
+        for i in range(layout.count()):
+            field = layout.itemAt(i).widget()
+            if isinstance(field, QtWidgets.QLineEdit):
+                button.setFixedHeight(field.sizeHint().height())
+                return
+
+
+def _iter_layouts(layout):
+    yield layout
+    for i in range(layout.count()):
+        child = layout.itemAt(i).layout()
+        if child is not None:
+            yield from _iter_layouts(child)
+
+
+def _label_rows(root):
+    """Yield (label, layout) for every row that is a label followed by one or more fields."""
+    for widget in [root, *root.findChildren(QtWidgets.QWidget)]:
+        if widget.layout() is None:
+            continue
+        for layout in _iter_layouts(widget.layout()):
+            if not isinstance(layout, QtWidgets.QHBoxLayout) or layout.count() < 2:
+                continue
+            label = layout.itemAt(0).widget()
+            if not isinstance(label, QtWidgets.QLabel) or label.maximumWidth() < 1000:
+                continue
+            fields = [layout.itemAt(i).widget() for i in range(1, layout.count())]
+            if any(f is not None and not isinstance(f, QtWidgets.QLabel) for f in fields):
+                yield label, layout
+
+
+def _polish_panel(root):
+    """Give a dock panel one compact label | field grid.
+
+    Group boxes keep a small margin and all layouts inside them have none. Every row that starts with
+    a label gets the same label column width, so the fields of all sections start at the same x and
+    stretch to the right edge. Browse buttons become icon buttons. The function can be called again
+    after a section is rebuilt. Widgets with the property 'micro_sam_keep_margins' keep their margins.
+    """
+    for widget in [root, *root.findChildren(QtWidgets.QWidget)]:
+        layout = widget.layout()
+        if layout is None:
+            continue
+        if widget.property("micro_sam_keep_margins"):
+            pass
+        elif isinstance(widget, QtWidgets.QGroupBox):
+            layout.setContentsMargins(*_GROUP_MARGINS)
+        elif widget is root:
+            layout.setContentsMargins(4, 4, 4, 4)
+        else:
+            layout.setContentsMargins(0, 0, 0, 0)
+        # A fixed row spacing. The style default depends on the widget types.
+        for sub_layout in _iter_layouts(layout):
+            if isinstance(sub_layout, QtWidgets.QVBoxLayout):
+                sub_layout.setSpacing(12 if widget is root else 8)
+
+    # Dropdowns elide long entries instead of widening the panel.
+    for combo in root.findChildren(QtWidgets.QComboBox):
+        combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(min(combo.minimumContentsLength() or 8, 8))
+
+    rows = list(_label_rows(root))
+    if rows:
+        width = max(label.sizeHint().width() for label, _ in rows)
+        size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
+        for label, layout in rows:
+            label.setText(_title_case(label.text()))
+            label.setMinimumWidth(width)
+            label.setSizePolicy(size_policy.Fixed, size_policy.Preferred)
+            layout.setSpacing(8)
+            layout.setStretch(0, 0)
+            # The first field takes the rest of the row. Buttons after it keep their size.
+            for i in range(1, layout.count()):
+                layout.setStretch(i, 1 if i == 1 else 0)
+
+    for button in root.findChildren(QtWidgets.QPushButton):
+        directory = _PATH_BUTTON_TEXTS.get(button.text().strip().lower())
+        if directory is not None:
+            _make_icon_button(button, directory)
+        if button.property("micro_sam_icon_button"):
+            _match_line_edit_height(button)
+
+    # A closed collapsible takes only the height of its header. The top margin of the content
+    # separates the header from the first row once it is open.
+    for collapsible in root.findChildren(QCollapsible):
+        collapsible.layout().setSpacing(0)
+        collapsible.content().layout().setContentsMargins(0, 6, 0, 0)
+
+
+class _PanelPolisher(QObject):
+    """Polish a panel again when it is shown, once napari's stylesheet sets the final fonts."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show:
+            _polish_panel(obj)
+        return False
+
+
+def _make_panel(root):
+    """Mark a widget as a dock panel and give it the compact grid layout of `_polish_panel`."""
+    if not root.property("micro_sam_panel"):
+        root.setProperty("micro_sam_panel", True)
+        root.installEventFilter(_PanelPolisher(root))
+    _polish_panel(root)
+
+
+def _repolish(widget):
+    """Polish the dock panel that contains a rebuilt widget."""
+    panel = widget
+    while panel is not None and not panel.property("micro_sam_panel"):
+        panel = panel.parentWidget()
+    if panel is not None:
+        _polish_panel(panel)
+
+
 # Create a collapsible around the widget
 def _make_collapsible(widget, title, tooltip=None):
     parent_widget = QtWidgets.QWidget()
     parent_widget.setLayout(QtWidgets.QVBoxLayout())
+    parent_widget.layout().setContentsMargins(0, 0, 0, 0)
     collapsible = QCollapsible(title, parent_widget)
     if tooltip:
         collapsible.setToolTip(tooltip)
@@ -152,7 +341,7 @@ class _WidgetBase(QtWidgets.QWidget):
         self.setLayout(QtWidgets.QVBoxLayout())
 
     def _add_boolean_param(self, name, value, title=None, tooltip=None):
-        checkbox = QtWidgets.QCheckBox(name if title is None else title)
+        checkbox = QtWidgets.QCheckBox(_label_text(name, title))
         checkbox.setChecked(value)
         checkbox.stateChanged.connect(lambda val: setattr(self, name, val))
         if tooltip:
@@ -181,7 +370,7 @@ class _WidgetBase(QtWidgets.QWidget):
     ):
         if layout is None:
             layout = QtWidgets.QHBoxLayout()
-        label = QtWidgets.QLabel(title or name)
+        label = QtWidgets.QLabel(_label_text(name, title))
         if tooltip:
             label.setToolTip(tooltip)
         layout.addWidget(label)
@@ -209,7 +398,7 @@ class _WidgetBase(QtWidgets.QWidget):
     ):
         if layout is None:
             layout = QtWidgets.QHBoxLayout()
-        label = QtWidgets.QLabel(title or name)
+        label = QtWidgets.QLabel(_label_text(name, title))
         if tooltip:
             label.setToolTip(tooltip)
         layout.addWidget(label)
@@ -237,7 +426,7 @@ class _WidgetBase(QtWidgets.QWidget):
     ):
         if layout is None:
             layout = QtWidgets.QHBoxLayout()
-        label = QtWidgets.QLabel(title or name)
+        label = QtWidgets.QLabel(_label_text(name, title))
         if tooltip:
             label.setToolTip(tooltip)
         layout.addWidget(label)
@@ -277,7 +466,7 @@ class _WidgetBase(QtWidgets.QWidget):
     ):
         if layout is None:
             layout = QtWidgets.QHBoxLayout()
-        label = QtWidgets.QLabel(title or name)
+        label = QtWidgets.QLabel(_label_text(name, title))
         if tooltip:
             label.setToolTip(tooltip)
         layout.addWidget(label)
@@ -350,7 +539,7 @@ class _WidgetBase(QtWidgets.QWidget):
         assert select_type in ("directory", "file", "both")
 
         layout = QtWidgets.QHBoxLayout()
-        label = QtWidgets.QLabel(title or name)
+        label = QtWidgets.QLabel(_label_text(name, title))
         if tooltip:
             label.setToolTip(tooltip)
         layout.addWidget(label)
@@ -372,9 +561,8 @@ class _WidgetBase(QtWidgets.QWidget):
         layout.addWidget(path_textbox)
 
         def add_path_button(select_type, tooltip=None):
-            # Adjust button text.
-            button_text = f"Select {select_type.capitalize()}"
-            path_button = QtWidgets.QPushButton(button_text)
+            path_button = QtWidgets.QPushButton()
+            _make_icon_button(path_button, directory=select_type == "directory")
 
             # Call appropriate function based on select_type.
             path_button.clicked.connect(
@@ -418,15 +606,6 @@ class _WidgetBase(QtWidgets.QWidget):
         else:
             # Handle the case where the selected path is not a file
             print("Invalid file selected. Please try again.")
-
-    def _align_widths(self, widgets):
-        # Give a set of widgets a uniform (max) fixed width so rows line up symmetrically.
-        widgets = [w for w in widgets if w is not None]
-        if not widgets:
-            return
-        width = max(w.sizeHint().width() for w in widgets)
-        for w in widgets:
-            w.setFixedWidth(width)
 
     def _get_model_size_options(self):
         # The available model sizes depend on the selected family: the base SAM2 family supports all
@@ -539,7 +718,7 @@ class _WidgetBase(QtWidgets.QWidget):
 
         kwargs = {}
         if create_layout:
-            layout = QtWidgets.QVBoxLayout()
+            layout = QtWidgets.QHBoxLayout()
             kwargs["layout"] = layout
 
         # NOTE: We stick to the base variant for each model family.
@@ -548,7 +727,7 @@ class _WidgetBase(QtWidgets.QWidget):
             "model_family",
             self.model_family,
             list(self.supported_dropdown_maps.keys()),
-            title="Model:",
+            title="Model",
             tooltip=get_tooltip("embedding", "model_family"),
             **kwargs,
         )
@@ -574,7 +753,7 @@ class _WidgetBase(QtWidgets.QWidget):
             "model_size",
             self.model_size,
             self.model_size_options,
-            title="model size:",
+            title="Model Size",
             tooltip=get_tooltip("embedding", "model_size"),
         )
         self.model_size_dropdown.currentTextChanged.connect(
@@ -727,6 +906,29 @@ def _create_pbar_for_threadworker(initial_description=None):
     return pbar, pbar_signals
 
 
+def _show_activity_dock(viewer):
+    """Open the napari activity dock, which shows the progress bars, during a run.
+
+    This function uses private napari API. If that API is missing, the function does nothing.
+
+    Args:
+        viewer: The napari viewer or its PublicOnlyProxy.
+
+    Returns:
+        A function that closes the dock again if the dock was closed before.
+    """
+    # A plugin widget gets a PublicOnlyProxy viewer, which warns on each private attribute access.
+    viewer = getattr(viewer, "__wrapped__", viewer)
+    try:
+        window = viewer.window._qt_window
+        if not window._activity_dialog.isHidden():
+            return lambda: None
+        window.statusBar()._toggle_activity_dock(True)
+    except AttributeError:
+        return lambda: None
+    return lambda: window.statusBar()._toggle_activity_dock(False)
+
+
 def _reset_tracking_state(viewer):
     """Reset the tracking state.
 
@@ -780,7 +982,7 @@ def clear_volume(
     if all_slices:
         vutil.clear_annotations(viewer)
     else:
-        i = int(viewer.dims.point[0])
+        i = vutil.current_slice(viewer, viewer.layers["current_object"])
         vutil.clear_annotations_slice(viewer, i=i)
 
     # If this is a SAM2 promptable segmentation workflow,
@@ -806,7 +1008,7 @@ def clear_track(
         _reset_tracking_state(viewer)
         vutil.clear_annotations(viewer)
     else:
-        i = int(viewer.dims.point[0])
+        i = vutil.current_slice(viewer, viewer.layers["current_object"])
         vutil.clear_annotations_slice(viewer, i=i)
 
     # Perform garbage collection.
@@ -1213,22 +1415,24 @@ def commit_track(
         viewer, layer, preserve_mode, preservation_threshold
     )
 
-    # Update the lineages.
+    # Update the lineages: the ones of the automatic tracking, or the single one of the interactive tracking.
     state = AnnotatorState()
-    lineage = state.lineage
-
-    if isinstance(
-        lineage, list
-    ):  # This is a list of lineages from auto-tracking.
-        assert id_offset == 0
-        assert len(state.committed_lineages) == 0
-        state.committed_lineages.extend(lineage)
-    else:  # This is a single lineage from interactive tracking.
-        updated_lineage = {
+    if layer == "auto_segmentation":
+        if state.auto_lineages is None:
+            # A segmentation without tracking: every object is a track of its own, without divisions.
+            lineage = {int(object_id): [] for object_id in np.unique(seg[mask]) if object_id != 0}
+            if lineage:
+                state.committed_lineages.append(lineage)
+        else:
+            state.committed_lineages.extend(
+                {parent + id_offset: [child + id_offset for child in children] for parent, children in lineage.items()}
+                for lineage in state.auto_lineages
+            )
+    else:
+        state.committed_lineages.append({
             parent + id_offset: [child + id_offset for child in children]
             for parent, children in state.lineage.items()
-        }
-        state.committed_lineages.append(updated_lineage)
+        })
 
     if commit_path is not None:
         _commit_to_file(
@@ -1243,6 +1447,13 @@ def commit_track(
 
     if layer == "current_object":
         vutil.clear_annotations(viewer)
+    else:
+        # Clear the committed result, so that it is not committed a second time.
+        state.auto_lineages = None
+        viewer.layers["auto_segmentation"].data = np.zeros(
+            viewer.layers["auto_segmentation"].data.shape, dtype="uint32"
+        )
+        viewer.layers["auto_segmentation"].refresh()
 
     # Create / update the tracking layer.
     layer_name = "tracks"
@@ -1257,8 +1468,9 @@ def commit_track(
     else:
         viewer.add_tracks(track_data, name=layer_name, graph=parent_graph)
 
-    # Reset the tracking state.
-    _reset_tracking_state(viewer)
+    # Reset the interactive tracking state, which an automatic result does not use.
+    if layer == "current_object":
+        _reset_tracking_state(viewer)
 
     # Perform garbage collection.
     gc.collect()
@@ -1340,8 +1552,9 @@ def create_prompt_menu(
 
 
 @magic_factory(
-    call_button="Update settings",
+    call_button="Update Settings",
     cache_directory={"mode": "d"},  # choose a directory
+    widget_init=lambda widget: _make_panel(widget.native),
 )
 def settings_widget(
     cache_directory: Optional[Path] = util.get_cache_directory(),
@@ -1764,6 +1977,9 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
 
 
 class EmbeddingWidget(_WidgetBase):
+    # Emitted only after a successful computation.
+    embeddings_computed = Signal()
+
     # Whether to show the CPU info popup for expensive (many-tile / 3D) computations.
     warn_on_cpu = True
 
@@ -1784,9 +2000,8 @@ class EmbeddingWidget(_WidgetBase):
         # embedding progress accordingly (the underlying compute path is the same as for 3D).
         self.is_timeseries = is_timeseries
 
-        # Create a nested layout for the sections.
-        # Section 1: Image and Model.
-        section1_layout = QtWidgets.QHBoxLayout()
+        # Section 1: the image and model rows.
+        section1_layout = QtWidgets.QVBoxLayout()
         section1_layout.addLayout(self._create_image_section())
         # Default to the single-source 'DEFAULT_MODEL' (the 'Microscopy' / 'hvit_t_cells' model);
         # '_create_model_section' derives the synthetic selector string from it when no value is given.
@@ -1804,34 +2019,13 @@ class EmbeddingWidget(_WidgetBase):
 
         # Section 3: The button to trigger the embedding computation.
         self.run_button = QtWidgets.QPushButton("Compute Embeddings")
-        self.run_button.clicked.connect(self._initialize_image)
         self.run_button.clicked.connect(self.__call__)
         self.run_button.setToolTip(get_tooltip("embedding", "run_button"))
         self.layout().addWidget(self.run_button)
 
-    def _initialize_image(self):
-        state = AnnotatorState()
-        layer = self.image_selection.get_value()
-
-        # This is encountered when there is no image layer available / selected.
-        # In this case, we need not specify other image-level parameters to the state. Hence, we skip them.
-        # NOTE: On code-level, this happens as the first step when "Compute Embedding" click is triggered.
-        if layer is None:
-            return
-
-        # Drop the channel axis for RGB images so the shape and ndim describe the spatial dims only.
-        if layer.rgb:
-            state.ndim = layer.data.ndim - 1
-            state.image_shape = layer.data.shape[:-1]
-        else:
-            state.ndim = layer.data.ndim
-            state.image_shape = layer.data.shape
-        state.image_scale = tuple(layer.scale)
-        state.image_name = layer.name
-
     def _create_image_section(self):
-        image_section = QtWidgets.QVBoxLayout()
-        layer_label = "Timeseries Layer:" if self.is_timeseries else "Image Layer:"
+        image_section = QtWidgets.QHBoxLayout()
+        layer_label = "Timeseries Layer" if self.is_timeseries else "Image Layer"
         self.image_layer_label = QtWidgets.QLabel(layer_label)
         # self.image_layer_label.setToolTip(get_tooltip("embedding", "image")) #  this adds tooltip to label
         image_section.addWidget(self.image_layer_label)
@@ -1859,7 +2053,8 @@ class EmbeddingWidget(_WidgetBase):
             self.custom_weights
         ):  # Whether the user provided a filepath to custom finetuned model weights.
             msg += f"the model located at '{os.path.abspath(self.custom_weights)}' "
-            size_key = _model_type[4] if len(_model_type) > 4 else ""
+            # The size letter follows the backbone prefix: 'hvit_b...' for SAM2, 'vit_b...' for SAM1.
+            size_key = _model_type[len("hvit_") if _model_type.startswith("hvit_") else len("vit_"):][:1]
             msg += f"of size '{self._model_size_map.get(size_key, self.model_size)}'."
         else:
             msg += (
@@ -1905,14 +2100,15 @@ class EmbeddingWidget(_WidgetBase):
             update_batched = getattr(widget, "_update_batched_visibility", None)
             if callable(update_batched):
                 update_batched()
+            # The cached volume segmentation comes from the previous embeddings.
+            segment_widget = getattr(widget, "_segment_widget", None)
+            if segment_widget is not None:
+                segment_widget.reset_last_volume_run()
 
     def _create_settings_widget(self):
         setting_values = QtWidgets.QWidget()
         setting_values.setToolTip(get_tooltip("embedding", "settings"))
         setting_values.setLayout(QtWidgets.QVBoxLayout())
-
-        # The dropdown rows of this panel, collected so that they get a uniform layout at the end.
-        choice_rows = []
 
         # Optional image dimensionality override. 'auto' detects 2d or 3d (including channels) from the
         # selected image. '2d' and '3d' force the interpretation, e.g. to read a channels-first
@@ -1920,15 +2116,12 @@ class EmbeddingWidget(_WidgetBase):
         if self.ndim_choice:
             self.image_ndim_mode = "auto"
             self.image_ndim_dropdown, ndim_layout = self._add_choice_param(
-                "image_ndim_mode", self.image_ndim_mode, ["auto", "2d", "3d"], title="image dimensions:",
-                tooltip="Spatial dimensionality of the image. 'auto' detects it (a channels-first "
-                "array is read as a volume); set '2d' to read a multi-channel array (e.g. (C, H, W) "
-                "or (H, W, C)) as a single 2d image, or '3d' to force a (Z, H, W) volume.",
+                "image_ndim_mode", self.image_ndim_mode, ["auto", "2d", "3d"], title="Image Dimensions",
+                tooltip=get_tooltip("embedding", "image_ndim"),
             )
             # Forcing '2d' on a volume removes the slices the batch would span.
             self.image_ndim_dropdown.currentIndexChanged.connect(self._refresh_batch_size)
             setting_values.layout().addLayout(ndim_layout)
-            choice_rows.append(ndim_layout)
 
         # Create UI for tiling. A dropdown toggles whether the tool uses tiling. When you enable it,
         # the tile shape and halo fields appear with sensible defaults.
@@ -1937,12 +2130,11 @@ class EmbeddingWidget(_WidgetBase):
             "tiling",
             self.tiling,
             ["no", "yes"],
-            title="tiling:",
+            title="Tiling",
             update=self._update_tiling_visibility,
             tooltip=get_tooltip("embedding", "tiling"),
         )
         setting_values.layout().addLayout(tiling_layout)
-        choice_rows.append(tiling_layout)
 
         # Container holding the tile shape and halo fields (hidden unless tiling is 'yes').
         self._tiling_widget = QtWidgets.QWidget()
@@ -1982,7 +2174,6 @@ class EmbeddingWidget(_WidgetBase):
         # Add the model size widget section.
         model_size_layout = self._create_model_size_section()
         setting_values.layout().addLayout(model_size_layout)
-        choice_rows.append(model_size_layout)
 
         # Create UI for the device.
         self.device = "auto"
@@ -1995,7 +2186,6 @@ class EmbeddingWidget(_WidgetBase):
             tooltip=get_tooltip("embedding", "device"),
         )
         setting_values.layout().addLayout(device_layout)
-        choice_rows.append(device_layout)
 
         # The batch size follows the model and the device until the user edits it, after which their
         # value is kept. Until then it only previews what the backend will pick per device, see
@@ -2022,7 +2212,7 @@ class EmbeddingWidget(_WidgetBase):
             "embeddings_save_path",
             self.embeddings_save_path,
             "directory",
-            title="embeddings save path:",
+            title="Embeddings Save Path",
             tooltip=get_tooltip("embedding", "embeddings_save_path"),
         )
         setting_values.layout().addLayout(save_layout)
@@ -2033,28 +2223,10 @@ class EmbeddingWidget(_WidgetBase):
             "custom_weights",
             self.custom_weights,
             "file",
-            title="custom weights path:",
+            title="Custom Weights Path",
             tooltip=get_tooltip("embedding", "custom_weights"),
         )
         setting_values.layout().addLayout(weights_layout)
-
-        # Make the two path rows symmetric: equal label widths, so their text boxes match too.
-        self._align_widths([save_layout.itemAt(0).widget(), weights_layout.itemAt(0).widget()])
-        # Move the horizontal space trimmed from the text boxes into the browse buttons (rather than
-        # leaving a gap): widen them uniformly by that amount ('Select Directory' is wider than
-        # 'Select File', which would otherwise offset the rows).
-        path_button_extra = 20
-        save_button = save_layout.itemAt(save_layout.count() - 1).widget()
-        weights_button = weights_layout.itemAt(weights_layout.count() - 1).widget()
-        button_width = max(save_button.sizeHint().width(), weights_button.sizeHint().width()) + path_button_extra
-        for button in (save_button, weights_button):
-            button.setFixedWidth(button_width)
-
-        # Give the dropdowns a slightly larger share of their row than the labels, so that they extend
-        # a bit further to the left (their right edge stays at the panel margin).
-        for row in choice_rows:
-            row.setStretch(0, 4)
-            row.setStretch(1, 5)
 
         # Opt-in disk caching of the automatic-segmentation state (off by default). When on, the state
         # is precomputed to disk (next to the embeddings) while the embeddings are computed and reused
@@ -2420,14 +2592,23 @@ class EmbeddingWidget(_WidgetBase):
         return Blocking([0, 0], list(shape[:2]), list(tile_shape)).number_of_blocks
 
     def _maybe_warn_cpu(self, ndim, tile_shape, shape):
-        """Show a one-time-per-session info popup for expensive CPU computations (many tiles or 3D)."""
+        """Show a one-time-per-session info popup for CPU computations.
+
+        The popup appears for expensive CPU computations (many tiles or 3D), and always when the computer
+        has an NVIDIA GPU that PyTorch cannot use.
+        """
         state = AnnotatorState()
         if state.cpu_info_shown or not self.warn_on_cpu:
             return
+        if str(util.get_device(self.device)) != "cpu":
+            return
+        gpu_warning = util.get_gpu_setup_warning()
+        if gpu_warning is not None:
+            state.cpu_info_shown = True
+            QtWidgets.QMessageBox.warning(self, "GPU not used", gpu_warning, QtWidgets.QMessageBox.Ok)
+            return
         # 3D runs the encoder per slice. 2D is a single pass per tile, which only adds up for many tiles.
         if ndim < 3 and self._n_tiles(tile_shape, shape) < self.cpu_warn_tiles:
-            return
-        if str(util.get_device(self.device)) != "cpu":
             return
         state.cpu_info_shown = True
         data_kind = "timeseries" if self.is_timeseries else "3D"  # A timeseries uses the 3D compute path.
@@ -2457,21 +2638,19 @@ class EmbeddingWidget(_WidgetBase):
         # Update the image embeddings:
         state = AnnotatorState()
         if self._validate_existing_embeddings(state):
-            # Whether embeddings already exist to control existing objects in layers.
-            state.skip_recomputing_embeddings = True
             return
 
-        state.skip_recomputing_embeddings = False
-        # Reset the state.
-        state.reset_state()
+        # The annotator decides whether to keep the annotations, see '_on_embeddings_computed'.
+        state.reset_state(keep_annotations=True)
 
         # Get image dimensions.
         state.image_shape = self._selected_image_shape()
         ndim = len(state.image_shape)
         state.ndim = ndim
 
-        # Set layer scale
+        # The image is set only now, after the validation, so a cancel keeps the state of the current image.
         state.image_scale = tuple(image.scale)
+        state.image_name = image.name
 
         # Process tile_shape and halo, set other data. Tiling is only applied when enabled.
         if self.tiling == "yes":
@@ -2556,6 +2735,7 @@ class EmbeddingWidget(_WidgetBase):
         compute_image_embedding()
         self._clear_autosegment_cache(state)
         self._update_model(state)
+        self.embeddings_computed.emit()
         # worker = compute_image_embedding()
         # worker.returned.connect(self._update_model)
         # worker.start()
@@ -2983,11 +3163,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         """
         shape = self._viewer.layers["current_object"].data.shape[1:]
 
-        position_world = self._viewer.dims.point
-        position = self._viewer.layers["point_prompts"].world_to_data(
-            position_world
-        )
-        z = int(position[0])
+        z = vutil.current_slice(self._viewer, self._viewer.layers["point_prompts"])
 
         prompt_layer = self._viewer.layers["prompts"]
         prompts = vutil.collect_frame_prompts(
@@ -3092,8 +3268,10 @@ class UnifiedSegmentWidget(_WidgetBase):
 
         points, labels, boxes, masks = prompts.points, prompts.labels, prompts.boxes, prompts.masks
         if prompts.have_scribbles and not boxes and not np.any(labels == 1):
-            show_info("A negative scribble alone cannot segment an object. "
-                      "Add a positive point, positive scribble, box or mask prompt.")
+            show_info(
+                "A negative scribble alone cannot segment an object. "
+                "Add a positive point, positive scribble, box or mask prompt."
+            )
             return None
 
         # The tracking annotator is SAM2-only: segment the frame via the video predictor.
@@ -3112,7 +3290,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         """Execute per-frame segmentation for the current track (tracking mode)."""
         state = AnnotatorState()
         shape = state.image_shape[1:]
-        t = int(self._viewer.dims.point[0])
+        t = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
 
         track_id = state.current_track_id
         new_mask = self._segment_track_on_frame(state, t, track_id, shape)
@@ -3589,7 +3767,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
 
         # The labeled range slider collapses to zero height when sharing a row with a text label,
         # so it gets its own full-width row with the caption above it and a minimum height.
-        z_range_label = QtWidgets.QLabel("Propagation z-range")
+        z_range_label = QtWidgets.QLabel("Propagation Z-Range")
         z_range_label.setToolTip(get_tooltip("segmentnd", "z_range"))
         container.layout().addWidget(z_range_label)
         self.z_range_slider = QLabeledRangeSlider(Qt.Orientation.Horizontal)
@@ -3677,7 +3855,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
         if self._ndim == 2 or self.apply_to_volume:
             vutil.clear_annotations(self._viewer)
         else:
-            i = int(self._viewer.dims.point[0])
+            i = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
             vutil.clear_annotations_slice(self._viewer, i=i)
 
         # If this is a SAM2 promptable segmentation workflow,
@@ -3717,9 +3895,8 @@ class InteractiveTrackingWidget(_WidgetBase):
 
     def _create_widget(self):
         # The combined prompt label / track id / track state menus (one container so the three
-        # dropdowns share an aligned label column). Lay each row out as label-left, box-right.
+        # dropdowns share an aligned label column).
         self.layout().addWidget(self._tracking_widget.native)
-        self._align_menu_rows()
 
         # Hidden segmentation engine: owns the per-frame and propagation logic, driven via its
         # 'apply_to_volume' attribute. Its own controls are not shown.
@@ -3747,22 +3924,6 @@ class InteractiveTrackingWidget(_WidgetBase):
         button_row.addWidget(self.clear_button)
         self.layout().addLayout(button_row)
 
-    def _align_menu_rows(self):
-        # Each menu row is a QHBoxLayout of [QLabel, QComboBox]. Insert a stretch between them so the
-        # label stays left and the (fixed-width) combo box is right-aligned. Idempotent, since the
-        # menu container persists across layout rebuilds.
-        container_layout = self._tracking_widget.native.layout()
-        for i in range(container_layout.count()):
-            row = container_layout.itemAt(i).widget()
-            row_layout = None if row is None else row.layout()
-            if row_layout is None or row_layout.count() < 2:
-                continue
-            combo = row_layout.itemAt(row_layout.count() - 1).widget()
-            if combo is not None:
-                combo.setFixedWidth(300)
-            if row_layout.count() < 3:  # No stretch inserted yet.
-                row_layout.insertStretch(1)
-
     def _on_apply_to_volume_changed(self, state):
         self.apply_to_volume = bool(state)
         self._segment_widget.apply_to_volume = self.apply_to_volume
@@ -3782,7 +3943,7 @@ class InteractiveTrackingWidget(_WidgetBase):
             _reset_tracking_state(self._viewer)
             vutil.clear_annotations(self._viewer)
         else:
-            i = int(self._viewer.dims.point[0])
+            i = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
             vutil.clear_annotations_slice(self._viewer, i=i)
 
         state = AnnotatorState()
@@ -3798,9 +3959,10 @@ class InteractiveTrackingWidget(_WidgetBase):
 
 # Every automatic segmentation mode runs off the UniSAM2 decoder predictions, so a model without a
 # decoder has no automatic segmentation at all.
-_NO_DECODER_MESSAGE = (
+NO_DECODER_MESSAGE = (
     "Automatic segmentation requires a UniSAM2 model with a decoder. Load one via the model dropdown "
-    "or the 'custom weights' path in the embedding widget."
+    "or the 'custom weights' path in the embedding widget. A model trained for interactive segmentation "
+    "only has no decoder."
 )
 
 # APG prompts the SAM2 video predictor with every candidate, which needs an accelerator to finish in
@@ -3808,7 +3970,7 @@ _NO_DECODER_MESSAGE = (
 # 2d APG on an image or a single slice has no such restriction and runs on the CPU like the other
 # modes. This is an annotator-level restriction only - 'micro_sam.v2.automatic_prompt_generation' and
 # the CLI still run wherever they are pointed.
-_APG_ACCELERATORS = ("cuda", "mps")
+APG_ACCELERATORS = ("cuda", "mps")
 
 
 def _apg_runs_on_this_device(state):
@@ -3820,7 +3982,7 @@ def _apg_runs_on_this_device(state):
     Returns:
         Whether the device is one APG's volume / tracking path supports.
     """
-    return util.device_type(next(state.decoder.parameters()).device) in _APG_ACCELERATORS
+    return util.device_type(next(state.decoder.parameters()).device) in APG_ACCELERATORS
 
 
 def _apg_error(state, volumetric, is_tracking=False):
@@ -3937,7 +4099,7 @@ class AutoSegmentWidget(_WidgetBase):
         # when the user explicitly chose CPU on a machine with an accelerator.
         state = AnnotatorState()
         device = util.get_device() if state.decoder is None else next(state.decoder.parameters()).device
-        if util.device_type(device) not in _APG_ACCELERATORS:
+        if util.device_type(device) not in APG_ACCELERATORS:
             return ("sparse", *(mode for mode in modes if mode != "sparse"))
         return modes
 
@@ -3948,22 +4110,16 @@ class AutoSegmentWidget(_WidgetBase):
         return tuple(self.mode_dropdown.itemText(i) for i in range(self.mode_dropdown.count()))
 
     def _create_widget(self):
-        # Top row: the mode dropdown on the left, the 'Apply to Volume' switch (3d only) on the right.
-        top_row = QtWidgets.QHBoxLayout()
-
+        # The mode dropdown, then the 'Apply to volume' switch (3d only) in its own row.
         self.mode_dropdown, mode_layout = self._add_choice_param(
             "mode",
             self.mode,
             list(self._available_modes()),
-            title="mode:",
+            title="Mode",
             update=self._on_mode_changed,
             tooltip=get_tooltip("autosegment", "mode"),
         )
-        # Keep the label at its text width so that the dropdown starts right after it and covers
-        # the rest of the row.
-        mode_layout.setStretch(0, 0)
-        mode_layout.setStretch(1, 1)
-        top_row.addLayout(mode_layout)
+        self.layout().addLayout(mode_layout)
 
         if self.volumetric:
             self.apply_to_volume = False
@@ -3975,9 +4131,7 @@ class AutoSegmentWidget(_WidgetBase):
             )
             # The handler reads 'apply_to_volume', so it must run after the checkbox updates it.
             self.apply_to_volume_checkbox.stateChanged.connect(self._on_apply_to_volume_changed)
-            top_row.addWidget(self.apply_to_volume_checkbox)
-
-        self.layout().addLayout(top_row)
+            self.layout().addWidget(self.apply_to_volume_checkbox)
 
         # Advanced post-processing settings, shown inline and refreshed on mode change.
         self.settings = self._make_settings_widget()
@@ -3993,7 +4147,7 @@ class AutoSegmentWidget(_WidgetBase):
         # Without a decoder none of the modes can run, so the button is disabled and says why.
         self.run_button.setEnabled(self.with_decoder)
         self.run_button.setToolTip(
-            get_tooltip(*self._RUN_TOOLTIP) if self.with_decoder else _NO_DECODER_MESSAGE
+            get_tooltip(*self._RUN_TOOLTIP) if self.with_decoder else NO_DECODER_MESSAGE
         )
 
     def _reset_segmentation_mode(self, with_decoder, model_type=None):
@@ -4030,6 +4184,7 @@ class AutoSegmentWidget(_WidgetBase):
         self.layout().replaceWidget(self.settings, new_settings)
         self.settings.deleteLater()
         self.settings = new_settings
+        _repolish(self)
 
     def _make_settings_widget(self):
         # All hyperparameters (except mode and apply-to-volume) live in one collapsible
@@ -4063,20 +4218,20 @@ class AutoSegmentWidget(_WidgetBase):
 
     def _add_z_tiling_params(self, settings):
         # 3d decoder inference decodes the volume in z blocks (with a halo for context) to bound
-        # memory. 'tile_z' and 'halo_z' sit side by side at the top of the settings. Only for
-        # volumetric segmentation - not 2d and not tracking (which segments each frame in 2d).
+        # memory. 'tile_z' and 'halo_z' sit at the top of the settings. Only for volumetric
+        # segmentation. 2d and tracking (which segments each frame in 2d) do not use them.
         if not self.volumetric or self._is_tracking:
             return
-        row = QtWidgets.QHBoxLayout()
-        self.tile_z_param, _ = self._add_int_param(
-            "tile_z", self.tile_z, min_val=1, max_val=512, title="tile_z:",
-            tooltip=get_tooltip("autosegment", "tile_z"), layout=row,
+        self.tile_z_param, tile_row = self._add_int_param(
+            "tile_z", self.tile_z, min_val=1, max_val=512, title="Tile Z",
+            tooltip=get_tooltip("autosegment", "tile_z"),
         )
-        self.halo_z_param, _ = self._add_int_param(
-            "halo_z", self.halo_z, min_val=0, max_val=128, title="overlap_z:",
-            tooltip=get_tooltip("autosegment", "halo_z"), layout=row,
+        settings.layout().addLayout(tile_row)
+        self.halo_z_param, halo_row = self._add_int_param(
+            "halo_z", self.halo_z, min_val=0, max_val=128, title="Overlap Z",
+            tooltip=get_tooltip("autosegment", "halo_z"),
         )
-        settings.layout().addLayout(row)
+        settings.layout().addLayout(halo_row)
 
     def _add_flow_integration_params(self, settings, n_iter, dt=0.5, sigma=1.0):
         self.n_iter = n_iter
@@ -4512,7 +4667,10 @@ class AutoSegmentWidget(_WidgetBase):
             )
             self._segmenter_key = cache_key
 
-        return self._segmenter.generate(mode=self.mode, **self._postproc_kwargs())
+        postproc_kwargs = self._postproc_kwargs()
+        if self.mode == "dense":  # Only the multicut of 'dense' mode accepts progress callbacks.
+            postproc_kwargs.update(pbar_init=pbar_init, pbar_update=pbar_update)
+        return self._segmenter.generate(mode=self.mode, **postproc_kwargs)
 
     def _run_apg(self, state, run_raw, ndim, z, pbar_init=None, pbar_update=None):
         from micro_sam.precompute_state import cache_autoseg_state
@@ -4617,7 +4775,7 @@ class AutoSegmentWidget(_WidgetBase):
     def __call__(self):
         state = AnnotatorState()
         if not self.with_decoder or state.decoder is None:
-            return _generate_message("error", _NO_DECODER_MESSAGE)
+            return _generate_message("error", NO_DECODER_MESSAGE)
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return
         # Every mode reuses the precomputed image embeddings, so they must exist and match
@@ -4635,7 +4793,7 @@ class AutoSegmentWidget(_WidgetBase):
         if apply_to_volume:
             run_raw, ndim = raw, 3
         elif self.volumetric:  # segment only the current slice
-            z = int(self._viewer.dims.point[0])
+            z = vutil.current_slice(self._viewer, self._viewer.layers[image_name])
             run_raw, ndim = raw[z], 2
         else:
             run_raw, ndim = raw, 2
@@ -4652,6 +4810,7 @@ class AutoSegmentWidget(_WidgetBase):
         # event loop with 'processEvents' on each update so it repaints live. It is always closed in
         # the 'finally' block. Batched 3d inference forwards completed tile-slice increments from its
         # worker threads to this calling thread so napari can repaint them safely.
+        restore_activity_dock = _show_activity_dock(self._viewer)
         pbar, pbar_signals = _create_pbar_for_threadworker()
 
         def pbar_init(total, description):
@@ -4673,12 +4832,18 @@ class AutoSegmentWidget(_WidgetBase):
                 seg = self._run_unisam2(state, run_raw, ndim, z, pbar_init=pbar_init, pbar_update=pbar_update)
         finally:
             pbar_signals.pbar_stop.emit()
+            restore_activity_dock()
 
+        layer = self._viewer.layers["auto_segmentation"]
         if z is None:
-            self._viewer.layers["auto_segmentation"].data = seg
+            layer.data = seg
         else:
-            self._viewer.layers["auto_segmentation"].data[z] = seg
-        self._viewer.layers["auto_segmentation"].refresh()
+            if self._is_tracking:
+                # Each id is one track, so the ids must not repeat in other frames.
+                layer.data[z] = 0
+                seg[seg != 0] += int(layer.data.max())
+            layer.data[z] = seg
+        layer.refresh()
         _select_layer(self._viewer, "auto_segmentation")
         self.segmentation_finished.emit()
 
@@ -4688,8 +4853,16 @@ class AutoTrackWidget(AutoSegmentWidget):
     _RUN_TOOLTIP = ("autotrack", "run_button")
 
     def _create_widget(self):
-        # Top row: the 'Track Timeseries' switch on the left, the mode dropdown on the right.
-        top_row = QtWidgets.QHBoxLayout()
+        # The mode dropdown, then the 'Track timeseries' switch in its own row.
+        self.mode_dropdown, mode_layout = self._add_choice_param(
+            "mode",
+            self.mode,
+            list(self._available_modes()),
+            title="Mode",
+            update=self._on_mode_changed,
+            tooltip=get_tooltip("autosegment", "mode"),
+        )
+        self.layout().addLayout(mode_layout)
 
         self.apply_to_volume = False
         self.apply_to_volume_checkbox = self._add_boolean_param(
@@ -4698,23 +4871,18 @@ class AutoTrackWidget(AutoSegmentWidget):
             title="Track Timeseries",
             tooltip=get_tooltip("autotrack", "run_tracking"),
         )
-        top_row.addWidget(self.apply_to_volume_checkbox)
-
-        self.mode_dropdown, mode_layout = self._add_choice_param(
-            "mode",
-            self.mode,
-            list(self._available_modes()),
-            title="mode:",
-            update=self._on_mode_changed,
-            tooltip=get_tooltip("autosegment", "mode"),
+        self.all_frames = False
+        self.all_frames_checkbox = self._add_boolean_param(
+            "all_frames", self.all_frames, title="All Frames", tooltip=get_tooltip("autotrack", "all_frames"),
         )
-        # Keep the label at its text width so that the dropdown starts right after it and covers
-        # the rest of the row.
-        mode_layout.setStretch(0, 0)
-        mode_layout.setStretch(1, 1)
-        top_row.addLayout(mode_layout)
-
-        self.layout().addLayout(top_row)
+        # Tracking always segments all frames, so 'All Frames' only applies without it.
+        self.apply_to_volume_checkbox.stateChanged.connect(
+            lambda state: self.all_frames_checkbox.setEnabled(not state)
+        )
+        checkbox_row = QtWidgets.QHBoxLayout()
+        checkbox_row.addWidget(self.apply_to_volume_checkbox)
+        checkbox_row.addWidget(self.all_frames_checkbox)
+        self.layout().addLayout(checkbox_row)
 
         self.settings = self._make_settings_widget()
         self.layout().addWidget(self.settings)
@@ -4753,8 +4921,19 @@ class AutoTrackWidget(AutoSegmentWidget):
             return 1
         return Blocking([0, 0], list(raw.shape[1:3]), list(tile_shape)).number_of_blocks
 
-    def _track_timeseries(self, state, raw):
+    def commit_settings(self):
+        """The parameters of the current automatic tracking, for the commit history.
+
+        Returns:
+            A json-serializable dict with the mode and the parameters that mode runs with.
+        """
+        settings = super().commit_settings()
+        settings["all_frames"] = bool(self.all_frames)
+        return settings
+
+    def _segment_timeseries(self, state, raw, track):
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
+        restore_activity_dock = _show_activity_dock(self._viewer)
         pbar, pbar_signals = _create_pbar_for_threadworker()
         offset = 0
 
@@ -4800,18 +4979,22 @@ class AutoTrackWidget(AutoSegmentWidget):
                 self._viewer.layers["auto_segmentation"].refresh()
                 return self._empty_tracking_warning()
 
-            pbar_signals.pbar_reset.emit()
-            segmentation, lineages = track_across_frames(
-                raw,
-                segmentation,
-                verbose=True,
-                pbar_init=tracking_pbar_init,
-                pbar_update=tracking_pbar_update,
-            )
+            # Without tracking, each object is a track of its own.
+            lineages = None
+            if track:
+                pbar_signals.pbar_reset.emit()
+                segmentation, lineages = track_across_frames(
+                    raw,
+                    segmentation,
+                    verbose=True,
+                    pbar_init=tracking_pbar_init,
+                    pbar_update=tracking_pbar_update,
+                )
         finally:
             pbar_signals.pbar_stop.emit()
+            restore_activity_dock()
 
-        state.lineage = lineages
+        state.auto_lineages = lineages
         self._viewer.layers["auto_segmentation"].data = segmentation
         self._viewer.layers["auto_segmentation"].refresh()
         _select_layer(self._viewer, "auto_segmentation")
@@ -4820,7 +5003,7 @@ class AutoTrackWidget(AutoSegmentWidget):
     def __call__(self):
         state = AnnotatorState()
         if not self.with_decoder or state.decoder is None:
-            return _generate_message("error", _NO_DECODER_MESSAGE)
+            return _generate_message("error", NO_DECODER_MESSAGE)
         # Tracking prompts the video predictor per frame, so APG needs an accelerator here for a
         # single frame just as much as for the whole timeseries. Checked before the single-frame
         # delegation below so both paths are covered.
@@ -4829,11 +5012,21 @@ class AutoTrackWidget(AutoSegmentWidget):
             if apg_error is not None:
                 return _generate_message("error", apg_error)
 
-        if not (self.volumetric and getattr(self, "apply_to_volume", False)):
+        track = self.volumetric and self.apply_to_volume
+        if not (track or (self.volumetric and self.all_frames)):
             return super().__call__()
+        # The segmentation of all frames can take minutes, so check for trackastra first.
+        if track:
+            try:
+                _require_trackastra()
+            except RuntimeError as e:
+                # The traceback only helps when trackastra is installed but one of its dependencies is broken.
+                if find_spec("trackastra") is not None:
+                    traceback.print_exc()
+                return _generate_message("error", str(e))
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return None
-        if state.committed_lineages:
+        if track and state.committed_lineages:
             return _generate_message(
                 "error",
                 "Automatic tracking can only be called if you have not committed interactive tracking results yet.",
@@ -4843,4 +5036,4 @@ class AutoTrackWidget(AutoSegmentWidget):
         raw = np.asarray(self._viewer.layers[image_name].data)
         if raw.ndim != 3:
             return _generate_message("error", "Automatic tracking expects a 2d timeseries.")
-        return self._track_timeseries(state, raw)
+        return self._segment_timeseries(state, raw, track)

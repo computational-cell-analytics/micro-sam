@@ -1,6 +1,7 @@
 import os
 import unittest
 from shutil import rmtree
+from urllib.parse import urlparse
 
 import zarr
 import z5py
@@ -9,8 +10,10 @@ import pytest
 import requests
 import numpy as np
 
-from skimage.measure import label
+from bioimage_cpp.segmentation import label
+from requests.adapters import HTTPAdapter
 from skimage.data import binary_blobs
+from urllib3.util.retry import Retry
 from micro_sam.v1.util import get_sam_model, set_precomputed
 from micro_sam.util import VIT_T_SUPPORT, SamPredictor, get_cache_directory, _compute_data_signature, _open_embeddings
 
@@ -32,20 +35,38 @@ class TestUtil(unittest.TestCase):
     def test_model_registry(self):
         from micro_sam.v1.util import models
 
-        def check_url(url):
-            try:
-                # Make a HEAD request to the URL, which fetches HTTP headers but no content.
-                response = requests.head(url, allow_redirects=True)
-                # Check if the HTTP status code is one that indicates availability (200 <= code < 400).
-                return response.status_code < 400
-            except requests.RequestException:
-                # Handle connection exceptions
-                return False
+        # The model hosts can respond slowly or drop connections under load, so the requests are retried.
+        retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+        session = requests.Session()
+        session.mount("https://", HTTPAdapter(max_retries=retries))
 
+        # The test fails only for a client error, for example HTTP 404 for a wrong URL.
+        # A host that does not respond is not an error in the registry, so the test is skipped then.
+        invalid_urls, unchecked_urls, unavailable_hosts = [], [], set()
         registry = models()
         for name in registry.registry.keys():
-            url_exists = check_url(registry.get_url(name))
-            self.assertTrue(url_exists)
+            url = registry.get_url(name)
+            host = urlparse(url).netloc
+            if host in unavailable_hosts:
+                unchecked_urls.append(f"{name}: {url} (host unavailable)")
+                continue
+            try:
+                # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
+                with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
+                    status_code = response.status_code
+            except requests.RequestException as e:
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} ({type(e).__name__})")
+                continue
+            if status_code >= 500:
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} (HTTP {status_code})")
+            elif status_code >= 400:
+                invalid_urls.append(f"{name}: {url} (HTTP {status_code})")
+
+        self.assertEqual(invalid_urls, [], "The registry contains invalid model URLs.")
+        if unchecked_urls:
+            self.skipTest("Could not check all model URLs:\n" + "\n".join(unchecked_urls))
 
     @pytest.mark.v1
     def test_get_sam_model(self):
@@ -1032,6 +1053,28 @@ def test_the_training_precision_is_fp32_outside_cuda(device_type):
     from micro_sam.util import training_autocast_dtype
 
     assert training_autocast_dtype(torch.device(device_type)) is None
+
+
+@pytest.mark.parametrize(
+    "cuda_available, has_gpu, cuda_version, expected",
+    [
+        (True, True, "12.9", None),  # PyTorch uses the GPU.
+        (False, False, None, None),  # No NVIDIA GPU.
+        (False, True, None, "CPU-only build"),  # The CPU-only PyTorch on a GPU computer.
+        (False, True, "13.0", "driver may be too old"),  # A CUDA build that cannot use the GPU.
+    ],
+)
+def test_get_gpu_setup_warning(monkeypatch, cuda_available, has_gpu, cuda_version, expected):
+    from micro_sam import util
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(util, "_has_nvidia_gpu", lambda: has_gpu)
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    warning = util.get_gpu_setup_warning()
+    if expected is None:
+        assert warning is None
+    else:
+        assert expected in warning
 
 
 if __name__ == "__main__":
