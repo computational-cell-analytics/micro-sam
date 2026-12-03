@@ -3,27 +3,18 @@
 One job per setting runs the whole pipeline of the setting on one small GPU slice: the predictions of the tuning
 data, the parameter search on the CPUs of the job and the test with the parameters it found (the commands of
 tune_decoder.py and evaluate_decoder.py). The 2d and 3d settings get a second job, which takes tasks of the same
-search and scores the other half of the test samples. A further job computes the reference results (micro-sam2 hvit_t,
-library defaults) that have no result with the current scoring, see `evaluate_decoder.py reference`.
-With '--reference_search', one more job per setting searches the parameters of the reference model itself (the
-registry decoder of hvit_t_cells, same tuning data, grid and stages) and tests it with them. These results are named
-'tuned' and lie next to the ones with the library defaults.
+search and scores the other half of the test samples.
 
     python submit_checkpoint_evaluation.py --checkpoint <root>/checkpoints/hiera_u_hvit_t_cells/best.pt [--dry-run]
-    python submit_checkpoint_evaluation.py --checkpoint <staged checkpoint> --data dense --reference_search dense
     # For a training that still runs: stage the checkpoint when its job has ended, then start the other jobs.
     python submit_checkpoint_evaluation.py --checkpoint <root>/checkpoints/<run>/best.pt --after_job <job id>
-    # Afterwards:
-    python evaluate_decoder.py reference summary
-    python evaluate_decoder.py report -e <root>/evaluation/<staged checkpoint> [--reference_parameters tuned]
 
-The jobs run from a copy of the code that includes the packages micro_sam and torch_em, so another branch can be
-checked out in their working trees while the jobs run. No job waits for the result of another one, and a job that
+The jobs run from a copy of the code that includes the packages micro_sam, torch_em and elf, so another branch can
+be checked out in their working trees while the jobs run. No job waits for the result of another one, and a job that
 is preempted and started again continues: stored predictions, finished sweeps and the result rows of scored samples
-are kept. The sizes of the jobs (JOBS) come from
-the searches of the epoch 25 and epoch 29 checkpoints: about 1200 - 1400 (2d, with the worker jobs), 970 (3d, 105
-crops) and 17 (dense) core hours, 1.6 - 2.9 GB per running task, and 3 (2d), 7 (3d) and 3 (dense) GPU hours for the
-test. '--n_jobs', '--cpus' and '--mem' change them per setting, e.g. for more and smaller jobs.
+are kept. The sizes of the jobs (JOBS) fit searches that took about 1200 - 1400 (2d, with the worker jobs), 970 (3d,
+105 crops) and 17 (dense) core hours, with 1.6 - 2.9 GB per running task, and 3 (2d), 7 (3d) and 3 (dense) GPU hours
+for the test. '--n_jobs', '--cpus' and '--mem' change them per setting, e.g. for more and smaller jobs.
 
 With '--after_job' nothing is staged at submission. A small job that starts when the given job has ended stages the
 checkpoint and writes the paths of the copy to a file, which the other jobs read. They start when it is done. The
@@ -46,14 +37,10 @@ JOBS = {
     "2d": {"cpus": 32, "mem": "48G", "n_jobs": 2},
     "3d": {"cpus": 32, "mem": "64G", "n_jobs": 2},
     "dense": {"cpus": 16, "mem": "40G", "n_jobs": 1},
-    "reference": {"cpus": 8, "mem": "32G", "n_jobs": 1},
-    "reference_search": {"cpus": 16, "mem": "40G", "n_jobs": 1},
     "stage": {"cpus": 2, "mem": "8G", "n_jobs": 1},
 }
 # The time limit of the job that stages the checkpoint ('--after_job'). It needs about a minute.
 STAGE_TIME = "00:30:00"
-# The registry model of the reference, see `tune_decoder.REGISTRY_MODELS`.
-REFERENCE_MODEL = "hvit_t_cells"
 # A job that only takes tasks of a search ends after this time without an open task (the search job is gone).
 WORKER_MAX_IDLE = 3 * 3600
 
@@ -76,7 +63,7 @@ micromamba activate new-stack
 export PYTHONUNBUFFERED=1 PYTORCH_ALLOC_CONF=expandable_segments:True
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 cd {code}
-# The copies of micro_sam and torch_em in the code folder, see `evaluate_decoder.freeze_code`.
+# The copies of micro_sam, torch_em and elf in the code folder, see `evaluate_decoder.freeze_code`.
 export PYTHONPATH={code}${{PYTHONPATH:+:$PYTHONPATH}}
 {setup}
 {commands}
@@ -132,26 +119,17 @@ def stage_command(args):
     os.replace(args.stage_to + ".tmp", args.stage_to)
 
 
-def setting_commands(
-    checkpoint, experiment_folder, data, datasets, job_index, session=None, max_shards=None, params_of=None,
-):
+def setting_commands(checkpoint, experiment_folder, data, datasets, job_index, session=None, max_shards=None):
     """The commands of one job of a setting: predictions, search (or tasks of the search) and test.
 
     'session' is the folder of the search if it is not the one of the checkpoint, e.g. a shell variable for a
     checkpoint that is staged later. 'max_shards' is the number of tasks that the search splits a sweep into.
-    With 'params_of', the staged copy of another checkpoint, there is no search: the job only tests, with the
-    parameters that the search of that checkpoint found.
     """
     cpus, n_jobs = JOBS[data]["cpus"], JOBS[data]["n_jobs"]
-    session = session or tune_decoder.session_folder(params_of or checkpoint, data)
+    session = session or tune_decoder.session_folder(checkpoint, data)
     result = os.path.join(session, "best_parameters.json")
     session_args = f"--checkpoint {checkpoint} --data {data} -e {session}"
-    other = ""
-    if params_of:
-        if not os.path.exists(result):
-            raise SystemExit(f"The search of {params_of} has no result for '{data}': {result}")
-        commands, other = [], " --params_of_other_checkpoint"
-    elif job_index == 0:
+    if job_index == 0:
         shards = f" --max_shards {max_shards}" if max_shards else ""
         commands = [
             f"python tune_decoder.py predict {session_args}",
@@ -169,61 +147,10 @@ def setting_commands(
     # first and then the others, which only fills in what another job left open.
     for shard in [(job_index + offset) % n_jobs for offset in range(n_jobs)]:
         commands.append(
-            f"python evaluate_decoder.py run --checkpoint {checkpoint} -e {experiment_folder} --params {result}"
-            f"{other} --n_shards {n_jobs} --shard_index {shard} --skip_failed --datasets {' '.join(datasets)}"
+            f"python evaluate_decoder.py --checkpoint {checkpoint} -e {experiment_folder} --params {result} "
+            f"--n_shards {n_jobs} --shard_index {shard} --skip_failed --datasets {' '.join(datasets)}"
         )
     return commands
-
-
-def reference_commands(evaluation_common):
-    """The commands that compute the reference results without a result with the current scoring."""
-    datasets = [
-        dataset for dataset, *_ in evaluate_decoder.evaluation_datasets()
-        if evaluate_decoder.is_recomputed(dataset, evaluation_common) and not (
-            (path := evaluate_decoder._reference_result(dataset))
-            and evaluation_common.result_is_current(path, dataset)
-        )
-    ]
-    if not datasets:
-        return datasets, []
-    _, decoder_path = evaluation_common.registry_weight_paths("hvit_t_cells")
-    command = (
-        f"python evaluation/evaluate_automatic_segmentation.py -e {evaluate_decoder.REFERENCE_ROOT} "
-        f"-m {evaluate_decoder.DEFAULT_MODEL_TYPE} --mode ais --skip_tuning -c {decoder_path} "
-        '-d "$dataset" --n_shards 1 --shard_index 0'
-    )
-    return datasets, [
-        f"for dataset in {' '.join(datasets)}; do",
-        f'    {command} || echo "FAILED $dataset"',
-        "done",
-    ]
-
-
-def reference_search_commands(evaluation_common, data, datasets):
-    """The commands that search the parameters of the reference model for one setting and test it with them.
-
-    The search is a session of tune_decoder.py for the staged registry decoder. The test is the command of the
-    reference results with the result of the search instead of the library defaults.
-    """
-    cpus = JOBS["reference_search"]["cpus"]
-    staged, _ = tune_decoder.resolve_checkpoint(REFERENCE_MODEL)
-    session = tune_decoder.session_folder(staged, data)
-    result = os.path.join(session, "best_parameters.json")
-    session_args = f"--checkpoint {staged} --data {data} -e {session}"
-    _, decoder_path = evaluation_common.registry_weight_paths(REFERENCE_MODEL)
-    command = (
-        f"python evaluation/evaluate_automatic_segmentation.py -e {evaluate_decoder.REFERENCE_ROOT} "
-        f"-m {evaluate_decoder.DEFAULT_MODEL_TYPE} --mode ais -c {decoder_path} --params_file {result} "
-        '-d "$dataset" --n_shards 1 --shard_index 0'
-    )
-    return [
-        f"python tune_decoder.py predict {session_args}",
-        f"[ -f {result} ] || python tune_decoder.py search {session_args} --threads {cpus} "
-        f"--slots {cpus // 2} --retry_failed",
-        f"for dataset in {' '.join(datasets)}; do",
-        f'    {command} || echo "FAILED $dataset"',
-        "done",
-    ]
 
 
 def sbatch(script_path, dependency=None, dry_run=False):
@@ -238,11 +165,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", required=True, help="The training checkpoint, or its staged copy.")
     parser.add_argument("--data", nargs="+", default=list(tune_decoder.SETTINGS), choices=tune_decoder.SETTINGS)
-    parser.add_argument("--skip_reference", action="store_true", help="Do not submit the job of the reference.")
-    parser.add_argument(
-        "--reference_search", nargs="+", default=[], choices=tune_decoder.SETTINGS,
-        help="Also search the parameters of the reference model for these settings and test it with them.",
-    )
     parser.add_argument("--partition", default="grete:preemptible")
     parser.add_argument("--gres", default="1g.10gb:1")
     parser.add_argument("--time", default="2-00:00:00")
@@ -261,22 +183,11 @@ def main():
         "--max_shards", type=int, default=None,
         help="Split the sweep of a dataset into this many tasks (default: the one of tune_decoder.py, 16).",
     )
-    parser.add_argument(
-        "--params_of", default=None,
-        help="Do not search: only test, with the parameters of the searches of this staged checkpoint, e.g. an "
-        "earlier epoch of the same training.",
-    )
-    parser.add_argument("--exclude_datasets", nargs="+", default=[], help="Test datasets to leave out.")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run", help="Only write the scripts.")
     args = parser.parse_args()
 
     if args.stage_to:
         return stage_command(args)
-    if args.params_of and args.after_job:
-        parser.error("--params_of needs a staged checkpoint, so it does not go with --after_job.")
-    unknown = set(args.exclude_datasets) - {dataset for dataset, *_ in evaluate_decoder.evaluation_datasets()}
-    if unknown:
-        parser.error(f"--exclude_datasets: not a test dataset: {sorted(unknown)}")
     for field, values, convert in (("n_jobs", args.n_jobs, int), ("cpus", args.cpus, int), ("mem", args.mem, str)):
         for value in values:
             key, _, new = value.partition("=")
@@ -284,7 +195,7 @@ def main():
                 parser.error(f"--{field} {value}: expected <setting>=<value> with a setting in {list(JOBS)}.")
             JOBS[key][field] = convert(new)
 
-    _, evaluation_common = evaluate_decoder.import_evaluation()
+    search, _ = evaluate_decoder.import_search()
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if args.after_job is None:
         name = os.path.basename(tune_decoder.resolve_checkpoint(args.checkpoint)[0])[:-len(".pt")]
@@ -319,12 +230,6 @@ def main():
             ))
         return path
 
-    def setting_datasets(data):
-        return [
-            dataset for dataset, *_ in evaluate_decoder.evaluation_datasets()
-            if evaluate_decoder.data_type(dataset, evaluation_common) == data and dataset not in args.exclude_datasets
-        ]
-
     jobs = {}
     logs = os.path.join(folder, "logs", "slurm")
     stage_job = None
@@ -347,43 +252,25 @@ def main():
         print(f"decstage_{suffix}: job {stage_job}, stages {source}")
 
     for data in args.data:
-        datasets = setting_datasets(data)
+        datasets = [
+            dataset for dataset, *_ in evaluate_decoder.evaluation_datasets() if search.data_type(dataset) == data
+        ]
         first = None
         for job_index in range(JOBS[data]["n_jobs"]):
             job_name = f"deceval_{data}_{suffix}" + (f"_{job_index}" if JOBS[data]["n_jobs"] > 1 else "")
             commands = setting_commands(
                 checkpoint, experiment_folder, data, datasets, job_index,
                 session=session_root and os.path.join(session_root, data), max_shards=args.max_shards,
-                params_of=args.params_of,
             )
             path = write(job_name, data, logs, commands, setup=setup)
             # A job that takes tasks of a search starts once the job of the search has started. All jobs wait for
             # the staged checkpoint, if a job stages it.
             dependencies = ([f"afterok:{stage_job}"] if stage_job else []) + (
-                [f"after:{first}"] if job_index and not args.params_of else []
+                [f"after:{first}"] if job_index else []
             )
             jobs[job_name] = sbatch(path, dependency=",".join(dependencies) or None, dry_run=args.dry_run)
             first = first or jobs[job_name]
             print(f"{job_name}: job {jobs[job_name]}, {len(datasets)} test datasets")
-
-    reference_logs = os.path.join(evaluate_decoder.REFERENCE_ROOT, "logs", "slurm")
-    for data in args.reference_search:
-        datasets = setting_datasets(data)
-        job_name = f"decref_search_hvit_t_{data}"
-        path = write(job_name, "reference_search", reference_logs, reference_search_commands(
-            evaluation_common, data, datasets
-        ))
-        jobs[job_name] = sbatch(path, dry_run=args.dry_run)
-        print(f"{job_name}: job {jobs[job_name]}, {len(datasets)} test datasets")
-
-    if not args.skip_reference:
-        datasets, commands = reference_commands(evaluation_common)
-        if commands:
-            path = write("decref_hvit_t", "reference", reference_logs, commands)
-            jobs["decref_hvit_t"] = sbatch(path, dry_run=args.dry_run)
-            print(f"decref_hvit_t: job {jobs['decref_hvit_t']}, {len(datasets)} datasets: {datasets}")
-        else:
-            print("Every recomputed dataset has a current reference result.")
 
     if args.dry_run:
         return
