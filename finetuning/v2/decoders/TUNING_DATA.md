@@ -1,181 +1,73 @@
 # Tuning and test data of the post-processing search (cells)
 
-State of 2026-11-27, branch `ais-hiera-training`. The tables are read from the code: the tuning pools are
-`parameter_search.IN_DOMAIN_CELLS`, the pinned tuning crops `evaluation/tuning_crops.json`, the test panels
-`PANEL_DATASETS` of `scripts/plotting/v2/for_paper/plots_for_figure{2,3}.py`, and the counts `common.n_samples`.
+The tables are read from the code: the tuning pools are `parameter_search.IN_DOMAIN_CELLS`, the pinned tuning crops
+`evaluation/tuning_crops.json`, the test panels `PANEL_DATASETS` of
+`scripts/plotting/v2/for_paper/plots_for_figure{2,3}.py`, and the counts `common.n_samples`.
 
-## What changed (2026-11-20 / 21)
+## Scoring rules
 
-The tiles of the datasets that scored low in the 3D search were checked by hand (`select_tune_tiles.py`). The data
-is fine; three datasets were scored in a way that does not fit them.
+The parameter search and the test score the same way (`parameter_search.compute_metrics`,
+`common.run_dataset_evaluation`).
 
-| dataset | finding | now |
-|---|---|---|
-| `platynereis_cells` | Half of each tuning volume is an unlabelled halo that shows cells; label zero inside marks cells that were left out; many label ids are no cells (a few hundred voxels on 1-2 sections). | Multicut + CREMI score, in tuning and test (`common.DATASETS_DENSE`). Label zero and the neuropil label are not scored (`common.CREMI_IGNORE_LABEL`, since 2026-11-27 the rule of every dense dataset). Tuning reads the volumes inside the bounding box of their labels (`common.PLATYNEREIS_CELLS_VAL_ROIS`), 6 tiles. The test crops already tile the labelled box of volume 9. |
-| `synapsenet_compartments` | Label zero (2-46 % of a tile) marks unannotated parts; more than half of the objects are fragments below 1000 voxels next to compartments of 1e5-1e6 voxels. | Multicut + CREMI score, in tuning and test; label zero not scored. One tile per tuning tomogram, 8 tiles. |
-| `cartocell` | The cells are thin (about 12 x 17 x 17 voxels): the ground truth shrunk by one voxel scores mSA 0.01. The 2 volumes of the validation folder are of the `train_M1` acquisition ("cyst ..."), which the test split does not hold. | Flow-based segmentation, ranked and compared by SA50 (`common.DATASETS_SA50`). Tuning on 9 tiles of the 6 test volumes that moved into tuning (`common.CARTOCELL_TUNING_TEST_VOLUMES`); the test split holds the other 54 volumes (68 crops). |
+- **Dense datasets** (`common.DATASETS_DENSE`: the neurite volumes, `platynereis_cells` and
+  `synapsenet_compartments`) are segmented with the multicut and ranked by the CREMI score. The two EM cell
+  datasets are in this group because their objects fill the volume and their labels hold many small fragments next
+  to the large objects, which mSA counts like the large ones.
+- **Label zero** is the ignore label of every dataset that is scored by the CREMI score (`common.cremi_metrics`,
+  `common.CREMI_IGNORE_LABEL`): its voxels are left out of the ground truth and of the segmentation. It marks voxels
+  without annotation (53 % of the `xpress`, 43 % of the `liconn`, 35 % of the `synapseweb` test crops; `cremi` and
+  `fafb` have none). The dense segmentation has no background, so its segments there would count as splits of one
+  object. The results hold `ignored_fraction`, the share of these voxels.
+- **Slivers**: the light microscopy volumes and `densecell` (`common.SLIVER_DATASETS`) are scored on crops of 32
+  slices, which cut almost every object, and a part of the pieces is a sliver of a cell that lies outside the crop.
+  An object that touches a face of its crop and is smaller than a tenth of the median object of its dataset
+  (`common.SLIVER_FRACTION`) is a sliver (`common.exclude_slivers`): it is cleared in the ground truth, the
+  segmentation is cleared in its place, and the predicted objects on a crop face below the same size are dropped.
+  A crop whose objects are all slivers is skipped. The size per dataset and split is measured on the ground truth
+  of all crops of the split and stored in `evaluation/sliver_sizes.json`. The results hold `gt_slivers`, the number
+  of ground-truth slivers left out. The EM organelle volumes keep their scoring.
+- **SA50 for `cartocell`** (`common.DATASETS_SA50`): its cells are thin (about 12 x 17 x 17 voxels), so the ground
+  truth shrunk by one voxel already scores mSA 0.01. It is ranked and reported by SA50 instead of mSA.
+- **Annotated regions**: the search scores inside `valid_roi` and with `common.LABELLED_ONLY_DATASETS` like the
+  test, so predictions in tissue without annotation are no false positives.
+- **Connected components** are applied to the labels of every tuning and test crop after cropping
+  (`common.load_volume`; label zero is kept), so the pieces of an id that do not touch in the crop are separate
+  objects.
+- **Stored results**: a result, sample row or sweep of a dense dataset without `ignored_fraction`, or of a sliver
+  dataset without `gt_slivers`, was scored before these rules and is computed again (`common.result_is_current`,
+  `parameter_search.sweep_cache_is_current`, `sweep_is_done`).
 
-Code: `evaluation/common.py` (pools, regions, ignore label), `evaluation/parameter_search.py` (criterion `sa50`,
-CREMI score without label zero, a stored sweep without its ranking metric is recomputed),
-`evaluation/tuning_crops.json`, `decoders/evaluate_decoder.py` (`report` compares SA50 for cartocell and lists it
-apart from the mSA means), `decoders/tune_set.py`, `decoders/select_tune_tiles.py` (new), tests in
-`test/test_parameter_search.py`.
+## Tuning crops
 
-Update 2026-11-21 (search and test of the Hiera-U checkpoint of epoch 25, see README.md):
-- The reference results (micro-sam2 hvit_t, library defaults) are in
-  `<decoder_training>/evaluation/reference_hvit_t/`: a copy of the registry evaluation, with `platynereis_cells`,
-  `synapsenet_compartments` (multicut, CREMI score) and `cartocell` (54 test volumes) recomputed.
-- The search has a boundary stage (2D, 3D: `boundary_weight`, `boundary_mask_threshold`; dense: `boundary_weight`,
-  which mixes the predicted boundary into the multicut boundary map) and, for 2D and 3D, a `min_size` stage that
-  gives the best `min_size` per tuning dataset. The test uses the best parameters over the tuning datasets of a
-  setting with the `min_size` of the dataset where it has tuning data (the "tuned in" column below).
-- Of the 3094 2D tuning samples 20 have no labelled object and are not scored (pannuke 11, histo_miner 3,
-  neurips_cellseg_label_free 2, tsakiroglou 2, enseg 1, livecell 1).
-- The test of the new decoder also scores the four supplement datasets.
+OOD datasets are never tuned on. The 3D and dense datasets tune on crops of up to 32 x 512 x 512 of their held-out
+data; where one center crop per volume does not represent the data, the crops are pinned in
+`evaluation/tuning_crops.json` (the `note` of an entry says how it was placed).
 
-Update 2026-11-23 (after the comparison of the epoch 25 checkpoint with the reference,
-`TUNING_EVALUATION_RESULTS.md`; the search of that checkpoint ran with the pools before this change):
-- `orgline` is in the 2D pool with its validation split (515 images, 11 of them without a labelled object). A third
-  of its test images hold one organoid of about 100000 pixels, which got no seed with the parameters found without
-  it; no other 2D tuning dataset has such objects. The broad grid holds the longer flow travel these objects need:
-  on the validation split the epoch 25 checkpoint scores mSA 0.287 at the 2D winner (`n_iter` 50, `dt` 1) and 0.379
-  at twice the travel, the same for `n_iter` 50 with `dt` 2 (the form in the grid) and `n_iter` 100 with `dt` 1.
-- (Reverted on 2026-11-27, see below.) `liconn` and `xpress` are out of the dense pool. They are no EM volumes (expansion microscopy, X-ray), have one
-  tuning crop each and decided the dense parameters: without them the search gives the parameters of the reference.
-  Both are still evaluated: `liconn` in the EM neurites panel, `xpress` with the supplement datasets
-  (`evaluate_decoder.SUPPLEMENT_DATASETS`; it is not in the panel because its test data is a single slab of 20
-  slices).
-- `plantseg_root` and `nucverse3d` tune on 10 tiles each that are placed like their test crops
-  (`tune_set.TEST_LIKE`): tiles centered in the tuning region (`tile_starts(centered=True)`, which reproduces the
-  test crops of `eval_crops.json`), without the tiles below 20 % of the median object count, and of these 10 that
-  are spread over the volumes and over the object counts (`parameter_search.spread_tiles`). No model score enters
-  the choice. Both scored lower on their tuning crops than on the test crops, which came from the crops and not
-  from the volumes:
-  - `plantseg_root`: the center crops of the two volumes sit in the dense core of the root (36 and 46 cells); 72
-    of the 98 test crops hold at most 20 cells, and the test crops with more than 20 score as low as the center
-    crops did (0.21-0.23 against 0.39 for the crops with at most 10 cells, epoch 25 checkpoint). The 10 tiles hold
-    3-39 cells (8 of the first volume, 2 of the second).
-  - `nucverse3d`: one center crop per collection made the glia slab (11 slices, mSA 0.09) a third of the tuning
-    data; it is 2 of the 54 test crops. Now: 1 glia, 5 liver and 4 liver_hcc tiles.
-- The light microscopy volumes and `densecell` (`common.SLIVER_DATASETS`, 28 datasets) are scored without slivers,
-  in the parameter search and in the test (user, 2026-11-23). The volumes are scored on crops of 32 slices, which
-  cut almost every object (99 % of the `plantseg_root` cells), and a part of the pieces is a sliver of a cell
-  that lies outside the crop: 48 of the 164 objects in the `plantseg_root` tuning tiles have fewer than 1000 voxels
-  and all of them are cut, while the smallest whole cell of the tuning volumes has 31000.
-  - Rule (`common.exclude_slivers`): an object that touches a face of its crop and is smaller than a tenth of the
-    median object of its dataset (`common.SLIVER_FRACTION`) is a sliver. It is cleared in the ground truth, the
-    segmentation is cleared in its place, and the predicted objects on a crop face below the same size are
-    dropped. A crop whose objects are all slivers is skipped.
-  - The size per dataset and split is measured on the ground truth of all crops of the split
-    (`parameter_search.py prepare --sliver_sizes`, about 5 minutes with 4 processes) and stored in
-    `evaluation/sliver_sizes.json` with the median and the number of slivers. It has to be measured again when the
-    crops of a dataset change. Examples (test split): `plantseg_root` 4217 voxels (619 of 1931 objects are
-    slivers), `pnas_arabidopsis` 676 (6209 of 43130), `nucverse3d` 330 (463 of 3612), `celegans_atlas` 85 (194 of
-    3102), `embedseg_organoid` 4243 (0 of 192).
-  - The results hold `gt_slivers` (the number of ground-truth slivers left out) and, in the test,
-    `mSA_with_slivers` (the score from before, to check a rescoring against the old results). A result, sample row
-    or sweep of these datasets without `gt_slivers` counts as not computed (`common.result_is_current`,
-    `parameter_search.sweep_cache_is_current`, `sweep_is_done`), and `evaluate_decoder.py report` does not compare
-    a result with slivers with one without.
-  - Effect on the tuning tiles of the epoch 25 checkpoint with the 3D winner (mSA with / without slivers):
-    `plantseg_root` 0.256 / 0.353 (58 of 164 objects are slivers), `nucverse3d` 0.307 / 0.342 (73 of 632). The
-    order of the `min_size` values does not change (table in `<root>/param_analysis/tune_set/min_size_20261123/`).
-  - The EM organelle volumes keep their scoring, so the results of the EM organelle models are not touched. The
-    dense datasets are scored by the CREMI score, which has no objects to leave out.
+- `plantseg_root`, `nucverse3d`, `gonuclear`, `celegans_atlas` and `embedseg_platy_nuclei` tune on up to 10 tiles
+  that are placed like their test crops (`tune_set.py`): tiles centered in the tuning region, without the tiles
+  below 20 % of the median object count, spread over the volumes and over the object counts
+  (`parameter_search.spread_tiles`). No model score enters the choice. The center crops of `plantseg_root` sit in
+  the dense core of the root (36 and 46 cells, while 72 of the 98 test crops hold at most 20), and one crop per
+  collection of `nucverse3d` made the glia slab a third of the tuning data (2 of its 54 test crops).
+- `nis3d` and `densecell` take all edge-aligned tiles of their slab (`tune_set.py`).
+- `cartocell` ships only two small validation volumes of another acquisition, so six of its 60 test volumes tune
+  instead (`common.CARTOCELL_TUNING_TEST_VOLUMES`, 9 tiles placed by hand); the test split holds the other 54.
+- `platynereis_cells` is read inside the bounding boxes of its labels (`common.PLATYNEREIS_CELLS_VAL_ROIS`; half of
+  each tuning volume is an unlabelled halo) and tunes on the 6 tiles of these boxes. `synapsenet_compartments`
+  tunes on one tile per tuning tomogram, its whole tuning region.
+- `orgline` is in the 2D pool because a third of its test images hold one organoid of about 100000 pixels, which
+  needs a longer flow travel than any other 2D tuning dataset.
+- Of the 2D tuning samples, 31 have no labelled object and are not scored.
 
-- The other 3D datasets with more tuning data are extended to at most 10 crops (user, 2026-11-23); the 3D tuning
-  set has 105 crops (66 before 2026-11-23):
-  - `gonuclear` (1 -> 10), `celegans_atlas` (3 -> 10) and `embedseg_platy_nuclei` (1 -> 3) take tiles placed like
-    their test crops, like `plantseg_root` and `nucverse3d` (`tune_set.TEST_LIKE`).
-  - `nis3d` (1 -> 4) and `densecell` (1 -> 4) take all edge-aligned tiles of their slab: it holds one tile of
-    512 pixels without overlap, the same as the center crop. The `nis3d` tiles overlap by 46 pixels, the
-    `densecell` tiles (15 slices, 800 x 800) by 224.
-  - Unchanged: `pnas_arabidopsis` (20), `embedseg_organoid` (11) and `phmamm` (10) keep one center crop per volume,
-    `cartocell` its 9 tiles placed by hand. `wing_disc` (2), `embedseg_mouse_skull` (1) and `embedseg_platy_ish`
-    (1) have no further tile.
-- `tune_decoder.py` refuses stored predictions that belong to other tuning crops (they are stored by sample
-  index), and a search that is started again runs the sweeps of a later stage again if their combinations changed
-  (`parameter_search.sweep_has_params`).
+After a change of the test or tuning crops:
 
-Update 2026-11-27 (scoring of the dense datasets; user decision):
-- Label zero is the ignore label of every dataset that is scored by the CREMI score, in the parameter search and
-  in the test (`common.cremi_metrics`, `common.CREMI_IGNORE_LABEL`): its voxels are left out of the ground truth
-  and of the segmentation. Before, this held only for `platynereis_cells` and `synapsenet_compartments`; for the
-  other dense datasets label zero was scored as one object, and the segments of the dense mode (which has no
-  background) in it counted as splits. Label zero covers 53 % of the `xpress`, 43 % of the `liconn`, 35 % of the
-  `synapseweb`, 22 % of the `microns_basil`, 21 % of the `humanneurons`, 19 % of the `zebrafinch_j0126` and
-  `snemi` and 17 % of the `nisb` test crops; `cremi` and `fafb` have none, so their scores do not change. One
-  tuning crop each at the dense baseline, CREMI score with / without label zero: `zebrafinch_j0126` 1.333 / 0.298,
-  `liconn` 2.404 / 0.372, `xpress` 2.507 / 2.269, `hemibrain` 0.086 / 0.060.
-- `liconn` and `xpress` are in the dense pool again (8 datasets, 21 crops). They had decided the dense parameters
-  at the cost of the EM datasets because about half of their tuning crops is label zero.
-- The results hold `ignored_fraction` (the share of the voxels with label zero) and, in the test,
-  `cremi_with_zero` (the score from before, to check a recomputation against the old results). A result, sample
-  row or sweep of a dense dataset without `ignored_fraction` counts as not computed (`common.result_is_current`,
-  `parameter_search.sweep_cache_is_current`, `sweep_is_done`), and `evaluate_decoder.py report` does not compare
-  a result with the old scoring with one with the new scoring.
-- Connected components are applied to the labels of every tuning and test crop after cropping
-  (`common.load_volume`, `skimage.measure.label` with full connectivity; label zero is kept), so the pieces of an
-  id that do not touch in the crop are separate objects. This was the case before; a test checks it now.
-- Stale until they are computed again: every dense search and dense test result from before 2026-11-27, i.e. the
-  neurite numbers in `TUNING_EVALUATION_RESULTS.md` (epoch 25), the dense rows of the epoch 29 report of
-  2026-11-26, the neurite results of the baselines and of the other micro-sam2 models in the figure tables, and the
-  dense library defaults of `hvit_s`, `hvit_b` and `hvit_l` (`micro_sam/_model_settings.py`), which come from a
-  search with the old scoring. The dense defaults of `hvit_t` are the result of its search of 2026-11-27 (beta 0.4,
-  density_threshold 3.0, sigma 0.25, n_iter 100, dt 0.5; before: beta 0.5, sigma 0.5, n_iter 50). The old
-  results of the epoch 29 checkpoint and of the reference are in `superseded_20261127_zero_label/` folders next
-  to the new ones.
-- The reference model (registry `hvit_t_cells` decoder) gets its own dense search with the same tuning data, grid
-  and stages (`tune_decoder.py --checkpoint hvit_t_cells`), and a test with its result next to the test with the
-  library defaults (`submit_checkpoint_evaluation.py --reference_search dense`, `evaluate_decoder.py report
-  --reference_parameters tuned`).
+```bash
+python tune_set.py candidates && python tune_set.py write        # only for the crops that tune_set.py places
+python ../evaluation/parameter_search.py prepare --sliver_sizes --threads 4 [-d <datasets>]   # about 5 minutes
+```
 
-Open:
-- The figure tables (collector script of the baselines) and the other micro-sam2 models hold neurite results with
-  the old CREMI scoring.
-- The figure tables (collector script of the baselines) read mSA for cartocell.
-
-## Next steps: rerunning the search and the evaluations
-
-Nothing ran with the tuning data and the scoring of 2026-11-23 yet. `<root>` is
-`/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/decoder_training`, `<ckpt>` the staged checkpoint, e.g.
-`hiera_u_hvit_t_cells_epoch25_1b75589f`. Commands run in `finetuning/v2/decoders`; the Slurm options used so far
-are in `README.md` (search drivers and test arrays on `grete:preemptible`, 10 GB slice, `--requeue`).
-
-1. Check the measured sizes: `sliver_sizes.json` has to be measured again after any change of test or tuning
-   crops (`python ../evaluation/parameter_search.py prepare --sliver_sizes --threads 4 [-d <datasets>]`, 5
-   minutes). It is current for the crops of this commit; a test in `test/test_parameter_search.py` checks the number
-   of tuning crops it was measured on.
-2. Search, per setting (`tune_decoder.py predict`, then `search`; or `submit` for both as Slurm jobs):
-   - 3D: use a new session for a checkpoint that was searched before. The session of the epoch 25 checkpoint
-     (`<root>/tuning/<ckpt>/3d`) holds predictions of the old crops for 7 datasets, which `tune_decoder.py`
-     refuses, and sweeps scored with slivers. Either move that folder aside or pass `-e <new session>` to
-     `predict` and `search` (`submit` has no such option). 105 tiles instead of 66, and the sliver scoring adds
-     about 7 %: expect about 1.7 times the earlier search, which took 24 h on 8 threads plus 7 h on 64 threads.
-   - 2D: the stored session can continue. `predict` adds `orgline` (515 images), `search` reuses the sweeps of the
-     other 30 datasets, sweeps `orgline` and runs the later stages again where the best combinations change.
-   - Dense: a session from before 2026-11-27 was scored with label zero as an object. Its sweeps count as not
-     computed; move `tuning/`, `params/`, `selection/`, `queue/` and `best_parameters.json` aside and keep
-     `predictions/` (`predict` adds `liconn` and `xpress`). The epoch 29 search took about 3 h on 16 CPUs.
-   - A checkpoint that was not searched before needs nothing special.
-3. Test of the checkpoint with the new parameters: `evaluate_decoder.py submit --checkpoint <staged checkpoint>
-   -e <new folder> --data <setting> --params <session>/best_parameters.json`, one array per setting. Use a new
-   evaluation folder: a stored `..._ais_tuned_...` result is taken as done whatever parameters it was computed
-   with. Only the results of the volumes scored without slivers are recognised as outdated.
-4. Reference (micro-sam2 hvit_t, library defaults): `evaluate_decoder.py reference submit` recomputes the 23
-   datasets that `reference summary` lists (137 array tasks), then `reference summary`. Before using it, compare
-   the column `mSA_with_slivers` of the recomputed results with the mSA of the copied results
-   (`reference_hvit_t/sources.json` names them): the copies come from three registry runs
-   (`v6_cells_registry_evaluation{,_crops32,_isotropic}`) with two checkpoint ids, and the recomputation has to
-   reproduce them before the scores without slivers are compared.
-5. Report: `evaluate_decoder.py report -e <new folder>`. It lists the datasets where only one of the two results
-   is scored without slivers instead of comparing them.
-6. Not part of this folder: the 3D light microscopy results of the baselines and of the other micro-sam2 models in
-   the figure tables were scored with slivers. `evaluate_automatic_baselines.py` and
-   `evaluate_automatic_segmentation.py` compute them again when they are run on the same folders
-   (`common.result_is_current`); until then these tables and the new results differ in the scoring.
-7. Optional: the diagnostics of the loss investigation (`<root>/evaluation/diag_epoch25_*`) were scored with
-   slivers as well.
+`tune_decoder.py` refuses stored predictions that belong to other tuning crops, so a checkpoint that was searched
+before needs a new session folder (`-e`) for the datasets whose crops changed.
 
 ## Settings
 
