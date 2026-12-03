@@ -467,6 +467,8 @@ def models():
         base_url="",
         registry=FINETUNED_HASHES,
         urls=FINETUNED_URLS,
+        # The model hosts can fail temporarily. pooch waits 1 s to 10 s between the attempts.
+        retry_if_failed=10,
     )
     return registry
 
