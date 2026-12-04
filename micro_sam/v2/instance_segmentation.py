@@ -33,7 +33,7 @@ import torch
 from bioimage_cpp.utils import Blocking
 
 from micro_sam.v1.inference import _merge_segmentations
-from micro_sam.v2.postprocessing import flow_instance_segmentation, run_multicut
+from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_boundary_map, run_multicut
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.util import (
@@ -1083,7 +1083,8 @@ def _segment_from_predictions(prediction: np.ndarray, mode: str = "sparse", **kw
         mode: The segmentation mode. 'sparse' uses flow-based segmentation (LM data, 2d and 3d),
             'dense' uses multicut-based segmentation (EM data, 2d and 3d).
         kwargs: Additional parameters forwarded to the postprocessing function
-            (`flow_instance_segmentation` for 'sparse', `run_multicut` for 'dense').
+            (`flow_instance_segmentation` for 'sparse', `run_multicut` for 'dense'). For 'dense', 'boundary_weight'
+            mixes the predicted boundary into the boundary map, see `multicut_boundary_map`.
 
     Returns:
         The instance segmentation, uint32 array with the spatial shape of the prediction.
@@ -1095,10 +1096,8 @@ def _segment_from_predictions(prediction: np.ndarray, mode: str = "sparse", **kw
         )
     foreground = prediction[0]
     if mode == "dense":
-        boundary_map = foreground.max() - foreground
-        denom = boundary_map.max()
-        if denom > 0:
-            boundary_map = boundary_map / denom
+        kwargs = dict(kwargs)
+        boundary_map = multicut_boundary_map(foreground, prediction[4], kwargs.pop("boundary_weight", None))
         # Multicut uses the in-plane (y, x) distance channels.
         distances = np.stack([prediction[2], prediction[3]])
         # run_multicut takes a volume, so 2d data runs as a single slice, which has no z-edges.
@@ -1163,6 +1162,10 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         prediction pipeline. If `batch_size` is None, candidate sizes are benchmarked and a
         throughput-efficient batch is selected independently on every CUDA device. `normalization`
         overrides the per-block input normalization, which defaults to the 2nd / 98th percentile.
+
+        `raw` is grayscale, (Y, X) or (Z, Y, X), or has a trailing axis of 3 channels, (Y, X, 3) or (Z, Y, X, 3).
+        A grayscale input is repeated into the 3 encoder channels. The channels of a 3-channel input are passed on
+        as they are, each normalized on its own, as in training (e.g. TissueNet: membrane, nucleus, zeros).
         """
         from torch_em.util.prediction import predict_with_halo_pipelined
         from micro_sam.v2.normalization import normalize_raw
@@ -1176,7 +1179,9 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
             return normalization(crop)
 
         def _preprocess(crop):
-            return np.concatenate([_normalize(crop)] * 3, axis=0)
+            # The crop is channels-first: one grayscale channel, repeated for the encoder, or three channels.
+            normalized = _normalize(crop)
+            return normalized if normalized.shape[0] == 3 else np.concatenate([normalized] * 3, axis=0)
 
         def _predict(this_model, inputs):
             # The pipeline writes numpy blocks, which have no bfloat16.
@@ -1187,18 +1192,28 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
             return _predict(this_model, inputs.clamp(0.0, 1.0))
 
         is_3d = ndim == 3
-        block_shape, block_halo = _block_shape_and_halo(tuple(raw.shape), ndim, tile_shape, halo)
-        n_blocks = _n_blocks(tuple(raw.shape), ndim, block_shape)
+        if raw.ndim == ndim + 1:
+            if raw.shape[-1] != 3:
+                raise ValueError(
+                    f"Expected a trailing axis of 3 channels for a {ndim}d input with channels, got shape {raw.shape}."
+                )
+            input_ = np.moveaxis(raw, -1, 0).astype("float32")
+        elif raw.ndim == ndim:
+            input_ = raw[np.newaxis].astype("float32")
+        else:
+            raise ValueError(f"Expected a {ndim}d input with an optional trailing channel axis, got shape {raw.shape}.")
+        spatial_shape = tuple(input_.shape[1:])
+        block_shape, block_halo = _block_shape_and_halo(spatial_shape, ndim, tile_shape, halo)
+        n_blocks = _n_blocks(spatial_shape, ndim, block_shape)
         if pbar_init is not None:
             desc = "Automatic segmentation (volume)" if is_3d else "Automatic segmentation"
             pbar_init(n_blocks, desc)
 
         if is_3d:
-            input_ = raw[np.newaxis].astype("float32")
-            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, *raw.shape), dtype="float32")
+            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, *spatial_shape), dtype="float32")
         else:
-            input_ = raw[np.newaxis, np.newaxis].astype("float32")
-            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, 1, *raw.shape), dtype="float32")
+            input_ = input_[:, np.newaxis]
+            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, 1, *spatial_shape), dtype="float32")
 
         img_size = getattr(getattr(self._model, "encoder", None), "img_size", 1024)
         resize_model = ResizeLongestSideWrapper(self._model, img_size)
@@ -1304,7 +1319,8 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         """Run the UniSAM2 inference and store foreground and distance predictions.
 
         Args:
-            image: The input image, shape (Y, X) for 2d or (Z, Y, X) for 3d.
+            image: The input image, shape (Y, X) for 2d or (Z, Y, X) for 3d, optionally with a trailing axis of
+                3 channels that are passed to the encoder as they are (see `_run_full_inference`).
             ndim: The number of spatial dimensions (2 or 3).
             image_embeddings: Optional precomputed image embeddings. If given, only the decoder runs.
             i: Index for the image data. Unused here, kept for interface compatibility.

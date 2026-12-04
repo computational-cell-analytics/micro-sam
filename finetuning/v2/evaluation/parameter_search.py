@@ -5,15 +5,20 @@
 1. A broad grid on the validation split of every dataset. 3d APG screens its prompt axes on a few volumes first,
    and then sweeps its selection axes for the best prompt combinations.
 2. Rounds that sweep one step past every grid edge that the best combination sits on.
-3. For APG, the best combinations with each refinement mode.
+3. For APG, the best combinations with each refinement mode. For AIS, the best combinations with the parameters of
+   the predicted boundary (BOUNDARY_GRID), and for sparse AIS the winner with every 'min_size' (MIN_SIZE_VALUES),
+   which gives the best 'min_size' per dataset ('selection/<data>_ais/<model>.json').
 The best combination has the best mean relative score over the datasets: the score of a dataset over its best score.
+The volumes of `common.SLIVER_DATASETS` are scored without the slivers of cut objects, like in the test
+(`common.exclude_slivers`).
 It runs here, or with '--slurm' as Slurm job arrays. Finished sweeps are kept, so a search resumes where it stopped.
 The models are the registry models of `micro_sam.v2.util` with a decoder, e.g. 'hvit_b_cells'. A run downloads
 them first.
 
 'sweep' runs one sweep per dataset and writes it to '<tuning_root>/<mode>/<model_type>/<checkpoint_id>/', the layout
 that `common.read_tuned_params` reads. 'worker' is the Slurm worker of 'run --slurm'. 'prepare' writes the tuning
-crops (tuning_crops.json) and the mock 2d slices of the nucleus volumes that the EM organelle searches tune on.
+crops (tuning_crops.json) and the mock 2d slices of the nucleus volumes that the EM organelle searches tune on, or
+with '--sliver_sizes' the size bound of the slivers (sliver_sizes.json).
 
 Usage examples:
     python parameter_search.py run -e <exp> -m hvit_b_cells
@@ -29,6 +34,7 @@ import json
 import math
 import time
 import shlex
+import socket
 import argparse
 import warnings
 import itertools
@@ -55,14 +61,18 @@ from bioimage_cpp.segmentation import label as connected_components, watershed
 
 from bioimage_py.evaluation import symmetric_best_dice_score
 
-from micro_sam.v2.postprocessing import watershed_heightmap, _compute_flow_density
+from micro_sam.v2.postprocessing import multicut_boundary_map, watershed_heightmap, _compute_flow_density
 from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, models as model_registry
 
 from common import (
+    DATASETS_SA50, cremi_metrics,
     DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING, VAL_SPLITS, VAL_Z_RANGE,
-    EM_NUCLEUS_MOCK_2D_ROOT, GT_MIN_SIZE_2D, CROP_SHAPE_3D, DATA_ROOT, MODEL_TYPES, MODES, TUNING_CROPS,
-    VOLUME_SPEED_OPTIONS, build_model, check_data_download, drop_severed_objects, em_roi, get_data_paths,
-    has_val_split, load_data, load_evaluation_sample_2d, load_evaluation_sample_3d, n_samples, predict_unisam2,
+    EM_NUCLEUS_MOCK_2D_ROOT, GT_MIN_SIZE_2D, CROP_SHAPE_3D, DATA_ROOT, LABELLED_ONLY_DATASETS, MODEL_TYPES, MODES,
+    SLIVER_DATASETS, SLIVER_FRACTION, SLIVER_SIZES, TUNING_CROPS, VOLUME_SPEED_OPTIONS, build_model,
+    check_data_download, dataset_slivers, drop_severed_objects, em_roi, exclude_slivers, has_scored_objects,
+    cut_objects, get_data_paths, has_val_split, keep_labelled_objects, load_data, load_evaluation_sample_2d,
+    object_sizes,
+    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_unisam2, scoring_marker,
     read_tuned_params, resolve_checkpoint_identity, sorted_path_pairs, use_tmpdir_for_embeddings, val_z_range,
     _read_crops, _read_window,
 )
@@ -200,20 +210,44 @@ GRID_PRESETS = ("default", *PRESET_GRIDS_2D)
 APG_PROPOSAL_KEYS = ("candidate_threshold", "sigma", "foreground_threshold", "n_iter", "dt", "min_candidate_size")
 
 # Sparse-flow parameters that determine the (expensive) convergence-density map. Combos that share
-# these reuse a cached density. Only 'density_threshold', 'foreground_weight' and 'min_size' (the cheap
-# seed + watershed + size-filter steps) then vary on top. See score_image_sparse_cached.
+# these reuse a cached density. Only 'density_threshold', 'foreground_weight', 'min_size' and the boundary
+# parameters (the cheap seed + watershed + size-filter steps) then vary on top. See score_image_sparse_cached.
 FLOW_DENSITY_KEYS = ("foreground_threshold", "sigma", "n_iter", "dt")
 
 # Dense-multicut parameters that determine the (expensive) slice-wise oversegmentation and RAG.
 # Combos that share these reuse a cached oversegmentation. Only 'beta' (the cheap edge-cost +
 # multicut-solve step) then varies on top. See score_image_dense_cached.
-OVERSEG_KEYS = ("density_threshold", "sigma", "n_iter", "dt")
+OVERSEG_KEYS = ("density_threshold", "sigma", "n_iter", "dt", "boundary_weight")
 
-# Metric the grid is ranked by, and whether lower is better. 'msa' (mean segmentation accuracy) is
-# maximised; 'cremi' (a VI + adapted-Rand combination for neuron segmentation) is minimised.
-CRITERION_ASCENDING = {"msa": False, "cremi": True}
+# The boundary stage of the AIS search: the predicted object boundary (channel 4) is not part of the broad grids,
+# its parameters are swept on the best combinations of the broad grid and its edge rounds, see `boundary_combos`.
+# Sparse: 'boundary_weight' adds the boundary as a ridge to the watershed height map and 'boundary_mask_threshold'
+# keeps the first watershed off the boundary pixels (`flow_instance_segmentation`). Dense: 'boundary_weight' mixes
+# the boundary into the boundary map of the multicut (`multicut_boundary_map`).
+BOUNDARY_GRID = {
+    "sparse": {"boundary_weight": [0, 0.25, 0.5, 1.0], "boundary_mask_threshold": [None, 0.3, 0.5, 0.7]},
+    "dense": {"boundary_weight": [0.25, 0.5, 0.75, 1.0]},
+}
+# The best combinations (sparse) or oversegmentation settings (dense) that the boundary stage starts from.
+BOUNDARY_TOP = {"sparse": 20, "dense": 10}
+# The 'min_size' values that are swept for the winner of a sparse AIS search, to choose the value per dataset.
+MIN_SIZE_VALUES = {
+    "2d": [0, 5, 10, 25, 50, 100, 200, 500, 1000], "3d": [0, 25, 50, 100, 200, 500, 1000, 2000, 4000],
+}
+
+# Metric the grid is ranked by, and whether lower is better. 'msa' (mean segmentation accuracy) and 'sa50' (the
+# segmentation accuracy at an IoU of 0.5, see `common.DATASETS_SA50`) are maximised; 'cremi' (a VI + adapted-Rand
+# combination for neuron segmentation) is minimised.
+CRITERION_ASCENDING = {"msa": False, "sa50": False, "cremi": True}
 
 POSTPROC_THREADS = 4
+
+
+def default_criterion(dataset_name):
+    """The metric a dataset is ranked by: the CREMI score for the dense datasets, SA50 or mSA for the others."""
+    if dataset_name in DATASETS_DENSE:
+        return "cremi"
+    return "sa50" if dataset_name in DATASETS_SA50 else "msa"
 
 
 def tuning_config(dataset_name, mode, criterion=None, crop_shape=None, grid_override=None, grid_preset="default"):
@@ -270,32 +304,49 @@ def tuning_config(dataset_name, mode, criterion=None, crop_shape=None, grid_over
         "grid": grid,
         "spacing": DATASET_SPACING.get(dataset_name, None),
         "crop": (crop_shape or CROP_SHAPE_3D) if is_3d else None,
-        "criterion": criterion or ("cremi" if is_dense else "msa"),
+        "criterion": criterion or default_criterion(dataset_name),
         # Only set for the volumes with no split of their own.
         "z_range": VAL_Z_RANGE.get(dataset_name),
+        # The column of a stored sweep that marks the current scoring of the dataset, if it has one.
+        "scoring_marker": scoring_marker(dataset_name),
     }
 
 
-def compute_metrics(seg, labels, metric_mode, border_min_size=0):
+def compute_metrics(
+    seg, labels, metric_mode, border_min_size=0, valid_roi=None, labelled_only=False, slivers=None,
+):
     """Compute the evaluation metrics for one segmentation.
 
-    The function always reports mSA. Sparse mode also logs the symmetric best Dice (SBD), which no ranking uses.
+    The segmentation is restricted to the scored region first, like `common.run_evaluation` does on the test data:
+    it is cleared outside 'valid_roi' (the annotated part of a partially annotated volume), and with 'labelled_only'
+    (see LABELLED_ONLY_DATASETS) only the objects that overlap the labelled foreground stay.
+    The function always reports mSA and SA50. Sparse mode also logs the symmetric best Dice (SBD), which no ranking
+    uses.
     Dense (EM neuron) mode also reports the CREMI score with its VI-split, VI-merge and adapted-Rand components.
-    Neuron segmentation is ranked by CREMI (lower is better) instead of mSA.
+    Neuron segmentation is ranked by CREMI (lower is better) instead of mSA. The CREMI score leaves out the voxels
+    with label zero, the ignore label of every dense dataset, and their share is reported as 'ignored_fraction'
+    (see `common.cremi_metrics`).
+    With 'slivers' (the result of `common.dataset_slivers` for 'labels') the slivers of cut objects are left out of
+    the ground truth and the segmentation of a volume, and their number is reported as 'gt_slivers'.
     """
+    if valid_roi is not None:
+        seg = np.where(valid_roi, seg, 0).astype(seg.dtype)
+    if labelled_only:
+        seg = keep_labelled_objects(seg, labels)
     if seg.ndim == 2:
         # Symmetric with the ground truth, which `load_evaluation_sample_2d` filtered the same way.
         seg = drop_severed_objects(seg, border_min_size)
-    metrics = {"msa": float(mean_segmentation_accuracy(seg, labels))}
+    n_slivers = None
+    if slivers is not None:
+        labels, seg, n_slivers = exclude_slivers(labels, seg, slivers)
+    msa, accuracies = mean_segmentation_accuracy(seg, labels, return_accuracies=True)
+    metrics = {"msa": float(msa), "sa50": float(accuracies[0])}  # The thresholds start at an IoU of 0.5.
+    if n_slivers is not None:
+        metrics["gt_slivers"] = float(n_slivers)
     if metric_mode == "sparse":
         metrics["sbd"] = float(symmetric_best_dice_score(seg, labels))
     if metric_mode == "dense":
-        from elf.evaluation import cremi_score
-        vi_split, vi_merge, adapted_rand, cremi = cremi_score(seg, labels)
-        metrics["cremi"] = float(cremi)
-        metrics["vi_split"] = float(vi_split)
-        metrics["vi_merge"] = float(vi_merge)
-        metrics["adapted_rand"] = float(adapted_rand)
+        metrics.update(cremi_metrics(seg, labels))
     return metrics
 
 
@@ -378,7 +429,8 @@ def deduplicate_flow_travel(params_list):
 
 
 def score_image_sparse_cached(
-    prediction, labels, params_list, n_threads=POSTPROC_THREADS, spacing=None, border_min_size=0,
+    prediction, labels, params_list, n_threads=POSTPROC_THREADS, spacing=None, border_min_size=0, valid_roi=None,
+    labelled_only=False, slivers=None,
 ):
     """Score all sparse combos on one image, caching the flow density across shared combos.
 
@@ -389,9 +441,17 @@ def score_image_sparse_cached(
     """
     foreground = prediction[0]
     directed = prediction[1:4]
+    boundary = prediction[4] if prediction.shape[0] > 4 else None
     ndim = foreground.ndim
     if directed.shape[0] > ndim:
         directed = directed[-ndim:]
+
+    def boundary_params(params):
+        """The weight of the boundary ridge (0 for none) and the threshold of the boundary mask (None for none)."""
+        weight, threshold = params.get("boundary_weight") or 0, params.get("boundary_mask_threshold")
+        if boundary is None and (weight or threshold is not None):
+            raise ValueError("The boundary parameters need the boundary channel of the prediction.")
+        return weight, threshold
 
     # The convergence densities and the height maps are built up front, so the scoring below only reads them.
     fg_mask_cache, density_cache, hmap_cache = {}, {}, {}
@@ -405,24 +465,34 @@ def score_image_sparse_cached(
                 directed, fg_mask_cache[ft], n_iter=int(n_iter), dt=dt, sigma=sigma, spacing=spacing,
                 n_threads=n_threads,
             )
-        fw = params["foreground_weight"]
-        if fw not in hmap_cache:
-            hmap_cache[fw] = watershed_heightmap(foreground, directed, fw)
+        fw, (bw, _) = params["foreground_weight"], boundary_params(params)
+        if (fw, bw) not in hmap_cache:
+            hmap = watershed_heightmap(foreground, directed, fw)
+            if bw:  # The predicted boundary as a ridge, as in `flow_instance_segmentation`.
+                hmap = np.ascontiguousarray(hmap + np.float32(bw) * np.clip(boundary, 0, 1), dtype="float32")
+            hmap_cache[(fw, bw)] = hmap
 
     # The base watershed does not depend on min_size, so the combos that differ only in min_size share it. They
     # are scored together and the base is dropped afterwards: keeping every base of a volume runs out of memory.
     groups = {}
     for index, params in enumerate(params_list):
-        key = tuple(params[k] for k in FLOW_DENSITY_KEYS) + (params["density_threshold"], params["foreground_weight"])
+        key = tuple(params[k] for k in FLOW_DENSITY_KEYS) + (
+            params["density_threshold"], params["foreground_weight"], *boundary_params(params)
+        )
         groups.setdefault(key, []).append(index)
 
     def score_group(key, indices):
-        ft, sigma, n_iter, dt, density_threshold, fw = key
-        fg_mask, hmap = fg_mask_cache[ft], hmap_cache[fw]
+        ft, sigma, n_iter, dt, density_threshold, fw, bw, boundary_mask_threshold = key
+        fg_mask, hmap = fg_mask_cache[ft], hmap_cache[(fw, bw)]
         try:
-            base = watershed(
-                hmap, markers=connected_components(density_cache[key[:4]] > density_threshold), mask=fg_mask
-            )
+            seeds = connected_components(density_cache[key[:4]] > density_threshold)
+            if boundary_mask_threshold is None:
+                base = watershed(hmap, markers=seeds, mask=fg_mask)
+            else:
+                # Flood everything but the boundary pixels first, then let the instances claim them.
+                open_mask = fg_mask & ~(boundary > boundary_mask_threshold)
+                first = watershed(hmap, markers=np.where(open_mask, seeds, 0).astype(seeds.dtype), mask=open_mask)
+                base = watershed(hmap, markers=first, mask=fg_mask)
         except Exception as e:
             warnings.warn(f"Sparse postprocessing failed for {dict(zip(FLOW_DENSITY_KEYS, key))}: {e}")
             return [(index, None) for index in indices]
@@ -436,7 +506,10 @@ def score_image_sparse_cached(
                     discard = ids[(sizes < min_size) & (ids > 0)]
                     seg[np.isin(seg, discard)] = 0
                     seg = watershed(hmap, markers=seg, mask=fg_mask)
-                results.append((index, compute_metrics(seg.astype("uint32"), labels, "sparse", border_min_size)))
+                results.append((index, compute_metrics(
+                    seg.astype("uint32"), labels, "sparse", border_min_size, valid_roi, labelled_only,
+                    slivers=slivers,
+                )))
             except Exception as e:
                 warnings.warn(f"Sparse postprocessing failed for {params_list[index]}: {e}")
                 results.append((index, None))
@@ -451,13 +524,13 @@ def score_image_sparse_cached(
     return scores
 
 
-def dense_boundary_and_distances(prediction):
-    """Return the (boundary_map, in-plane distances) inputs to run_multicut for a dense prediction."""
-    fg = prediction[0]
-    boundary_map = fg.max() - fg
-    denom = boundary_map.max()
-    if denom > 0:
-        boundary_map = boundary_map / denom
+def dense_boundary_and_distances(prediction, boundary_weight=None):
+    """Return the (boundary_map, in-plane distances) inputs to run_multicut for a dense prediction.
+
+    'boundary_weight' mixes the predicted boundary (channel 4) into the map, see `multicut_boundary_map`.
+    """
+    boundary = prediction[4] if boundary_weight else None
+    boundary_map = multicut_boundary_map(prediction[0], boundary, boundary_weight)
     distances = np.stack([prediction[2], prediction[3]])
     return boundary_map, distances
 
@@ -509,30 +582,49 @@ def dense_solve(rag, feats, z_edges, overseg, n_slices, beta):
     return seg.astype("uint32")
 
 
-def score_image_dense_cached(prediction, labels, params_list, n_threads=POSTPROC_THREADS, border_min_size=0):
-    """Score all dense combos on one image, caching the oversegmentation and RAG across shared combos."""
-    boundary_map, distances = dense_boundary_and_distances(prediction)
-    overseg_cache = {}
-    scores = []
-    for params in params_list:
-        dt = params.get("dt", 0.5)
-        key = tuple(params.get(k, dt if k == "dt" else None) for k in OVERSEG_KEYS)
-        if key not in overseg_cache:
-            overseg_cache[key] = dense_oversegmentation(
-                boundary_map, distances, params["density_threshold"], params["sigma"], params["n_iter"],
-                dt=dt, n_threads=n_threads,
-            )
-        overseg, rag, feats, z_edges, n_slices = overseg_cache[key]
+def score_image_dense_cached(
+    prediction, labels, params_list, n_threads=POSTPROC_THREADS, border_min_size=0, valid_roi=None,
+    labelled_only=False,
+):
+    """Score all dense combos on one image, sharing the oversegmentation and RAG between the combos of a group.
+
+    The combos that differ only in 'beta' share an oversegmentation (OVERSEG_KEYS). A group is scored and its
+    oversegmentation dropped before the next one is built, since those of a whole grid do not fit into memory.
+    """
+    groups = {}
+    for index, params in enumerate(params_list):
+        key = (
+            params["density_threshold"], params["sigma"], params["n_iter"], params.get("dt", 0.5),
+            params.get("boundary_weight") or 0,
+        )
+        groups.setdefault(key, []).append(index)
+
+    scores = [None] * len(params_list)
+    maps = {}  # The boundary map per boundary weight.
+    for (density_threshold, sigma, n_iter, dt, boundary_weight), indices in groups.items():
+        if boundary_weight not in maps:
+            maps[boundary_weight] = dense_boundary_and_distances(prediction, boundary_weight)
+        boundary_map, distances = maps[boundary_weight]
         try:
-            seg = dense_solve(rag, feats, z_edges, overseg, n_slices, params["beta"])
-            scores.append(compute_metrics(seg, labels, "dense", border_min_size))
+            overseg, rag, feats, z_edges, n_slices = dense_oversegmentation(
+                boundary_map, distances, density_threshold, sigma, n_iter, dt=dt, n_threads=n_threads,
+            )
         except Exception as e:
-            warnings.warn(f"Dense multicut solve failed for {params}: {e}")
-            scores.append(None)
+            warnings.warn(f"Dense oversegmentation failed for {params_list[indices[0]]}: {e}")
+            continue
+        for index in indices:
+            try:
+                seg = dense_solve(rag, feats, z_edges, overseg, n_slices, params_list[index]["beta"])
+                scores[index] = compute_metrics(seg, labels, "dense", border_min_size, valid_roi, labelled_only)
+            except Exception as e:
+                warnings.warn(f"Dense multicut solve failed for {params_list[index]}: {e}")
     return scores
 
 
-def score_sample_apg(segmenter, raw, labels, params_list, ndim, metric_mode, spacing=None, border_min_size=0):
+def score_sample_apg(
+    segmenter, raw, labels, params_list, ndim, metric_mode, spacing=None, border_min_size=0, valid_roi=None,
+    labelled_only=False, slivers=None,
+):
     """Return a per-combo list of metric dicts for one sample, aligned with params_list.
 
     The encoder and the decoder run once per sample. An image then reuses its mask proposals across
@@ -543,20 +635,27 @@ def score_sample_apg(segmenter, raw, labels, params_list, ndim, metric_mode, spa
     # A volume takes the options that stop it re-reading its features on every propagation pass.
     segmenter.initialize(raw, ndim=ndim, **(VOLUME_SPEED_OPTIONS if ndim == 3 else {}))
     if ndim == 2:
-        return score_sample_apg_cached(segmenter, labels, params_list, metric_mode, border_min_size)
+        return score_sample_apg_cached(
+            segmenter, labels, params_list, metric_mode, border_min_size, valid_roi, labelled_only,
+        )
 
     scores = []
     for params in params_list:
         try:
             seg = segmenter.generate(spacing=spacing, **params)
-            scores.append(compute_metrics(seg.astype("uint32"), labels, metric_mode, border_min_size))
+            scores.append(compute_metrics(
+                seg.astype("uint32"), labels, metric_mode, border_min_size, valid_roi, labelled_only,
+                slivers=slivers,
+            ))
         except Exception as e:
             warnings.warn(f"Prompt generation failed for {params}: {e}")
             scores.append(None)
     return scores
 
 
-def score_sample_apg_cached(segmenter, labels, params_list, metric_mode, border_min_size=0):
+def score_sample_apg_cached(
+    segmenter, labels, params_list, metric_mode, border_min_size=0, valid_roi=None, labelled_only=False,
+):
     """Score every combo of an image, prompting SAM2 once per distinct set of proposal parameters."""
     groups = {}
     for index, params in enumerate(params_list):
@@ -574,26 +673,41 @@ def score_sample_apg_cached(segmenter, labels, params_list, metric_mode, border_
             selection = {k: v for k, v in params_list[index].items() if k not in APG_PROPOSAL_KEYS}
             try:
                 seg = segmenter.select(proposals, **selection)
-                scores[index] = compute_metrics(seg.astype("uint32"), labels, metric_mode, border_min_size)
+                scores[index] = compute_metrics(
+                    seg.astype("uint32"), labels, metric_mode, border_min_size, valid_roi, labelled_only,
+                )
             except Exception as e:
                 warnings.warn(f"Selection failed for {params_list[index]}: {e}")
     return scores
 
 
-def cached_prediction(cache_dir, index, model, raw, ndim, device):
+def predict_sample(model, raw, ndim, device, predict_kwargs=None, min_shape=None):
+    """Predict one sample. An image smaller than 'min_shape' (y, x) is padded with zeros to it, as the test
+    evaluation does (`evaluate_automatic_segmentation.segment`), and the prediction is cropped back.
+    """
+    predict_kwargs = predict_kwargs or {}
+    if min_shape is not None and ndim == 2 and min(raw.shape[:2]) < min(min_shape):
+        padded, crop = pad_to_min_shape(raw, min_shape)
+        prediction = predict_unisam2(model, padded, ndim=ndim, device=device, **predict_kwargs)
+        return np.ascontiguousarray(prediction[(slice(None),) + tuple(crop)])
+    return predict_unisam2(model, raw, ndim=ndim, device=device, **predict_kwargs)
+
+
+def cached_prediction(cache_dir, index, model, raw, ndim, device, predict_kwargs=None, min_shape=None):
     """Return the decoder output of one validation sample, from 'cache_dir' when it holds it.
 
     Without a cache directory the model always runs. With one, a missing output is predicted and
     written there, through a temporary file so that a concurrent reader never sees half of it.
+    'predict_kwargs' go to `predict_unisam2`, e.g. the tiling of volumes; for 'min_shape' see `predict_sample`.
     """
     if cache_dir is None:
-        return predict_unisam2(model, raw, ndim=ndim, device=device)
+        return predict_sample(model, raw, ndim, device, predict_kwargs, min_shape)
     path = os.path.join(cache_dir, f"{index}.npy")
     if os.path.exists(path):
         return np.load(path)
     if model is None:
         raise FileNotFoundError(f"'{path}' is not cached and no model was loaded to predict it.")
-    prediction = predict_unisam2(model, raw, ndim=ndim, device=device)
+    prediction = predict_sample(model, raw, ndim, device, predict_kwargs, min_shape)
     tmp_path = f"{path}.{os.getpid()}.tmp.npy"
     np.save(tmp_path, prediction)
     os.replace(tmp_path, path)
@@ -602,15 +716,21 @@ def cached_prediction(cache_dir, index, model, raw, ndim, device):
 
 def score_image(
     prediction, labels, mode, params_list, n_threads=POSTPROC_THREADS, spacing=None, border_min_size=0,
+    valid_roi=None, labelled_only=False, slivers=None,
 ):
-    """Return a per-combo list of metric dicts for one decoder prediction, aligned with params_list."""
+    """Return a per-combo list of metric dicts for one decoder prediction, aligned with params_list.
+
+    'valid_roi' and 'labelled_only' restrict the scored region, and 'slivers' leaves the slivers of cut objects out
+    of the sparse mode, see `compute_metrics`.
+    """
     if mode == "sparse":
         return score_image_sparse_cached(
             prediction, labels, params_list, n_threads=n_threads, spacing=spacing,
-            border_min_size=border_min_size,
+            border_min_size=border_min_size, valid_roi=valid_roi, labelled_only=labelled_only, slivers=slivers,
         )
     return score_image_dense_cached(
-        prediction, labels, params_list, n_threads=n_threads, border_min_size=border_min_size
+        prediction, labels, params_list, n_threads=n_threads, border_min_size=border_min_size,
+        valid_roi=valid_roi, labelled_only=labelled_only,
     )
 
 
@@ -630,13 +750,33 @@ def report_best(df, dataset_name, config):
 
 
 def sweep_cache_is_current(csv_path, config):
-    """Return whether a cached sweep contains every parameter in the current grid."""
+    """Return whether a cached sweep contains every parameter in the current grid and the metric it is ranked by.
+
+    It must also be scored like the dataset is now, see `common.scoring_marker`.
+    """
     columns = set(pd.read_csv(csv_path, nrows=0).columns)
+    marker = config.get("scoring_marker")
+    if marker is not None and f"{marker}_mean" not in columns:
+        print(f"Ignoring the cached sweep at '{csv_path}'. It lacks '{marker}', so it was scored the old way.")
+        return False
     missing = [key for key in config["grid"] if key not in columns]
     if missing:
         print(f"Ignoring the cached sweep at '{csv_path}'. It lacks parameter columns: {missing}.")
         return False
+    criterion = config.get("criterion")
+    if criterion is not None and f"{criterion}_mean" not in columns:
+        print(f"Ignoring the cached sweep at '{csv_path}'. It lacks the ranking metric '{criterion}'.")
+        return False
     return True
+
+
+def sweep_has_params(csv_path, params_list):
+    """Return whether a stored sweep scored exactly the combinations of 'params_list'."""
+    path = per_image_path(csv_path)
+    if not os.path.exists(path):
+        return False
+    stored = json.loads(str(np.load(path)["params"]))
+    return {json.dumps(p, sort_keys=True) for p in stored} == {json.dumps(p, sort_keys=True) for p in params_list}
 
 
 def shard_output_path(output_dir, dataset_name, shard_index=0, num_shards=1):
@@ -713,7 +853,7 @@ def tune_parameters(
     model, mode, dataset_name, data_root, model_type, output_root, device,
     n_threads=POSTPROC_THREADS, n_tuning_samples=None, tuning_stride=1, crop_shape=None, criterion=None,
     checkpoint_id=None, shard_index=0, num_shards=1, grid_override=None, grid_preset="default", subsample=None,
-    prediction_cache=None, cache_only=False, params_file=None,
+    prediction_cache=None, cache_only=False, params_file=None, predict_kwargs=None, min_shape=None,
 ):
     """Sweep the grid of a mode on the validation split and return the best parameter combination.
 
@@ -756,6 +896,8 @@ def tune_parameters(
             sweep that finds every output there needs no model, so it runs on a CPU node.
         cache_only: Only write the decoder outputs to 'prediction_cache', do not sweep.
         params_file: A JSON list of parameter dicts to sweep instead of the grid.
+        predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+        min_shape: AIS only. Pad smaller images to this (y, x) shape for the prediction, see `predict_sample`.
 
     Returns:
         The best parameter combination, or None when the dataset has nothing held out to tune on, or
@@ -781,7 +923,17 @@ def tune_parameters(
         cached_path = csv_path
     elif num_shards <= 1 and checkpoint_id is not None and os.path.exists(legacy_path):
         cached_path = legacy_path
-    if cached_path is not None and sweep_cache_is_current(cached_path, config):
+    ndim, postproc_mode = config["ndim"], config["mode"]
+    params_list = sweep_params_list(config, params_file)
+    if num_shards > 1:
+        params_list = shard_params_list(params_list, shard_index, num_shards, postproc_mode, ndim)
+
+    is_current = cached_path is not None and sweep_cache_is_current(cached_path, config)
+    if is_current and params_file is not None and not sweep_has_params(cached_path, params_list):
+        # The combos of a later stage follow the best ones of the stage before, which change with the datasets.
+        print(f"Ignoring the cached sweep at '{cached_path}'. It scored other combinations than '{params_file}'.")
+        is_current = False
+    if is_current:
         if num_shards > 1:
             print(f"Loading the finished shard at '{csv_path}'.")
             return None
@@ -789,11 +941,6 @@ def tune_parameters(
         print(f"Loading the finished sweep at '{cached_path}'.")
         report_best(pd.read_csv(cached_path), dataset_name, config)
         return params
-
-    ndim, postproc_mode = config["ndim"], config["mode"]
-    params_list = sweep_params_list(config, params_file)
-    if num_shards > 1:
-        params_list = shard_params_list(params_list, shard_index, num_shards, postproc_mode, ndim)
 
     border_min_size = GT_MIN_SIZE_2D.get(dataset_name, 0) if ndim == 2 else 0
     total = n_samples(dataset_name, data_root, split="val")
@@ -821,27 +968,35 @@ def tune_parameters(
     sample_index, per_image = [], []
     t0 = time.perf_counter()
     n_scored = 0
-    for index, (raw, labels, _) in enumerate(tqdm(samples, total=total, desc=f"tune-{mode}")):
+    # The scored region matches the test evaluation (`common.run_evaluation`), see `compute_metrics`.
+    labelled_only = dataset_name in LABELLED_ONLY_DATASETS
+    for index, (raw, labels, valid_roi) in enumerate(tqdm(samples, total=total, desc=f"tune-{mode}")):
         if index % tuning_stride != 0:
             continue
         if n_tuning_samples is not None and n_scored >= n_tuning_samples:
             break
         n_scored += 1
-        if labels.max() == 0:  # Nothing to score without ground-truth.
+        # The slivers of the ground truth are found once for all combos.
+        slivers = dataset_slivers(dataset_name, labels, split="val")
+        if not has_scored_objects(labels, slivers):  # Nothing to score without ground-truth.
             continue
         try:
             if postproc_mode == "apg":
                 scores = score_sample_apg(
                     model, raw, labels, params_list, ndim, config["metric_mode"],
                     spacing=config["spacing"], border_min_size=border_min_size,
+                    valid_roi=valid_roi, labelled_only=labelled_only, slivers=slivers,
                 )
             else:
-                prediction = cached_prediction(cache_dir, index, model, raw, ndim, device)
+                prediction = cached_prediction(
+                    cache_dir, index, model, raw, ndim, device, predict_kwargs, min_shape,
+                )
                 if cache_only:
                     continue
                 scores = score_image(
                     prediction, labels, postproc_mode, params_list,
                     n_threads=n_threads, spacing=config["spacing"], border_min_size=border_min_size,
+                    valid_roi=valid_roi, labelled_only=labelled_only, slivers=slivers,
                 )
         except Exception as e:
             warnings.warn(f"Skipping validation sample {index} of '{dataset_name}': {e}")
@@ -892,14 +1047,19 @@ IN_DOMAIN_CELLS = {
         "deepbacs_label_free", "dynamicnuclearnet", "enseg", "flywing", "glysac", "histo_miner", "ifnuclei",
         "livecell", "microbeseg", "monuseg", "neurips_cellseg_fluorescence", "neurips_cellseg_label_free",
         "omnipose_bact_fluor", "omnipose_bact_phase", "pannuke", "puma", "tissuenet", "tsakiroglou", "u20s", "vicar",
-        "astih", "tumor_spheroid",
+        "astih", "tumor_spheroid", "orgline",
     ],
     "3d": [
         "plantseg_root", "pnas_arabidopsis", "cartocell", "phmamm", "wing_disc", "embedseg_organoid",
         "embedseg_mouse_skull", "embedseg_platy_nuclei", "nis3d", "celegans_atlas", "gonuclear", "nucverse3d",
-        "platynereis_cells", "densecell", "synapsenet_compartments",
+        "densecell", "embedseg_platy_ish",
     ],
-    "dense": ["cremi", "fafb", "hemibrain", "zebrafinch_j0126", "liconn", "xpress"],
+    # The last two are segmented and scored like the neurites, see `common.DATASETS_DENSE`. About half of the tuning
+    # crops of liconn (expansion microscopy) and xpress (X-ray) has label zero, which the CREMI score ignores.
+    "dense": [
+        "cremi", "fafb", "hemibrain", "zebrafinch_j0126", "liconn", "xpress", "platynereis_cells",
+        "synapsenet_compartments",
+    ],
 }
 # The in-domain data of the EM mitochondria model: the held-out parts of its training data.
 IN_DOMAIN_EM_MITO = {
@@ -949,7 +1109,11 @@ MIN_SECONDS_LEFT = 600
 # every RUNNING_MIN_AGE seconds to judge a claim written after the last fetch.
 RUNNING_TTL = 300
 RUNNING_MIN_AGE = 30
-SCHEDULER = {"end_time": None, "running_time": 0.0, "running_jobs": set()}
+# A claim counts as written in the current run of its job if it is at most this many seconds older than the start
+# of the run. This allows for clocks that differ; a requeued job starts again much later than that.
+START_MARGIN = 30
+# The running jobs are stored with the start time of their current run (None if the scheduler does not give it).
+SCHEDULER = {"end_time": None, "running_time": 0.0, "running_jobs": {}}
 SCHEDULER_LOCK = threading.Lock()
 
 
@@ -1030,8 +1194,20 @@ def sweep_csv(context, sweep, root=None):
 
 
 def sweep_is_done(context, sweep):
+    """Whether a sweep is stored, with the current scoring (`common.scoring_marker`) and for the combinations it is
+    asked for.
+    """
     csv_path = sweep_csv(context, sweep)
-    return os.path.exists(csv_path) and os.path.exists(per_image_path(csv_path))
+    if not (os.path.exists(csv_path) and os.path.exists(per_image_path(csv_path))):
+        return False
+    marker = scoring_marker(sweep["dataset"])
+    if marker is not None and f"{marker}_mean" not in pd.read_csv(csv_path, nrows=0).columns:
+        return False
+    if sweep["params_file"] is None:
+        return True
+    # A stage that was swept for other combinations, e.g. for other datasets of the search, runs again.
+    with open(sweep["params_file"]) as f:
+        return sweep_has_params(csv_path, json.load(f))
 
 
 def prediction_cache(context, sweep):
@@ -1161,6 +1337,78 @@ def edge_combos(winner, swept):
     return combos
 
 
+def boundary_combos(ranked, data, top=None):
+    """The combos of the boundary stage of an AIS search, see BOUNDARY_GRID.
+
+    Sparse: the best combos, each with every pair of boundary parameters but the one that changes nothing. Dense: the
+    oversegmentation settings of the best combos, each with every mix weight and every 'beta' swept so far, since
+    mixing the boundary in changes the statistics of the boundary map that 'beta' is a bias on.
+
+    Args:
+        ranked: The combos swept so far as JSON strings, best first (the index of the table of `select_combos`).
+        data: The data type, '2d', '3d' or 'dense'.
+        top: The number of combos (sparse) or oversegmentation settings (dense) to start from. Defaults to
+            BOUNDARY_TOP.
+
+    Returns:
+        The combos to sweep.
+    """
+    kind = "dense" if data == "dense" else "sparse"
+    top = BOUNDARY_TOP[kind] if top is None else top
+    grid = BOUNDARY_GRID[kind]
+    # A combo that already holds boundary parameters is the result of this stage, not a start for it.
+    ranked = [params for params in map(json.loads, ranked) if not set(grid) & set(params)]
+    if kind == "sparse":
+        keys = list(grid)
+        pairs = [dict(zip(keys, values)) for values in itertools.product(*grid.values())]
+        pairs = [pair for pair in pairs if pair["boundary_weight"] or pair["boundary_mask_threshold"] is not None]
+        return [{**params, **pair} for params in ranked[:top] for pair in pairs]
+
+    betas = sorted({params["beta"] for params in ranked})
+    settings = []
+    for params in ranked:
+        setting = {key: value for key, value in params.items() if key != "beta"}
+        if setting not in settings:
+            settings.append(setting)
+    return [
+        {**setting, "beta": beta, "boundary_weight": weight}
+        for setting in settings[:top] for weight in grid["boundary_weight"] for beta in betas
+    ]
+
+
+def per_dataset_min_size(scores, winner):
+    """The best 'min_size' of every dataset, with the other parameters of the winner.
+
+    Args:
+        scores: The mean score per combo (rows, as JSON strings) and dataset (columns), higher is better.
+        winner: The parameters of the winner.
+
+    Returns:
+        The 'min_size' per dataset, and per dataset its score with the 'min_size' of the winner ('global') and
+        with its own one ('per_dataset'). A dataset keeps the value of the winner unless another one scores higher.
+    """
+    others = {key: value for key, value in winner.items() if key != "min_size"}
+    rows = {}
+    for combo in scores.index:
+        params = json.loads(combo)
+        if "min_size" in params and {key: value for key, value in params.items() if key != "min_size"} == others:
+            rows[int(params["min_size"])] = scores.loc[combo]
+    table = pd.DataFrame(rows).T.sort_index()
+    global_value = int(winner["min_size"])
+    best, compared = {}, {}
+    for name in table.columns:
+        column = table[name].dropna()
+        value = global_value
+        if global_value not in column.index or column.max() > column[global_value]:
+            value = int(column.idxmax())
+        best[name] = value
+        compared[name] = {
+            "global": float(column[global_value]) if global_value in column.index else None,
+            "per_dataset": float(column[value]),
+        }
+    return best, compared
+
+
 def run_params_stage(context, runner, model, mode, data, stage, combos, options):
     """Sweep 'combos' on every dataset of a data type and return the root of the stage."""
     params_file = write_params(context, data, stage, model, mode, combos)
@@ -1233,7 +1481,24 @@ def search(context, runner, model, mode, data):
         refined = [{**p, "refinement": r} for p in best for r in REFINEMENTS if p.get("refinement") != r]
         roots.append(run_params_stage(context, runner, model, mode, data, "refinement", refined, options))
 
-    table, summary = select_combos(load_scores(context, roots, mode, model, datasets), lower_is_better)
+    boundary_top = context.get("boundary_top")
+    if mode == "ais" and boundary_top != 0:
+        table, _ = select_combos(load_scores(context, roots, mode, model, datasets), lower_is_better)
+        new = boundary_combos(table.index, data, boundary_top)
+        roots.append(run_params_stage(context, runner, model, mode, data, "boundary", new, options))
+
+    # The sparse winner with every 'min_size', from which each dataset takes its best one.
+    per_dataset = mode == "ais" and data in MIN_SIZE_VALUES
+    if per_dataset:
+        _, summary = select_combos(load_scores(context, roots, mode, model, datasets), lower_is_better)
+        winner = summary["params"]
+        new = [{**winner, "min_size": value} for value in MIN_SIZE_VALUES[data] if value != winner["min_size"]]
+        roots.append(run_params_stage(context, runner, model, mode, data, "min_size", new, options))
+
+    scores = load_scores(context, roots, mode, model, datasets)
+    table, summary = select_combos(scores, lower_is_better)
+    if per_dataset:
+        summary["min_size_per_dataset"], summary["min_size_scores"] = per_dataset_min_size(scores, summary["params"])
     output_dir = os.path.join(context["experiment_folder"], "selection", f"{data}_{mode}")
     os.makedirs(output_dir, exist_ok=True)
     table.head(50).reset_index(names="params").to_csv(os.path.join(output_dir, f"{model}.csv"), index=False)
@@ -1439,19 +1704,41 @@ def seconds_left():
         return SCHEDULER["end_time"] - time.time()
 
 
+def parse_running_jobs(out):
+    """The running jobs from the lines '<job> <start time>' of squeue, with the start times in seconds."""
+    jobs = {}
+    for line in out.splitlines():
+        job_id, _, start = line.strip().partition(" ")
+        if not job_id:
+            continue
+        try:
+            jobs[job_id] = datetime.strptime(start.strip(), "%Y-%m-%dT%H:%M:%S").timestamp()
+        except ValueError:
+            jobs[job_id] = None
+    return jobs
+
+
 def job_is_running(job_id, since=0.0):
-    """Whether a job of this user runs. The list only counts if it is newer than 'since', the time of the claim."""
+    """Whether the run of a job of this user that wrote a claim at the time 'since' is still going.
+
+    The list of running jobs only counts if it is newer than 'since'. A job that was requeued (e.g. after a
+    preemption) runs again with the same id, but the worker that wrote the claim is gone. Hence the job only counts
+    as running if its current run started before the claim was written.
+    """
     with SCHEDULER_LOCK:
         age = time.time() - SCHEDULER["running_time"]
         if age > RUNNING_TTL or (SCHEDULER["running_time"] <= since and age > RUNNING_MIN_AGE):
-            out = squeue("-u", os.environ.get("USER", ""), "-t", "RUNNING,COMPLETING", "-o", "%i")
+            out = squeue("-u", os.environ.get("USER", ""), "-t", "RUNNING,COMPLETING", "-o", "%i %S")
             if not out.strip():
                 return True  # No answer: keep the claim rather than run the task twice.
-            SCHEDULER["running_jobs"] = set(out.split())
+            SCHEDULER["running_jobs"] = parse_running_jobs(out)
             SCHEDULER["running_time"] = time.time()
         if SCHEDULER["running_time"] <= since:
             return True
-        return job_id in SCHEDULER["running_jobs"]
+        if job_id not in SCHEDULER["running_jobs"]:
+            return False
+        start = SCHEDULER["running_jobs"][job_id]
+        return start is None or since >= start - START_MARGIN
 
 
 def process_is_alive(pid):
@@ -1465,11 +1752,14 @@ def process_is_alive(pid):
 
 
 def claim_is_stale(owner_line, written):
-    """Whether the worker that wrote a claim ('<job> <host> <pid>') at time 'written' is gone."""
+    """Whether the worker that wrote a claim ('<job> <host> <pid>') at time 'written' is gone.
+
+    This also holds for the claims of an earlier run of a job that was requeued and runs again.
+    """
     job, host, pid = owner_line.split()
     if job != (my_job_id() or "local"):
         return not job_is_running(job, since=written)
-    return host != os.uname().nodename or not process_is_alive(int(pid))
+    return host != socket.gethostname() or not process_is_alive(int(pid))
 
 
 def try_claim(claim_dir):
@@ -1493,7 +1783,7 @@ def try_claim(claim_dir):
             os.mkdir(claim_dir)
         except OSError:
             return False
-    Path(owner_path).write_text(f"{my_job_id() or 'local'} {os.uname().nodename} {os.getpid()}\n")
+    Path(owner_path).write_text(f"{my_job_id() or 'local'} {socket.gethostname()} {os.getpid()}\n")
     return True
 
 
@@ -1501,12 +1791,14 @@ def worker_loop(queue_dir, threads, models=None):
     """Claim and run the tasks of a queue until none is open or the time limit is too close.
 
     A task whose cache is not written yet, or that another running job holds, may still come free, so the worker
-    waits for it. A failed task is left for inspection, not retried.
+    waits for it. A failed task is left for inspection, not retried. If every open task waits for a cache, the
+    tasks that write the caches have failed and no task can run any more: the worker ends instead of waiting for
+    the time limit of its job.
     """
     claims = Path(queue_dir, "claims")
     while True:
         tasks = json.loads(Path(queue_dir, "tasks.json").read_text())
-        n_open, claimed = 0, False
+        n_open, n_blocked, claimed = 0, 0, False
         for index, task in enumerate(tasks):
             claim = claims / str(index)
             if (claim / "done").exists() or (claim / "failed").exists():
@@ -1515,6 +1807,7 @@ def worker_loop(queue_dir, threads, models=None):
                 continue
             n_open += 1
             if task["requires"] is not None and not os.path.exists(task["requires"]):
+                n_blocked += 1
                 continue
             if seconds_left() < MIN_SECONDS_LEFT or not try_claim(str(claim)):
                 continue
@@ -1529,6 +1822,9 @@ def worker_loop(queue_dir, threads, models=None):
                 print(f"Task {index} failed with exit code {result.returncode}.", flush=True)
                 (claim / "failed").write_text(f"{result.returncode}\n")
         if n_open == 0 or (not claimed and seconds_left() < MIN_SECONDS_LEFT):
+            break
+        if n_blocked == n_open and not claimed:
+            print(f"{n_blocked} open task(s) wait for a cache that no task writes any more.", flush=True)
             break
         if not claimed:
             time.sleep(POLL_SECONDS)
@@ -1570,6 +1866,7 @@ def run_command(args):
         "experiment_folder": os.path.abspath(args.experiment_folder), "data_root": args.input_path,
         "datasets": datasets, "n_samples": args.n_samples, "edge_rounds": args.edge_rounds,
         "crop_3d": args.crop_3d, "n_threads": args.n_threads, "identities": {}, "lock": threading.Lock(),
+        "boundary_top": args.boundary_top,
         "weights": {model: registry_weights(model) for model in args.model_type},
     }
     searches = [
@@ -1662,6 +1959,9 @@ TUNING_CROPS_PATH = Path(__file__).resolve().parent / "tuning_crops.json"
 TUNING_CROP_3D, MAX_TUNING_CROPS_3D = (32, 512, 512), 5
 TUNING_CROP_2D, MAX_TUNING_CROPS_2D = (512, 512), 10
 MOCK_SLICES, MOCK_MIN_Z_DISTANCE = 10, 4
+# The test crops with fewer objects than this fraction of the median count of their dataset are left out
+# (eval_crops.json), and so are the tuning tiles that are placed like them (`spread_tiles`).
+TEST_CROP_MIN_COUNT_FRACTION = 0.2
 TUNING_CROP_DATASETS = {
     3: IN_DOMAIN_EM_MITO["3d"] + IN_DOMAIN_EM_NUCLEUS["3d"],
     2: [
@@ -1671,13 +1971,69 @@ TUNING_CROP_DATASETS = {
 }
 
 
-def tile_starts(region, crop_shape):
-    """The starts of the tiles of a region, a tuple of slices."""
-    axes = [
-        [sl.start] if sl.stop - sl.start <= size else list(range(sl.start, sl.stop - size + 1, size))
-        for sl, size in zip(region, crop_shape)
-    ]
+def tile_starts(region, crop_shape, edge_aligned=False, centered=False):
+    """The starts of the tiles of a region, a tuple of slices.
+
+    The tiles do not overlap, so the rest of an axis that is no multiple of the crop stays uncovered. With
+    'edge_aligned' a last tile that ends at the region's end covers it, overlapping its neighbour, if the rest is at
+    least half a tile: a smaller rest would add a tile that mostly repeats its neighbour. With 'centered' the tiles
+    sit in the middle of the region instead of at its start, so that the rest is split between both ends. This is
+    how the test crops are placed (eval_crops.json).
+    """
+    if edge_aligned and centered:
+        raise ValueError("The tiles are either edge aligned or centered.")
+    axes = []
+    for sl, size in zip(region, crop_shape):
+        length = sl.stop - sl.start
+        if length <= size:
+            axes.append([sl.start])
+            continue
+        first = sl.start + (length % size) // 2 if centered else sl.start
+        starts = list(range(first, sl.stop - size + 1, size))
+        if edge_aligned and sl.stop - (starts[-1] + size) >= size / 2:
+            starts.append(sl.stop - size)
+        axes.append(starts)
     return list(itertools.product(*axes))
+
+
+def spread_tiles(tiles, max_tiles, min_count_fraction=TEST_CROP_MIN_COUNT_FRACTION):
+    """Choose up to 'max_tiles' tiles as a sample of all tiles of a dataset, for tiles placed like the test crops.
+
+    The tiles below 'min_count_fraction' of the median object count are left out, like for the test crops. Every
+    volume gets a share of 'max_tiles' in proportion to its tiles, and at least one tile. Within a volume the tiles
+    at evenly spaced ranks of the object count are taken, so that the chosen tiles hold few to many objects like
+    all tiles do.
+
+    Args:
+        tiles: The (object count, volume, start) of every tile.
+        max_tiles: The number of tiles to choose at most.
+        min_count_fraction: The fraction of the median object count below which a tile is left out.
+
+    Returns:
+        The (volume, start) of the chosen tiles.
+    """
+    floor = min_count_fraction * np.median([n_objects for n_objects, _, _ in tiles])
+    groups = {}
+    for n_objects, volume, start in sorted(tiles, key=lambda tile: (tile[1], tile[0], tile[2])):
+        if n_objects >= floor:
+            groups.setdefault(volume, []).append(start)
+    n_tiles = sum(len(starts) for starts in groups.values())
+    if n_tiles <= max_tiles:
+        return [(volume, start) for volume, starts in groups.items() for start in starts]
+    if len(groups) > max_tiles:
+        raise ValueError(f"{len(groups)} volumes do not fit into {max_tiles} tiles.")
+    # One tile per volume, the rest by the largest remainder of the proportional share.
+    spare = max_tiles - len(groups)
+    shares = {volume: spare * (len(starts) - 1) / (n_tiles - len(groups)) for volume, starts in groups.items()}
+    counts = {volume: 1 + int(share) for volume, share in shares.items()}
+    by_remainder = sorted(groups, key=lambda volume: (int(shares[volume]) - shares[volume], volume))
+    for volume in by_remainder[:max_tiles - sum(counts.values())]:
+        counts[volume] += 1
+    chosen = []
+    for volume, starts in groups.items():
+        ranks = [int((i + 0.5) * len(starts) / counts[volume]) for i in range(counts[volume])]
+        chosen += [(volume, starts[rank]) for rank in ranks]
+    return chosen
 
 
 def tile_regions(dataset_name, data_root, ndim):
@@ -1733,17 +2089,93 @@ def place_tuning_crops(dataset_name, data_root, ndim):
     return {"crop_shape": list(crop_shape), "note": note, "starts": starts}
 
 
+def _update_json(path, update):
+    """Apply 'update' to the content of a JSON file and replace the file in one step."""
+    with open(path) as f:
+        content = json.load(f)
+    update(content)
+    tmp_path = f"{path}.tmp{os.getpid()}"
+    with open(tmp_path, "w") as f:
+        json.dump(content, f, indent=1)
+        f.write("\n")
+    os.replace(tmp_path, path)
+
+
 def write_tuning_crops(placed):
     """Add the placed crops to tuning_crops.json and to the crops this process loads with."""
-    with open(TUNING_CROPS_PATH) as f:
-        crops = json.load(f)
-    crops["datasets"].update(placed)
-    tmp_path = f"{TUNING_CROPS_PATH}.tmp{os.getpid()}"
-    with open(tmp_path, "w") as f:
-        json.dump(crops, f, indent=1)
-        f.write("\n")
-    os.replace(tmp_path, TUNING_CROPS_PATH)
+    _update_json(TUNING_CROPS_PATH, lambda crops: crops["datasets"].update(placed))
     TUNING_CROPS.update(_read_crops(TUNING_CROPS_PATH.name))
+
+
+SLIVER_SIZES_PATH = Path(__file__).resolve().parent / "sliver_sizes.json"
+SLIVER_RULE = (
+    "The size bound of the slivers per dataset and split, measured by 'parameter_search.py prepare --sliver_sizes': "
+    "'min_size' is {fraction} of the median size of the ground-truth objects in all crops of the split (test: the "
+    "test crops, val: the tuning crops of the parameter search). An object that touches a face of its crop and has "
+    "fewer voxels is left out of the scoring, in the ground truth and in the segmentation (common.exclude_slivers); "
+    "'n_slivers' counts these objects in the ground truth."
+)
+
+
+def measure_sliver_size(dataset_name, data_root, split):
+    """The size bound of the slivers of one dataset and split, as an entry of sliver_sizes.json.
+
+    Returns None for a split without objects, which is not scored.
+    """
+    if split == "val":  # The crops of the search, see `tune_parameters`.
+        samples = load_data(
+            dataset_name, data_root, 3, split="val", crop_shape=PIPELINE_CROP_3D,
+            z_range=VAL_Z_RANGE.get(dataset_name),
+        )
+    else:
+        samples = load_data(dataset_name, data_root, 3)
+    sizes, is_cut, n_crops = [], [], 0
+    for _, labels, _ in samples:
+        ids, crop_sizes = object_sizes(labels)
+        sizes.append(crop_sizes)
+        is_cut.append(np.isin(ids, cut_objects(labels)))
+        n_crops += 1
+    sizes = np.concatenate(sizes) if sizes else np.array([])
+    if sizes.size == 0:
+        return None
+    median = float(np.median(sizes))
+    min_size = round(SLIVER_FRACTION * median, 1)
+    return {
+        "min_size": min_size, "median_size": median, "n_objects": int(sizes.size),
+        "n_slivers": int((np.concatenate(is_cut) & (sizes < min_size)).sum()), "n_crops": n_crops,
+    }
+
+
+def write_sliver_sizes(datasets, data_root, n_workers=1, dry=False):
+    """Measure the size bound of the slivers of the datasets, for every split they have, and add it to the file."""
+    tasks = [
+        (name, split) for name in datasets for split in ("test", "val") if split == "test" or has_val_split(name)
+    ]
+    with futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+        jobs = {task: pool.submit(measure_sliver_size, task[0], data_root, task[1]) for task in tasks}
+        measured = {}
+        for (name, split), job in jobs.items():
+            entry = job.result()
+            if entry is None:
+                print(f"{name} {split}: no object, so no size.", flush=True)
+                continue
+            measured.setdefault(name, {})[split] = entry
+            print(
+                f"{name} {split}: min_size {entry['min_size']} (median {entry['median_size']:.0f}), "
+                f"{entry['n_slivers']} of {entry['n_objects']} objects in {entry['n_crops']} crops are slivers",
+                flush=True,
+            )
+    if dry:
+        return measured
+
+    def update(stored):
+        stored["rule"] = SLIVER_RULE.format(fraction=SLIVER_FRACTION)
+        stored["datasets"] = dict(sorted({**stored["datasets"], **measured}.items()))
+
+    _update_json(SLIVER_SIZES_PATH, update)
+    SLIVER_SIZES.update(measured)
+    print(f"Written to {SLIVER_SIZES_PATH}")
+    return measured
 
 
 def mock_slice_labels(labels, min_size):
@@ -1792,6 +2224,9 @@ def write_mock_slices(dataset_name, data_root, split):
 
 def prepare_command(args):
     """The 3d crops come first, since the mock 2d slices are cut from them."""
+    if args.sliver_sizes:  # Only this: the sizes are measured on the crops that are placed already.
+        write_sliver_sizes(args.datasets or sorted(SLIVER_DATASETS), args.input_path, args.threads, args.dry)
+        return
     if 3 in args.ndim:
         placed = {name: place_tuning_crops(name, args.input_path, 3) for name in TUNING_CROP_DATASETS[3]}
         if not args.dry:
@@ -1830,6 +2265,10 @@ def add_run_arguments(parser):
     )
     parser.add_argument("--n_samples", type=int, default=None, help="Score at most this many samples per dataset.")
     parser.add_argument("--edge_rounds", type=int, default=2, help="Rounds that sweep past the grid edges.")
+    parser.add_argument(
+        "--boundary_top", type=int, default=None,
+        help="AIS: the best combos that the boundary stage starts from. Defaults to BOUNDARY_TOP, 0 skips the stage.",
+    )
     parser.add_argument("--crop_3d", type=int, nargs=3, default=PIPELINE_CROP_3D, help="The crop of the volumes.")
     parser.add_argument("--n_threads", type=int, default=POSTPROC_THREADS, help="Threads for the postprocessing.")
     parser.add_argument("--slurm", action="store_true", help="Run the sweeps as Slurm job arrays of workers.")
@@ -1896,6 +2335,13 @@ def add_prepare_arguments(parser):
     parser.add_argument("--ndim", type=int, nargs="+", default=[3, 2], choices=(2, 3), help="The crops to place.")
     parser.add_argument("--mock_nucleus_2d", action="store_true", help="Write the mock 2d nucleus slices too.")
     parser.add_argument("--dry", action="store_true", help="Print the crops without writing anything.")
+    parser.add_argument(
+        "--sliver_sizes", action="store_true",
+        help="Measure the size bound of the slivers (sliver_sizes.json) instead of placing crops. It has to be "
+        "measured again for a dataset whose test or tuning crops change.",
+    )
+    parser.add_argument("-d", "--datasets", nargs="+", default=None, help="The datasets of --sliver_sizes.")
+    parser.add_argument("--threads", type=int, default=1, help="The processes of --sliver_sizes.")
 
 
 def main():

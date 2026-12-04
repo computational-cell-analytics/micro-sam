@@ -465,6 +465,59 @@ def test_full_inference_normalizes_each_volume_slice_independently(monkeypatch):
     assert np.allclose(preprocessed["crop"].max(axis=(-2, -1)), 1.0)
 
 
+@pytest.mark.parametrize("segmenter_class", [UniSAM2InstanceSegmentation, TiledUniSAM2InstanceSegmentation])
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_full_inference_keeps_three_input_channels(monkeypatch, segmenter_class, ndim):
+    from micro_sam.v2.normalization import normalize_raw
+
+    # Three distinct channels (e.g. membrane, nucleus, zeros), channels-last as the segmenter receives them.
+    spatial_shape = (4, 6, 6) if ndim == 3 else (6, 6)
+    rng = np.random.default_rng(0)
+    raw = np.stack([
+        rng.uniform(0, 10, spatial_shape), rng.uniform(100, 200, spatial_shape), np.zeros(spatial_shape),
+    ], axis=-1).astype("float32")
+    seen = {}
+
+    def fake_predict_with_halo_pipelined(**kwargs):
+        input_ = kwargs["input_"]
+        seen["input"] = input_
+        seen["crop"] = kwargs["preprocess"](np.asarray(input_))
+        return kwargs["output"]
+
+    monkeypatch.setattr("torch_em.util.prediction.predict_with_halo_pipelined", fake_predict_with_halo_pipelined)
+
+    segmenter = segmenter_class(_FakeUNETR(img_size=8), device="cpu")
+    output = segmenter._run_full_inference(raw, ndim=ndim, batch_size=1, devices="cpu")
+
+    channels_first = np.moveaxis(raw, -1, 0)
+    expected_input = channels_first if ndim == 3 else channels_first[:, np.newaxis]
+    assert output.shape == (5,) + spatial_shape
+    assert np.array_equal(seen["input"], expected_input)
+    # Each channel is normalized on its own and none is replaced by a copy of another; the zero channel stays 0.
+    assert np.allclose(seen["crop"], normalize_raw(expected_input, axis=(-2, -1)))
+    assert np.allclose(seen["crop"][2], 0.0)
+    assert not np.allclose(seen["crop"][0], seen["crop"][1])
+
+
+def test_full_inference_repeats_grayscale_and_rejects_other_channel_counts(monkeypatch):
+    seen = {}
+
+    def fake_predict_with_halo_pipelined(**kwargs):
+        seen["crop"] = kwargs["preprocess"](np.asarray(kwargs["input_"]))
+        return kwargs["output"]
+
+    monkeypatch.setattr("torch_em.util.prediction.predict_with_halo_pipelined", fake_predict_with_halo_pipelined)
+
+    segmenter = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cpu")
+    raw = np.random.default_rng(0).uniform(0, 10, (3, 6, 6)).astype("float32")
+    segmenter._run_full_inference(raw, ndim=3, batch_size=1, devices="cpu")
+    assert seen["crop"].shape == (3, 3, 6, 6)
+    assert np.allclose(seen["crop"][0], seen["crop"][1]) and np.allclose(seen["crop"][0], seen["crop"][2])
+
+    with pytest.raises(ValueError, match="3 channels"):
+        segmenter._run_full_inference(np.zeros((3, 6, 6, 2), "float32"), ndim=3, batch_size=1, devices="cpu")
+
+
 def _stage_3d_ais(
     monkeypatch, embedding_path, initialize=None, calls=None, segmenter=None, device=None, devices=None,
     tile_shape=None, halo=None, norm_bounds=None,

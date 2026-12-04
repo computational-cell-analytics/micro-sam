@@ -81,15 +81,19 @@ class _TileGroup(dict):
     """A dict that replaces the zarr group of the tiled embeddings. It keeps the tiling in 'attrs'."""
 
 
-def _tiled_embeddings(shape, tile_shape, halo):
+def _tiled_embeddings(shape, tile_shape, halo, n_slices=None):
     n_tiles = Blocking([0, 0], list(shape), list(tile_shape)).number_of_blocks
-    embedding = np.ones((1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+    if n_slices is None:
+        embedding = np.ones((1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+    else:  # The embeddings of a volume have a slice axis and SAM2 stores the shape of the volume with its z axis.
+        embedding = np.ones((n_slices, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+        shape = (n_slices, *shape)
     features = _TileGroup({str(tile_id): embedding for tile_id in range(n_tiles)})
     features.attrs = {"shape": shape, "tile_shape": tile_shape, "halo": halo}
     return {"features": features, "input_size": None, "original_size": None}
 
 
-@pytest.mark.parametrize("mode", ["2d", "2d_tiled", "3d"])
+@pytest.mark.parametrize("mode", ["2d", "2d_tiled", "3d", "3d_tiled"])
 def test_object_area_is_pixel_count(mode):
     # The objects are identical. The tiles overlap and are larger than the feature grid.
     shape = (600, 600)
@@ -105,8 +109,11 @@ def test_object_area_is_pixel_count(mode):
         embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=(32, 32))
     else:  # Each object spans both slices.
         segmentation = np.stack([segmentation, segmentation])
-        features = np.ones((2, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
-        embeddings = {"features": features, "input_size": 1024, "original_size": shape}
+        if mode == "3d_tiled":
+            embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=(32, 32), n_slices=2)
+        else:
+            features = np.ones((2, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+            embeddings = {"features": features, "input_size": 1024, "original_size": shape}
         expected_size *= 2
     seg_ids, features = compute_object_features(embeddings, segmentation, verbose=False)
 

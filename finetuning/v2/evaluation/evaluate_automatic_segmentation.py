@@ -31,8 +31,8 @@ from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder
 from common import (
     DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS, build_model,
     check_data_download, check_experiment_variables, evaluate_samples, has_val_split, load_apg_overrides,
-    postprocess_unisam2, predict_unisam2,
-    pad_to_min_shape, read_tuned_params, resolve_checkpoint_identity, use_tmpdir_for_embeddings,
+    postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params,
+    resolve_checkpoint_identity, result_is_current, use_tmpdir_for_embeddings,
 )
 
 # The 2d datasets whose test images are smaller than their training images at the same pixel size. They are
@@ -60,23 +60,29 @@ use_tmpdir_for_embeddings()
 
 def segment(
     model, mode, raw, ndim, dataset_name, model_type, params, device, spacing=None, devices=None, min_shape=None,
+    predict_kwargs=None,
 ):
     """Segment one sample with the tuned parameters of a mode.
 
     With 'min_shape' (y, x), a 2d image smaller than it is padded with zeros to that shape, as PathoSAM does with the
     256 x 256 PanNuke tiles, and the segmentation is cropped back. A volume is padded in y and x, slice by slice.
+    'predict_kwargs' go to `predict_unisam2` (AIS only), e.g. the tiling of volumes.
     """
     if min_shape is not None and ndim == 2 and min(raw.shape[:2]) < min(min_shape):
         from skimage.segmentation import relabel_sequential
         padded, crop = pad_to_min_shape(raw, min_shape)
-        seg = segment(model, mode, padded, ndim, dataset_name, model_type, params, device, spacing, devices)
+        seg = segment(
+            model, mode, padded, ndim, dataset_name, model_type, params, device, spacing, devices,
+            predict_kwargs=predict_kwargs,
+        )
         return relabel_sequential(seg[crop])[0].astype("uint32")
     if min_shape is not None and ndim == 3 and min(raw.shape[1:3]) < min(min_shape):
         from skimage.segmentation import relabel_sequential
         # The z axis is moved last, so that pad_to_min_shape pads the y and x axes of every slice.
         padded, crop = pad_to_min_shape(np.moveaxis(raw, 0, -1), min_shape)
         seg = segment(
-            model, mode, np.moveaxis(padded, -1, 0), ndim, dataset_name, model_type, params, device, spacing, devices
+            model, mode, np.moveaxis(padded, -1, 0), ndim, dataset_name, model_type, params, device, spacing, devices,
+            predict_kwargs=predict_kwargs,
         )
         return relabel_sequential(seg[(slice(None),) + crop])[0].astype("uint32")
     if mode == "apg":
@@ -85,14 +91,14 @@ def segment(
         volume_params = {"spacing": spacing} if ndim == 3 else {}
         return model.generate(**{**volume_params, **params}).astype("uint32")
 
-    prediction = predict_unisam2(model, raw, ndim=ndim, device=device, devices=devices)
+    prediction = predict_unisam2(model, raw, ndim=ndim, device=device, devices=devices, **(predict_kwargs or {}))
     return postprocess_unisam2(prediction, dataset_name, model_type=model_type, params=params)
 
 
 def run_evaluation(
     model, mode, dataset_name, data_root, experiment_folder, model_type, params, device, limit,
     crop_shape=None, checkpoint_id=None, devices=None, tuned=None, result_tag=None, config_name=None, sample_index=None,
-    shard=None, min_shape=None,
+    shard=None, min_shape=None, predict_kwargs=None,
 ):
     """Score the test split with the given parameters and write the result CSV.
 
@@ -120,6 +126,8 @@ def run_evaluation(
         config_name: The name of the configuration the overrides came from, stored in the results.
         sample_index: The index of the only sample to score, for one array task. See `common.evaluate_samples`.
         shard: (shard_index, n_shards) to score one stride of the samples, for one array task.
+        min_shape: Pad smaller images to this (y, x) shape, see `segment`.
+        predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
 
     Returns:
         The results as a DataFrame, or None while the rows of other samples are missing.
@@ -135,7 +143,7 @@ def run_evaluation(
         experiment_folder, "results", f"{dataset_name}_micro_sam2_{model_type}_{mode}_{tag}.csv"
     )
     save_path = legacy_path if checkpoint_id is None else legacy_path[:-4] + f"_ckpt-{checkpoint_id}.csv"
-    if os.path.exists(save_path):
+    if result_is_current(save_path, dataset_name):
         print(f"Results already stored at '{save_path}'.")
         return pd.read_csv(save_path)
     if checkpoint_id is not None and os.path.exists(legacy_path):
@@ -153,7 +161,7 @@ def run_evaluation(
     return evaluate_samples(
         lambda raw: segment(
             model, mode, raw, ndim, dataset_name, model_type, params or {}, device, spacing=spacing, devices=devices,
-            min_shape=min_shape,
+            min_shape=min_shape, predict_kwargs=predict_kwargs,
         ),
         dataset_name, data_root, save_path, desc=f"{mode}-{model_type}", limit=limit, crop_shape=crop_shape,
         sample_index=sample_index, extra_columns=extra_columns, shard=shard,
