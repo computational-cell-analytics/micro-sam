@@ -56,7 +56,7 @@ The tool uses the following napari layers:
 - `committed_objects`: label layer with the objects that you have already segmented.
 
 The tool has the following menus:
-- The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device.
+- The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Feature PCA`.
 - The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `Prompt` dropdown) to switch the next point or scribble between positive and negative.
     - With `Batched`, several objects are segmented at once: one object per box or per positive point. `Batched` is not available for tiled embeddings or with scribble prompts.
     - For 3d data, `Apply to Volume` extends the segmentation of the current object through the whole volume. Otherwise only the current slice is segmented.
@@ -111,7 +111,7 @@ The pixel classifier assigns a class to every pixel, for example to segment tiss
 - calling `micro_sam.sam_annotator.pixel_classifier.pixel_classifier` in a python script. Check out [examples/pixel_classifier.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/pixel_classifier.py) for details.
 
 Draw brush strokes for each class in the `annotations` layer (switch classes as in the object classifier) and click `Train and Predict` (or `Shift + T`). A random forest classifier is trained on the image embeddings of the annotated pixels and applied to the whole image. The result is shown in the `prediction` layer. You can add more strokes where the prediction is wrong and train again.
-Optional settings add classical image features, or upsample the embeddings with [AnyUp](https://github.com/wimmerth/anyup) for finer details.
+The `Classification Settings` add classical image features, or upsample the embeddings with [AnyUp](https://github.com/wimmerth/anyup) for finer details (`Upsampling`). The object classifier has the same settings.
 You can export the trained classifier and apply it to other images with `micro_sam inference pixel-classification`.
 
 ## Batch Annotator

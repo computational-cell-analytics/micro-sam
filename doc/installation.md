@@ -34,7 +34,7 @@ Check these points for your system before you install via pip:
 - Older NVIDIA GPUs (e.g. V100): the default PyTorch packages on PyPI do not support them any more. Install PyTorch from the `cu126` index as described above.
 - Mac with an Intel CPU: PyPI has no recent PyTorch packages for these computers. Install `micro_sam` [from conda](#from-conda) instead.
 
-The AnyUp upsampling option of the pixel and object classification tools needs [AnyUp](https://github.com/wimmerth/anyup). It is not available on PyPI or conda-forge, so it has to be installed from GitHub:
+The AnyUp upsampling option of the classification tools and of `Show Feature PCA` needs [AnyUp](https://github.com/wimmerth/anyup). It is not available on PyPI or conda-forge, so it has to be installed from GitHub:
 ```bash
 pip install git+https://github.com/wimmerth/anyup
 ```
@@ -73,7 +73,7 @@ You can check that `micro_sam` uses the GPU with `micro_sam info`.
 
 `"micro_sam>=2"` makes sure that you get the current version: if the current version cannot be installed together with other packages, e.g. in an existing environment, you get an error instead of an old version.
 
-The AnyUp upsampling option of the pixel and object classification tools needs [AnyUp](https://github.com/wimmerth/anyup). Install it with pip in the conda environment, since it is not available on PyPI or conda-forge:
+The AnyUp upsampling option of the classification tools and of `Show Feature PCA` needs [AnyUp](https://github.com/wimmerth/anyup). Install it with pip in the conda environment, since it is not available on PyPI or conda-forge:
 ```bash
 pip install git+https://github.com/wimmerth/anyup
 ```
