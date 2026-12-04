@@ -151,14 +151,14 @@ Open points:
 
 ## Export of the 2.5 min time-lapse
 
-`<OUT>/export/` has the results for checking and for the collaboration partners; `README.md` there describes all
-files (its source is `export_readme/`).
+`<OUT>/export/` has the results for checking and for the collaboration partners, without the raw data;
+`README.md` there describes all files (its source is `export_readme/`).
 
 | File | Content |
 |---|---|
-| `platynereis_timelapse_2.5min.ome.zarr` | the two channels and the label images `nuclei` and `cells` over time (OME-Zarr 0.5) |
+| `platynereis_timelapse_2.5min_segmentation.ome.zarr` | the label images `nuclei` and `cells` over time (OME-Zarr 0.5) |
 | `tracks.csv`, `lineage.csv`, `tracks.geff` | the tracks (one row per nucleus and time point), the lineage (one row per track) and the tracks as a GEFF graph |
-| `fiji_mastodon/` | BigDataViewer XML / HDF5 of the channels and labels, the tracks as MaMuT XML for Mastodon and as a table |
+| `fiji_mastodon/` | BigDataViewer XML / HDF5 of the label images, the tracks as MaMuT XML for Mastodon and as a table |
 | `platynereis_timelapse_2.5min_fiji_mastodon.zip` | `fiji_mastodon/`, the tables and the label images as uncompressed tifs for Fiji, one per time point |
 
 In the export the id of a nucleus is the id of its track, and the id of a cell is the track id of its nucleus.

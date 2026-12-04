@@ -1,11 +1,12 @@
 """Export of the results of the Platynereis time-lapse with 2.5 min interval (huisken_data/classic_lsm/
 timelapse_2.5min): the nuclei, the cells and the tracking of the nuclei with its lineage (see README.md).
 
-Everything is written to EXPORT_DIR, 'README.md' there describes the files:
-- '<NAME>.ome.zarr' (--ome_zarr): the two channels and the label images 'nuclei' and 'cells' over time.
+Only the results are exported, not the raw data. Everything is written to EXPORT_DIR, 'README.md' there describes
+the files:
+- '<NAME>_segmentation.ome.zarr' (--ome_zarr): the label images 'nuclei' and 'cells' over time.
 - 'tracks.csv', 'lineage.csv' and 'tracks.geff' (--tables): the tracks and the lineage as tables and as a graph.
-- 'fiji_mastodon/' (--bdv, --mastodon): the data as BigDataViewer XML / HDF5 and the tracks as MaMuT XML, which
-  Mastodon imports, and as a table with one row per spot.
+- 'fiji_mastodon/' (--bdv, --mastodon): the label images as BigDataViewer XML / HDF5 and the tracks as MaMuT XML,
+  which Mastodon imports, and as a table with one row per spot.
 - '<NAME>_fiji_mastodon.zip' (--zip): 'fiji_mastodon/', the tables and the label images as tifs for Fiji, one per
   time point. The tifs are uncompressed and only exist in the archive.
 
@@ -21,7 +22,6 @@ Usage:
 
 import io
 import os
-import time
 import zipfile
 import argparse
 from xml.etree import ElementTree
@@ -39,19 +39,17 @@ from plot_huisken_lineage_ratio import add_generations
 EXPORT_DIR = os.path.join(base.OUTPUT_DIR, "export")
 NAME = "platynereis_timelapse_2.5min"
 TRACKS_PATH = os.path.join(TRACKING_DIR, "nuclei_tracks_fixed.h5")
-ZARR_PATH = os.path.join(EXPORT_DIR, f"{NAME}.ome.zarr")
+ZARR_PATH = os.path.join(EXPORT_DIR, f"{NAME}_segmentation.ome.zarr")
 PARTNER_DIR = os.path.join(EXPORT_DIR, "fiji_mastodon")
 ZIP_PATH = os.path.join(EXPORT_DIR, f"{NAME}_fiji_mastodon.zip")
-BDV_PATH = os.path.join(PARTNER_DIR, f"{NAME}.h5")
+BDV_PATH = os.path.join(PARTNER_DIR, f"{NAME}_segmentation.h5")
 MAMUT_PATH = os.path.join(PARTNER_DIR, f"{NAME}_mamut.xml")
 README_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_readme")
 
 # The size of a voxel in z relative to y and x, see CELLS of the segmentation.
 Z_SCALE = float(base.CELLS["z_scale"])
-CHANNELS = {"membrane": base.MEMBRANE_CHANNEL, "nuclei": base.NUCLEUS_CHANNEL}
 LABELS = ("nuclei", "cells")
-# The setups of the BigDataViewer file: the two channels, then the label images.
-BDV_SETUPS = ("membrane", "nuclei", "nuclei_labels", "cell_labels")
+SHAPE = (96, 1024, 1024)
 BDV_DOWNSCALING = [[1, 2, 2]]
 ZARR_CHUNKS, ZARR_SHARDS = (32, 256, 256), (96, 1024, 1024)
 
@@ -159,96 +157,70 @@ def export_tables(folder):
     print(f"Saved {len(nodes)} nodes, {graph.number_of_edges()} edges and {len(lineage)} tracks to {folder}")
 
 
-def get_multiscale(name, axes):
-    scale = {"t": base.INTERVAL_MIN, "c": 1.0, "z": Z_SCALE, "y": 1.0, "x": 1.0}
-    types = {"t": {"type": "time", "unit": "minute"}, "c": {"type": "channel"}}
-    return {
-        "name": name, "axes": [{"name": ax, **types.get(ax, {"type": "space"})} for ax in axes],
-        "datasets": [{"path": "s0", "coordinateTransformations": [
-            {"type": "scale", "scale": [scale[ax] for ax in axes]}
-        ]}],
-    }
+def get_multiscale(name):
+    scale = [base.INTERVAL_MIN, Z_SCALE, 1.0, 1.0]
+    axes = [{"name": "t", "type": "time", "unit": "minute"}] + [{"name": ax, "type": "space"} for ax in "zyx"]
+    datasets = [{"path": "s0", "coordinateTransformations": [{"type": "scale", "scale": scale}]}]
+    return {"name": name, "axes": axes, "datasets": datasets}
 
 
 def export_ome_zarr(timepoints):
-    """Write the channels and the label images of all time points as OME-Zarr 0.5 (resumable per time point)."""
+    """Write the label images of all time points as OME-Zarr 0.5 (resumable per time point)."""
     import zarr
     from zarr.codecs import BloscCodec
-    n_timepoints, shape = len(base.TIMEPOINTS), base.load_channel(base.TIMEPOINTS[0], base.MEMBRANE_CHANNEL).shape
     root = zarr.open_group(ZARR_PATH, mode="a", zarr_format=3)
-    if "s0" not in root:
-        # The channels compress best without shuffle, the labels with it.
-        root.create_array(
-            "s0", shape=(n_timepoints, len(CHANNELS), *shape), dtype="uint16", chunks=(1, 1, *ZARR_CHUNKS),
-            shards=(1, 1, *ZARR_SHARDS), compressors=BloscCodec(cname="zstd", clevel=5, shuffle="noshuffle"),
-            fill_value=0, dimension_names=list("tczyx"),
-        )
-        colors = {"membrane": "FF00FF", "nuclei": "00FF00"}
-        root.attrs["ome"] = {"version": "0.5", "multiscales": [get_multiscale(NAME, "tczyx")], "omero": {
-            "name": NAME, "rdefs": {"model": "color"}, "channels": [
-                {"label": name, "color": colors[name], "active": True,
-                 "window": {"min": 0, "max": 65535, "start": 0, "end": 65535}} for name in CHANNELS
-            ],
-        }}
-        labels = root.create_group("labels")
-        labels.attrs["ome"] = {"version": "0.5", "labels": list(LABELS)}
+    if "done" not in root.attrs:
         for name in LABELS:
-            group = labels.create_group(name)
+            group = root.create_group(name)
             group.create_array(
-                "s0", shape=(n_timepoints, *shape), dtype="uint16", chunks=(1, *ZARR_CHUNKS),
+                "s0", shape=(len(base.TIMEPOINTS), *SHAPE), dtype="uint16", chunks=(1, *ZARR_CHUNKS),
                 shards=(1, *ZARR_SHARDS), compressors=BloscCodec(cname="zstd", clevel=5, shuffle="shuffle"),
                 fill_value=0, dimension_names=list("tzyx"),
             )
             group.attrs["ome"] = {
-                "version": "0.5", "multiscales": [get_multiscale(name, "tzyx")], "image-label": {"version": "0.5"},
+                "version": "0.5", "multiscales": [get_multiscale(name)], "image-label": {"version": "0.5"},
             }
         root.attrs["timepoints"] = list(base.TIMEPOINTS)
         root.attrs["done"] = []
-    image, labels = root["s0"], {name: root["labels"][name]["s0"] for name in LABELS}
+    labels = {name: root[name]["s0"] for name in LABELS}
     done = set(root.attrs["done"])
     for index, t, nuclei, cells in iterate_timepoints([t for t in timepoints if t not in done]):
-        start = time.time()
-        for c, channel in enumerate(CHANNELS.values()):
-            image[index, c] = base.load_channel(t, channel)
+        assert nuclei.shape == SHAPE, nuclei.shape
         labels["nuclei"][index], labels["cells"][index] = nuclei, cells
         done.add(t)
         root.attrs["done"] = sorted(done)
-        print(f"OME-Zarr TL{t}: {time.time() - start:.0f} s", flush=True)
+        print(f"OME-Zarr TL{t}", flush=True)
 
 
 def export_bdv(timepoints):
-    """Write the channels and the label images as BigDataViewer XML / HDF5 (resumable per time point)."""
+    """Write the label images as BigDataViewer XML / HDF5 (resumable per time point)."""
     from pybdv import make_bdv
     from pybdv.metadata import get_data_path
     os.makedirs(PARTNER_DIR, exist_ok=True)
     done_path = BDV_PATH.replace(".h5", ".done")
     done = set(np.loadtxt(done_path, dtype=int, ndmin=1).tolist()) if os.path.exists(done_path) else set()
     for index, t, nuclei, cells in iterate_timepoints([t for t in timepoints if t not in done]):
-        start = time.time()
-        volumes = [base.load_channel(t, channel) for channel in CHANNELS.values()] + [nuclei, cells]
-        for setup, (name, volume) in enumerate(zip(BDV_SETUPS, volumes)):
+        for setup, (name, volume) in enumerate(zip(LABELS, (nuclei, cells))):
             make_bdv(
-                volume, BDV_PATH, downscale_factors=BDV_DOWNSCALING,
-                downscale_mode="nearest" if name.endswith("labels") else "mean", resolution=[Z_SCALE, 1.0, 1.0],
-                unit="pixel", setup_id=setup, timepoint=index, setup_name=name,
+                volume, BDV_PATH, downscale_factors=BDV_DOWNSCALING, downscale_mode="nearest",
+                resolution=[Z_SCALE, 1.0, 1.0], unit="pixel", setup_id=setup, timepoint=index, setup_name=name,
                 attributes={"channel": {"id": setup, "name": name}}, overwrite="all",
             )
         done.add(t)
         np.savetxt(done_path, sorted(done), fmt="%d")
-        print(f"BigDataViewer TL{t}: {time.time() - start:.0f} s", flush=True)
+        print(f"BigDataViewer TL{t}", flush=True)
     xml_path = BDV_PATH.replace(".h5", ".xml")
     assert get_data_path(xml_path) == os.path.basename(BDV_PATH), "The xml must point to the h5 next to it"
 
 
 def write_mamut_xml(nodes, path):
-    """Write the tracks in the format of MaMuT / TrackMate, for the BigDataViewer file next to it.
+    """Write the tracks in the format of MaMuT / TrackMate, for the BigDataViewer file of the labels next to it.
 
     A spot is a nucleus at one time point with its track id as name. A track of this format is a whole lineage: all
     spots that are connected by links, also over the divisions. The positions are in the units of the BigDataViewer
     file: voxels in y and x, Z_SCALE per slice in z. The elements and attributes are the ones that the importer of
     Mastodon reads (org.mastodon.mamut.io.importer.trackmate.TrackMateImporter).
     """
-    shape = base.load_channel(base.TIMEPOINTS[0], base.MEMBRANE_CHANNEL).shape
     root = ElementTree.Element("TrackMate", version="7.11.1")
     model = ElementTree.SubElement(root, "Model", spatialunits="pixel", timeunits="frame")
 
@@ -300,7 +272,7 @@ def write_mamut_xml(nodes, path):
     # The folder is empty: MaMuT and Mastodon look for the file next to this one.
     ElementTree.SubElement(
         settings, "ImageData", filename=os.path.basename(BDV_PATH).replace(".h5", ".xml"), folder="",
-        width=str(shape[2]), height=str(shape[1]), nslices=str(shape[0]), nframes=str(len(base.TIMEPOINTS)),
+        width=str(SHAPE[2]), height=str(SHAPE[1]), nslices=str(SHAPE[0]), nframes=str(len(base.TIMEPOINTS)),
         pixelwidth="1.0", pixelheight="1.0", voxeldepth=str(Z_SCALE), timeinterval="1.0",
     )
     ElementTree.SubElement(settings, "InitialSpotFilter", feature="QUALITY", value="0.0", isabove="true")
@@ -348,13 +320,12 @@ def export_zip(timepoints):
         for name in ("tracks.csv", "lineage.csv"):
             archive.write(os.path.join(EXPORT_DIR, name), os.path.join(top, "tables", name))
         for _, t, nuclei, cells in iterate_timepoints(timepoints):
-            start = time.time()
             for name, labels in (("nuclei", nuclei), ("cells", cells)):
                 buffer = io.BytesIO()
                 # As the raw tifs: ImageJ tifs without a voxel size. The display range covers all track ids.
                 tifffile.imwrite(buffer, labels, imagej=True, metadata={"axes": "ZYX", "min": 0, "max": 450})
                 archive.writestr(os.path.join(top, "fiji", f"{name}_TL{t}.tif"), buffer.getvalue())
-            print(f"Tifs TL{t}: {time.time() - start:.0f} s", flush=True)
+            print(f"Tifs TL{t}", flush=True)
     os.replace(tmp_path, ZIP_PATH)
     print(f"Saved {ZIP_PATH}: {os.path.getsize(ZIP_PATH) / 1e9:.1f} GB")
 
@@ -362,8 +333,8 @@ def export_zip(timepoints):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tables", action="store_true", help="Write tracks.csv, lineage.csv and tracks.geff.")
-    parser.add_argument("--ome_zarr", action="store_true", help="Write the OME-Zarr.")
-    parser.add_argument("--bdv", action="store_true", help="Write the BigDataViewer XML / HDF5.")
+    parser.add_argument("--ome_zarr", action="store_true", help="Write the OME-Zarr of the label images.")
+    parser.add_argument("--bdv", action="store_true", help="Write the BigDataViewer XML / HDF5 of the label images.")
     parser.add_argument("--mastodon", action="store_true", help="Write the MaMuT XML and the table for Mastodon.")
     parser.add_argument("--zip", action="store_true", help="Write the archive for Fiji and Mastodon.")
     parser.add_argument("-t", "--timepoints", nargs="+", help="Time points for a test, e.g. '50 250' or '50-100'.")
