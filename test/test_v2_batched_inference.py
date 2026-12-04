@@ -669,6 +669,9 @@ class FakeInteractiveTile:
             update_progress(2)
         return np.full((2, 4, 4), self.value, dtype="uint64")
 
+    def _anchor_per_object(self):
+        return {self.value: 0}
+
 
 class TestInteractiveTileScheduling(unittest.TestCase):
     def test_active_tile_columns_are_stitched_after_device_jobs(self):
