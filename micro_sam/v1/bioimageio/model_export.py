@@ -41,6 +41,8 @@ DEFAULTS = {
 
 # Reference: https://github.com/bioimage-io/spec-bioimage-io/commit/39d343681d427ec93cf69eef7597d9eb9678deb1#diff-0bbdaa8196fa31f945afabcf04a4295ff098f1f24400ef9e59b0f684d411905eL269  # noqa
 # We had this parameter in bioimageio.spec. This has been removed. We just make a copy of the same parameter.
+# The models cannot process prompts, embeddings or images blockwise. Since bioimageio.spec 0.5.15,
+# input axes are concatenable by default, so all input axes set 'concatenable=False'.
 ARBITRARY_SIZE = spec.ParameterizedSize(min=1, step=1)
 
 
@@ -419,8 +421,8 @@ def _build_model_description(
                 # NOTE: to support 1 and 3 channels we can add another preprocessing.
                 # Best solution: Have a pre-processing for this! (1C -> RGB)
                 spec.ChannelAxis(channel_names=[spec.Identifier(cname) for cname in "RGB"]),
-                spec.SpaceInputAxis(id=spec.AxisId("y"), size=image_y_size),
-                spec.SpaceInputAxis(id=spec.AxisId("x"), size=image_x_size),
+                spec.SpaceInputAxis(id=spec.AxisId("y"), size=image_y_size, concatenable=False),
+                spec.SpaceInputAxis(id=spec.AxisId("x"), size=image_x_size, concatenable=False),
             ],
             test_tensor=spec.FileDescr(source=input_paths["image"]),
             data=spec.IntervalOrRatioDataDescr(type="uint8")
@@ -438,7 +440,8 @@ def _build_model_description(
                     spec.BatchAxis(size=1),
                     spec.IndexInputAxis(
                         id=spec.AxisId("object"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                     spec.ChannelAxis(channel_names=[spec.Identifier(bname) for bname in "hwxy"]),
                 ],
@@ -454,11 +457,13 @@ def _build_model_description(
                     spec.BatchAxis(size=1),
                     spec.IndexInputAxis(
                         id=spec.AxisId("object"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                     spec.IndexInputAxis(
                         id=spec.AxisId("point"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                     spec.ChannelAxis(channel_names=[spec.Identifier(bname) for bname in "xy"]),
                 ],
@@ -474,11 +479,13 @@ def _build_model_description(
                     spec.BatchAxis(size=1),
                     spec.IndexInputAxis(
                         id=spec.AxisId("object"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                     spec.IndexInputAxis(
                         id=spec.AxisId("point"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                 ],
                 test_tensor=spec.FileDescr(source=input_paths["point_labels"]),
@@ -493,11 +500,12 @@ def _build_model_description(
                     spec.BatchAxis(size=1),
                     spec.IndexInputAxis(
                         id=spec.AxisId("object"),
-                        size=ARBITRARY_SIZE
+                        size=ARBITRARY_SIZE,
+                        concatenable=False,
                     ),
                     spec.ChannelAxis(channel_names=["channel"]),
-                    spec.SpaceInputAxis(id=spec.AxisId("y"), size=256),
-                    spec.SpaceInputAxis(id=spec.AxisId("x"), size=256),
+                    spec.SpaceInputAxis(id=spec.AxisId("y"), size=256, concatenable=False),
+                    spec.SpaceInputAxis(id=spec.AxisId("x"), size=256, concatenable=False),
                 ],
                 test_tensor=spec.FileDescr(source=input_paths["mask_prompts"]),
                 data=spec.IntervalOrRatioDataDescr(type="float32")
@@ -512,8 +520,8 @@ def _build_model_description(
                     # NOTE: we currently have to specify all the channel names
                     # (It would be nice to also support size)
                     spec.ChannelAxis(channel_names=[spec.Identifier(f"c{i}") for i in range(256)]),
-                    spec.SpaceInputAxis(id=spec.AxisId("y"), size=64),
-                    spec.SpaceInputAxis(id=spec.AxisId("x"), size=64),
+                    spec.SpaceInputAxis(id=spec.AxisId("y"), size=64, concatenable=False),
+                    spec.SpaceInputAxis(id=spec.AxisId("x"), size=64, concatenable=False),
                 ],
                 test_tensor=spec.FileDescr(source=result_paths["embeddings"]),
                 data=spec.IntervalOrRatioDataDescr(type="float32")

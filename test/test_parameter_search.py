@@ -1,5 +1,6 @@
 import os
 import sys
+import socket
 import threading
 from pathlib import Path
 
@@ -610,7 +611,7 @@ def test_claim_of_a_requeued_job_is_stale_for_the_other_jobs(monkeypatch):
 
     now = time.time()
     written = now - 3600
-    host = os.uname().nodename
+    host = socket.gethostname()
     running = {"200": now - 7200}
     _stage_scheduler(monkeypatch, running)
 
@@ -634,7 +635,7 @@ def test_claim_is_kept_without_a_clear_answer_of_the_scheduler(monkeypatch):
     import time
 
     now = time.time()
-    host = os.uname().nodename
+    host = socket.gethostname()
     running = {"200": "N/A", "400_3": now - 7200}
     _stage_scheduler(monkeypatch, running)
 
@@ -655,7 +656,7 @@ def test_try_claim_takes_over_the_claim_of_a_requeued_job(tmp_path, monkeypatch)
     import time
 
     now = time.time()
-    host = os.uname().nodename
+    host = socket.gethostname()
     running = {"200": now - 7200}
     _stage_scheduler(monkeypatch, running)
 

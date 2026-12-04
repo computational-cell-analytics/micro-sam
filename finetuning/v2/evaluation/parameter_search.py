@@ -34,6 +34,7 @@ import json
 import math
 import time
 import shlex
+import socket
 import argparse
 import warnings
 import itertools
@@ -1758,7 +1759,7 @@ def claim_is_stale(owner_line, written):
     job, host, pid = owner_line.split()
     if job != (my_job_id() or "local"):
         return not job_is_running(job, since=written)
-    return host != os.uname().nodename or not process_is_alive(int(pid))
+    return host != socket.gethostname() or not process_is_alive(int(pid))
 
 
 def try_claim(claim_dir):
@@ -1782,7 +1783,7 @@ def try_claim(claim_dir):
             os.mkdir(claim_dir)
         except OSError:
             return False
-    Path(owner_path).write_text(f"{my_job_id() or 'local'} {os.uname().nodename} {os.getpid()}\n")
+    Path(owner_path).write_text(f"{my_job_id() or 'local'} {socket.gethostname()} {os.getpid()}\n")
     return True
 
 
