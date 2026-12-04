@@ -1,14 +1,17 @@
 # Platynereis time-lapse 2.5 min: export of the segmentation and the tracking
 
 Nuclei, cells and the tracking of the nuclei with its lineage for the time-lapse
-`huisken_data/classic_lsm/timelapse_2.5min` (Huisken lab), made with micro-sam2. The export is written by
+`huisken_data/classic_lsm/timelapse_2.5min` (Huisken lab), made with micro-sam2. Only the results are here, not
+the raw data. The export is written by
 `scripts/user_study/v2/huisken_lab/export_huisken_timelapse_2p5min.py` in the micro-sam repository; the README in
 that folder describes how the results were made.
 
 ## Data and conventions
 
 - 86 time points, TL50 to TL475 in steps of 5 (2.5 min apart). The index of a time point is `t = (TL - 50) / 5`.
-- Each time point is a stack of 96 x 1024 x 1024 voxels (z, y, x) with two channels: membranes (Ch1) and nuclei (Ch2).
+- Each time point is a stack of 96 x 1024 x 1024 voxels (z, y, x). The raw data has one tif per time point and
+  channel, `img_TL<t>_Ch1.tif` (membranes) and `img_TL<t>_Ch2.tif` (nuclei). All label images have the size of
+  these tifs.
 - The id of a nucleus is the id of its track, in all files. The id of a cell is the track id of its nucleus, so a
   cell keeps its id over time and its daughters get new ids.
 - Positions are in voxels of the full frames. The tifs of the microscope have no voxel size. Where a voxel size is
@@ -19,19 +22,18 @@ that folder describes how the results were made.
 
 | File | Content |
 |---|---|
-| `platynereis_timelapse_2.5min.ome.zarr` | the two channels and the label images `nuclei` and `cells` |
+| `platynereis_timelapse_2.5min_segmentation.ome.zarr` | the label images `nuclei` and `cells` over time |
 | `tracks.csv` | the tracks: one row per nucleus and time point |
 | `lineage.csv` | the lineage: one row per track |
 | `tracks.geff` | the tracks as a graph in the GEFF format |
-| `fiji_mastodon/` | the same data for BigDataViewer and Mastodon, see `README_fiji_mastodon.txt` there |
+| `fiji_mastodon/` | the label images and the tracks for BigDataViewer and Mastodon, see `README_fiji_mastodon.txt` there |
 | `platynereis_timelapse_2.5min_fiji_mastodon.zip` | `fiji_mastodon/`, the two tables and the label images as tifs for Fiji; this is the file for the collaboration partners |
 
 ### OME-Zarr
 
-OME-Zarr 0.5 (zarr version 3, one shard per time point and channel), a single resolution level:
+OME-Zarr 0.5 (zarr version 3, one shard per time point), two label images with a single resolution level:
 
-- `s0`: (t, c, z, y, x) = (86, 2, 96, 1024, 1024), uint16, the channels `membrane` and `nuclei`.
-- `labels/nuclei/s0`, `labels/cells/s0`: (t, z, y, x), uint16.
+- `nuclei/s0`, `cells/s0`: (t, z, y, x) = (86, 96, 1024, 1024), uint16.
 - The scale in the metadata is 2.5 min in t and (6, 1, 1) in z, y, x. The attribute `timepoints` of the root lists
   the TL number of each index of the time axis.
 
@@ -64,18 +66,33 @@ A directed graph with the rows of `tracks.csv` as nodes (properties `t`, `z`, `y
 ```python
 import zarr
 import napari
+import tifffile
 import pandas as pd
+import dask
 import dask.array as da
 
 folder = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/huisken_timelapse_2.5min/export"
-root = zarr.open_group(f"{folder}/platynereis_timelapse_2.5min.ome.zarr", mode="r")
+raw_folder = "/mnt/vast-nhr/projects/cidas/cca/data/huisken_data/classic_lsm/timelapse_2.5min"
+root = zarr.open_group(f"{folder}/platynereis_timelapse_2.5min_segmentation.ome.zarr", mode="r")
 tracks, lineage = pd.read_csv(f"{folder}/tracks.csv"), pd.read_csv(f"{folder}/lineage.csv")
 scale = (1, 6, 1, 1)  # t, z, y, x
 
+
+def load_raw(channel):
+    """The raw data of a channel (1 = membranes, 2 = nuclei) over time; a tif is read when it is shown."""
+    read = dask.delayed(tifffile.imread)
+    stacks = [
+        da.from_delayed(read(f"{raw_folder}/img_TL{t}_Ch{channel}.tif"), shape=(96, 1024, 1024), dtype="uint16")
+        for t in root.attrs["timepoints"]
+    ]
+    return da.stack(stacks)
+
+
 viewer = napari.Viewer()
-viewer.add_image(da.from_zarr(root["s0"]), channel_axis=1, name=["membrane", "nuclei"], scale=scale)
-viewer.add_labels(da.from_zarr(root["labels/cells/s0"]), name="cells", scale=scale, visible=False)
-viewer.add_labels(da.from_zarr(root["labels/nuclei/s0"]), name="tracked nuclei", scale=scale)
+viewer.add_image(load_raw(1), name="membrane", scale=scale, colormap="magenta", blending="additive")
+viewer.add_image(load_raw(2), name="nuclei", scale=scale, colormap="green", blending="additive")
+viewer.add_labels(da.from_zarr(root["cells/s0"]), name="cells", scale=scale, visible=False)
+viewer.add_labels(da.from_zarr(root["nuclei/s0"]), name="tracked nuclei", scale=scale)
 graph = {row.track_id: [row.parent_id] for row in lineage.itertuples() if row.parent_id > 0}
 viewer.add_tracks(
     tracks[["track_id", "t", "z", "y", "x"]].to_numpy(), graph=graph, scale=scale, name="tracks",
@@ -84,8 +101,8 @@ viewer.add_tracks(
 napari.run()
 ```
 
-Only the time point that is shown is read. `napari --plugin napari-ome-zarr <path>` opens the images and labels as
-well, if the plugin supports OME-Zarr 0.5.
+Only the time point that is shown is read. The raw data is read from its tifs; leave out the two `add_image`
+lines to see the results alone.
 
 ## What to know when checking
 

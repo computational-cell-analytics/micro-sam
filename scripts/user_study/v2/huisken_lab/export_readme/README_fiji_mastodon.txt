@@ -2,7 +2,8 @@ Platynereis time-lapse 2.5 min: segmentation of nuclei and cells and tracking of
 ==========================================================================================
 
 Results of micro-sam2 for the time-lapse 'timelapse_2.5min' (86 time points, TL50 to TL475 in steps of 5, each
-96 x 1024 x 1024 voxels in z, y, x; Ch1 = membranes, Ch2 = nuclei).
+96 x 1024 x 1024 voxels in z, y, x; Ch1 = membranes, Ch2 = nuclei). This archive has the results only, not the
+raw data.
 
 Conventions
 -----------
@@ -25,14 +26,16 @@ fiji/
     The tifs are not compressed (200 MB each).
 
 mastodon/
-    platynereis_timelapse_2.5min.xml / .h5
-        All time points as BigDataViewer XML / HDF5 with four sources: membrane, nuclei, nuclei_labels and
-        cell_labels (the label images above). Open the xml in Fiji with Plugins > BigDataViewer > Open XML/HDF5.
+    platynereis_timelapse_2.5min_segmentation.xml / .h5
+        The label images of all time points as BigDataViewer XML / HDF5 with two sources: nuclei and cells (the
+        same label images as in 'fiji/'). Open the xml in Fiji with Plugins > BigDataViewer > Open XML/HDF5.
     platynereis_timelapse_2.5min_mamut.xml
         The tracks in the format of MaMuT / TrackMate, for the BigDataViewer file next to it. Mastodon imports
-        this file ('import MaMuT project' in the Mastodon launcher) and shows the tracks on the data of the xml / h5
-        in the same folder. One spot per nucleus and time point, with the track id as label and the radius of a
-        sphere with the volume of the nucleus. All spots of a lineage are connected, also over the divisions.
+        this file ('import MaMuT project' in the Mastodon launcher) and shows the tracks on the label images of
+        the xml / h5 in the same folder. One spot per nucleus and time point, with the track id as label and the
+        radius of a sphere with the volume of the nucleus. All spots of a lineage are connected, also over the
+        divisions. To see the tracks on the raw data, export the raw data as BigDataViewer XML / HDF5 with a
+        voxel size of 1 x 1 x 6 and frame 0 = TL50; the positions of the spots are in these units.
     mastodon_spots.csv
         The same spots as a table: id, parent_id (the spot of the same nucleus at the time point before, or the
         last spot of the mother for the first spot of a daughter; -1 for none), label (track id), frame, x, y, z
