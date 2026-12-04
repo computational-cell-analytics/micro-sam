@@ -31,6 +31,7 @@ napari
 ```
 
 All tools need the image embeddings, which you compute with `Compute Embeddings` after selecting the image and the model. Tiling (in `Embedding Settings`) is the most important setting for large images, see the question on high-resolution images in [the FAQ](#usage-questions).
+After that, `Show Feature PCA` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `AnyUp` next to the button for sharper boundaries.
 Keep the image layer at the bottom of the napari layer list, so that the prompts, annotations and segmentations are shown on top of it.
 
 The segmentation and tracking tools work best with a GPU or on a Mac with an M-series chip. On a CPU they are slow, and 3d segmentation and automatic tracking take very long. The classifiers also work well on a CPU.

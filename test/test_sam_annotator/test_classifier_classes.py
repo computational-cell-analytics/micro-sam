@@ -169,14 +169,15 @@ def test_resolve_feature_inputs_uses_selected_image_layer(annotator, monkeypatch
     monkeypatch.setattr(AnnotatorState(), "image_name", "T33")
 
     upsampler = object()
-    monkeypatch.setattr(annotator, "_get_cached_upsampler", lambda: upsampler)
-    annotator._set_options(False, None, True, "fixed", None)
+    cached = {"interpolation": None, "anyup": upsampler}
+    monkeypatch.setattr(AnnotatorState(), "get_upsampler", cached.get)
+    annotator._set_options(False, None, "anyup", "fixed", None)
     image, resolved_upsampler, classical, ok = annotator._resolve_feature_inputs()
     assert ok and resolved_upsampler is upsampler and classical is None
     np.testing.assert_array_equal(image, target)
 
     choices = list(annotator.classical_feature_choices)[:1]
-    annotator._set_options(False, None, False, "fixed", choices)
+    annotator._set_options(False, None, "interpolation", "fixed", choices)
     image, resolved_upsampler, classical, ok = annotator._resolve_feature_inputs()
     assert ok and resolved_upsampler is None and classical == choices
     np.testing.assert_array_equal(image, target)

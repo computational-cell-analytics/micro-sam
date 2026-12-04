@@ -16,6 +16,7 @@ from . import util as vutil
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
+from ..upsampling import UPSAMPLING_METHODS
 from ..__version__ import __version__ as micro_sam_version
 
 # Placeholder shapes used to seed the annotator layers before a real image is loaded.
@@ -515,25 +516,14 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # The z index currently shown in the viewer (for 3d per-slice operations).
         return vutil.current_slice(self._viewer, self._viewer.layers["annotations"])
 
-    def _get_cached_upsampler(self):
-        # Load the AnyUp model once and cache it on the state (small model, reused across runs).
-        from ..pixel_classification import get_anyup_upsampler
-        state = AnnotatorState()
-        if state.anyup_upsampler is None:
-            device = getattr(state.predictor, "device", None)
-            state.anyup_upsampler = get_anyup_upsampler(device=device)
-        return state.anyup_upsampler
-
     def _resolve_feature_inputs(self):
-        # Returns (image, upsampler, classical_features, ok). The image is only needed for AnyUp or
+        # Returns (image, upsampler, classical_features, ok). The image is only needed for the upsampler or
         # the classical features, and is None otherwise.
-        upsampler = None
-        if self._get_use_anyup():
-            try:
-                upsampler = self._get_cached_upsampler()
-            except ImportError as e:
-                widgets._generate_message("error", str(e))
-                return None, None, None, False
+        try:
+            upsampler = AnnotatorState().get_upsampler(self._get_upsampling())
+        except ImportError as e:
+            widgets._generate_message("error", str(e))
+            return None, None, None, False
         classical_features = self._get_classical_features()
         use_image = upsampler is not None or classical_features is not None
         image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data if use_image else None
@@ -541,7 +531,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _feature_settings(self):
         # The settings that change the feature values. Training data from other settings is not mixed in.
-        return {"use_anyup": bool(self._get_use_anyup())}
+        return {"upsampling": self._get_upsampling()}
 
     def store_batch_training_data(self, index):
         """Store the current image's labeled features as the batch training data of item `index`.
@@ -983,15 +973,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         use_top_features = CheckBox(value=False, text="Choose Top Feature Channels")
         use_top_features.native.setToolTip(get_tooltip("classification", f"use_top_features_{self.tool_key}"))
 
-        # Optional AnyUp upsampling. When checked, the SAM/SAM2 embedding is upsampled with AnyUp using
-        # the original image as guidance instead of plain interpolation. Toggling it changes the
-        # features, so the cached features are cleared on change to force a recompute.
-        use_anyup = CheckBox(value=False, text="Upsample with AnyUp")
-        use_anyup.native.setToolTip(get_tooltip("classification", "use_anyup"))
-
-        checkbox_row = Container(widgets=[use_top_features, use_anyup], labels=False)
-        checkbox_row.native.layout().setContentsMargins(0, 0, 0, 0)
-
         # Optional classical features, appended to the embedding features. Checking it reveals a
         # dropdown to select the features. Both change the features, so they clear the cached ones.
         use_classical = CheckBox(value=False, text="Add Classical Features")
@@ -1025,7 +1006,19 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         top_features_row.native.layout().addStretch(1)
         top_features_row.visible = False
         use_top_features.changed.connect(lambda checked: setattr(top_features_row, "visible", checked))
-        use_anyup.changed.connect(self._invalidate_features)
+
+        # The upsampling of the embedding: plain interpolation, or a guided upsampler that uses the image.
+        # It changes the features, so the cached features are cleared on change to force a recompute.
+        choices = [(name, method) for method, name in UPSAMPLING_METHODS.items()]
+        upsampling = ComboBox(value="interpolation", choices=choices)
+        upsampling_tooltip = get_tooltip("classification", "upsampling")
+        upsampling.native.setToolTip(upsampling_tooltip)
+        upsampling.native.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
+        upsampling_label = Label(value="Upsampling")
+        upsampling_label.native.setToolTip(upsampling_tooltip)
+        upsampling_row = Container(layout="horizontal", widgets=[upsampling_label, upsampling], labels=False)
+        upsampling_row.native.layout().setContentsMargins(0, 0, 0, 0)
+        upsampling.changed.connect(self._invalidate_features)
 
         # Random seed. 'fixed' trains the random forest with a fixed seed so the prediction is
         # reproducible. 'random' leaves it unseeded so results vary slightly between runs. The exact
@@ -1045,8 +1038,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         def get_n_components():
             return int(top_features.value) if use_top_features.value else 0
 
-        def get_use_anyup():
-            return bool(use_anyup.value)
+        def get_upsampling():
+            return upsampling.value
 
         def get_classical_features():
             # None switches the classical features off, also when the checkbox is on but nothing is selected.
@@ -1057,13 +1050,13 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             return 0 if random_seed.value == "fixed" else None
 
         def set_options(
-            use_top_features_val, n_top_features, use_anyup_val, random_seed_val=None, classical_features_val=None
+            use_top_features_val, n_top_features, upsampling_val, random_seed_val=None, classical_features_val=None
         ):
             # Restore the option controls from a loaded classifier's spec.
             use_top_features.value = bool(use_top_features_val)
             if n_top_features:
                 top_features.value = int(n_top_features)
-            use_anyup.value = bool(use_anyup_val)
+            upsampling.value = upsampling_val
             use_classical.value = classical_features_val is not None
             if classical_features_val is not None:
                 classical_features.set_selected(classical_features_val)
@@ -1071,7 +1064,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 random_seed.value = random_seed_val
 
         self._get_n_components = get_n_components
-        self._get_use_anyup = get_use_anyup
+        self._get_upsampling = get_upsampling
         self._get_classical_features = get_classical_features
         self._get_random_state = get_random_state
         self._set_options = set_options
@@ -1093,7 +1086,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         export_button.clicked.connect(lambda: self._save_rf(export_dir.value))
 
         rows = [
-            checkbox_row, top_features_row, classical_row, random_seed_row,
+            use_top_features, top_features_row, upsampling_row, classical_row, random_seed_row,
             load_path, load_button, export_dir, export_button,
         ]
         return Container(widgets=rows, labels=False)
@@ -1339,7 +1332,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         ew = state.widgets.get("embeddings")
         tiling_on = getattr(ew, "tiling", "no") == "yes"
         n_components = self._get_n_components()
-        use_anyup = bool(self._get_use_anyup())
         classical_features = self._get_classical_features()
         random_seed = "random" if self._get_random_state() is None else "fixed"
         # The GUI sets 'ew.model_type' only after it computes embeddings. Use the predictor's
@@ -1356,7 +1348,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             "halo": [ew.halo_x, ew.halo_y] if tiling_on else None,
             "use_top_features": n_components > 0,
             "n_top_features": n_components if n_components > 0 else None,
-            "upsampling": "anyup" if use_anyup else "interpolation",
+            "upsampling": self._get_upsampling(),
             "classical_features": classical_features,
             "random_seed": random_seed,
             "ndim": getattr(self, "_ndim", None),
@@ -1395,10 +1387,10 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 device=None, tile_shape=spec.get("tile_shape"), halo=spec.get("halo"),
             )
 
-        # Top-feature selection, AnyUp/interpolation upsampling, the random-seed mode and the classical features.
+        # Top-feature selection, the upsampling, the random-seed mode and the classical features.
         self._set_options(
             spec.get("use_top_features", False), spec.get("n_top_features"),
-            spec.get("upsampling") == "anyup", spec.get("random_seed"), spec.get("classical_features"),
+            spec.get("upsampling") or "interpolation", spec.get("random_seed"), spec.get("classical_features"),
         )
 
         # Class names, restored into the class widget.

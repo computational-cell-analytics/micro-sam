@@ -358,7 +358,7 @@ def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy):
         assert not state.annotator.is_prediction_stale()
 
         # Reduce the features to 8 PCA components without retraining.
-        state.annotator._set_options(True, 8, False)
+        state.annotator._set_options(True, 8, "interpolation")
         assert state.annotator.is_prediction_stale()
         state.widgets["batch_next"]()
         assert load(os.path.join(tmpdir, "results", "rf.joblib"))["rf"].named_steps["pca"].n_components == 8

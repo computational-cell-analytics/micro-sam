@@ -95,14 +95,14 @@ def test_classifier_classical_features_option(make_napari_viewer_proxy, classifi
 
     # Restoring a spec enables the option with the stored selection and clears the cached features.
     setattr(state, annotator.features_attr, np.zeros((1, 1)))
-    annotator._set_options(False, None, False, "fixed", choices[:2])
+    annotator._set_options(False, None, "interpolation", "fixed", choices[:2])
     assert annotator._get_classical_features() == choices[:2]
     assert getattr(state, annotator.features_attr) is None
 
     # An empty selection is treated as switched off.
-    annotator._set_options(False, None, False, "fixed", [])
+    annotator._set_options(False, None, "interpolation", "fixed", [])
     assert annotator._get_classical_features() is None
-    annotator._set_options(False, None, False, "fixed", None)
+    annotator._set_options(False, None, "interpolation", "fixed", None)
     assert annotator._get_classical_features() is None
     viewer.close()
 
