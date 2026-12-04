@@ -91,7 +91,7 @@ tooltips = {
         "pattern": "File pattern, for example '*.tif'. Empty: all files.",
         "ndim": "2d or 3d data.",
         "task": "Segmentation, tracking, object classification or pixel classification.",
-        "segmentation_folder": "Folder with one segmentation per image. Empty: segment in the tool.",
+        "segmentation_folder": "Folder with one segmentation per image, in sorted order. Empty: segment in the tool.",
         "next_image": "Go to the next image. Shortcut: N.",
         "previous_image": "Go to the previous image. Shortcut: Shift + N.",
     },

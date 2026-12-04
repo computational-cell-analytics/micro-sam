@@ -37,14 +37,17 @@ def test_launcher_task_selector_toggles_segmentation_folder(make_napari_viewer_p
     assert widget.continue_annotation is True
     assert widget.continue_annotation_checkbox.isChecked()
 
-    # The task dropdown offers all tasks and defaults to segmentation, with the segmentation folder hidden.
+    # The task dropdown offers all tasks. The default task is segmentation, which shows the segmentation folder.
     assert widget.task == "Segmentation"
     assert widget.continue_annotation_checkbox.isVisibleTo(widget)
     items = [widget.task_dropdown.itemText(i) for i in range(widget.task_dropdown.count())]
     assert items == TASKS
+    assert widget._seg_folder_container.isVisibleTo(widget)
+
+    # The launcher shows the segmentation folder only for segmentation and object classification.
+    widget.task_dropdown.setCurrentText("Tracking")
     assert not widget._seg_folder_container.isVisibleTo(widget)
 
-    # The segmentation folder is shown only for object classification.
     widget.task_dropdown.setCurrentText("Object Classification")
     assert widget.task == "Object Classification"
     assert widget._seg_folder_container.isVisibleTo(widget)
@@ -55,6 +58,7 @@ def test_launcher_task_selector_toggles_segmentation_folder(make_napari_viewer_p
 
     widget.task_dropdown.setCurrentText("Segmentation")
     assert widget.continue_annotation_checkbox.isVisibleTo(widget)
+    assert widget._seg_folder_container.isVisibleTo(widget)
 
 
 @pytest.mark.gui
@@ -182,6 +186,64 @@ def test_launcher_can_restart_segmentation_from_first_image(make_napari_viewer_p
         assert not widget.continue_annotation
         assert len(calls) == 1
         assert calls[0][1]["skip_segmented"] is False
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_launcher_forwards_segmentation_folder(make_napari_viewer_proxy, monkeypatch):
+    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+    calls = []
+
+    def launch(*args, **kwargs):
+        calls.append(kwargs)
+        return kwargs["viewer"]
+
+    monkeypatch.setattr(isa, "image_folder_annotator", launch)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        viewer = make_napari_viewer_proxy()
+        widget = BatchAnnotator(viewer)
+        widget.folder = tmpdir
+        widget.output_folder = os.path.join(tmpdir, "out")
+
+        # Without a segmentation folder, the launcher passes no initial segmentations.
+        widget(skip_validate=True)
+        assert calls[-1]["initial_segmentation_folder"] is None
+
+        seg_folder = os.path.join(tmpdir, "seg")
+        widget.segmentation_folder = seg_folder
+        widget(skip_validate=True)
+        assert calls[-1]["initial_segmentation_folder"] == seg_folder
+        assert calls[-1]["initial_segmentation_pattern"] == "*"
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("task", ["Segmentation", "Object Classification"])
+def test_launcher_rejects_segmentation_count_mismatch(make_napari_viewer_proxy, monkeypatch, task):
+    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+    messages = []
+    monkeypatch.setattr(isa.widgets, "_generate_message", lambda *args: messages.append(args))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        image_folder, seg_folder = os.path.join(tmpdir, "images"), os.path.join(tmpdir, "seg")
+        os.makedirs(image_folder)
+        os.makedirs(seg_folder)
+        for i in range(2):
+            imageio.imwrite(os.path.join(image_folder, f"image-{i}.tif"), np.zeros((32, 32), dtype="uint8"))
+        imageio.imwrite(os.path.join(seg_folder, "image-0.tif"), np.zeros((32, 32), dtype="uint32"))
+
+        viewer = make_napari_viewer_proxy()
+        widget = BatchAnnotator(viewer)
+        widget.task_dropdown.setCurrentText(task)
+        widget.folder = image_folder
+        widget.output_folder = os.path.join(tmpdir, "out")
+        widget.segmentation_folder = seg_folder
+
+        widget._validate_inputs()
+        assert len(messages) == 1
+        assert messages[0][0] == "error"
+        assert "(2) and segmentations (1)" in messages[0][1]
 
 
 @pytest.mark.gui

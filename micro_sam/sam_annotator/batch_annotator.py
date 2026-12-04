@@ -23,6 +23,8 @@ from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_mo
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
+# The tasks that load one segmentation per image from the segmentation folder.
+SEGMENTATION_FOLDER_TASKS = ["Segmentation", "Object Classification"]
 
 
 class SegmentationBatchTask(BatchAnnotatorTask):
@@ -348,7 +350,7 @@ class BatchAnnotator(widgets._WidgetBase):
         self._content.layout().addLayout(layout)
         self._pattern_label = layout.itemAt(0).widget()
 
-        # Segmentation folder (object classification only), toggled by the task selector.
+        # The task selector shows or hides the segmentation folder. The default task uses it, so it starts visible.
         self.segmentation_folder = None
         self.segmentation_pattern = "*"
         self._seg_folder_container = QtWidgets.QWidget()
@@ -362,7 +364,7 @@ class BatchAnnotator(widgets._WidgetBase):
         seg_layout.addLayout(path_layout)
         self._seg_folder_label = path_layout.itemAt(0).widget()
         self._seg_folder_container.setLayout(seg_layout)
-        self._seg_folder_container.setVisible(False)
+        self._seg_folder_container.setVisible(True)
         self._content.layout().addWidget(self._seg_folder_container)
 
         self.output_folder = None
@@ -466,7 +468,7 @@ class BatchAnnotator(widgets._WidgetBase):
 
     def _on_task_changed(self, *args):
         self.task = self.task_dropdown.currentText()
-        self._seg_folder_container.setVisible(self.task == "Object Classification")
+        self._seg_folder_container.setVisible(self.task in SEGMENTATION_FOLDER_TASKS)
         self.continue_annotation_checkbox.setVisible(self.task == "Segmentation")
         self._rebuild_embedding_widget()
 
@@ -498,8 +500,8 @@ class BatchAnnotator(widgets._WidgetBase):
                 msg += "The output folder is missing."
             return widgets._generate_message("error", msg)
 
-        # For object classification with provided segmentations, the counts must match.
-        if self.task == "Object Classification" and self.segmentation_folder:
+        # With a segmentation folder, the number of images and segmentations must match.
+        if self.task in SEGMENTATION_FOLDER_TASKS and self.segmentation_folder:
             n_img = len(glob(os.path.join(self.folder, self.pattern or "*")))
             n_seg = len(glob(os.path.join(self.segmentation_folder, self.segmentation_pattern)))
             if n_img != n_seg:
@@ -544,6 +546,8 @@ class BatchAnnotator(widgets._WidgetBase):
             launched_viewer = image_folder_annotator(
                 input_folder=self.folder, output_folder=self.output_folder, ndim=ndim,
                 pattern=self.pattern or "*", embedding_path=ew.embeddings_save_path,
+                initial_segmentation_folder=self.segmentation_folder or None,
+                initial_segmentation_pattern=self.segmentation_pattern,
                 skip_segmented=bool(self.continue_annotation), **common,
             )
         else:
