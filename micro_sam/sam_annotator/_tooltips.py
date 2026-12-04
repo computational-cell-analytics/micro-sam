@@ -32,7 +32,7 @@ tooltips = {
         "apply_to_volume": "Segment the current slice or the full volume.",
         "batched": "Segment one object per positive point and per box.",
         "batched_scribble_disabled": "Not available with scribble prompts. Remove the scribbles to use it.",
-        "segment_button": "Segment the object from the prompts. Shortcut: S.",
+        "segment_button": "Segment the object from the prompts, or refine the mask inputs. Shortcut: S.",
         "clear_button": "Clear the prompts and the current object. Shortcut: Shift + C.",
     },
     "autosegment": {
@@ -72,6 +72,13 @@ tooltips = {
     "prompt_menu": {
         "labels": "Positive prompts add to the object. Negative prompts remove from it. Shortcut: T.",
     },
+    "mask_inputs": {
+        "settings": "Refine label layers, for example from Cellpose, with SAM2 instead of segmenting from the prompts.",
+        "layers": "The label layers. 'Segment Object' refines their objects with the prompts.",
+        "object_id": "auto: refine all objects, each with the prompts in it. An id: refine only this object.",
+        "pick": "Click on an object in the image to select its id.",
+        "keep_masks_button": "Copy the objects to the current object, unrefined. With an id: only this object.",
+    },
     "annotator_tracking": {
         "track_id": "The track that you annotate.",
         "track_state": "Select 'division' if the object divides in this frame.",
@@ -84,7 +91,7 @@ tooltips = {
         "pattern": "File pattern, for example '*.tif'. Empty: all files.",
         "ndim": "2d or 3d data.",
         "task": "Segmentation, tracking, object classification or pixel classification.",
-        "segmentation_folder": "Folder with one segmentation per image. Empty: segment in the tool.",
+        "segmentation_folder": "Folder with one segmentation per image, in sorted order. Empty: segment in the tool.",
         "next_image": "Go to the next image. Shortcut: N.",
         "previous_image": "Go to the previous image. Shortcut: Shift + N.",
     },
