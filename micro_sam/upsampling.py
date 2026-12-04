@@ -16,8 +16,8 @@ import torch.nn.functional as F
 from . import util
 from .pixel_classification import _resize_to_grid
 
-UPSAMPLING_METHODS = {"interpolation": "Interpolation", "anyup": "AnyUp"}
-"""The supported upsampling methods and their display names. 'interpolation' uses no upsampler."""
+UPSAMPLING_METHODS = {"interpolation": "Fast", "anyup": "Sharp"}
+"""The supported upsampling methods and their names in the annotation tools. 'interpolation' uses no upsampler."""
 
 # AnyUp paper checkpoint (raw state_dict), loaded into a default AnyUp() (see anyup/hubconf.py).
 ANYUP_URL = "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
@@ -94,7 +94,7 @@ class AnyUp(Upsampler):
         device: The device to run AnyUp on. By default, the best available device.
     """
 
-    name = UPSAMPLING_METHODS["anyup"]
+    name = "AnyUp"
 
     def __init__(self, checkpoint_path: Optional[Union[str, os.PathLike]] = None, device=None):
         try:

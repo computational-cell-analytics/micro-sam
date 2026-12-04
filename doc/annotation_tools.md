@@ -31,7 +31,7 @@ napari
 ```
 
 All tools need the image embeddings, which you compute with `Compute Embeddings` after selecting the image and the model. Tiling (in `Embedding Settings`) is the most important setting for large images, see the question on high-resolution images in [the FAQ](#usage-questions).
-After that, `Show Features` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `AnyUp` next to the button for sharper boundaries.
+After that, `Show Features` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `Sharp` next to the button for sharper boundaries, with [AnyUp](https://github.com/wimmerth/anyup).
 Keep the image layer at the bottom of the napari layer list, so that the prompts, annotations and segmentations are shown on top of it.
 
 The segmentation and tracking tools work best with a GPU or on a Mac with an M-series chip. On a CPU they are slow, and 3d segmentation and automatic tracking take very long. The classifiers also work well on a CPU.
@@ -111,7 +111,7 @@ The pixel classifier assigns a class to every pixel, for example to segment tiss
 - calling `micro_sam.sam_annotator.pixel_classifier.pixel_classifier` in a python script. Check out [examples/pixel_classifier.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/pixel_classifier.py) for details.
 
 Draw brush strokes for each class in the `annotations` layer (switch classes as in the object classifier) and click `Train and Predict` (or `Shift + T`). A random forest classifier is trained on the image embeddings of the annotated pixels and applied to the whole image. The result is shown in the `prediction` layer. You can add more strokes where the prediction is wrong and train again.
-The `Classification Settings` add classical image features, or upsample the embeddings with [AnyUp](https://github.com/wimmerth/anyup) for finer details (`Upsampling`). The object classifier has the same settings.
+The `Classification Settings` add classical image features, or upsample the embeddings with [AnyUp](https://github.com/wimmerth/anyup) for finer details (`Upsampling`: `Sharp`). The object classifier has the same settings.
 You can export the trained classifier and apply it to other images with `micro_sam inference pixel-classification`.
 
 ## Batch Annotator
