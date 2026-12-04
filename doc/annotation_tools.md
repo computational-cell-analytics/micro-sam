@@ -31,7 +31,7 @@ napari
 ```
 
 All tools need the image embeddings, which you compute with `Compute Embeddings` after selecting the image and the model. Tiling (in `Embedding Settings`) is the most important setting for large images, see the question on high-resolution images in [the FAQ](#usage-questions).
-After that, `Show Feature PCA` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `AnyUp` next to the button for sharper boundaries.
+After that, `Show Features` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `AnyUp` next to the button for sharper boundaries.
 Keep the image layer at the bottom of the napari layer list, so that the prompts, annotations and segmentations are shown on top of it.
 
 The segmentation and tracking tools work best with a GPU or on a Mac with an M-series chip. On a CPU they are slow, and 3d segmentation and automatic tracking take very long. The classifiers also work well on a CPU.
@@ -56,7 +56,7 @@ The tool uses the following napari layers:
 - `committed_objects`: label layer with the objects that you have already segmented.
 
 The tool has the following menus:
-- The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Feature PCA`.
+- The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Features`.
 - The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `Prompt` dropdown) to switch the next point or scribble between positive and negative.
     - With `Batched`, several objects are segmented at once: one object per box or per positive point. `Batched` is not available for tiled embeddings or with scribble prompts.
     - For 3d data, `Apply to Volume` extends the segmentation of the current object through the whole volume. Otherwise only the current slice is segmented.

@@ -2027,7 +2027,7 @@ class EmbeddingWidget(_WidgetBase):
 
     def _create_feature_pca_section(self):
         layout = QtWidgets.QHBoxLayout()
-        self.feature_pca_button = QtWidgets.QPushButton("Show Feature PCA")
+        self.feature_pca_button = QtWidgets.QPushButton("Show Features")
         self.feature_pca_button.setToolTip(get_tooltip("embedding", "feature_pca"))
         self.feature_pca_button.clicked.connect(self._show_feature_pca)
         self.feature_pca_upsampling = QtWidgets.QComboBox()
