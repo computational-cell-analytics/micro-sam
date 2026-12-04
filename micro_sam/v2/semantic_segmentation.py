@@ -18,6 +18,7 @@ from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.models.util import SemanticSAM2
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.v2.util import autocast_dtype, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z
+from micro_sam.v2.util import CFG_PATHS, _build_sam2_backbone
 
 
 def get_semantic_model(
@@ -33,7 +34,8 @@ def get_semantic_model(
         model_type: The SAM2 encoder variant the model was trained with.
         num_classes: The number of semantic classes, the background class included.
             One selects a binary model with a single foreground channel.
-        checkpoint_path: The 'best.pt' or 'latest.pt' file of a training run. The model keeps the pretrained
+        checkpoint_path: The 'best.pt' or 'latest.pt' file of a training run. The checkpoint replaces every
+            weight, so the pretrained weights of `model_type` are not downloaded. The model keeps the pretrained
             SAM2 encoder and an untrained decoder if this is None.
         device: The device to load the model on. Auto-selects if None.
         initial_features: Width of the convolutional decoder the model was trained with.
@@ -42,8 +44,11 @@ def get_semantic_model(
         The model in evaluation mode.
     """
     device = get_device(device)
+    encoder = model_type
+    if checkpoint_path is not None:
+        encoder = _build_sam2_backbone(CFG_PATHS[model_type[:6]], None, device, "images").image_encoder
     model = SemanticSAM2(
-        encoder=model_type, num_classes=num_classes, initial_features=initial_features, device=device
+        encoder=encoder, num_classes=num_classes, initial_features=initial_features, device=device
     )
     if checkpoint_path is not None:
         state = load_checkpoint(checkpoint_path, map_location=device)
