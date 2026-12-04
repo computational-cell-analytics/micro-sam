@@ -17,8 +17,10 @@ from torch_em.util.prediction import predict_with_halo
 from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.models.util import SemanticSAM2
 from micro_sam.v2.normalization import normalize_raw
-from micro_sam.v2.util import autocast_dtype, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z
-from micro_sam.v2.util import CFG_PATHS, _build_sam2_backbone
+from micro_sam.v2.util import (
+    autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z,
+    _build_sam2_backbone,
+)
 
 
 def get_semantic_model(
@@ -32,6 +34,7 @@ def get_semantic_model(
 
     Args:
         model_type: The SAM2 encoder variant the model was trained with.
+            With `checkpoint_path`, the backbone of the checkpoint replaces the backbone of this name.
         num_classes: The number of semantic classes, the background class included.
             One selects a binary model with a single foreground channel.
         checkpoint_path: The 'best.pt' or 'latest.pt' file of a training run. The checkpoint replaces every
@@ -44,15 +47,20 @@ def get_semantic_model(
         The model in evaluation mode.
     """
     device = get_device(device)
-    encoder = model_type
+    encoder, model_state = model_type, None
     if checkpoint_path is not None:
-        encoder = _build_sam2_backbone(CFG_PATHS[model_type[:6]], None, device, "images").image_encoder
+        model_state = load_checkpoint(checkpoint_path, map_location=device)["model_state"]
+        prefix = "encoder.inner."
+        encoder_state = {"image_encoder." + k[len(prefix):]: v for k, v in model_state.items() if k.startswith(prefix)}
+        backbone = detect_sam2_backbone(encoder_state)
+        if backbone != model_type[:6]:
+            print(f"The checkpoint holds a '{backbone}' model, so it is used instead of '{model_type[:6]}'.")
+        encoder = _build_sam2_backbone(CFG_PATHS[backbone], None, device, "images").image_encoder
     model = SemanticSAM2(
         encoder=encoder, num_classes=num_classes, initial_features=initial_features, device=device
     )
-    if checkpoint_path is not None:
-        state = load_checkpoint(checkpoint_path, map_location=device)
-        model.load_state_dict(state["model_state"])
+    if model_state is not None:
+        model.load_state_dict(model_state)
     model.eval()
     return model
 
