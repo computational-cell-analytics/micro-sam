@@ -35,6 +35,13 @@ def test_compute_feature_pca(n_slices):
     assert np.abs(left - right).max() > 0.5
 
 
+def test_compute_feature_pca_raw_projections():
+    # Without 'as_rgb' the projections are the centered PCA components, not scaled to [0, 1].
+    pca = compute_feature_pca(_two_region_embeddings(), IMAGE_SHAPE, n_components=2, as_rgb=False, verbose=False)
+    assert pca.shape[-1] == 2
+    assert pca.min() < 0 and np.isclose(pca[..., 0].mean(), 0, atol=1e-4)
+
+
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_embedding_widget_shows_feature_pca(make_napari_viewer_proxy):
