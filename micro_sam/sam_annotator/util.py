@@ -816,6 +816,35 @@ def shape_layer_to_prompts(
     return boxes, masks
 
 
+def show_feature_pca(
+    viewer: napari.Viewer, pca: np.ndarray, image_layer: napari.layers.Image, image_shape: Tuple[int, ...]
+) -> None:
+    """Show the feature PCA as an RGB layer directly above the image layer.
+
+    Args:
+        viewer: The napari viewer.
+        pca: The feature PCA, of shape (*grid_shape, 3), see `micro_sam.visualization.compute_feature_pca`.
+        image_layer: The image layer of the embeddings.
+        image_shape: The spatial shape of the image.
+    """
+    # Each grid pixel covers a block of image pixels, so it is scaled up and placed on the block center.
+    ndim = pca.ndim - 1
+    layer_scale, layer_translate = np.asarray(image_layer.scale[-ndim:]), np.asarray(image_layer.translate[-ndim:])
+    grid_scale = np.asarray(image_shape[-ndim:]) / np.asarray(pca.shape[:ndim])
+    scale = layer_scale * grid_scale
+    translate = layer_translate + layer_scale * (grid_scale - 1) / 2
+
+    # The new layer goes directly above the image, below the annotation layers, and the active layer stays.
+    active = viewer.layers.selection.active
+    name = "features"
+    if name in viewer.layers:
+        viewer.layers.remove(name)
+    layer = viewer.add_image(pca, name=name, rgb=True, scale=scale, translate=translate, contrast_limits=(0, 1))
+    viewer.layers.move(viewer.layers.index(layer), viewer.layers.index(image_layer) + 1)
+    if active is not None:
+        viewer.layers.selection.active = active
+
+
 def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, device, tile_shape, halo):
 
     # VFM families (DINO / UNI / SAM3) live in the classification widget's advanced tier. Let the widget

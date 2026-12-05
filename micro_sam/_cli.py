@@ -739,6 +739,7 @@ def _classifier_model_spec(rf_path):
 def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device):
     """Build the predictor, upsampler and classical features for classifier inference from the training config."""
     from .util import _get_sam_model
+    from .upsampling import get_upsampler
 
     spec = _classifier_model_spec(rf_path)
     model_type = model_type or spec.get("model_type")
@@ -757,10 +758,7 @@ def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo
         checkpoint_path=checkpoint_path, decoder_path=None, use_cli=True,
     )
 
-    upsampler = None
-    if spec.get("upsampling") == "anyup":
-        from .pixel_classification import get_anyup_upsampler
-        upsampler = get_anyup_upsampler(device=device)
+    upsampler = get_upsampler(spec.get("upsampling") or "interpolation", device=device)
 
     return predictor, upsampler, spec.get("classical_features"), model_type, tile_shape, halo
 
