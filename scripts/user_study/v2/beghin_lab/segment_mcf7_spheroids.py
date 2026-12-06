@@ -29,8 +29,8 @@ The results, labels (Z, Y, X) as 'Composite_s<id>.tif' and the settings as 'Comp
 - '<OUTPUT_DIR>/cells_hiera_u_hvit_t/'
 
 The settings were chosen in pilots on the three stacks. Nuclei: other normalizations, tiles, a crop to the spheroid,
-z upsampling; figures, table and code in '<OUTPUT_DIR>/nuclei_pilot'. Cells: E-cadherin alone or with beta-tubulin
-added, the 99.9th percentile, and a watershed from the nuclei.
+z upsampling. Cells: E-cadherin alone or with beta-tubulin added, the 99.9th percentile, and a watershed from the
+nuclei.
 
 Usage:
     python segment_mcf7_spheroids.py  # nuclei and cells of all stacks; existing results are skipped
