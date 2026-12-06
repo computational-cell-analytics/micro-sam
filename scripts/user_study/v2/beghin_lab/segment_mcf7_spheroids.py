@@ -1,28 +1,40 @@
-"""Nucleus segmentation of the MCF7 spheroids of the Beghin lab with the Hiera-U decoder (hvit_t).
+"""Nucleus and cell segmentation of the MCF7 spheroids of the Beghin lab with the Hiera-U decoder (hvit_t).
 
 The data: three stacks 'Composite_s<id>.tif' in DATA_DIR, (Z, C, Y, X) = (62, 3, 512, 512), uint16 with 12 bit,
 voxel size 1.5 x 0.414 x 0.414 um, channels DAPI, E-cadherin, beta-tubulin. The predictions next to them are from
 an earlier analysis and are not used.
 
-Nuclei: AIS with 'hvit_t_cells' and the Hiera-U decoder on the DAPI channel. Model, checkpoint, z blocks
-(14 slices) and post-processing parameters are those of the nuclei of the Platynereis time-lapse
-('segment_huisken_timelapse_2p5min.py'). What differs:
+Both are segmented with AIS: 'hvit_t_cells' and the Hiera-U decoder. Model, checkpoint, z blocks (14 slices) and
+post-processing parameters are those of the nuclei of the Platynereis time-lapse
+('segment_huisken_timelapse_2p5min.py'). The full frame is a single in-plane tile: 512 px is the patch size of the
+decoder training.
+
+Nuclei, on the DAPI channel:
 - Every z-slice is normalized with its own 2nd / 99.9th percentile (NORM_PERCENTILES). The DAPI signal drops by a
   factor of 7 to 10 with the depth in the spheroid; with the percentiles of the whole volume the deep nuclei are
   missed and the empty slices below the spheroid are segmented as background objects.
-- The full frame is a single in-plane tile: 512 px is the patch size of the decoder training.
 - Objects that are not part of the spheroid are removed ('remove_detached'): the objects with a gap of at most
   MAX_GAP form clusters, the largest cluster is the spheroid.
 
-The result: '<OUTPUT_DIR>/nuclei_hiera_u_hvit_t/Composite_s<id>.tif' (labels, (Z, Y, X)) and
-'Composite_s<id>.json' (the settings and the removed objects).
 
-The settings were chosen in a pilot on the three stacks (other normalizations, tiles, a crop to the spheroid,
-z upsampling); its figures, table and code are in '<OUTPUT_DIR>/nuclei_pilot'.
+Cells, on the input (E-cadherin, DAPI, zeros), the channel order of the decoder training (TissueNet):
+- E-cadherin is normalized with the 2nd / 98th percentile of every z-slice (MEMBRANE_PERCENTILES): it has
+  saturated spots, which set the 99.9th percentile and gave more small cells without a nucleus. DAPI is normalized
+  as for the nuclei.
+- With E-cadherin alone the decoder leaves cells out (33 to 41 of the 473 nuclei without a cell).
+- The nuclei are not used as seeds: a cell can hold several nuclei, e.g. during or after a division.
+
+The results, labels (Z, Y, X) as 'Composite_s<id>.tif' and the settings as 'Composite_s<id>.json':
+- '<OUTPUT_DIR>/nuclei_hiera_u_hvit_t/' (the json also lists the removed objects)
+- '<OUTPUT_DIR>/cells_hiera_u_hvit_t/'
+
+The settings were chosen in pilots on the three stacks. Nuclei: other normalizations, tiles, a crop to the spheroid,
+z upsampling; figures, table and code in '<OUTPUT_DIR>/nuclei_pilot'. Cells: E-cadherin alone or with beta-tubulin
+added, the 99.9th percentile, and a watershed from the nuclei.
 
 Usage:
-    python segment_mcf7_spheroids.py  # all stacks; existing results are skipped
-    python segment_mcf7_spheroids.py --stacks 21 --force
+    python segment_mcf7_spheroids.py  # nuclei and cells of all stacks; existing results are skipped
+    python segment_mcf7_spheroids.py --runs cells --stacks 21 --force
 """
 
 import os
@@ -42,12 +54,14 @@ from scipy import ndimage  # noqa: E402
 
 DATA_DIR = "/mnt/vast-nhr/projects/cidas/cca/data/beghin_data/mcf7_spheroids/dapi_ecadh_btub"
 OUTPUT_DIR = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/beghin_data/mcf7_spheroids"
-NUCLEI_RUN = "nuclei_hiera_u_hvit_t"
+NUCLEI_RUN, CELLS_RUN = "nuclei_hiera_u_hvit_t", "cells_hiera_u_hvit_t"
+RUNS = {"nuclei": NUCLEI_RUN, "cells": CELLS_RUN}
 STACKS = (21, 23, 33)
 CHANNELS = ("DAPI", "E-cadherin", "beta-tubulin")
 VOXEL_SIZE = (1.5, 0.414, 0.414)
 
 NORM_PERCENTILES = (2, 99.9)
+MEMBRANE_PERCENTILES = (2, 98)
 # The largest gap (um) between an object and the next object of the spheroid, about two nucleus diameters.
 MAX_GAP = 20
 
@@ -56,14 +70,15 @@ def load_stack(stack):
     return tifffile.imread(os.path.join(DATA_DIR, f"Composite_s{stack}.tif"))
 
 
-def output_path(stack, extension="tif"):
-    return os.path.join(OUTPUT_DIR, NUCLEI_RUN, f"Composite_s{stack}.{extension}")
+def output_path(stack, extension="tif", run=NUCLEI_RUN):
+    return os.path.join(OUTPUT_DIR, run, f"Composite_s{stack}.{extension}")
 
 
-def normalize_slices(tile):
-    """Normalize every z-slice of the tile, (C, Z, Y, X), with its own percentiles."""
-    lower, upper = np.percentile(tile, NORM_PERCENTILES, axis=(-2, -1), keepdims=True).astype("float32")
-    return np.clip((tile - lower) / (upper - lower + 1e-7), 0, 1).astype("float32")
+def normalize_slices(volume, percentiles=NORM_PERCENTILES):
+    """Normalize every z-slice of the volume, (..., Y, X), with its own percentiles."""
+    volume = volume.astype("float32")
+    lower, upper = np.percentile(volume, percentiles, axis=(-2, -1), keepdims=True).astype("float32")
+    return np.clip((volume - lower) / (upper - lower + 1e-7), 0, 1).astype("float32")
 
 
 def remove_detached(segmentation):
@@ -86,43 +101,65 @@ def remove_detached(segmentation):
     return relabel_sequential(segmentation)[0].astype("uint32"), removed
 
 
-def segment_nuclei(network, params, dapi):
+def run_decoder(network, params, volume):
+    """AIS of the normalized volume, (Z, Y, X) or (Z, Y, X, 3). Returns the segmentation and the settings."""
     from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
-    tile_shape, halo = (huisken.HIERA_U_Z_TILE, *dapi.shape[1:]), (huisken.HIERA_U_Z_HALO, 0, 0)
+    tile_shape, halo = (huisken.HIERA_U_Z_TILE, *volume.shape[1:3]), (huisken.HIERA_U_Z_HALO, 0, 0)
     segmenter = get_unisam2_segmentation_generator(network, is_tiled=True, device="cuda")
     segmenter.initialize(
-        dapi, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None, normalization=normalize_slices,
+        volume, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None, normalization=lambda tile: tile,
     )
     segmentation = segmenter.generate(mode="sparse", **params).astype("uint32")
+    settings = {"checkpoint": huisken.HIERA_U_CHECKPOINT, "parameters": params, "tile_shape": tile_shape, "halo": halo}
+    return segmentation, settings
+
+
+def segment_nuclei(network, params, raw):
+    segmentation, settings = run_decoder(network, params, normalize_slices(raw[:, CHANNELS.index("DAPI")]))
     segmentation, removed = remove_detached(segmentation)
-    settings = {
-        "checkpoint": huisken.HIERA_U_CHECKPOINT, "parameters": params, "tile_shape": tile_shape, "halo": halo,
-        "normalization": f"{NORM_PERCENTILES} pct of every z-slice", "max_gap_um": MAX_GAP,
-    }
-    return segmentation, removed, settings
+    settings.update({
+        "input": "DAPI", "normalization": f"{NORM_PERCENTILES} pct of every z-slice", "max_gap_um": MAX_GAP,
+        "removed": removed,
+    })
+    return segmentation, settings
+
+
+def segment_cells(network, params, raw):
+    membrane = normalize_slices(raw[:, CHANNELS.index("E-cadherin")], MEMBRANE_PERCENTILES)
+    nuclei = normalize_slices(raw[:, CHANNELS.index("DAPI")])
+    volume = np.stack([membrane, nuclei, np.zeros_like(membrane)], axis=-1)
+    segmentation, settings = run_decoder(network, params, volume)
+    settings.update({
+        "input": "(E-cadherin, DAPI, zeros)",
+        "normalization": f"{MEMBRANE_PERCENTILES} pct (E-cadherin), {NORM_PERCENTILES} pct (DAPI) of every z-slice",
+    })
+    return segmentation, settings
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--runs", nargs="+", default=list(RUNS), choices=list(RUNS))
     parser.add_argument("--stacks", nargs="+", type=int, default=list(STACKS), choices=STACKS)
     parser.add_argument("--force", action="store_true", help="Segment again if the result exists.")
     args = parser.parse_args()
 
-    stacks = [stack for stack in args.stacks if args.force or not os.path.exists(output_path(stack))]
-    if not stacks:
+    todo = [(name, stack) for name in args.runs for stack in args.stacks
+            if args.force or not os.path.exists(output_path(stack, run=RUNS[name]))]
+    if not todo:
         return
-    os.makedirs(os.path.join(OUTPUT_DIR, NUCLEI_RUN), exist_ok=True)
     network, params = huisken.load_hiera_u("cuda"), huisken.load_hiera_u_params()
-    for stack in stacks:
+    segment = {"nuclei": segment_nuclei, "cells": segment_cells}
+    for name, stack in todo:
         start = time.time()
-        segmentation, removed, settings = segment_nuclei(network, params, load_stack(stack)[:, 0])
+        segmentation, settings = segment[name](network, params, load_stack(stack))
         n_objects = len(np.unique(segmentation)) - 1
-        out = output_path(stack)
+        out = output_path(stack, run=RUNS[name])
+        os.makedirs(os.path.dirname(out), exist_ok=True)
         tifffile.imwrite(out + ".tmp", segmentation, compression="zlib")
         os.replace(out + ".tmp", out)
-        with open(output_path(stack, "json"), "w") as f:
-            json.dump({"n_objects": n_objects, "removed": removed, **settings}, f, indent=2)
-        print(f"s{stack}: {n_objects} nuclei, removed {removed} in {time.time() - start:.0f} s -> {out}", flush=True)
+        with open(output_path(stack, "json", RUNS[name]), "w") as f:
+            json.dump({"n_objects": n_objects, **settings}, f, indent=2)
+        print(f"s{stack}: {n_objects} {name} in {time.time() - start:.0f} s -> {out}", flush=True)
 
 
 if __name__ == "__main__":
