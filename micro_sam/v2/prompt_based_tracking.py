@@ -9,11 +9,142 @@ The plane of the next timepoint is the largest plane of the object in the curren
 through time follows an object that moves in z.
 """
 
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+import os
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
+import torch
+
+from micro_sam.v2.normalization import VIDEO_PREPROCESSING
+from micro_sam.v2.util import _normalization_bounds_digest
+from micro_sam.util import (
+    _open_embeddings, _compute_data_signature, _create_dataset_with_data, make_temp_embedding_path,
+)
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
+from micro_sam.v2.batched_inference import (
+    _create_feature_dataset, _create_feature_levels, _forward_video_batch, _load_feature_levels,
+    _prepare_video_frame, _volume_normalization_bounds,
+)
+
+
+class _OnDemandLevel:
+    """One stored array of `OnDemandEmbeddings`. A read computes the plane if the store does not have it."""
+
+    def __init__(self, embeddings, dataset):
+        self.embeddings = embeddings
+        self.dataset = dataset
+
+    def __getitem__(self, index):
+        self.embeddings.require(int(index))
+        return self.dataset[index]
+
+
+class OnDemandEmbeddings(dict):
+    """Volume embeddings that the encoder computes when the predictor reads a plane for the first time.
+
+    The embeddings have the keys and the layout of the volume embeddings of `precompute_image_embeddings`.
+    A zarr store holds the computed planes, so a plane is computed once.
+
+    Args:
+        predictor: The SAM2 video predictor.
+        volume: The volume with the shape (N, Y, X).
+        save_path: The path to the zarr store. A store of an earlier run keeps its planes. None uses a
+            temporary store.
+        group_size: The number of planes in one group, e.g. the planes of one timepoint. A missing plane is
+            computed together with its neighbors in the same group. None uses one group for all planes.
+        batch_size: The largest number of planes that the encoder computes at a time.
+    """
+
+    def __init__(
+        self, predictor, volume, save_path: Optional[Union[str, os.PathLike]] = None,
+        group_size: Optional[int] = None, batch_size: int = 8,
+    ):
+        self.volume = volume
+        self.model = getattr(predictor, "model", predictor)
+        self.image_size = int(predictor.image_size)
+        self.n_planes = int(volume.shape[0])
+        self.group_size = self.n_planes if group_size is None else int(group_size)
+        self.batch_size = batch_size
+        self.bounds = _volume_normalization_bounds(volume)
+        self.path = make_temp_embedding_path() if save_path is None else str(save_path)
+        self.root = _open_embeddings(self.path, mode="a")
+
+        signature = {
+            "data_signature": _compute_data_signature(volume),
+            "model_name": getattr(self.model, "model_type", ""),
+            "normalization": VIDEO_PREPROCESSING,
+            "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
+        }
+        if "computed" in self.root:
+            for key, value in signature.items():
+                if self.root.attrs.get(key) != value:
+                    raise RuntimeError(
+                        f"The embeddings at '{self.path}' have another '{key}'. Use a new path for the embeddings."
+                    )
+            self._computed = self.root["computed"][:].astype(bool)
+            self._datasets = (
+                self.root["features"], _load_feature_levels(self.root["pos_enc"], True),
+                _load_feature_levels(self.root["fpn"], True),
+            )
+        else:
+            for key, value in signature.items():
+                self.root.attrs[key] = value
+            self._computed = np.zeros(self.n_planes, dtype=bool)
+            self._datasets = None
+            # The first plane gives the shapes of the datasets.
+            self.require(0)
+
+        features, pos_enc, fpn = self._datasets
+        super().__init__(
+            features=_OnDemandLevel(self, features), pos_enc=pos_enc,
+            fpn=[_OnDemandLevel(self, level) for level in fpn], input_size=self.image_size,
+            original_size=tuple(int(size) for size in volume.shape[1:3]),
+        )
+
+    @property
+    def n_computed(self) -> int:
+        """The number of planes in the store."""
+        return int(self._computed.sum())
+
+    def _create_datasets(self, result):
+        features = _create_feature_dataset(self.root, "features", self.n_planes, result["features"])
+        # The planes share one positional encoding.
+        pos_enc = _create_feature_levels(self.root.require_group("pos_enc"), 1, result["pos_enc"])
+        for dataset, value in zip(pos_enc, result["pos_enc"]):
+            dataset[0] = value
+        fpn = _create_feature_levels(self.root.require_group("fpn"), self.n_planes, result["fpn"])
+        _create_dataset_with_data(self.root, "computed", data=self._computed.astype("uint8"))
+        self._datasets = (features, pos_enc, fpn)
+
+    def require(self, index: int):
+        """Compute the plane and its missing neighbors in the same group if the store does not have the plane."""
+        if self._computed[index]:
+            return
+        group_start = (index // self.group_size) * self.group_size
+        group_stop = min(group_start + self.group_size, self.n_planes)
+        start = max(group_start, min(index - self.batch_size // 2, group_stop - self.batch_size))
+        stop = min(start + self.batch_size, group_stop)
+        planes = [plane for plane in range(start, stop) if not self._computed[plane]]
+
+        device = next(self.model.parameters()).device
+        items = []
+        for plane in planes:
+            raw = np.asarray(self.volume[plane])
+            tensor = _prepare_video_frame(raw, self.image_size, bounds=self.bounds)
+            items.append({"tensor": tensor, "original_size": tuple(int(size) for size in raw.shape[:2])})
+        with torch.no_grad():
+            results = _forward_video_batch(self.model, items, device)
+
+        if self._datasets is None:
+            self._create_datasets(results[0])
+        features, _, fpn = self._datasets
+        for plane, result in zip(planes, results):
+            features[plane] = result["features"]
+            for dataset, value in zip(fpn, result["fpn"]):
+                dataset[plane] = value
+            self._computed[plane] = True
+        self.root["computed"][:] = self._computed.astype("uint8")
 
 
 class _PlaneSubset:
@@ -49,8 +180,8 @@ class PromptableTracking3D:
         predictor: The SAM2 video predictor.
         timeseries: The timeseries with the shape (T, Z, Y, X). The tracker only reads its shape.
         embeddings: The volume embeddings of the timeseries with its first two axes flattened. So the plane
-            (t, z) is the frame t * Z + z. Compute them with
-            `precompute_image_embeddings(predictor, timeseries.reshape(-1, Y, X), ndim=3)`.
+            (t, z) is the frame t * Z + z. Use `OnDemandEmbeddings` to compute only the planes that a track needs,
+            or `precompute_image_embeddings(predictor, timeseries.reshape(-1, Y, X), ndim=3)` for all planes.
         device: The torch device. None uses the device of the predictor.
         z_patience: The number of consecutive planes without the object that stops the propagation through z.
     """

@@ -133,7 +133,6 @@ class AnnotatorState(metaclass=Singleton):
     ):
         # 4 is a 3d timeseries, (T, Z, Y, X). The encoder embeds its planes like the slices of one volume.
         assert ndim in (2, 3, 4)
-        embedding_ndim = min(ndim, 3)
 
         # GUI path inputs are optional. Treat empty and whitespace-only strings like ``None`` so a
         # cleared custom-weights field cannot override a registered model with an invalid path.
@@ -155,7 +154,7 @@ class AnnotatorState(metaclass=Singleton):
         # Initialize the model if necessary.
         if predictor is None:
             self.predictor, _ = _get_sam_model(
-                model_type, embedding_ndim, device, checkpoint_path, decoder_path, use_cli
+                model_type, min(ndim, 3), device, checkpoint_path, decoder_path, use_cli
             )
 
         else:
@@ -236,24 +235,28 @@ class AnnotatorState(metaclass=Singleton):
                 embedding_tile_shape = (image_data.shape[0], *tile_shape)
                 embedding_halo = None if halo is None else (0, *halo)
 
-            embedding_input = image_data
             if ndim == 4:
-                embedding_input = np.asarray(image_data).reshape(-1, *image_data.shape[2:])
-
-            self.image_embeddings = _comp_embed_fn(
-                predictor=self.predictor,
-                input_=embedding_input,
-                save_path=save_path,
-                ndim=embedding_ndim,
-                tile_shape=embedding_tile_shape,
-                halo=embedding_halo,
-                batch_size=batch_size,
-                verbose=True,
-                lazy_loading=lazy_loading,
-                pbar_init=pbar_init,
-                pbar_update=pbar_update,
-                **device_kwargs,
-            )
+                # The encoder computes the planes that a track needs when the tracker reads them.
+                from micro_sam.v2.prompt_based_tracking import OnDemandEmbeddings
+                self.image_embeddings = OnDemandEmbeddings(
+                    self.predictor, np.asarray(image_data).reshape(-1, *image_data.shape[2:]),
+                    save_path=save_path, group_size=image_data.shape[1],
+                )
+            else:
+                self.image_embeddings = _comp_embed_fn(
+                    predictor=self.predictor,
+                    input_=image_data,
+                    save_path=save_path,
+                    ndim=ndim,
+                    tile_shape=embedding_tile_shape,
+                    halo=embedding_halo,
+                    batch_size=batch_size,
+                    verbose=True,
+                    lazy_loading=lazy_loading,
+                    pbar_init=pbar_init,
+                    pbar_update=pbar_update,
+                    **device_kwargs,
+                )
             self.embedding_path = save_path
 
         # Let's prepare the interactive segmentation class. When the embeddings are tiled (their

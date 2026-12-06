@@ -1,0 +1,100 @@
+"""Tests for the embeddings of `micro_sam.v2.prompt_based_tracking`, with a small encoder in place of SAM2."""
+
+import numpy as np
+import pytest
+
+import torch
+
+from micro_sam.v2.prompt_based_tracking import OnDemandEmbeddings, _subset_embeddings
+
+IMAGE_SIZE = 32
+
+
+class Encoder(torch.nn.Module):
+    """An encoder whose features hold the mean of each frame, so a test can identify the plane."""
+
+    model_type = "test_encoder"
+    image_size = IMAGE_SIZE
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.batch_sizes = []
+
+    def forward_image(self, batch):
+        self.batch_sizes.append(len(batch))
+        mean = batch.mean(dim=(1, 2, 3)).reshape(-1, 1, 1, 1)
+        levels = [mean.expand(-1, 2, 8, 8), mean.expand(-1, 2, 4, 4), mean.expand(-1, 2, 2, 2)]
+        return {
+            "vision_features": levels[-1], "backbone_fpn": levels,
+            "vision_pos_enc": [torch.zeros_like(level) for level in levels],
+        }
+
+
+def make_volume(n_planes=12):
+    rng = np.random.default_rng(0)
+    return rng.integers(0, 255, size=(n_planes, 16, 16)).astype("uint8")
+
+
+def test_planes_are_computed_when_they_are_read(tmp_path):
+    encoder, volume = Encoder(), make_volume()
+    embeddings = OnDemandEmbeddings(encoder, volume, tmp_path / "embeddings.zarr", group_size=4, batch_size=4)
+
+    # The first plane gives the shapes of the datasets, so its group is in the store.
+    assert embeddings.n_computed == 4
+    assert embeddings["input_size"] == IMAGE_SIZE
+    assert embeddings["original_size"] == (16, 16)
+    assert len(embeddings["fpn"]) == 2
+
+    features = embeddings["features"][9]
+    assert features.shape == (1, 2, 2, 2)
+    # The planes 8 to 11 are one group, and no plane of another group is computed.
+    assert embeddings._computed.tolist() == [True] * 4 + [False] * 4 + [True] * 4
+    assert encoder.batch_sizes == [4, 4]
+
+    # A plane in the store is not computed again.
+    embeddings["fpn"][0][10]
+    assert encoder.batch_sizes == [4, 4]
+
+
+def test_planes_differ_and_agree_with_a_single_computation(tmp_path):
+    volume = make_volume()
+    batched = OnDemandEmbeddings(Encoder(), volume, tmp_path / "batched.zarr", batch_size=8)
+    single = OnDemandEmbeddings(Encoder(), volume, tmp_path / "single.zarr", batch_size=1)
+
+    values = [float(batched["features"][plane].mean()) for plane in range(len(volume))]
+    assert len(set(np.round(values, 5))) == len(volume)
+    for plane in range(len(volume)):
+        np.testing.assert_allclose(batched["features"][plane], single["features"][plane], atol=1e-6)
+
+
+def test_store_of_an_earlier_run_keeps_its_planes(tmp_path):
+    volume, path = make_volume(), tmp_path / "embeddings.zarr"
+    first = OnDemandEmbeddings(Encoder(), volume, path, group_size=4, batch_size=4)
+    expected = np.asarray(first["features"][5])
+
+    encoder = Encoder()
+    second = OnDemandEmbeddings(encoder, volume, path, group_size=4, batch_size=4)
+    assert second.n_computed == 8
+    np.testing.assert_array_equal(second["features"][5], expected)
+    assert encoder.batch_sizes == []
+
+
+def test_store_of_another_volume_is_rejected(tmp_path):
+    path = tmp_path / "embeddings.zarr"
+    OnDemandEmbeddings(Encoder(), make_volume(), path)
+    with pytest.raises(RuntimeError, match="data_signature"):
+        OnDemandEmbeddings(Encoder(), make_volume() + 1, path)
+
+
+def test_subset_reads_the_planes_of_its_index_list(tmp_path):
+    volume = make_volume()
+    embeddings = OnDemandEmbeddings(Encoder(), volume, tmp_path / "embeddings.zarr", batch_size=2)
+    indices = [3, 7]
+    subset = _subset_embeddings(embeddings, indices)
+
+    np.testing.assert_array_equal(subset["features"][1], embeddings["features"][7])
+    # The index list can change after the subset exists.
+    indices[1] = 10
+    np.testing.assert_array_equal(subset["features"][1], embeddings["features"][10])
+    np.testing.assert_array_equal(subset["fpn"][0][0], embeddings["fpn"][0][3])
