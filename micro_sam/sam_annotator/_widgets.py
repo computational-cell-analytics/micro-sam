@@ -3979,6 +3979,9 @@ class InteractiveSegmentationWidget(_WidgetBase):
         # The text goes left of the box, because the checkbox is at the right edge.
         self.mask_refinement_checkbox.setLayoutDirection(Qt.RightToLeft)
         self.mask_refinement_checkbox.stateChanged.connect(lambda state: container.setVisible(bool(state)))
+        # NOTE: The mask refinement is deactivated in the annotator for now. CP and AA will discuss its UX
+        # and bring it back, if needed. The backend stays.
+        self.mask_refinement_checkbox.setVisible(False)
         return container
 
     def _on_mask_pick_toggled(self, checked):

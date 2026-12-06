@@ -70,16 +70,6 @@ The tool has the following menus:
 Point, box and scribble prompts can be combined.
 You can also combine automatic and interactive segmentation: commit the result of `Automatic Segmentation`, and then segment the missing objects interactively and commit them.
 
-You can also start from an existing segmentation, for example from Cellpose, `auto_segmentation` or `committed_objects`:
-- Compute the embeddings. Then check `Mask Refinement` and select the label layer. The layer must have the shape of the image.
-- `Segment Object` refines each object of the layer with SAM2. It shows the result in `current_object`. For 3d data, it refines each object in each slice that contains it.
-- To correct an object, add positive or negative points, scribbles or a box. Then press `Segment Object` again. A box replaces the box of the object.
-- With `Object` set to `auto`, a prompt corrects the object that contains it, or the nearest object. Set `Object` to an id to refine only this object with all prompts. Press `Pick` and click on an object to set its id.
-- `Keep Masks` copies the objects to `current_object` and does not refine them. With `Object` set to an id, it copies only this object.
-- Commit the objects as usual. Commit also writes the corrected objects back to the label layer.
-
-SAM2 reduces each mask to 256 x 256 pixels, so it can lose fine structures. If the masks are already correct, use `Keep Masks`.
-
 ## Tracking Annotator
 
 The tracking annotator is used for 2d timeseries. It can be started by
@@ -132,7 +122,7 @@ The batch annotator runs one of the other tools for all images in a folder, one 
 - running `$ micro_sam annotator batch -i <FOLDER> -o <OUTPUT_FOLDER> --task <TASK>` in the command line.
 - calling `micro_sam.sam_annotator.batch_annotator` or `micro_sam.sam_annotator.image_folder_annotator` in a python script. Check out [examples/image_series_annotator.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/image_series_annotator.py) for details.
 
-You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. You can then correct them, for example with `Mask Refinement`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
+You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
 `Next Image` (or `N`) saves the result of the current image and opens the next one. The classification tasks can also go back to the previous image (`Shift + N`), and with `Keep Classifier` the classifier is trained on the annotations of all images so far.
 Images that already have a result in the output folder are skipped, so you can continue an annotation session later. For segmentation, uncheck `Continue Annotation` to start again at the first image, for example to review the results.
 
