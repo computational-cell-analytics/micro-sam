@@ -25,6 +25,7 @@ segmentation = automatic_instance_segmentation(predictor, segmenter, input_path=
 ```
 
 The functionality of the previous version for SAM1 models is in the `micro_sam.v1` subpackage, for example `micro_sam.v1.instance_segmentation` and `micro_sam.v1.training`.
+For a multi-GPU training example using this API, see the [LIVECell multi-GPU finetuning script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v1/specialists/training/light_microscopy/livecell_multi_gpu_finetuning.py).
 
 We provide jupyter notebooks that demonstrate how to use the library [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/notebooks), and example scripts [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples). You can find the full library documentation by scrolling to the end of this page.
 
