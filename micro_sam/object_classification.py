@@ -23,37 +23,10 @@ from .v1.util import precompute_image_embeddings
 from .classical_features import compute_classical_object_features
 
 
-def _anyup_object_resize(embeds_chw, image_region, target_hw, upsampler):
-    # Upsample a (C, h, w) embedding to (target_h, target_w, C) with AnyUp, using the image region
-    # as guidance. The encoders pad the image to a square, so we square-pad the image here to match
-    # how the segmentation is padded.
-    import torch.nn.functional as F
-    from .pixel_classification import _to_anyup_image
-
-    # AnyUp's internal convolutions need at least 2 px per spatial dim. Fall back to plain
-    # interpolation for degenerate regions.
-    if min(embeds_chw.shape[-2:]) < 2 or min(target_hw) < 2 or min(image_region.shape[:2]) < 2:
-        return resize(
-            embeds_chw.transpose(1, 2, 0), tuple(target_hw) + (embeds_chw.shape[0],), preserve_range=True
-        ).astype("float32")
-
-    device = next(upsampler.parameters()).device
-    image_tensor = _to_anyup_image(image_region, device)  # (1, 3, H, W)
-    h, w = image_tensor.shape[-2:]
-    image_tensor = F.pad(image_tensor, (0, max(h - w, 0), 0, max(w - h, 0)))
-    feature_tensor = torch.from_numpy(np.ascontiguousarray(embeds_chw)).to(device).float().unsqueeze(0)
-    from .pixel_classification import ANYUP_Q_CHUNK_SIZE
-    with torch.no_grad():
-        upsampled = upsampler(
-            image_tensor, feature_tensor, output_size=tuple(target_hw), q_chunk_size=ANYUP_Q_CHUNK_SIZE
-        )
-    return upsampled[0].permute(1, 2, 0).cpu().numpy().astype("float32")
-
-
 def _compute_object_features_impl(
     embeddings, segmentation, resize_embedding_shape, image_region=None, upsampler=None, pbar_update=None,
 ):
-    # Keep the raw (C, h, w) embedding for AnyUp, which needs the channel axis first.
+    # Keep the raw (C, h, w) embedding for the upsampler, which needs the channel axis first.
     embeddings_chw = embeddings
 
     # Bring the segmentation to a square shape matching the (square) embedding. The encoders pad the
@@ -76,8 +49,8 @@ def _compute_object_features_impl(
     # shape for efficiency reasons.
     resize_hw = tuple(min(rsh, sh) for rsh, sh in zip(resize_embedding_shape, shape))
     if upsampler is not None:
-        # AnyUp upsamples the embedding using the image region instead of plain interpolation.
-        embeddings = _anyup_object_resize(embeddings_chw, image_region, resize_hw, upsampler)
+        # The embedding covers the square padded image, so the image region is padded in the same way.
+        embeddings = upsampler(embeddings_chw, image_region, resize_hw, pad_to_square=True)
     elif all(t >= s for t, s in zip(resize_hw, embeddings_chw.shape[1:])):
         # Upsampling (the usual case): torch is much faster than skimage and matches it, except at the edge.
         embeddings = torch.nn.functional.interpolate(
@@ -127,7 +100,7 @@ def _create_seg_and_embed_generator(segmentation, image_embeddings, is_tiled, is
         length = segmentation.shape[0]
 
     # The generators yield (segmentation, embeddings, image_region) per slice / tile. The image
-    # region is None unless an image is given (only needed for AnyUp upsampling).
+    # region is None unless an image is given (only needed for the upsampling).
     if is_3d and is_tiled:  # 3d data with tiling
         def generator():
             for z in range(segmentation.shape[0]):
@@ -186,8 +159,8 @@ def compute_object_features(
         resize_embedding_shape: Shape for intermediate resizing of the embeddings.
         verbose: Whether to print a progressbar for the computation.
         image: The original image, required when `upsampler` or `classical_features` is given.
-        upsampler: An optional AnyUp model (see `pixel_classification.get_anyup_upsampler`). When
-            given, the embedding is upsampled with AnyUp using the image instead of plain interpolation.
+        upsampler: An optional upsampler (see `upsampling.get_upsampler`). When given, the embedding
+            is upsampled using the image as guidance instead of plain interpolation.
         classical_features: The classical object features to append to the embedding features, a subset
             of `classical_features.OBJECT_FEATURES`. By default no classical features are used.
 
@@ -197,7 +170,7 @@ def compute_object_features(
             of each embedding channel. The classical features follow, if you pass them.
     """
     if upsampler is not None and image is None:
-        raise ValueError("An 'image' is required when an AnyUp 'upsampler' is given.")
+        raise ValueError("An 'image' is required when an 'upsampler' is given.")
     if classical_features is not None and image is None:
         raise ValueError("An 'image' is required when 'classical_features' are given.")
 
@@ -223,16 +196,15 @@ def _compute_embedding_object_features(
     # If we have simple embeddings, i.e. 2d without tiling, then we can directly compute the features.
     if not is_tiled and not is_3d:
         embeddings = image_embeddings["features"].squeeze()
-        # AnyUp is the slow part, so show a progress bar (which also drives napari's activity dots)
+        # The upsampling is the slow part, so show a progress bar (which also drives napari's activity dots)
         # for the single upsampling call.
-        anyup_pbar = util._progress_bar(
-            total=1, desc="Upsampling with AnyUp", disable=(not verbose) or (upsampler is None)
-        )
+        desc = None if upsampler is None else f"Upsampling with {upsampler.name}"
+        upsampling_pbar = util._progress_bar(total=1, desc=desc, disable=(not verbose) or (upsampler is None))
         seg_ids, features = _compute_object_features_impl(
             embeddings, segmentation, resize_embedding_shape, image_region=image, upsampler=upsampler,
-            pbar_update=anyup_pbar.update if upsampler is not None else None,
+            pbar_update=upsampling_pbar.update if upsampler is not None else None,
         )
-        anyup_pbar.close()
+        upsampling_pbar.close()
         # Small objects can vanish in the resized segmentation. Then 'seg_ids' is a subset of 'all_ids'.
         areas = sizes[np.searchsorted(all_ids, seg_ids)]
         return seg_ids, np.concatenate([areas[:, None], features[:, 1:]], axis=1)
@@ -257,8 +229,8 @@ def _compute_embedding_object_features(
     n_channels = int(next(seg_embed_generator())[1].shape[0])
     features = np.zeros((len(seg_ids), n_channels + 1), dtype="float32")
 
-    # With AnyUp, label the bar accordingly since the upsampling is the slow part.
-    desc = "Upsampling with AnyUp" if upsampler is not None else "Compute object features"
+    # With an upsampler, label the bar accordingly since the upsampling is the slow part.
+    desc = f"Upsampling with {upsampler.name}" if upsampler is not None else "Compute object features"
     for seg, embeds, image_region in util._progress_bar(
         seg_embed_generator(), total=n_gen, disable=not verbose, desc=desc
     ):
@@ -370,7 +342,7 @@ def run_prediction_with_object_classifier(
         segmentation_key:
         project_prediction:
         ndim:
-        upsampler: An optional AnyUp model (see `pixel_classification.get_anyup_upsampler`) to
+        upsampler: An optional upsampler (see `upsampling.get_upsampler`) to
             upsample the embeddings with the image as guidance instead of plain interpolation.
             Use the same setting that the classifier was trained with.
         model_type: The model family of `predictor`, used to pick the matching embedding function.

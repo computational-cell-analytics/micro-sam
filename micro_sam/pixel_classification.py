@@ -10,8 +10,6 @@ from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
 from sklearn.ensemble import RandomForestClassifier
 
-import torch
-
 try:
     from napari.utils import progress as tqdm
 except ImportError:
@@ -28,88 +26,6 @@ from .classical_features import compute_classical_pixel_features
 # yields more genuine embedding detail (n_tiles x the per-tile resolution).
 DEFAULT_GRID_SIZE = 256
 DEFAULT_MAX_GRID_SIZE = 512
-
-# AnyUp paper checkpoint (raw state_dict), loaded into a default AnyUp() (see anyup/hubconf.py).
-ANYUP_URL = "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
-# ImageNet statistics AnyUp was trained with, applied to the image after mapping it to [0, 1].
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
-# Cap the number of query rows processed per AnyUp cross-attention chunk, to bound peak memory on
-# large (e.g. full, untiled) images. Does not change results, only memory/runtime.
-ANYUP_Q_CHUNK_SIZE = 4096
-
-
-def get_anyup_upsampler(checkpoint_path: Optional[Union[str, os.PathLike]] = None, device=None):
-    """Load the AnyUp feature upsampler.
-
-    AnyUp is an optional dependency. The weights are resolved from `checkpoint_path`, then the
-    `MICROSAM_ANYUP_CHECKPOINT` environment variable, and finally the released paper checkpoint
-    (downloaded to the 'anyup' folder of the micro-sam model cache).
-
-    Args:
-        checkpoint_path: Optional path to a local AnyUp state_dict.
-        device: The device to load the model on. By default, the best available device.
-
-    Returns:
-        The AnyUp model in eval mode.
-    """
-    try:
-        from anyup.model import AnyUp
-    except ImportError as e:
-        raise ImportError(
-            "Upsampling with AnyUp requires the 'anyup' package. It is not available on PyPI or conda-forge. "
-            "Install it via 'pip install git+https://github.com/wimmerth/anyup'"
-        ) from e
-
-    device = util.get_device(device)
-    # AnyUp's adaptive pooling fails on MPS for non-divisible sizes, and it runs faster on the CPU anyway.
-    if torch.device(device).type == "mps":
-        device = "cpu"
-    checkpoint_path = checkpoint_path or os.environ.get("MICROSAM_ANYUP_CHECKPOINT")
-    if checkpoint_path is not None:
-        state_dict = torch.load(checkpoint_path, map_location=device)
-    else:
-        model_dir = util.get_model_cache_directory("anyup")
-        state_dict = torch.hub.load_state_dict_from_url(ANYUP_URL, model_dir=model_dir, map_location=device)
-
-    model = AnyUp().to(device)
-    model.load_state_dict(state_dict)
-    return model.eval()
-
-
-def _to_anyup_image(image: np.ndarray, device) -> torch.Tensor:
-    """Convert an image to the AnyUp input tensor (1, 3, H, W).
-
-    The image is first mapped to the uint8 3-channel RGB that SAM itself consumed via
-    `util._to_image` (same channel mapping and per-channel min-max normalization), then scaled
-    to [0, 1] and ImageNet-normalized to match AnyUp's training distribution.
-    """
-    rgb = util._to_image(image)  # (H, W, 3) uint8, identical to what SAM saw
-    tensor = torch.from_numpy(np.ascontiguousarray(rgb)).to(device).float().permute(2, 0, 1).unsqueeze(0) / 255.0
-    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, -1, 1, 1)
-    std = torch.tensor(IMAGENET_STD, device=device).view(1, -1, 1, 1)
-    return (tensor - mean) / std
-
-
-def _anyup_to_grid(embeddings: np.ndarray, image_region: np.ndarray, target_hw: Tuple[int, int], upsampler):
-    """Upsample a (C, H, W) embedding to a (target_h, target_w, C) feature image with AnyUp.
-
-    Mirrors the contract of `_resize_to_grid`, but uses the matching `image_region` as guidance
-    instead of plain interpolation. The embedding is passed raw (AnyUp normalizes it internally).
-    """
-    # AnyUp's internal convolutions need at least 2 px per spatial dim. Fall back to plain
-    # interpolation for degenerate sliver regions (e.g. a 1-px-tall edge tile).
-    if min(embeddings.shape[-2:]) < 2 or min(target_hw) < 2 or min(image_region.shape[:2]) < 2:
-        return _resize_to_grid(embeddings, target_hw)
-
-    device = next(upsampler.parameters()).device
-    image_tensor = _to_anyup_image(image_region, device)
-    feature_tensor = torch.from_numpy(np.ascontiguousarray(embeddings)).to(device).float().unsqueeze(0)
-    with torch.no_grad():
-        upsampled = upsampler(
-            image_tensor, feature_tensor, output_size=tuple(target_hw), q_chunk_size=ANYUP_Q_CHUNK_SIZE
-        )
-    return upsampled[0].permute(1, 2, 0).cpu().numpy().astype("float32")
 
 
 def _grid_shape(image_hw: Tuple[int, int], target_long: int) -> Tuple[Tuple[int, int], float]:
@@ -153,12 +69,12 @@ def _block_to_grid(embeddings, block_hw, target_hw, image_region=None, upsampler
     """Crop a block embedding to its aspect ratio and map it to the target grid shape.
 
     The encoders pad the image to a square, so the square embedding has content in a sub-rectangle
-    that we crop out. With `upsampler`, AnyUp upsamples the embedding using `image_region` as
+    that we crop out. With `upsampler`, the embedding is upsampled using `image_region` as
     guidance; otherwise it is plainly interpolated.
     """
     block = _aspect_crop(embeddings, block_hw)
     if upsampler is not None:
-        result = _anyup_to_grid(block, image_region, target_hw, upsampler)
+        result = upsampler(block, image_region, target_hw)
         if pbar_update is not None:
             pbar_update(1)
         return result
@@ -171,7 +87,7 @@ def _compute_tiled_feature_image(
     """Assemble a downsampled (GH, GW, C) feature image for a single 2d (tiled) plane.
 
     For 3d data 'z' selects the slice of each tile's embedding. For 2d data 'z' is None.
-    With `upsampler`, each tile's inner block is upsampled with AnyUp using the matching image crop.
+    With `upsampler`, each tile's inner block is upsampled using the matching image crop.
     """
     tile_shape, halo, shape = features.attrs["tile_shape"], features.attrs["halo"], features.attrs["shape"]
     # A 3d volume stores (z, y, x), but the tiling is in-plane.
@@ -207,9 +123,7 @@ def _compute_tiled_feature_image(
         bx0, bx1 = int(round(gx0 * scale)), int(round(gx1 * scale))
         if upsampler is not None:
             image_crop = image[gy0:gy1, gx0:gx1] if z is None else image[z, gy0:gy1, gx0:gx1]
-            feature_image[by0:by1, bx0:bx1] = _anyup_to_grid(
-                inner_embeds, image_crop, (by1 - by0, bx1 - bx0), upsampler
-            )
+            feature_image[by0:by1, bx0:bx1] = upsampler(inner_embeds, image_crop, (by1 - by0, bx1 - bx0))
             if pbar_update is not None:
                 pbar_update(1)
         else:
@@ -240,8 +154,8 @@ def compute_pixel_features(
         grid_size: In-plane grid size (longest side) for non-tiled images.
         max_grid_size: In-plane grid size (longest side) for tiled images.
         image: The original image, required when `upsampler` or `classical_features` is given.
-        upsampler: An optional AnyUp model (see `get_anyup_upsampler`). When given, the embedding
-            is upsampled with AnyUp using the image instead of plain interpolation.
+        upsampler: An optional upsampler (see `upsampling.get_upsampler`). When given, the embedding
+            is upsampled using the image as guidance instead of plain interpolation.
         verbose: Whether to print a progressbar for the computation.
         classical_features: The classical filter features to append to the embedding features, a subset
             of `classical_features.PIXEL_FEATURES`. By default no classical features are used.
@@ -251,7 +165,7 @@ def compute_pixel_features(
         The grid shape, (gh, gw) for 2d or (Z, gh, gw) for 3d.
     """
     if upsampler is not None and image is None:
-        raise ValueError("An 'image' is required when an AnyUp 'upsampler' is given.")
+        raise ValueError("An 'image' is required when an 'upsampler' is given.")
     if classical_features is not None and image is None:
         raise ValueError("An 'image' is required when 'classical_features' are given.")
 
@@ -259,10 +173,10 @@ def compute_pixel_features(
     is_3d = len(image_shape) == 3
     features = image_embeddings["features"]
 
-    # AnyUp is the slow part, so when it is used we show a dedicated progress bar (which also drives
-    # napari's activity indicator) ticking once per AnyUp call, and silence the per-slice bar.
+    # The upsampling is the slow part, so when it is used we show a dedicated progress bar (which also
+    # drives napari's activity indicator) ticking once per upsampling call, and silence the per-slice bar.
     depth = image_shape[0] if is_3d else 1
-    anyup_pbar, pbar_update = None, None
+    upsampling_pbar, pbar_update = None, None
     if upsampler is not None:
         if is_tiled:
             n_blocks = Blocking(
@@ -270,8 +184,10 @@ def compute_pixel_features(
             ).number_of_blocks
         else:
             n_blocks = 1
-        anyup_pbar = util._progress_bar(total=n_blocks * depth, desc="Upsampling with AnyUp", disable=not verbose)
-        pbar_update = anyup_pbar.update
+        upsampling_pbar = util._progress_bar(
+            total=n_blocks * depth, desc=f"Upsampling with {upsampler.name}", disable=not verbose
+        )
+        pbar_update = upsampling_pbar.update
     slice_disable = (not verbose) or (upsampler is not None)
 
     if is_3d:
@@ -306,8 +222,8 @@ def compute_pixel_features(
             )
         grid_shape = grid
 
-    if anyup_pbar is not None:
-        anyup_pbar.close()
+    if upsampling_pbar is not None:
+        upsampling_pbar.close()
 
     features = feature_image.reshape(-1, feature_image.shape[-1])
     if classical_features is not None:
@@ -487,7 +403,7 @@ def run_training_with_pixel_classifier(
             If `None`, `0` or `>=` the feature dimension, all embedding channels are used.
         random_state: Seed for the random forest (and PCA) so training is reproducible. Pass `None`
             to leave it unseeded, in which case predictions vary slightly between runs.
-        upsampler: An optional AnyUp model (see `get_anyup_upsampler`) to upsample the embeddings
+        upsampler: An optional upsampler (see `upsampling.get_upsampler`) to upsample the embeddings
             with the image as guidance instead of plain interpolation.
         classical_features: The classical filter features to append to the embedding features, a subset
             of `classical_features.PIXEL_FEATURES`. By default no classical features are used.
@@ -568,7 +484,7 @@ def run_prediction_with_pixel_classifier(
         rf_path: The filepath to the trained random forest.
         image_key: The key for the image data, for filepath inputs (e.g. an internal dataset path).
         ndim: The dimensionality of the data. If not given will be derived from the data.
-        upsampler: An optional AnyUp model (see `get_anyup_upsampler`) to upsample the embeddings
+        upsampler: An optional upsampler (see `upsampling.get_upsampler`) to upsample the embeddings
             with the image as guidance instead of plain interpolation. Use the same setting that
             the classifier was trained with.
         model_type: The model family of `predictor`, used to pick the matching embedding function

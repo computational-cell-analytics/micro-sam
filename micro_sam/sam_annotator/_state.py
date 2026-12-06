@@ -98,8 +98,8 @@ class AnnotatorState(metaclass=Singleton):
     # TODO use RF class
     pixel_rf: Optional[Any] = None
 
-    # Cached AnyUp upsampler, shared by the classification tools when upsampling is enabled.
-    anyup_upsampler: Optional[Any] = None
+    # Cached upsamplers by method, shared by the classification tools.
+    upsamplers: Optional[Dict[str, Any]] = None
 
     # Interactive segmentation class for 'micro-sam2'.
     interactive_segmenter: Optional[Any] = None  # TODO: Create a base class and add it here.
@@ -302,6 +302,15 @@ class AnnotatorState(metaclass=Singleton):
     # If the 'image_name' attribute exists we can just use it.
     # Otherwise, we use the first image layer in the viewer.
     # Note that this case might happen if we load pre-computed embeddings.
+    def get_upsampler(self, method):
+        """Get the upsampler for an upsampling method, created once and then cached."""
+        from ..upsampling import get_upsampler
+        if self.upsamplers is None:
+            self.upsamplers = {}
+        if method not in self.upsamplers:
+            self.upsamplers[method] = get_upsampler(method, device=getattr(self.predictor, "device", None))
+        return self.upsamplers[method]
+
     def get_image_name(self, viewer=None):
         if self.image_name is not None:
             return self.image_name
@@ -393,7 +402,7 @@ class AnnotatorState(metaclass=Singleton):
         self.interactive_segmenter = None
         self.is_sam2 = None
         self.is_vfm = None
-        self.anyup_upsampler = None
+        self.upsamplers = None
         self.batch_training_data = None
         self.batch_index = None
         # Note: we don't clear the widgets here, because they are fixed for a viewer session.

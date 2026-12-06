@@ -38,6 +38,8 @@ from .. import util
 from . import util as vutil
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
+from ..upsampling import UPSAMPLING_METHODS
+from ..visualization import compute_feature_pca
 from ..v1.multi_dimensional_segmentation import (
     export_tracking_result_to_ctc,
     export_tracking_result_to_geff,
@@ -2023,6 +2025,33 @@ class EmbeddingWidget(_WidgetBase):
         self.run_button.setToolTip(get_tooltip("embedding", "run_button"))
         self.layout().addWidget(self.run_button)
 
+    def _create_feature_pca_section(self):
+        layout = QtWidgets.QHBoxLayout()
+        self.feature_pca_button = QtWidgets.QPushButton("Show Features")
+        self.feature_pca_button.setToolTip(get_tooltip("embedding", "feature_pca"))
+        self.feature_pca_button.clicked.connect(self._show_feature_pca)
+        self.feature_pca_upsampling = QtWidgets.QComboBox()
+        for method, name in UPSAMPLING_METHODS.items():
+            self.feature_pca_upsampling.addItem(name, method)
+        self.feature_pca_upsampling.setToolTip(get_tooltip("embedding", "feature_pca_upsampling"))
+        layout.addWidget(self.feature_pca_button, stretch=1)
+        layout.addWidget(self.feature_pca_upsampling)
+        return layout
+
+    def _show_feature_pca(self):
+        viewer = napari.current_viewer()
+        if _validate_embeddings(viewer):
+            return
+        state = AnnotatorState()
+        try:
+            upsampler = state.get_upsampler(self.feature_pca_upsampling.currentData())
+        except ImportError as e:
+            return _generate_message("error", str(e))
+        image_layer = viewer.layers[state.get_image_name(viewer)]
+        image = None if upsampler is None else image_layer.data
+        pca = compute_feature_pca(state.image_embeddings, state.image_shape, image=image, upsampler=upsampler)
+        vutil.show_feature_pca(viewer, pca, image_layer, state.image_shape)
+
     def _create_image_section(self):
         image_section = QtWidgets.QHBoxLayout()
         layer_label = "Timeseries Layer" if self.is_timeseries else "Image Layer"
@@ -2242,6 +2271,9 @@ class EmbeddingWidget(_WidgetBase):
 
         # Hook for subclasses to add extra model controls at the end of the settings (no-op by default).
         self._add_extra_model_settings(setting_values.layout())
+
+        # The button to show the first principal components of the embeddings, available in every tool.
+        setting_values.layout().addLayout(self._create_feature_pca_section())
 
         settings = _make_collapsible(
             setting_values, title="Embedding Settings", tooltip=get_tooltip("embedding", "settings"),
