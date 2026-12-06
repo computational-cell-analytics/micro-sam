@@ -374,17 +374,6 @@ class _WidgetBase(QtWidgets.QWidget):
             checkbox.setToolTip(tooltip)
         return checkbox
 
-    def _update_batched_visibility(self):
-        """Hide the 'Batched' checkbox while embeddings are tiled (batched prompting is unsupported
-        with tiling). No-op for widgets without a batched checkbox."""
-        checkbox = getattr(self, "batched_checkbox", None)
-        if checkbox is None:
-            return
-        is_tiled = _embeddings_are_tiled(AnnotatorState())
-        if is_tiled and getattr(self, "batched", False):
-            checkbox.setChecked(False)  # reset to single-object (also updates 'self.batched')
-        checkbox.setVisible(not is_tiled)
-
     def _add_string_param(
         self,
         name,
@@ -1732,18 +1721,6 @@ def _embeddings_are_tiled(state):
     return state.image_embeddings is not None and state.image_embeddings.get("input_size") is None
 
 
-def _batched_disabled_when_tiled(state, batched):
-    """Batched (multi-object) prompting is not supported with tiling: each tile is segmented
-    independently, so object ids would collide across tiles. Force single-object and warn."""
-    if batched and _embeddings_are_tiled(state):
-        show_info(
-            "Batched (multi-object) prompting is not supported with tiling. "
-            "It runs single-object segmentation instead."
-        )
-        return False
-    return batched
-
-
 def _bound_z_range_by_stops(prompted_slices, stop_slices, n_slices, z_range=None):
     """Bound the propagation range by the stop annotations (a lone negative point) of a volume.
 
@@ -1915,7 +1892,6 @@ def _segment_object_2d(viewer, batched=False):
     state = AnnotatorState()
     predictor = state.predictor
     image_embeddings = state.image_embeddings
-    batched = _batched_disabled_when_tiled(state, batched)
     if have_scribbles and batched:
         show_info(
             "Batched segmentation is not supported with scribble prompts. "
@@ -1930,7 +1906,7 @@ def _segment_object_2d(viewer, batched=False):
         seg = tiled_promptable_segmentation_2d(
             predictor=predictor, image_embeddings=image_embeddings,
             points=points, labels=labels, boxes=boxes, masks=masks, batched=batched,
-            devices=state.inference_devices,
+            devices=state.inference_devices, extend_over_tiles=state.extend_over_tiles,
         )
     else:
         from micro_sam.v2.prompt_based_segmentation import promptable_segmentation_2d
@@ -2020,6 +1996,9 @@ class EmbeddingWidget(_WidgetBase):
     # Whether to offer the 'cache automatic segmentation state' option (segmentation / tracking only,
     # not the classification tools which have no automatic segmentation).
     supports_state_caching = True
+
+    # The 'extend_over_tiles' values, with 'none' for None.
+    _extend_over_tiles_options = ["none", "points", "points & mask"]
 
     def __init__(self, parent=None, ndim_choice=False, is_timeseries=False):
         super().__init__(parent=parent)
@@ -2226,6 +2205,15 @@ class EmbeddingWidget(_WidgetBase):
         )
         self._tiling_widget.layout().addLayout(halo_layout)
 
+        # Read when segmenting, so a change needs no new embeddings.
+        self.extend_over_tiles = AnnotatorState().extend_over_tiles or "none"
+        self.extend_over_tiles_dropdown, extend_layout = self._add_choice_param(
+            "extend_over_tiles", self.extend_over_tiles, self._extend_over_tiles_options,
+            title="Extend objects over tiles", update=self._on_extend_over_tiles_changed,
+            tooltip=get_tooltip("embedding", "extend_over_tiles"),
+        )
+        self._tiling_widget.layout().addLayout(extend_layout)
+
         self._tiling_widget.setVisible(False)
         setting_values.layout().addWidget(self._tiling_widget)
 
@@ -2339,6 +2327,16 @@ class EmbeddingWidget(_WidgetBase):
         dropdown = getattr(self, "image_ndim_dropdown", None)
         mode = dropdown.currentText() if dropdown is not None else "auto"
         return {"auto": None, "2d": 2, "3d": 3}.get(mode)
+
+    def _on_extend_over_tiles_changed(self, index):
+        """Apply the setting to the next segmentation, also for an existing tiled volume segmenter."""
+        # Indexed, because the dropdown calls this while it is built.
+        self.extend_over_tiles = self._extend_over_tiles_options[index]
+        mode = None if self.extend_over_tiles == "none" else self.extend_over_tiles
+        annotator_state = AnnotatorState()
+        annotator_state.extend_over_tiles = mode
+        if hasattr(annotator_state.interactive_segmenter, "extend_over_tiles"):
+            annotator_state.interactive_segmenter.extend_over_tiles = mode
 
     def _update_tiling_visibility(self, index=None):
         # Show the in-plane tile shape and halo fields only when tiling is enabled.
@@ -3120,7 +3118,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         self.volume_checkbox.stateChanged.connect(self._on_volume_mode_changed)
         self.layout().addWidget(self.volume_checkbox)
 
-        # 2. Add the batched checkbox. It stays hidden until the embeddings exist and are not tiled.
+        # 2. Add the batched checkbox. It stays hidden until the embeddings exist.
         self.batched = False
         self.batched_checkbox = self._add_boolean_param(
             "batched",
@@ -3159,11 +3157,9 @@ class UnifiedSegmentWidget(_WidgetBase):
         self._update_batched_visibility()
 
     def _update_batched_visibility(self):
-        """Show the batched checkbox only for computed embeddings that are not tiled."""
+        """Show the batched checkbox only for computed embeddings."""
         state = AnnotatorState()
-
-        # Batched prompts do not work with tiled embeddings. They work in the slice and in the volume mode.
-        should_show = state.image_embeddings is not None and not _embeddings_are_tiled(state)
+        should_show = state.image_embeddings is not None
         if not should_show and getattr(self, "batched", False):
             self.batched_checkbox.setChecked(False)
         self.batched_checkbox.setVisible(should_show)
@@ -3243,7 +3239,7 @@ class UnifiedSegmentWidget(_WidgetBase):
             )
 
         state = AnnotatorState()
-        batched = _batched_disabled_when_tiled(state, bool(self.batched))
+        batched = bool(self.batched)
         if have_scribbles and batched:
             show_info(
                 "Batched segmentation is not supported with scribble prompts. "
@@ -3401,7 +3397,7 @@ class UnifiedSegmentWidget(_WidgetBase):
             ).astype("int")
 
             # Whether the user decide to provide batched prompts for multi-object segmentation.
-            is_batched = _batched_disabled_when_tiled(state, bool(self.batched))
+            is_batched = bool(self.batched)
             if have_scribbles and is_batched:
                 show_info(
                     "Batched segmentation is not supported with scribble prompts. "
@@ -3789,6 +3785,7 @@ def _refine_masks(masks, prompts, object_id=None, seg=None, pbar_init=None, pbar
             pred = tiled_promptable_segmentation_2d(
                 state.predictor, state.image_embeddings, points=points, labels=labels, boxes=[box],
                 masks=[plane == this_id], devices=state.inference_devices,
+                extend_over_tiles=state.extend_over_tiles,
             )
         else:
             pred = promptable_segmentation_2d(
@@ -3917,13 +3914,10 @@ class InteractiveSegmentationWidget(_WidgetBase):
         # removed from the shared prompt layer.
         self._viewer.layers["prompts"].events.data.connect(self._update_batched_visibility)
 
-        # Hide the batched control if the (already loaded) embeddings are tiled.
         self._update_batched_visibility()
 
     def _update_batched_visibility(self, event=None):
         """Disable batched segmentation while one or more scribble prompts are present."""
-        super()._update_batched_visibility()
-
         prompt_layer = self._viewer.layers["prompts"]
         have_scribbles = any(
             shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in prompt_layer.shape_type

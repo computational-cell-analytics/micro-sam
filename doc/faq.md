@@ -171,6 +171,11 @@ Tiling is turned on by default for images that are larger than 768 pixels, with 
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
 
+In interactive segmentation, `micro_sam` continues an object that crosses a tile border in the next tile. Then the border does not cut the object. To change this, use `Extend Objects Over Tiles` in the `Embedding Settings` of the annotation tools, or the `extend_over_tiles` parameter in python:
+- `"points & mask"` (the default): the next tile gets a point and the mask of the object.
+- `"points"`: the next tile gets only a point.
+- `None`: the tile borders cut the objects.
+
 
 ### 4. The computation of image embeddings takes very long in napari.
 `micro_sam` pre-computes the image embeddings produced by the image encoder, and (optionally) stores them on disc. If you are using a CPU, this step can take a while for 3d data or time-series (you will see a progress bar on the bottom right of napari). If you have access to a GPU without graphical interface (e.g. via a local computer cluster or a cloud provider), you can also pre-compute the embeddings there and then copy them over to your laptop / local machine to speed this up.

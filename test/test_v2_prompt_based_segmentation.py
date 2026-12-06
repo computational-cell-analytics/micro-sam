@@ -11,6 +11,7 @@ from micro_sam.v2.prompt_based_segmentation import (
     PromptableSegmentation3D,
     ReplicatedPromptableSegmentation3D,
     TiledPromptableSegmentation3D,
+    _find_hand_offs,
     promptable_segmentation_2d,
 )
 
@@ -24,6 +25,9 @@ class FakeTileSegmenter:
 
     def get_progress_total(self, z_range=None):
         return 8 if z_range is None else z_range[1] - z_range[0] + 1
+
+    def _anchor_per_object(self):
+        return {}
 
 
 def test_promptable_segmentation_2d_normalizes_raw(monkeypatch):
@@ -164,6 +168,24 @@ def test_points_with_multiple_boxes_are_rejected():
     assert predictor.calls == []
 
 
+def test_hand_off_goes_to_the_neighbour_once():
+    tiling, halo = Blocking([0, 0], [16, 32], [16, 16]), (0, 4)
+    # Tile 0 covers x in [0, 20); its object reaches 3 pixels into the inner block of tile 1.
+    seg = np.zeros((1, 16, 20), dtype="uint32")
+    seg[0, 4:12, 10:19] = 7
+
+    done = {(7, 0)}
+    hand_offs = _find_hand_offs(tiling, halo, 0, seg, done)
+    assert len(hand_offs) == 1
+    neighbour, object_id, zs, (point,), (mask,) = hand_offs[0]
+    assert (neighbour, object_id, zs) == (1, 7, [0])
+    # The outer block of tile 1 starts at x = 12, so the point lies in its inner block, which starts at x = 4.
+    assert mask.shape == (16, 20) and mask[point[0], point[1]] and point[1] >= 4
+    assert mask.sum() == 8 * 7
+    assert (7, 1) in done
+    assert _find_hand_offs(tiling, halo, 0, seg, done) == []
+
+
 def make_tiled_segmenter():
     segmenter_cls = TiledPromptableSegmentation3D
     segmenter = segmenter_cls.__new__(segmenter_cls)
@@ -171,9 +193,10 @@ def make_tiled_segmenter():
     segmenter.halo = (0, 0)
     segmenter.tiling = Blocking([0, 0], [16, 16], [8, 8])
     segmenter._segmenters = {}
+    segmenter._negative_points = set()
 
     def get_segmenter(tile_id):
-        return segmenter._segmenters.setdefault(tile_id, FakeTileSegmenter())
+        return segmenter._segmenters.setdefault((tile_id, 0), FakeTileSegmenter())
 
     segmenter._get_segmenter = get_segmenter
     return segmenter

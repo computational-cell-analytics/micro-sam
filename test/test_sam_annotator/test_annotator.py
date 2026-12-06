@@ -444,10 +444,8 @@ class TestAnnotatorClass:
         assert ew.batch_size_param.value() == recommended
 
     @pytest.mark.parametrize("ndim", [2, 3])
-    def test_batched_checkbox_hidden_when_tiled(self, make_napari_viewer_proxy, ndim):
-        # Regression for 3c: batched (multi-object) prompting is unsupported with tiling, so the
-        # 'Batched' checkbox must be hidden while the embeddings are tiled (and shown otherwise).
-        # This holds for both the 2d and 3d segmentation annotator.
+    def test_batched_checkbox_shown_when_tiled(self, make_napari_viewer_proxy, ndim):
+        # Batched prompting works with tiling, so the 'Batched' checkbox stays shown and checked.
         from micro_sam.sam_annotator._state import AnnotatorState
 
         image = binary_blobs(256) if ndim == 2 else np.stack(4 * [binary_blobs(256)])
@@ -458,24 +456,12 @@ class TestAnnotatorClass:
         widget = Annotator(viewer)
         assert widget._ndim == ndim
         interactive = widget._widgets["interactive"]
-        state = AnnotatorState()
 
-        # Non-tiled embeddings -> batched control shown.
-        state.image_embeddings = {"input_size": (256, 256), "original_size": shape, "features": None}
-        interactive._update_batched_visibility()
-        assert not interactive.batched_checkbox.isHidden()
-
-        # Tiled embeddings (top-level input_size is None) -> hidden and reset to single-object.
         interactive.batched_checkbox.setChecked(True)
-        state.image_embeddings = {"input_size": None, "original_size": shape, "features": None}
-        interactive._update_batched_visibility()
-        assert interactive.batched_checkbox.isHidden()
-        assert not interactive.batched
-
-        # Back to non-tiled -> shown again.
-        state.image_embeddings = {"input_size": (256, 256), "original_size": shape, "features": None}
+        AnnotatorState().image_embeddings = {"input_size": None, "original_size": shape, "features": None}
         interactive._update_batched_visibility()
         assert not interactive.batched_checkbox.isHidden()
+        assert interactive.batched
 
         viewer.close()
 

@@ -103,6 +103,8 @@ class AnnotatorState(metaclass=Singleton):
 
     # Interactive segmentation class for 'micro-sam2'.
     interactive_segmenter: Optional[Any] = None  # TODO: Create a base class and add it here.
+    # The prompt that continues an object over a tile border in the neighbouring tile, None to cut it there.
+    extend_over_tiles: Optional[str] = "points & mask"
     is_sam2: Optional[bool] = None  # Whether this is a SAM1 or SAM2 model.
     is_vfm: Optional[bool] = None  # Whether this is a VFM (DINO / UNI) encoder (classification tools only).
 
@@ -249,6 +251,7 @@ class AnnotatorState(metaclass=Singleton):
                 self.interactive_segmenter = TiledPromptableSegmentation3D(
                     predictor=self.predictor, volume=image_data,
                     volume_embeddings=self.image_embeddings, devices=inference_devices,
+                    extend_over_tiles=self.extend_over_tiles,
                 )
             else:
                 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D
