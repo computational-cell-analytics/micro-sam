@@ -170,8 +170,24 @@ class BatchAnnotatorTask:
         """Initialize the predictor/state for the first item, dock the annotator and return it."""
         raise NotImplementedError
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index: int):
-        """Load a subsequent item into the existing viewer and annotator."""
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
+        """Compute the embeddings of a subsequent item.
+
+        This function runs in the thread of a background job. Thus it must not use Qt widgets or napari layers.
+
+        Args:
+            image: The image of the item.
+            embedding_path: The embedding path of the item, or None.
+            pbar_init: The optional function that starts a stage of the progress bar.
+            pbar_update: The optional function that advances the progress bar.
+
+        Returns:
+            The result that `advance` gets.
+        """
+        raise NotImplementedError
+
+    def advance(self, viewer, annotator, entry, image, index: int, prepared):
+        """Load a subsequent item into the existing viewer and annotator, after `prepare` computed its embeddings."""
         raise NotImplementedError
 
     def has_unsaved_content(self, viewer) -> bool:
@@ -274,20 +290,36 @@ def run_batch(
     _maximize_dock_vertically(annotator)
 
     def _go_to(index):
-        nonlocal current_index
-        current_index = index
-        visited.add(index)
-        image = _load_pixels(index)
         print("Loading image:", images[index] if not have_inputs_as_arrays else f"at index {index}")
-        task.advance(viewer, annotator, images[index], image, embedding_paths[index], index)
-        if prev_button is not None:
-            prev_button.enabled = index > 0
+        _, pbar_signals = widgets._create_pbar_for_threadworker(f"Load image {index + 1}/{n_images}")
+
+        # Load the image and compute its embeddings in a background job, so that the viewer stays responsive.
+        def load():
+            try:
+                image = _load_pixels(index)
+                pbar_init, pbar_update = widgets._progress_init(pbar_signals), widgets._progress_update(pbar_signals)
+                return image, task.prepare(image, embedding_paths[index], pbar_init, pbar_update)
+            finally:
+                pbar_signals.pbar_stop.emit()
+
+        def show(result):
+            nonlocal current_index
+            current_index = index
+            visited.add(index)
+            image, prepared = result
+            task.advance(viewer, annotator, images[index], image, index, prepared)
+            if prev_button is not None:
+                prev_button.enabled = index > 0
+
+        return widgets._start_job(annotator, load, show, viewer=viewer)
 
     def _save_current():
         task.on_leave_item(viewer, images[current_index], current_index)
         task.save_item(viewer, images[current_index], current_index)
 
     def _do_next(*args):
+        if widgets._job_running():
+            return
         # Prompt before advancing if nothing was produced for this item.
         if not task.has_unsaved_content(viewer):
             if widgets._generate_message("info", task.empty_item_message):
@@ -304,10 +336,10 @@ def run_batch(
             if not widgets._generate_message("info", end_msg):
                 QTimer.singleShot(0, viewer.close)
             return
-        _go_to(index)
+        return _go_to(index)
 
     def _do_previous(*args):
-        if current_index == 0:
+        if widgets._job_running() or current_index == 0:
             return
         # Do not save an empty result. Otherwise 'skip_done' skips this item in the next session.
         path = os.path.join(output_folder, task.result_filename(images[current_index], current_index))
@@ -315,7 +347,7 @@ def run_batch(
             _save_current()
         else:
             task.on_leave_item(viewer, images[current_index], current_index)
-        _go_to(current_index - 1)
+        return _go_to(current_index - 1)
 
     # Embed the navigation controls in the docked annotator, so they travel with the batch
     # annotator instead of as a separate floating dock widget. The action is also tracked in the

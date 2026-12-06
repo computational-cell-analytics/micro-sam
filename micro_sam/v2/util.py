@@ -493,6 +493,37 @@ def has_registered_decoder(model_type):
     return f"{model_type}_decoder" in FINETUNED_HASHES
 
 
+def _progress_bar(name, progress_bar_factory):
+    """Get the pooch progress bar for the download of a file.
+
+    Args:
+        name: The file name.
+        progress_bar_factory: The function that creates the progress bar, or None.
+
+    Returns:
+        The bar of the factory if the file is not in the cache. Else True, so that pooch uses tqdm.
+    """
+    if progress_bar_factory is None or os.path.exists(get_model_cache_directory() / name):
+        return True
+    return progress_bar_factory(name)
+
+
+def registry_files(model_type):
+    """Get the names of the files that the download of a model fetches.
+
+    The files are the weights, and the decoder if the model has one.
+
+    Args:
+        model_type: The SAM2 model name, e.g. 'hvit_t_cells'.
+
+    Returns:
+        The file names in the model cache directory.
+    """
+    if model_type in FINETUNED_MODELS and has_registered_decoder(model_type):
+        return [model_type, f"{model_type}_decoder"]
+    return [model_type]
+
+
 def _download_finetuned_sam2_model(model_type, progress_bar_factory=None):
     """Download a finetuned SAM2 model and (if available) its UniSAM2 decoder.
 
@@ -500,27 +531,20 @@ def _download_finetuned_sam2_model(model_type, progress_bar_factory=None):
 
     Args:
         model_type: The finetuned model name, e.g. 'hvit_t_cells'.
-        progress_bar_factory: Optional callable creating a progress bar for the download.
+        progress_bar_factory: The optional function that creates the progress bar for the download of
+            a file. It gets the file name. The download calls it only for a file that is not in the cache.
 
     Returns:
         A tuple of (checkpoint_path, model_hash, decoder_path). 'decoder_path' is None if the model
         does not have a registered decoder.
     """
     model_registry = models()
-
-    progress_bar = True
-    if not os.path.exists(get_model_cache_directory() / model_type) and progress_bar_factory is not None:
-        progress_bar = progress_bar_factory(model_type)
-
-    checkpoint_path = model_registry.fetch(model_type, progressbar=progress_bar)
-    if not isinstance(progress_bar, bool):
-        progress_bar.close()
-
+    checkpoint_path = model_registry.fetch(model_type, progressbar=_progress_bar(model_type, progress_bar_factory))
     model_hash = model_registry.registry[model_type]
 
     decoder_name = f"{model_type}_decoder"
     decoder_path = model_registry.fetch(
-        decoder_name, progressbar=True
+        decoder_name, progressbar=_progress_bar(decoder_name, progress_bar_factory)
     ) if decoder_name in model_registry.registry else None
 
     return checkpoint_path, model_hash, decoder_path
@@ -541,19 +565,28 @@ def _get_device(device=None):
     return device
 
 
-def _get_checkpoint(model_type=DEFAULT_BASE_MODEL):
+def _get_checkpoint(model_type=DEFAULT_BASE_MODEL, progress_bar_factory=None):
     return pooch.retrieve(
         url=URLS[model_type], known_hash=HASHES[model_type], fname=model_type, path=get_model_cache_directory(),
-        progressbar=True,
+        progressbar=_progress_bar(model_type, progress_bar_factory),
     )
 
 
-def _get_registry_checkpoint(model_type):
-    """Download the weights of a model name: finetuned micro-sam weights or a base SAM2 backbone."""
+def _get_registry_checkpoint(model_type, progress_bar_factory=None):
+    """Download the weights of a model name: finetuned micro-sam weights or a base SAM2 backbone.
+
+    Args:
+        model_type: The SAM2 model name.
+        progress_bar_factory: The optional function that creates the progress bar for the download of
+            a file. It gets the file name. The download calls it only for a file that is not in the cache.
+
+    Returns:
+        The path to the weights.
+    """
     if model_type in FINETUNED_MODELS:
-        checkpoint_path, _, _ = _download_finetuned_sam2_model(model_type)
+        checkpoint_path, _, _ = _download_finetuned_sam2_model(model_type, progress_bar_factory)
         return checkpoint_path
-    return _get_checkpoint(model_type=model_type)
+    return _get_checkpoint(model_type=model_type, progress_bar_factory=progress_bar_factory)
 
 
 def _build_sam2_backbone(model_cfg, checkpoint_path, device, input_type):

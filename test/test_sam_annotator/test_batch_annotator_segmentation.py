@@ -79,7 +79,7 @@ def test_batch_annotator(make_napari_viewer_proxy):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_navigation(make_napari_viewer_proxy):
+def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
     """Go forward and back in a segmentation batch.
 
     Each step saves the current image and loads the next or the previous image.
@@ -115,6 +115,7 @@ def test_batch_navigation(make_napari_viewer_proxy):
         seg0 = np.full((512, 512), 1, dtype="uint32")
         viewer.layers["committed_objects"].data = seg0
         next_image()
+        wait_for_job()
         assert os.path.exists(_result_path(0))
         np.testing.assert_array_equal(imageio.imread(_result_path(0)), seg0)
         # The freshly loaded item starts from a cleared committed layer.
@@ -124,11 +125,13 @@ def test_batch_navigation(make_napari_viewer_proxy):
         seg1 = np.full((512, 512), 5, dtype="uint32")
         viewer.layers["committed_objects"].data = seg1
         next_image()
+        wait_for_job()
         assert os.path.exists(_result_path(1))
         np.testing.assert_array_equal(imageio.imread(_result_path(1)), seg1)
 
         # Go back from the empty item 2. The tool does not save it. It restores the result of item 1.
         previous_image()
+        wait_for_job()
         assert not os.path.exists(_result_path(2))
         np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg1)
 
@@ -136,11 +139,13 @@ def test_batch_navigation(make_napari_viewer_proxy):
         seg1_changed = np.full((512, 512), 7, dtype="uint32")
         viewer.layers["committed_objects"].data = seg1_changed
         previous_image()
+        wait_for_job()
         np.testing.assert_array_equal(imageio.imread(_result_path(1)), seg1_changed)
         np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg0)
 
         # At the first item, 'batch_previous' does nothing.
         previous_image()
+        wait_for_job()
         np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg0)
 
         viewer.close()  # must close the viewer at the end of tests
@@ -148,7 +153,7 @@ def test_batch_navigation(make_napari_viewer_proxy):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_lazy_embeddings(make_napari_viewer_proxy):
+def test_batch_lazy_embeddings(make_napari_viewer_proxy, wait_for_job):
     """The segmentation batch computes embeddings lazily per item (saved to a per-item zarr) and
     reuses the loaded model across items, rather than precomputing everything up front.
     """
@@ -181,6 +186,7 @@ def test_batch_lazy_embeddings(make_napari_viewer_proxy):
         # Advancing computes the next item's embeddings now, reusing the already-loaded model.
         viewer.layers["committed_objects"].data = np.ones((512, 512), dtype="uint32")
         state.widgets["batch_next"]()
+        wait_for_job()
         assert os.path.exists(_zarr(1))
         assert state.predictor is predictor
 

@@ -2,8 +2,10 @@
 
 import gc
 import os
+import math
 import json
 import hashlib
+import threading
 import traceback
 from pathlib import Path
 from typing import Optional
@@ -15,10 +17,6 @@ import numpy as np
 from scipy.ndimage import find_objects
 
 import napari
-# We have disabled the thread workers for now because they result in a
-# massive slowdown in napari >= 0.5.
-# See also https://forum.image.sc/t/napari-thread-worker-leads-to-massive-slowdown/103786
-# from napari.qt.threading import thread_worker
 from napari.utils import progress
 from napari.utils.notifications import show_info
 
@@ -29,6 +27,7 @@ from qtpy.QtGui import QStandardItem, QStandardItemModel
 from magicgui import magic_factory
 from magicgui.widgets import ComboBox, Container, create_widget
 
+from superqt.utils import create_worker
 from superqt import QCollapsible, QLabeledRangeSlider
 
 import elf.parallel
@@ -899,10 +898,16 @@ class InfoDialog(QtWidgets.QDialog):
 # function that does the actual work. We need callbacks for initializing the progress bar,
 # updating it and for stopping the progress bar.
 def _create_pbar_for_threadworker(initial_description=None):
-    """Create a napari progress bar, optionally visible in an indeterminate preparation state.
+    """Create a napari progress bar that a background job updates through signals.
 
-    Supplying the description at construction time ensures napari can paint meaningful status before
-    a synchronous caller reaches the backend callback that provides the final work-item count.
+    Call this function in the main thread. The job can emit the signals from its own thread.
+    Qt then updates the bar in the main thread. The bar has no total until the job sets one.
+
+    Args:
+        initial_description: The description to show until the job sets its own.
+
+    Returns:
+        The progress bar and its signals.
     """
     pbar = progress(desc=initial_description)
     pbar_signals = PBarSignals()
@@ -915,10 +920,251 @@ def _create_pbar_for_threadworker(initial_description=None):
     )
     pbar_signals.pbar_stop.connect(lambda: pbar.close())
     pbar_signals.pbar_reset.connect(lambda: pbar.reset())
-    # Paint it now. The callers run on the main thread and only reach the next 'processEvents' after
-    # the model is built, so without this the bar stays invisible for the whole preparation.
-    QtWidgets.QApplication.processEvents()
     return pbar, pbar_signals
+
+
+class _DownloadProgress:
+    """A progress bar for pooch that shows the download of a file in a napari progress bar.
+
+    The bar counts megabytes.
+
+    Args:
+        name: The name of the downloaded file.
+        pbar_signals: The signals of the napari progress bar.
+    """
+
+    def __init__(self, name, pbar_signals):
+        self._signals = pbar_signals
+        self._bytes, self._megabytes = 0, 0
+        pbar_signals.pbar_reset.emit()
+        pbar_signals.pbar_description.emit(f"Download '{name}'")
+
+    @property
+    def total(self):
+        return None
+
+    @total.setter
+    def total(self, total):
+        # pooch passes 0 when the server does not send the size. The bar then has no total.
+        if total > 0:
+            self._signals.pbar_total.emit(math.ceil(total / 1e6))
+
+    def update(self, n):
+        _check_cancelled()
+        self._bytes += n
+        megabytes = int(self._bytes / 1e6)
+        if megabytes > self._megabytes:
+            self._signals.pbar_update.emit(megabytes - self._megabytes)
+            self._megabytes = megabytes
+
+    def reset(self):
+        self._bytes, self._megabytes = 0, 0
+        self._signals.pbar_reset.emit()
+
+    def close(self):
+        pass
+
+
+def _download_model(model_type):
+    """Prepare the download of the model files that are not in the cache.
+
+    Call this function in the main thread, because it creates the progress bar. Call the returned
+    function in the thread of the job.
+
+    Args:
+        model_type: The model name.
+
+    Returns:
+        A function that downloads the missing files, or None if there is nothing to download.
+    """
+    from micro_sam.v2.util import FINETUNED_MODELS, URLS, _get_registry_checkpoint, registry_files
+
+    if model_type not in FINETUNED_MODELS and model_type not in URLS:
+        return None
+    if all(os.path.exists(util.get_model_cache_directory() / name) for name in registry_files(model_type)):
+        return None
+
+    _, pbar_signals = _create_pbar_for_threadworker(f"Download '{model_type}'")
+
+    def download():
+        try:
+            _get_registry_checkpoint(model_type, lambda name: _DownloadProgress(name, pbar_signals))
+        finally:
+            pbar_signals.pbar_stop.emit()
+
+    return download
+
+
+# The annotator shows this message when the user starts a run while a job runs.
+JOB_RUNNING_MESSAGE = "A computation runs. Wait until it finishes."
+
+# When the user closes napari or the annotator, this event stops the running job at its next progress update.
+CANCEL_JOB = threading.Event()
+
+
+class JobCancelled(Exception):
+    """The error that stops a background job after the user closed napari or the annotator."""
+
+
+def _check_cancelled():
+    """Stop the background job if the user closed napari or the annotator.
+
+    Call this function from the job, between the units of its work.
+
+    Raises:
+        JobCancelled: If the user closed napari or the annotator.
+    """
+    if CANCEL_JOB.is_set():
+        raise JobCancelled()
+
+
+def _progress_init(pbar_signals):
+    """Create the callback that starts a stage of a job, which also stops the job if the user closed napari.
+
+    Args:
+        pbar_signals: The signals of the napari progress bar.
+
+    Returns:
+        The function that resets the progress bar with the total and the description of a stage.
+    """
+    def init(total, description):
+        _check_cancelled()
+        pbar_signals.pbar_reset.emit()
+        pbar_signals.pbar_total.emit(total)
+        pbar_signals.pbar_description.emit(description)
+    return init
+
+
+def _progress_update(pbar_signals):
+    """Create the progress callback of a job, which also stops the job if the user closed napari.
+
+    Args:
+        pbar_signals: The signals of the napari progress bar.
+
+    Returns:
+        The function that advances the progress bar by a number of steps.
+    """
+    def update(n=1):
+        _check_cancelled()
+        pbar_signals.pbar_update.emit(n)
+    return update
+
+
+def _job_running():
+    """Check if a background job runs.
+
+    If a job runs, the function tells the user to wait.
+
+    Returns:
+        Whether a job runs.
+    """
+    if AnnotatorState().job is None:
+        return False
+    show_info(JOB_RUNNING_MESSAGE)
+    return True
+
+
+def _dock_panel(widget):
+    """Find the panel in the dock widget that holds the widget.
+
+    Args:
+        widget: The widget.
+
+    Returns:
+        The panel, or the widget itself if no dock widget holds it.
+    """
+    panel = widget
+    while panel.parentWidget() is not None:
+        if isinstance(panel.parentWidget(), QtWidgets.QDockWidget):
+            return panel
+        panel = panel.parentWidget()
+    return widget
+
+
+def _job_buttons(panel):
+    """Find the buttons that a job disables: the enabled push buttons of the panel.
+
+    The headers of the collapsible sections stay enabled, so that the user can open the settings.
+
+    Args:
+        panel: The panel, from `_dock_panel`.
+
+    Returns:
+        The buttons.
+    """
+    buttons = panel.findChildren(QtWidgets.QPushButton)
+    if isinstance(panel, QtWidgets.QPushButton):
+        buttons.append(panel)
+    return [button for button in buttons if button.isEnabled() and not isinstance(button.parentWidget(), QCollapsible)]
+
+
+def _start_job(widget, work, on_done=None, viewer=None):
+    """Run a long computation in a background thread, so that the GUI stays responsive.
+
+    Only one job runs at a time. Call `_job_running` before you call this function. The function
+    disables the buttons of the panel until the job finishes, so that they cannot start a second job.
+    The settings stay enabled. Thus read the settings before the job starts, not in `work`. If the job
+    raises an error, the worker raises it again in the main thread. If the user closes napari or the
+    panel, the job stops at its next progress update.
+
+    The worker comes from superqt. napari keeps each of its own workers in the task list of the window,
+    and with it all the data of the job, until the window closes.
+
+    Args:
+        widget: The widget that starts the job.
+        work: The computation. It runs in the background thread. Thus it must not use Qt widgets, napari
+            layers or the settings of the widgets.
+        on_done: The function that gets the result of the computation in the main thread. The worker
+            calls it only if the computation succeeds. It can start a new job.
+        viewer: The napari viewer. Its activity dock shows the progress while the job runs.
+
+    Returns:
+        The worker that runs the job.
+    """
+    state = AnnotatorState()
+    panel = _dock_panel(widget)
+    buttons = _job_buttons(panel)
+    for button in buttons:
+        button.setEnabled(False)
+    restore_activity_dock = (lambda: None) if viewer is None else _show_activity_dock(viewer)
+
+    def errored(error):
+        if not isinstance(error, JobCancelled):
+            raise error
+
+    CANCEL_JOB.clear()
+    app = QtWidgets.QApplication.instance()
+    app.aboutToQuit.connect(CANCEL_JOB.set)
+    panel.destroyed.connect(CANCEL_JOB.set)
+    worker = create_worker(work, _connect={"errored": errored}, _start_thread=False)
+    released = []
+
+    def release():
+        if released:
+            return
+        released.append(True)
+        state.job = None
+        app.aboutToQuit.disconnect(CANCEL_JOB.set)
+        # The user can close the window while the job runs.
+        try:
+            panel.destroyed.disconnect(CANCEL_JOB.set)
+            restore_activity_dock()
+            for button in buttons:
+                button.setEnabled(True)
+        except RuntimeError:
+            pass
+
+    def returned(result):
+        # Release the buttons first, so that 'on_done' can start the next job.
+        release()
+        if on_done is not None:
+            on_done(result)
+
+    worker.returned.connect(returned)
+    worker.finished.connect(release)
+    state.job = worker
+    worker.start()
+    return worker
 
 
 def _show_activity_dock(viewer):
@@ -2084,43 +2330,40 @@ class EmbeddingWidget(_WidgetBase):
 
         return image_section
 
-    def _update_model(self, state):
-        _model_type = (
-            state.predictor.model_type
-            if self.custom_weights
-            else self.model_type
-        )
+    def _update_model(self, state, model_type, custom_weights):
+        """Show the model of the computed embeddings in the widgets.
 
-        # Provide a detailed message for the model family and model size per chosen combination.
-        msg = "Computed embeddings for "
-        if (
-            self.custom_weights
-        ):  # Whether the user provided a filepath to custom finetuned model weights.
-            msg += f"the model located at '{os.path.abspath(self.custom_weights)}' "
-            # The size letter follows the backbone prefix: 'hvit_b...' for SAM2, 'vit_b...' for SAM1.
-            size_key = _model_type[len("hvit_") if _model_type.startswith("hvit_") else len("vit_"):][:1]
-            msg += f"of size '{self._model_size_map.get(size_key, self.model_size)}'."
-        else:
-            msg += (
-                f"the '{self.model_family}' model of size '{self.model_size}'."
-            )
+        Args:
+            state: The annotator state.
+            model_type: The model type that the embeddings were computed with.
+            custom_weights: The path to the custom weights that the embeddings were computed with, or None.
+        """
+        _model_type = state.predictor.model_type if custom_weights else model_type
 
-        show_info(msg)
-
-        state = AnnotatorState()
-        # Update the widget itself. This is necessary because we may have loaded
-        # some settings from the embedding file and have to reflect them in the widget.
+        # Show the settings of the computed embeddings. The embedding file, or a change of the user during
+        # the job, can make them differ from the widget.
         vutil._sync_embedding_widget(
             self,
             model_type=_model_type,
             save_path=self.embeddings_save_path,
-            checkpoint_path=self.custom_weights,
+            checkpoint_path=custom_weights,
             device=self.device,
             # Only forward tiling params when tiling is actually enabled. Otherwise '_sync_embedding_widget'
             # would force the tiling dropdown to "yes" using the (always-nonzero) default tile values.
             tile_shape=[self.tile_x, self.tile_y] if self.tiling == "yes" else None,
             halo=[self.halo_x, self.halo_y] if self.tiling == "yes" else None,
         )
+
+        # Provide a detailed message for the model family and model size per chosen combination.
+        msg = "Computed embeddings for "
+        if custom_weights:  # Whether the user provided a filepath to custom finetuned model weights.
+            msg += f"the model located at '{os.path.abspath(custom_weights)}' "
+            # The size letter follows the backbone prefix: 'hvit_b...' for SAM2, 'vit_b...' for SAM1.
+            size_key = _model_type[len("hvit_") if _model_type.startswith("hvit_") else len("vit_"):][:1]
+            msg += f"of size '{self._model_size_map.get(size_key, self.model_size)}'."
+        else:
+            msg += f"the '{self.model_family}' model of size '{self.model_size}'."
+        show_info(msg)
 
         # Set the default settings for this model in the autosegment widget if it is part of
         # the currently used plugin.
@@ -2129,7 +2372,7 @@ class EmbeddingWidget(_WidgetBase):
             vutil._sync_autosegment_widget(
                 state.widgets["autosegment"],
                 _model_type,
-                self.custom_weights,
+                custom_weights,
                 update_decoder=with_decoder,
             )
             # Record the location of the cached decoder predictions. The widget reads and writes the cache.
@@ -2686,6 +2929,8 @@ class EmbeddingWidget(_WidgetBase):
         )
 
     def __call__(self, skip_validate=False):
+        if _job_running():
+            return None
         self._validate_model_type_and_custom_weights()
         if self._validate_model_support():
             return
@@ -2755,57 +3000,55 @@ class EmbeddingWidget(_WidgetBase):
         if self.cache_state and not embeddings_on_disk:
             show_info("Set an embeddings save path to cache the automatic segmentation state.")
 
-        # Set up progress bar and signals for using it within a threadworker.
+        # The first use of a model downloads it. The download has its own progress bar.
+        download = None if self.custom_weights else _download_model(self.model_type)
+
         # Model and decoder preparation happens before the backend knows the tile / slice count, so
         # start with an indeterminate status instead of leaving napari's activity display empty.
         pbar, pbar_signals = _create_pbar_for_threadworker("Computing image embeddings")
 
-        # @thread_worker()
+        def pbar_init(total, description):
+            _check_cancelled()
+            if self.is_timeseries:  # A timeseries goes through the 3D compute path; relabel it.
+                description = description.replace("3D", "Timeseries")
+            # Reset the counter to 0 so each phase starts fresh: the embeddings, then (when caching
+            # is on) the automatic-segmentation state precompute reuse the same bar, and without a
+            # reset the second phase inherits the first's completed count and sits stuck at full.
+            pbar_signals.pbar_reset.emit()
+            pbar_signals.pbar_total.emit(total)
+            pbar_signals.pbar_description.emit(description)
+
+        model_type, device, custom_weights = self.model_type, self.device, self.custom_weights
+        batch_size = self._effective_batch_size()
+
         def compute_image_embedding():
+            try:
+                if download is not None:
+                    download()
+                state.initialize_predictor(
+                    image_data,
+                    model_type=model_type,
+                    save_path=save_path,
+                    ndim=ndim,
+                    device=device,
+                    checkpoint_path=custom_weights,
+                    tile_shape=tile_shape,
+                    halo=halo,
+                    batch_size=batch_size,
+                    prefer_decoder=True,
+                    precompute_autoseg_state=precompute_autoseg_state,
+                    pbar_init=pbar_init,
+                    pbar_update=_progress_update(pbar_signals),
+                )
+            finally:
+                pbar_signals.pbar_stop.emit()
 
-            # The computation runs synchronously on the main thread, so pump the Qt event loop on
-            # every progress step. Otherwise the napari progress bar only repaints once at the end
-            # (it just jumps to 100%). This matters most for tiled embeddings (many tiles or slices).
-            def pbar_init(total, description):
-                if self.is_timeseries:  # A timeseries goes through the 3D compute path; relabel it.
-                    description = description.replace("3D", "Timeseries")
-                # Reset the counter to 0 so each phase starts fresh: the embeddings, then (when caching
-                # is on) the automatic-segmentation state precompute reuse the same bar, and without a
-                # reset the second phase inherits the first's completed count and sits stuck at full.
-                pbar_signals.pbar_reset.emit()
-                pbar_signals.pbar_total.emit(total)
-                pbar_signals.pbar_description.emit(description)
-                QtWidgets.QApplication.processEvents()
+        def finish():
+            self._clear_autosegment_cache(state)
+            self._update_model(state, model_type, custom_weights)
+            self.embeddings_computed.emit()
 
-            def pbar_update(update):
-                pbar_signals.pbar_update.emit(update)
-                QtWidgets.QApplication.processEvents()
-
-            state.initialize_predictor(
-                image_data,
-                model_type=self.model_type,
-                save_path=save_path,
-                ndim=ndim,
-                device=self.device,
-                checkpoint_path=self.custom_weights,
-                tile_shape=tile_shape,
-                halo=halo,
-                batch_size=self._effective_batch_size(),
-                prefer_decoder=True,
-                precompute_autoseg_state=precompute_autoseg_state,
-                pbar_init=pbar_init,
-                pbar_update=pbar_update,
-            )
-            pbar_signals.pbar_stop.emit()
-
-        compute_image_embedding()
-        self._clear_autosegment_cache(state)
-        self._update_model(state)
-        self.embeddings_computed.emit()
-        # worker = compute_image_embedding()
-        # worker.returned.connect(self._update_model)
-        # worker.start()
-        # return worker
+        return _start_job(self, compute_image_embedding, lambda _: finish(), viewer=napari.current_viewer())
 
 
 class ClassificationEmbeddingWidget(EmbeddingWidget):
@@ -3083,6 +3326,91 @@ def _update_lineage(viewer, mother=None):
     viewer.layers["prompts"].property_choices["track_id"] = list(track_ids)
 
 
+def _track_propagation(state, track_id, division_frame, point_layer, box_layer):
+    """Collect the prompts of a track and the frames to propagate it through.
+
+    Tracking is forward-only: it starts at the first prompted frame and never runs to earlier
+    frames. A frame whose only prompt for this track is a single negative point is a 'stop'
+    annotation. A stop on the highest annotated frame bounds propagation above.
+
+    Args:
+        state: The annotator state.
+        track_id: The id of the track.
+        division_frame: The frame of the track's division, or None if it does not divide.
+        point_layer: The point prompt layer.
+        box_layer: The shape prompt layer.
+
+    Returns:
+        The point prompts as (frame, points, labels), the box prompts as (frame, box) and the
+        frame range, or None if there is nothing to propagate.
+    """
+    shape = state.image_shape
+
+    # Collect the point and scribble prompts for this track, one frame at a time, recording the
+    # prompted frames and the stop annotations. A scribble expands into several point prompts
+    # on its frame, in the same (y, x) order as the point prompts.
+    point_prompts, prompted_frames, stop_frames = [], [], []
+    z_points = (
+        np.unique(np.round(point_layer.data[:, 0]).astype(int))
+        if len(point_layer.data) else np.zeros(0, dtype=int)
+    )
+    z_scribbles = vutil.get_scribble_slices(box_layer, track_id=track_id)
+    have_positive_cue = False
+    for t in sorted({int(t) for t in z_points} | {int(t) for t in z_scribbles}):
+        # Exclude division markers: they signal a lineage event and bound propagation
+        # (see below), but must not be fed to SAM2 as conditioning prompts - doing so
+        # adds a second conditioning frame that corrupts the mother track's propagation.
+        prompts = vutil.collect_frame_prompts(
+            point_layer, box_layer, shape[1:], i=t, track_id=track_id,
+            exclude_states=("division",),
+        )
+        if prompts.is_stop:  # Single negative point: a stop annotation for this track.
+            stop_frames.append(t)
+            continue
+        if len(prompts.points) == 0:  # This track has no point prompts on this frame.
+            continue
+        have_positive_cue = have_positive_cue or bool(np.any(prompts.labels == 1))
+        point_prompts.append((t, prompts.points, prompts.labels))
+        prompted_frames.append(t)
+
+    # Collect the box prompts for this track.
+    box_prompts = []
+    z_boxes = (
+        np.unique(np.concatenate([box[:1, 0] for box in box_layer.data]).round().astype(int))
+        if box_layer.data else np.zeros(0, dtype=int)
+    )
+    for t in z_boxes:
+        boxes, _ = vutil.shape_layer_to_prompts(box_layer, shape=shape[1:], i=int(t), track_id=track_id)
+        box_prompts.extend((int(t), box) for box in boxes)
+        if boxes:
+            have_positive_cue = True
+            prompted_frames.append(int(t))
+
+    if not prompted_frames:
+        return None
+    if not have_positive_cue:
+        show_info(
+            "Negative prompts alone cannot track an object. "
+            "Add a positive point, positive scribble or box prompt."
+        )
+        return None
+
+    # Forward-only propagation: start at the first prompted frame and never go to earlier
+    # frames. A stop annotation on the highest annotated frame bounds propagation above
+    # ('predict' enforces the z-range); a division bounds the mother at the division frame -
+    # its last frame (only reached when the mother is not segmented yet, see '_run_tracking').
+    annotated = sorted(set(prompted_frames) | set(stop_frames))
+    stop_upper = annotated[-1] in stop_frames
+    z_lo = min(prompted_frames)
+    z_hi = max(prompted_frames) if stop_upper else shape[0] - 1
+    if division_frame is not None:  # The division frame is the mother's last frame.
+        z_hi = min(z_hi, division_frame)
+
+    if z_hi < z_lo:  # The division precedes the track's first frame: nothing to segment.
+        return None
+    return point_prompts, box_prompts, (z_lo, z_hi)
+
+
 class UnifiedSegmentWidget(_WidgetBase):
     """Unified widget for 3D segmentation (per-slice and volumetric).
     """
@@ -3102,8 +3430,6 @@ class UnifiedSegmentWidget(_WidgetBase):
         # Initialize volume mode state
         self.apply_to_volume = False
 
-        # The progress bar pumps the Qt event loop, so a key press during a run would start a nested one.
-        self.is_running = False
         # The key and result of the last volume propagation, so a re-press without changes reuses it.
         self._last_volume_run = None
 
@@ -3192,8 +3518,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         Args:
             viewer: Optional napari viewer (for keybinding compatibility).
         """
-        if self.is_running:
-            show_info("The segmentation is still running. Wait until it finishes.")
+        if _job_running():
             return None
 
         # Validation
@@ -3202,21 +3527,17 @@ class UnifiedSegmentWidget(_WidgetBase):
         if _validate_layers(self._viewer):
             return None
 
-        self.is_running = True
-        try:
-            # Route to appropriate implementation
-            if self.apply_to_volume:
-                if self.tracking:
-                    return self._run_tracking()
-                else:
-                    return self._run_volumetric_segmentation()
+        # Route to appropriate implementation. The propagation runs as a background job.
+        if self.apply_to_volume:
+            if self.tracking:
+                return self._run_tracking()
             else:
-                if self.tracking:
-                    return self._run_frame_segmentation()
-                else:
-                    return self._run_slice_segmentation()
-        finally:
-            self.is_running = False
+                return self._run_volumetric_segmentation()
+        else:
+            if self.tracking:
+                return self._run_frame_segmentation()
+            else:
+                return self._run_slice_segmentation()
 
     def reset_last_volume_run(self):
         """Forget the last volume propagation, so the next run propagates again."""
@@ -3372,140 +3693,123 @@ class UnifiedSegmentWidget(_WidgetBase):
 
     def _run_volumetric_segmentation(self):
         """Execute volumetric segmentation.
+
+        This function collects the prompts in the main thread. A background job propagates them
+        through the volume.
+
+        Returns:
+            The worker of the job, or None if there is nothing to propagate.
         """
-        pbar, pbar_signals = _create_pbar_for_threadworker()
+        state = AnnotatorState()
+        shape = state.image_shape
 
-        def emit_progress(update):
-            # The run is synchronous, so pump the Qt event loop to repaint the bar live instead of
-            # only updating the terminal tqdm.
-            pbar_signals.pbar_update.emit(update)
-            QtWidgets.QApplication.processEvents()
+        # Prepare the prompts
+        point_prompts = self._viewer.layers["point_prompts"]
+        box_prompts = self._viewer.layers["prompts"]
+        z_values_points = np.round(point_prompts.data[:, 0])
+        z_values_scribbles = vutil.get_scribble_slices(box_prompts)
+        have_scribbles = len(z_values_scribbles) > 0
+        z_values_boxes = np.round(
+            np.asarray([
+                shape[0, 0]
+                for shape, shape_type in zip(box_prompts.data, box_prompts.shape_type)
+                if shape_type not in vutil.SCRIBBLE_SHAPE_TYPES
+            ])
+        ).astype("int")
 
-        # @thread_worker
-        def volumetric_segmentation_impl():
-            state = AnnotatorState()
-            shape = state.image_shape
-
-            pbar_signals.pbar_total.emit(shape[0])
-            pbar_signals.pbar_description.emit("Segment object")
-
-            # Prepare the prompts
-            point_prompts = self._viewer.layers["point_prompts"]
-            box_prompts = self._viewer.layers["prompts"]
-            z_values_points = np.round(point_prompts.data[:, 0])
-            z_values_scribbles = vutil.get_scribble_slices(box_prompts)
-            have_scribbles = len(z_values_scribbles) > 0
-            z_values_boxes = np.round(
-                np.asarray([
-                    shape[0, 0]
-                    for shape, shape_type in zip(box_prompts.data, box_prompts.shape_type)
-                    if shape_type not in vutil.SCRIBBLE_SHAPE_TYPES
-                ])
-            ).astype("int")
-
-            # Whether the user decide to provide batched prompts for multi-object segmentation.
-            is_batched = bool(self.batched)
-            if have_scribbles and is_batched:
-                show_info(
-                    "Batched segmentation is not supported with scribble prompts. "
-                    "It runs single-object segmentation instead."
-                )
-                is_batched = False
-
-            # Collect every prompt first: a slice's negative points must be known when the boxes
-            # and masks on that slice are assigned their object ids, and the complete set is
-            # needed to detect prompts that changed since the last run.
-            shape_yx = state.image_shape[-2:]
-            point_slices = np.unique(np.concatenate([z_values_points, z_values_scribbles])).astype("int")
-            merged_prompts, shape_prompts, stop_slices = {}, {}, []
-            for curr_z in np.unique(np.concatenate([point_slices, z_values_boxes])).astype("int"):
-                prompts = vutil.collect_frame_prompts(point_prompts, box_prompts, shape_yx, i=curr_z)
-                # A slice whose only prompt is a single negative point is a 'stop' annotation.
-                if prompts.is_stop:
-                    stop_slices.append(int(curr_z))
-                elif len(prompts.points):
-                    merged_prompts[int(curr_z)] = (prompts.points, prompts.labels)
-                rect_boxes, poly_masks = prompts.split_shapes()
-                if rect_boxes or poly_masks:
-                    shape_prompts[int(curr_z)] = (rect_boxes, poly_masks)
-
-            have_positive_points = any(np.any(labels == 1) for _, labels in merged_prompts.values())
-            have_shape_cue = len(shape_prompts) > 0
-            if have_scribbles and not have_positive_points and not have_shape_cue:
-                pbar_signals.pbar_stop.emit()
-                _generate_message(
-                    "error",
-                    "A negative scribble needs a positive point, positive scribble, box or mask prompt.",
-                )
-                return None
-            if is_batched and not have_positive_points and not have_shape_cue:
-                # A batched object needs a positive cue; a negative point only corrects one.
-                pbar_signals.pbar_stop.emit()
-                _generate_message(
-                    "error",
-                    "Batched segmentation needs a positive point, box or mask prompt.",
-                )
-                return None
-
-            # Plan the whole round before touching the state: the object each prompt is routed to
-            # depends on the prompt set as a whole, and the sync below needs that routing.
-            plan = _plan_volume_prompts(merged_prompts, shape_prompts, is_batched)
-            signatures = _volume_prompt_signatures(plan)
-
-            # A patience of 0 disables early stopping (propagate through the whole volume).
-            early_stop_patience = self.early_stop_patience if self.early_stop_patience > 0 else None
-            prompted_slices = set(merged_prompts) | set(shape_prompts)
-            z_range, ignored_stops = _bound_z_range_by_stops(
-                prompted_slices, stop_slices, shape[0], self.z_range
+        # Whether the user decide to provide batched prompts for multi-object segmentation.
+        is_batched = bool(self.batched)
+        if have_scribbles and is_batched:
+            show_info(
+                "Batched segmentation is not supported with scribble prompts. "
+                "It runs single-object segmentation instead."
             )
-            if ignored_stops:
-                show_info(
-                    f"Ignoring the stop annotation (single negative point) in slice(s) {ignored_stops}: "
-                    "a stop must lie below or above all prompted slices."
-                )
+            is_batched = False
 
-            # Propagating the same prompts again costs a full pass and drifts from the first result.
-            run_key = (
-                id(state.interactive_segmenter), is_batched, frozenset(signatures), z_range, early_stop_patience
+        # Collect every prompt first: a slice's negative points must be known when the boxes
+        # and masks on that slice are assigned their object ids, and the complete set is
+        # needed to detect prompts that changed since the last run.
+        shape_yx = state.image_shape[-2:]
+        point_slices = np.unique(np.concatenate([z_values_points, z_values_scribbles])).astype("int")
+        merged_prompts, shape_prompts, stop_slices = {}, {}, []
+        for curr_z in np.unique(np.concatenate([point_slices, z_values_boxes])).astype("int"):
+            prompts = vutil.collect_frame_prompts(point_prompts, box_prompts, shape_yx, i=curr_z)
+            # A slice whose only prompt is a single negative point is a 'stop' annotation.
+            if prompts.is_stop:
+                stop_slices.append(int(curr_z))
+            elif len(prompts.points):
+                merged_prompts[int(curr_z)] = (prompts.points, prompts.labels)
+            rect_boxes, poly_masks = prompts.split_shapes()
+            if rect_boxes or poly_masks:
+                shape_prompts[int(curr_z)] = (rect_boxes, poly_masks)
+
+        have_positive_points = any(np.any(labels == 1) for _, labels in merged_prompts.values())
+        have_shape_cue = len(shape_prompts) > 0
+        if have_scribbles and not have_positive_points and not have_shape_cue:
+            _generate_message(
+                "error",
+                "A negative scribble needs a positive point, positive scribble, box or mask prompt.",
             )
-            if self._last_volume_run is not None and self._last_volume_run[0] == run_key:
-                pbar_signals.pbar_stop.emit()
-                return self._last_volume_run[1].copy()
-
-            # Rebuild the persistent state when a prompt was deleted, moved, relabelled or routed
-            # to a different object since the last run. A round that only adds prompts and leaves
-            # the existing routing intact keeps the state, so only the new prompts are pushed.
-            state.interactive_segmenter.sync_prompt_state(signatures)
-            _push_volume_prompts(state.interactive_segmenter, plan)
-
-            # Propagate the prompts throughout the volume and combine the propagated segmentations.
-            # Tiled segmenters count one step per slice in each tile activated above.
-            n_propagation_steps = state.interactive_segmenter.get_progress_total(z_range)
-            pbar_signals.pbar_total.emit(n_propagation_steps)
-            pbar_signals.pbar_description.emit("Propagate in volume")
-            seg = state.interactive_segmenter.predict(
-                update_progress=emit_progress,
-                early_stop_patience=early_stop_patience, z_range=z_range,
-            )
-            self._last_volume_run = (run_key, seg.copy())
-
-            pbar_signals.pbar_stop.emit()
-
-            return seg
-
-        def update_segmentation(seg):
-            self._viewer.layers["current_object"].data = seg
-            self._viewer.layers["current_object"].refresh()
-
-        seg = volumetric_segmentation_impl()
-        if seg is None:
             return None
-        self._viewer.layers["current_object"].data = seg
-        self._viewer.layers["current_object"].refresh()
-        # worker = volumetric_segmentation_impl()
-        # worker.returned.connect(update_segmentation)
-        # worker.start()
-        # return worker
+        if is_batched and not have_positive_points and not have_shape_cue:
+            # A batched object needs a positive cue; a negative point only corrects one.
+            _generate_message(
+                "error",
+                "Batched segmentation needs a positive point, box or mask prompt.",
+            )
+            return None
+
+        # Plan the whole round before touching the state: the object each prompt is routed to
+        # depends on the prompt set as a whole, and the sync below needs that routing.
+        plan = _plan_volume_prompts(merged_prompts, shape_prompts, is_batched)
+        signatures = _volume_prompt_signatures(plan)
+
+        # A patience of 0 disables early stopping (propagate through the whole volume).
+        early_stop_patience = self.early_stop_patience if self.early_stop_patience > 0 else None
+        prompted_slices = set(merged_prompts) | set(shape_prompts)
+        z_range, ignored_stops = _bound_z_range_by_stops(prompted_slices, stop_slices, shape[0], self.z_range)
+        if ignored_stops:
+            show_info(
+                f"Ignoring the stop annotation (single negative point) in slice(s) {ignored_stops}: "
+                "a stop must lie below or above all prompted slices."
+            )
+
+        # Propagating the same prompts again costs a full pass and drifts from the first result.
+        run_key = (id(state.interactive_segmenter), is_batched, frozenset(signatures), z_range, early_stop_patience)
+        layer = self._viewer.layers["current_object"]
+        if self._last_volume_run is not None and self._last_volume_run[0] == run_key:
+            layer.data = self._last_volume_run[1].copy()
+            layer.refresh()
+            return None
+
+        pbar, pbar_signals = _create_pbar_for_threadworker("Segment object")
+        segmenter = state.interactive_segmenter
+
+        def propagate():
+            try:
+                # Rebuild the persistent state when a prompt was deleted, moved, relabelled or routed
+                # to a different object since the last run. A round that only adds prompts and leaves
+                # the existing routing intact keeps the state, so only the new prompts are pushed.
+                segmenter.sync_prompt_state(signatures)
+                _push_volume_prompts(segmenter, plan)
+
+                # Propagate the prompts throughout the volume and combine the propagated segmentations.
+                # Tiled segmenters count one step per slice in each tile activated above.
+                pbar_signals.pbar_total.emit(segmenter.get_progress_total(z_range))
+                pbar_signals.pbar_description.emit("Propagate in volume")
+                return segmenter.predict(
+                    update_progress=_progress_update(pbar_signals),
+                    early_stop_patience=early_stop_patience, z_range=z_range,
+                )
+            finally:
+                pbar_signals.pbar_stop.emit()
+
+        def finish(seg):
+            self._last_volume_run = (run_key, seg.copy())
+            layer.data = seg
+            layer.refresh()
+
+        return _start_job(self, propagate, finish, viewer=self._viewer)
 
     def _run_tracking(self):
         """Execute interactive tracking by propagating the current track's prompts across frames.
@@ -3518,162 +3822,66 @@ class UnifiedSegmentWidget(_WidgetBase):
         trackastra, which predicts lineages from per-frame segmentations; it is not SAM2.
         """
         state = AnnotatorState()
-        pbar, pbar_signals = _create_pbar_for_threadworker()
+        point_layer = self._viewer.layers["point_prompts"]
+        box_layer = self._viewer.layers["prompts"]
+        layer = self._viewer.layers["current_object"]
+        # Propagate the current track. Its propagated mask is labelled with its track id.
+        track_id = state.current_track_id
+        division_frame = _division_frame_for_track(point_layer, track_id)
 
-        def emit_progress(update):
-            # Synchronous run: pump the Qt event loop so the bar repaints live, not only in the terminal.
-            pbar_signals.pbar_update.emit(update)
-            QtWidgets.QApplication.processEvents()
+        # A division is a cleanup, not a (re)segmentation: when the mother is already segmented, its
+        # frames up to and including the division are correct (tracking is forward-only), so we just
+        # erase it AFTER the division frame and seed the daughters - no SAM2 re-run. Only when the
+        # mother is not segmented yet do we fall back to a bounded propagation so it still gets
+        # created up to the division frame.
+        if division_frame is not None and np.any(layer.data[:division_frame + 1] == track_id):
+            f = division_frame + 1
+            layer.data[f:][layer.data[f:] == track_id] = 0
+            layer.refresh()
+            _update_lineage(self._viewer, mother=track_id)
+            return None
 
-        def propagate_track(track_id, division_frame):
-            # Propagate a single track's prompts forward in time with the SAM2 predictor. Tracking
-            # is forward-only: it starts at the first prompted frame and never runs to earlier
-            # frames. A frame whose only prompt for this track is a single negative point is a
-            # 'stop' annotation. A stop on the highest annotated frame bounds propagation above.
-            shape = state.image_shape
-            point_layer = self._viewer.layers["point_prompts"]
-            box_layer = self._viewer.layers["prompts"]
-
-            # Reset so a re-run does not accumulate prompts from a previous propagation.
-            state.interactive_segmenter.reset_predictor()
-            pbar_signals.pbar_description.emit(f"Track object {track_id}")
-
-            # Add the point and scribble prompts for this track, one frame at a time, recording the
-            # prompted frames and the stop annotations. A scribble expands into several point prompts
-            # on its frame, in the same (y, x) order as the point prompts.
-            prompted_frames, stop_frames = [], []
-            z_points = (
-                np.unique(np.round(point_layer.data[:, 0]).astype(int))
-                if len(point_layer.data) else np.zeros(0, dtype=int)
-            )
-            z_scribbles = vutil.get_scribble_slices(box_layer, track_id=track_id)
-            have_positive_cue = False
-            for t in sorted({int(t) for t in z_points} | {int(t) for t in z_scribbles}):
-                # Exclude division markers: they signal a lineage event and bound propagation
-                # (see below), but must not be fed to SAM2 as conditioning prompts - doing so
-                # adds a second conditioning frame that corrupts the mother track's propagation.
-                prompts = vutil.collect_frame_prompts(
-                    point_layer, box_layer, shape[1:], i=t, track_id=track_id,
-                    exclude_states=("division",),
-                )
-                if prompts.is_stop:  # Single negative point: a stop annotation for this track.
-                    stop_frames.append(t)
-                    continue
-                if len(prompts.points) == 0:  # This track has no point prompts on this frame.
-                    continue
-                have_positive_cue = have_positive_cue or bool(np.any(prompts.labels == 1))
-                state.interactive_segmenter.add_point_prompts(
-                    frame_ids=t, points=prompts.points, point_labels=prompts.labels,
-                )
-                prompted_frames.append(t)
-
-            # Add the box prompts for this track.
-            z_boxes = (
-                np.unique(np.concatenate([box[:1, 0] for box in box_layer.data]).round().astype(int))
-                if box_layer.data else np.zeros(0, dtype=int)
-            )
-            for t in z_boxes:
-                boxes, _ = vutil.shape_layer_to_prompts(box_layer, shape=shape[1:], i=int(t), track_id=track_id)
-                for box in boxes:
-                    state.interactive_segmenter.add_box_prompts(frame_ids=int(t), boxes=[box])
-                if boxes:
-                    have_positive_cue = True
-                    prompted_frames.append(int(t))
-
-            if not prompted_frames:
-                return None
-            if not have_positive_cue:
-                show_info(
-                    "Negative prompts alone cannot track an object. "
-                    "Add a positive point, positive scribble or box prompt."
-                )
-                return None
-
-            # Forward-only propagation: start at the first prompted frame and never go to earlier
-            # frames. A stop annotation on the highest annotated frame bounds propagation above
-            # ('predict' enforces the z-range); a division bounds the mother at the division frame -
-            # its last frame (only reached when the mother is not segmented yet, see 'tracking_impl').
-            annotated = sorted(set(prompted_frames) | set(stop_frames))
-            stop_upper = annotated[-1] in stop_frames
-            z_lo = min(prompted_frames)
-            z_hi = max(prompted_frames) if stop_upper else shape[0] - 1
-            if division_frame is not None:  # The division frame is the mother's last frame.
-                z_hi = min(z_hi, division_frame)
-
-            if z_hi < z_lo:  # The division precedes the track's first frame: nothing to segment.
-                return None
-
-            pbar_signals.pbar_total.emit(
-                state.interactive_segmenter.get_progress_total((z_lo, z_hi))
-            )
-            seg = state.interactive_segmenter.predict(
-                update_progress=emit_progress,
-                early_stop_patience=None, z_range=(z_lo, z_hi),
-            )
-            return seg
-
-        def tracking_impl():
-            # Propagate the current track. Its propagated mask is labelled with its track id.
-            track_ids = [state.current_track_id]
-            point_layer = self._viewer.layers["point_prompts"]
-            seg_layer = self._viewer.layers["current_object"]
-            results = {}
-            for track_id in track_ids:
-                division_frame = _division_frame_for_track(point_layer, track_id)
-                # A division is a cleanup, not a (re)segmentation: when the mother is already
-                # segmented, its frames up to and including the division are correct (tracking is
-                # forward-only), so we just erase it AFTER the division frame and seed the daughters
-                # - no SAM2 re-run. Only when the mother is not segmented yet do we fall back to a
-                # bounded propagation so it still gets created up to the division frame.
-                segmented = division_frame is not None and bool(
-                    np.any(seg_layer.data[:division_frame + 1] == track_id)
-                )
-                if segmented:
-                    results[track_id] = {"truncate_from": division_frame + 1}
-                    _update_lineage(self._viewer, mother=track_id)
-                    continue
-
-                seg = propagate_track(track_id, division_frame)
-                if seg is not None:
-                    res = {"seg": seg}
-                    # A daughter must not occupy its mother's frames: clip its mask to start the
-                    # frame after the mother's division, no matter where the user prompted it.
-                    mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
-                    if mother_division is not None:
-                        res["min_frame"] = mother_division + 1
-                    results[track_id] = res
-                # A division seeds two daughter tracks, so the user can continue from the division.
-                if division_frame is not None:
-                    _update_lineage(self._viewer, mother=track_id)
-            pbar_signals.pbar_stop.emit()
-            return results
-
-        def update_segmentation(results):
-            if not results:
+        def finish(seg):
+            mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
+            # A division seeds two daughter tracks, so the user can continue from the division.
+            if division_frame is not None:
+                _update_lineage(self._viewer, mother=track_id)
+            if seg is None:
                 print("No prompts were given for the track(s). The tracking will be skipped.")
                 return
-
-            layer = self._viewer.layers["current_object"]
-            for track_id, res in results.items():
-                if "truncate_from" in res:
-                    # Division cleanup: erase the mother after the division frame, leaving its
-                    # frames up to and including the division (already correct) untouched.
-                    f = res["truncate_from"]
-                    layer.data[f:][layer.data[f:] == track_id] = 0
-                else:
-                    # Clear the old mask for this track, then set the propagated one. A daughter is
-                    # clipped to start the frame after its mother's division (it did not exist yet).
-                    seg = res["seg"]
-                    min_frame = res.get("min_frame")
-                    if min_frame is not None:
-                        seg = seg.copy()
-                        seg[:min_frame] = 0
-                    layer.data[layer.data == track_id] = 0
-                    layer.data[seg == 1] = track_id
+            # Clear the old mask for this track, then set the propagated one. A daughter must not
+            # occupy its mother's frames: clip its mask to start the frame after the mother's division.
+            if mother_division is not None:
+                seg = seg.copy()
+                seg[:mother_division + 1] = 0
+            layer.data[layer.data == track_id] = 0
+            layer.data[seg == 1] = track_id
             layer.refresh()
 
-        results = tracking_impl()
-        update_segmentation(results)
+        propagation = _track_propagation(state, track_id, division_frame, point_layer, box_layer)
+        if propagation is None:
+            return finish(None)
+        point_prompts, box_prompts, z_range = propagation
+
+        pbar, pbar_signals = _create_pbar_for_threadworker(f"Track object {track_id}")
+        segmenter = state.interactive_segmenter
+
+        def propagate():
+            try:
+                # Reset so a re-run does not accumulate prompts from a previous propagation.
+                segmenter.reset_predictor()
+                for t, points, labels in point_prompts:
+                    segmenter.add_point_prompts(frame_ids=t, points=points, point_labels=labels)
+                for t, box in box_prompts:
+                    segmenter.add_box_prompts(frame_ids=t, boxes=[box])
+                pbar_signals.pbar_total.emit(segmenter.get_progress_total(z_range))
+                return segmenter.predict(
+                    update_progress=_progress_update(pbar_signals), early_stop_patience=None, z_range=z_range,
+                )
+            finally:
+                pbar_signals.pbar_stop.emit()
+
+        return _start_job(self, propagate, finish, viewer=self._viewer)
 
 
 #
@@ -3832,7 +4040,6 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.apply_to_volume = False
         self._segment_widget = None
         self._propagation_settings = None
-        self._is_refining = False
         # The object id, the prompts and the old mask of the last refinement of one object.
         self._last_id_run = None
         self._create_widget()
@@ -4126,12 +4333,6 @@ class InteractiveSegmentationWidget(_WidgetBase):
             msg = f"The object {object_id} is not in the selected label layers. Select one of their ids, or 'auto'."
             return _generate_message("error", msg)
 
-        pbar, pbar_signals = _create_pbar_for_threadworker("Refine masks")
-
-        def pbar_update(update):
-            pbar_signals.pbar_update.emit(update)
-            QtWidgets.QApplication.processEvents()
-
         # With an object id, the other objects of the current result do not change.
         prompts = self._get_mask_prompts()
         current, signature = None, _prompt_signature(prompts)
@@ -4147,13 +4348,20 @@ class InteractiveSegmentationWidget(_WidgetBase):
         else:
             self._last_id_run = None
 
-        self._is_refining = True
-        try:
-            seg = _refine_masks(masks, prompts, object_id, current, pbar_signals.pbar_total.emit, pbar_update)
-        finally:
-            self._is_refining = False
-            pbar_signals.pbar_stop.emit()
-        self._viewer.layers["current_object"].data = seg
+        pbar, pbar_signals = _create_pbar_for_threadworker("Refine masks")
+
+        def refine():
+            try:
+                return _refine_masks(
+                    masks, prompts, object_id, current, pbar_signals.pbar_total.emit, _progress_update(pbar_signals)
+                )
+            finally:
+                pbar_signals.pbar_stop.emit()
+
+        def finish(seg):
+            self._viewer.layers["current_object"].data = seg
+
+        return _start_job(self, refine, finish, viewer=self._viewer)
 
     def _create_propagation_settings(self):
         """Build the SAM2 volume-mode propagation controls (early stopping + z-range slider).
@@ -4253,27 +4461,28 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self._segment_widget.batched = self.batched
 
     def segment(self, viewer=None):
-        """Run interactive segmentation for the current prompts, or refine the selected mask inputs."""
-        # The progress bar of the mask refinement processes the Qt events, so a key press can start a second run.
-        if self._is_refining:
-            show_info("The segmentation is still running. Wait until it finishes.")
-            return
+        """Run interactive segmentation for the current prompts, or refine the selected mask inputs.
+
+        Returns:
+            The worker of the background job, or None if the segmentation does not run as a job.
+        """
+        if _job_running():
+            return None
         self.segment_requested.emit()
         if self.mask_refinement:
             self.mask_layers.update_items()
-            self._segment_masks()
+            return self._segment_masks()
         elif self._ndim == 2:
             _segment_object_2d(self._viewer, batched=bool(self.batched))
         else:
             self._sync_propagation_settings()
-            self._segment_widget(self._viewer)
+            return self._segment_widget(self._viewer)
 
     def clear(self, viewer=None):
         """Clear the current annotations."""
+        if _job_running():
+            return
         if self._segment_widget is not None:
-            if self._segment_widget.is_running:
-                show_info("The segmentation is still running. Wait until it finishes.")
-                return
             self._segment_widget.reset_last_volume_run()
 
         if self._ndim == 2 or self.apply_to_volume:
@@ -4353,14 +4562,19 @@ class InteractiveTrackingWidget(_WidgetBase):
         self._segment_widget.apply_to_volume = self.apply_to_volume
 
     def segment(self, viewer=None):
-        """Run interactive tracking segmentation for the current prompts."""
+        """Run interactive tracking segmentation for the current prompts.
+
+        Returns:
+            The worker of the background job, or None if the segmentation does not run as a job.
+        """
+        if _job_running():
+            return None
         self.segment_requested.emit()
-        self._segment_widget(self._viewer)
+        return self._segment_widget(self._viewer)
 
     def clear(self, viewer=None):
         """Clear the annotations: the current frame, or all frames in 'Apply to All Frames' mode."""
-        if self._segment_widget.is_running:
-            show_info("The segmentation is still running. Wait until it finishes.")
+        if _job_running():
             return
 
         if self.apply_to_volume:
@@ -4980,6 +5194,28 @@ class AutoSegmentWidget(_WidgetBase):
         z_halo = self.halo_z if z_block < n_slices else 0
         return z_block, z_halo
 
+    def _run_settings(self, ndim, n_slices=None):
+        """Read the settings of a run in the main thread, so that the user can change them while the job runs.
+
+        Args:
+            ndim: The dimensionality of the run.
+            n_slices: The number of slices of a 3d run.
+
+        Returns:
+            The settings that `_run_unisam2` and `_run_apg` read.
+        """
+        settings = {
+            "mode": self.mode, "save_path": self._state_save_path(AnnotatorState()),
+            "z_tiling": self._z_tiling(n_slices) if ndim == 3 else (None, None),
+        }
+        if self.mode == "apg":
+            settings.update(
+                apg=self._apg_kwargs(ndim), apg_propose=self._apg_propose_kwargs(), apg_select=self._apg_select_kwargs()
+            )
+        else:
+            settings["postproc"] = self._postproc_kwargs()
+        return settings
+
     def _state_save_path(self, state):
         # The state cache is opted into via the embedding settings' 'cache automatic segmentation state'
         # checkbox. When on, it persists next to the embeddings, else in-memory only ('_segmenter' cache).
@@ -5022,12 +5258,12 @@ class AutoSegmentWidget(_WidgetBase):
         self._decoder_state_key = None
         self._decoder_state_save_path = None
 
-    def _run_unisam2(self, state, run_raw, ndim, z, pbar_init=None, pbar_update=None):
+    def _run_unisam2(self, state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
         from micro_sam.precompute_state import cache_autoseg_state
 
         device = next(state.decoder.parameters()).device
         model_type = getattr(state.predictor, "model_type", None)
-        save_path = self._state_save_path(state)
+        save_path = settings["save_path"]
 
         # All decoder auto-seg cases reuse the precomputed embeddings and run the decoder on them (no
         # encoder re-run). The in-plane tiling is taken from the embeddings (tiled embeddings have a
@@ -5041,7 +5277,7 @@ class AutoSegmentWidget(_WidgetBase):
             image_embeddings = state.image_embeddings
             is_tiled = image_embeddings["input_size"] is None
             if ndim == 3:  # the decoder pass is z-chunked using the auto-seg z block / halo controls.
-                z_block, z_halo = self._z_tiling(int(run_raw.shape[0]))
+                z_block, z_halo = settings["z_tiling"]
                 tile_shape = (z_block, run_raw.shape[1], run_raw.shape[2])
                 halo = (z_halo, 0, 0)
         else:
@@ -5091,19 +5327,19 @@ class AutoSegmentWidget(_WidgetBase):
             )
             self._segmenter_key = cache_key
 
-        postproc_kwargs = self._postproc_kwargs()
-        if self.mode == "dense":  # Only the multicut of 'dense' mode accepts progress callbacks.
+        postproc_kwargs = dict(settings["postproc"])
+        if settings["mode"] == "dense":  # Only the multicut of 'dense' mode accepts progress callbacks.
             postproc_kwargs.update(pbar_init=pbar_init, pbar_update=pbar_update)
-        return self._segmenter.generate(mode=self.mode, **postproc_kwargs)
+        return self._segmenter.generate(mode=settings["mode"], **postproc_kwargs)
 
-    def _run_apg(self, state, run_raw, ndim, z, pbar_init=None, pbar_update=None):
+    def _run_apg(self, state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
         from micro_sam.precompute_state import cache_autoseg_state
         from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
 
         model = getattr(state.predictor, "model", state.predictor)
         model_type = getattr(state.predictor, "model_type", None)
         device = next(state.decoder.parameters()).device
-        save_path = self._state_save_path(state)
+        save_path = settings["save_path"]
         image_embeddings = state.image_embeddings
         is_tiled = image_embeddings is not None and image_embeddings.get("input_size") is None
         decoder_embeddings = image_embeddings
@@ -5123,7 +5359,7 @@ class AutoSegmentWidget(_WidgetBase):
         z_block, z_halo = None, None
         decoder_tile_shape, decoder_halo = tile_shape, halo
         if ndim == 3:
-            z_block, z_halo = self._z_tiling(int(run_raw.shape[0]))
+            z_block, z_halo = settings["z_tiling"]
             # The decoder's z chunk goes in front; y, x are the in-plane tiling above, or filler
             # (ignored by the decoder-from-embeddings path) when there is none.
             decoder_tile_shape = (z_block, *(tile_shape or run_raw.shape[1:3]))
@@ -5171,18 +5407,14 @@ class AutoSegmentWidget(_WidgetBase):
             self._segmenter_key = cache_key
 
         if is_tiled:
-            return self._segmenter.generate(
-                **self._apg_kwargs(ndim), pbar_init=pbar_init, pbar_update=pbar_update,
-            )
+            return self._segmenter.generate(**settings["apg"], pbar_init=pbar_init, pbar_update=pbar_update)
 
         if ndim == 3:  # One pass: the volumetric stages are not separable the way the 2d ones are.
-            return self._segmenter.generate(
-                **self._apg_kwargs(ndim), pbar_init=pbar_init, pbar_update=pbar_update,
-            )
+            return self._segmenter.generate(**settings["apg"], pbar_init=pbar_init, pbar_update=pbar_update)
 
         # 'propose' does the prompting and 'select' only merges, so re-running with a different
         # score / overlap / size replays the merge instead of prompting the model again.
-        propose_kwargs = self._apg_propose_kwargs()
+        propose_kwargs = settings["apg_propose"]
         proposals_key = (cache_key, tuple(sorted(propose_kwargs.items())))
         if self._proposals is None or self._proposals_key != proposals_key:
             self._proposals = self._segmenter.propose(
@@ -5191,12 +5423,14 @@ class AutoSegmentWidget(_WidgetBase):
             self._proposals_key = proposals_key
         if pbar_init is not None:
             pbar_init(1, "APG: merging masks")
-        segmentation = self._segmenter.select(self._proposals, **self._apg_select_kwargs())
+        segmentation = self._segmenter.select(self._proposals, **settings["apg_select"])
         if pbar_update is not None:
             pbar_update(1)
         return segmentation
 
     def __call__(self):
+        if _job_running():
+            return None
         state = AnnotatorState()
         if not self.with_decoder or state.decoder is None:
             return _generate_message("error", NO_DECODER_MESSAGE)
@@ -5227,37 +5461,22 @@ class AutoSegmentWidget(_WidgetBase):
             if apg_error is not None:
                 return _generate_message("error", apg_error)
 
-        # Show progress in the napari activity dock: decoder tiles/slices, then APG prompt batches,
-        # scoring slices or propagation passes. Each stage resets the count and total.
-        # This tool disables thread workers (see top of module), so the run is
-        # synchronous. We drive the bar via callbacks the backends call between units and pump the Qt
-        # event loop with 'processEvents' on each update so it repaints live. It is always closed in
-        # the 'finally' block. Batched 3d inference forwards completed tile-slice increments from its
-        # worker threads to this calling thread so napari can repaint them safely.
-        restore_activity_dock = _show_activity_dock(self._viewer)
-        pbar, pbar_signals = _create_pbar_for_threadworker()
+        # Show the progress in the napari activity dock. Each stage resets the count and the total.
+        pbar, pbar_signals = _create_pbar_for_threadworker(f"Running automatic segmentation ({self.mode})")
 
-        def pbar_init(total, description):
-            pbar_signals.pbar_reset.emit()
-            pbar_signals.pbar_total.emit(total)
-            pbar_signals.pbar_description.emit(description)
-            QtWidgets.QApplication.processEvents()
+        pbar_init, pbar_update = _progress_init(pbar_signals), _progress_update(pbar_signals)
+        settings = self._run_settings(ndim, run_raw.shape[0] if ndim == 3 else None)
+        run = self._run_apg if settings["mode"] == "apg" else self._run_unisam2
 
-        def pbar_update(update=1):
-            pbar_signals.pbar_update.emit(update)
-            QtWidgets.QApplication.processEvents()
+        def segment():
+            try:
+                return run(state, run_raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+            finally:
+                pbar_signals.pbar_stop.emit()
 
-        pbar_signals.pbar_description.emit(f"Running automatic segmentation ({self.mode})")
-        QtWidgets.QApplication.processEvents()
-        try:
-            if self.mode == "apg":
-                seg = self._run_apg(state, run_raw, ndim, z, pbar_init=pbar_init, pbar_update=pbar_update)
-            else:
-                seg = self._run_unisam2(state, run_raw, ndim, z, pbar_init=pbar_init, pbar_update=pbar_update)
-        finally:
-            pbar_signals.pbar_stop.emit()
-            restore_activity_dock()
+        return _start_job(self, segment, lambda seg: self._show_segmentation(seg, z), viewer=self._viewer)
 
+    def _show_segmentation(self, seg, z):
         layer = self._viewer.layers["auto_segmentation"]
         if z is None:
             layer.data = seg
@@ -5324,12 +5543,11 @@ class AutoTrackWidget(AutoSegmentWidget):
             "Try adjusting the automatic tracking settings.",
         )
 
-    def _run_frame_segmentation(self, state, frame, frame_id, pbar_init=None, pbar_update=None):
+    def _run_frame_segmentation(self, state, frame, frame_id, settings, pbar_init=None, pbar_update=None):
         # Forward the progress callbacks so a frame advances the overall bar per tile (tiled) or by
         # one step (untiled). The caller passes a no-op 'pbar_init' so a frame cannot reset the total.
-        if self.mode == "apg":
-            return self._run_apg(state, frame, 2, frame_id, pbar_init=pbar_init, pbar_update=pbar_update)
-        return self._run_unisam2(state, frame, 2, frame_id, pbar_init=pbar_init, pbar_update=pbar_update)
+        run = self._run_apg if settings["mode"] == "apg" else self._run_unisam2
+        return run(state, frame, 2, frame_id, settings, pbar_init=pbar_init, pbar_update=pbar_update)
 
     def _n_inplane_tiles(self, state, raw):
         # In-plane tiles per frame for the current run (1 if not tiled). The auto-tracking bar
@@ -5356,75 +5574,81 @@ class AutoTrackWidget(AutoSegmentWidget):
         return settings
 
     def _segment_timeseries(self, state, raw, track):
+        """Segment each frame in a background job. Then track the objects if 'track' is True.
+
+        Args:
+            state: The annotator state.
+            raw: The timeseries.
+            track: Whether to track the objects across the frames.
+
+        Returns:
+            The worker of the job.
+        """
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
-        restore_activity_dock = _show_activity_dock(self._viewer)
-        pbar, pbar_signals = _create_pbar_for_threadworker()
-        offset = 0
+        n_tiles = self._n_inplane_tiles(state, raw)
+        settings = self._run_settings(ndim=2)
+        mode = settings["mode"]
+        pbar, pbar_signals = _create_pbar_for_threadworker(f"Automatic segmentation ({mode})")
 
         def tracking_pbar_init(total, description):
+            _check_cancelled()
             pbar_signals.pbar_total.emit(total)
             pbar_signals.pbar_description.emit(description)
-            QtWidgets.QApplication.processEvents()
 
-        def tracking_pbar_update(update=1):
-            pbar_signals.pbar_update.emit(update)
-            QtWidgets.QApplication.processEvents()
+        def segment_and_track():
+            # Decoder modes share a total over all frames. APG has candidate-dependent stages,
+            # so reset for each stage and keep the frame number in its description.
+            def frame_pbar_init(total, description):
+                # APG reports several stages per frame, whose totals depend on its candidates.
+                if mode == "apg":
+                    pbar_signals.pbar_reset.emit()
+                    tracking_pbar_init(total, f"Frame {frame_id + 1}/{len(raw)} - {description}")
 
-        # Decoder modes share a total over all frames. APG has candidate-dependent stages,
-        # so reset for each stage and keep the frame number in its description.
-        def frame_pbar_init(total, description):
-            # APG reports several stages per frame, whose totals depend on its candidates.
-            if self.mode == "apg":
+            try:
+                # Decoder modes advance per tile (or once per untiled frame). APG replaces this
+                # initial total as soon as its first stage starts.
+                pbar_signals.pbar_total.emit(n_tiles * len(raw))
+                offset = 0
+                for frame_id, frame in enumerate(raw):
+                    pbar_signals.pbar_description.emit(
+                        f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
+                    )
+                    seg = self._run_frame_segmentation(
+                        state, frame, frame_id, settings, pbar_init=frame_pbar_init,
+                        pbar_update=_progress_update(pbar_signals),
+                    )
+                    seg_max = int(seg.max())
+                    if seg_max != 0:
+                        seg[seg != 0] += offset
+                        offset += seg_max
+                        segmentation[frame_id] = seg
+
+                # Without tracking, each object is a track of its own.
+                if offset == 0 or not track:
+                    return segmentation, None
                 pbar_signals.pbar_reset.emit()
-                tracking_pbar_init(total, f"Frame {frame_id + 1}/{len(raw)} - {description}")
-
-        n_tiles = self._n_inplane_tiles(state, raw)
-        try:
-            # Decoder modes advance per tile (or once per untiled frame). APG replaces this
-            # initial total as soon as its first stage starts.
-            pbar_signals.pbar_total.emit(n_tiles * len(raw))
-            QtWidgets.QApplication.processEvents()
-            for frame_id, frame in enumerate(raw):
-                pbar_signals.pbar_description.emit(
-                    f"Automatic segmentation ({self.mode}): frame {frame_id + 1}/{len(raw)}"
+                return track_across_frames(
+                    raw, segmentation, verbose=True, pbar_init=tracking_pbar_init,
+                    pbar_update=_progress_update(pbar_signals),
                 )
-                QtWidgets.QApplication.processEvents()
-                seg = self._run_frame_segmentation(
-                    state, frame, frame_id, pbar_init=frame_pbar_init, pbar_update=tracking_pbar_update,
-                )
-                seg_max = int(seg.max())
-                if seg_max != 0:
-                    seg[seg != 0] += offset
-                    offset += seg_max
-                    segmentation[frame_id] = seg
+            finally:
+                pbar_signals.pbar_stop.emit()
 
-            if offset == 0:
-                self._viewer.layers["auto_segmentation"].data = segmentation
-                self._viewer.layers["auto_segmentation"].refresh()
+        def finish(result):
+            segmentation, lineages = result
+            self._viewer.layers["auto_segmentation"].data = segmentation
+            self._viewer.layers["auto_segmentation"].refresh()
+            if segmentation.max() == 0:
                 return self._empty_tracking_warning()
+            state.auto_lineages = lineages
+            _select_layer(self._viewer, "auto_segmentation")
+            self.segmentation_finished.emit()
 
-            # Without tracking, each object is a track of its own.
-            lineages = None
-            if track:
-                pbar_signals.pbar_reset.emit()
-                segmentation, lineages = track_across_frames(
-                    raw,
-                    segmentation,
-                    verbose=True,
-                    pbar_init=tracking_pbar_init,
-                    pbar_update=tracking_pbar_update,
-                )
-        finally:
-            pbar_signals.pbar_stop.emit()
-            restore_activity_dock()
-
-        state.auto_lineages = lineages
-        self._viewer.layers["auto_segmentation"].data = segmentation
-        self._viewer.layers["auto_segmentation"].refresh()
-        _select_layer(self._viewer, "auto_segmentation")
-        self.segmentation_finished.emit()
+        return _start_job(self, segment_and_track, finish, viewer=self._viewer)
 
     def __call__(self):
+        if _job_running():
+            return None
         state = AnnotatorState()
         if not self.with_decoder or state.decoder is None:
             return _generate_message("error", NO_DECODER_MESSAGE)

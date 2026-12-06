@@ -396,14 +396,14 @@ class TestAnnotatorClass:
         # '_validate_model_type_and_custom_weights' sets 'model_type', as the first step of '__call__'.
         ew._validate_model_type_and_custom_weights()
         state = AnnotatorState()
-        ew._update_model(state)
+        ew._update_model(state, ew.model_type, ew.custom_weights)
         assert ew.tiling == "no"
         assert ew.tiling_dropdown.currentText() == "no"
 
         # When the user enabled tiling, the choice and the values used must be retained across a sync.
         ew.tiling_dropdown.setCurrentText("yes")
         ew.tile_x_param.setValue(640)
-        ew._update_model(state)
+        ew._update_model(state, ew.model_type, ew.custom_weights)
         assert ew.tiling_dropdown.currentText() == "yes"
         assert ew.tile_x == 640
 
@@ -696,6 +696,7 @@ class TestZTilingControls:
         viewer.close()
 
 
+@pytest.mark.usefixtures("run_jobs_inline")
 class TestAutoSegVolumeDispatch:
     """'Apply to volume' decides the run dimensionality of automatic segmentation on a 3d volume:
     off -> only the current slice (2d); on -> the whole volume (3d), segmented slice by slice.
@@ -719,7 +720,7 @@ class TestAutoSegVolumeDispatch:
         calls = {}
         progress_events = []
 
-        def fake_run_apg(state, run_raw, ndim, z, pbar_init=None, pbar_update=None):
+        def fake_run_apg(state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
             calls.update(run_raw_shape=tuple(run_raw.shape), ndim=ndim, z=z)
             for total, description in [(2, "Prompt batches"), (1, "Merge masks")]:
                 pbar_init(total, description)
@@ -730,10 +731,12 @@ class TestAutoSegVolumeDispatch:
         widget = SimpleNamespace(
             _viewer=viewer, mode="apg", volumetric=True, apply_to_volume=apply_to_volume,
             with_decoder=True, _is_tracking=False, _run_apg=fake_run_apg,
+            _run_settings=lambda ndim, n_slices=None: {"mode": "apg"},
             segmentation_finished=SimpleNamespace(emit=lambda: calls.update(finished=True)),
         )
+        widget._show_segmentation = lambda seg, z: AutoSegmentWidget._show_segmentation(widget, seg, z)
 
-        def fake_pbar():
+        def fake_pbar(*args):
             signal = lambda name: SimpleNamespace(emit=lambda *args: progress_events.append((name, args)))  # noqa
             signals = SimpleNamespace(
                 pbar_total=signal("total"), pbar_description=signal("description"),
@@ -745,16 +748,12 @@ class TestAutoSegVolumeDispatch:
         decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
         monkeypatch.setattr(
             _widgets, "AnnotatorState",
-            lambda: SimpleNamespace(get_image_name=lambda v: "image", decoder=decoder, image_embeddings=None),
+            lambda: SimpleNamespace(get_image_name=lambda v: "image", decoder=decoder, image_embeddings=None, job=None),
         )
         monkeypatch.setattr(_widgets, "_validate_layers", lambda *a, **k: False)
         monkeypatch.setattr(_widgets, "_validate_embeddings", lambda *a, **k: False)
         monkeypatch.setattr(_widgets, "_select_layer", lambda *a, **k: None)
         monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", fake_pbar)
-        monkeypatch.setattr(
-            _widgets, "QtWidgets",
-            SimpleNamespace(QApplication=SimpleNamespace(processEvents=lambda *a, **k: None)),
-        )
 
         AutoSegmentWidget.__call__(widget)
         if calls:
@@ -1007,7 +1006,7 @@ class TestAutoSegStatePersistence:
         widget = SimpleNamespace(
             volumetric=False, mode="sparse", _segmenter=None, _segmenter_key=None,
             _decoder_state=None, _decoder_state_key=None, _decoder_state_save_path=None,
-            _proposals=None, _proposals_key=None, _postproc_kwargs=lambda: {},
+            _proposals=None, _proposals_key=None,
         )
         for name in (
             "_state_save_path", "_release_segmenter", "_decoder_key", "_cached_decoder_state",
@@ -1015,10 +1014,14 @@ class TestAutoSegStatePersistence:
         ):
             setattr(widget, name, MethodType(getattr(AutoSegmentWidget, name), widget))
 
+        def settings():
+            save_path = widget._state_save_path(state)
+            return {"mode": "sparse", "save_path": save_path, "z_tiling": (None, None), "postproc": {}}
+
         raw = np.zeros((8, 8), dtype="uint8")
-        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None)
+        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None, settings=settings())
         embedding_widget.cache_state = True
-        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None)
+        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None, settings=settings())
 
         assert calls["cache"] == [None]
         assert len(calls["save"]) == 1
@@ -1094,10 +1097,11 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
     widget = SimpleNamespace(
         _segmenter=None, _segmenter_key=None, _decoder_state=None, _decoder_state_key=None,
         _proposals=None, _proposals_key=None,
-        _state_save_path=lambda state: "/tmp/embeddings.zarr",
-        _apg_propose_kwargs=lambda: {"candidate_threshold": 1.5},
-        _apg_select_kwargs=lambda: {"score_threshold": 0.6},
     )
+    settings = {
+        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "z_tiling": (None, None), "apg": {},
+        "apg_propose": {"candidate_threshold": 1.5}, "apg_select": {"score_threshold": 0.6},
+    }
     for name in (
         "_release_segmenter", "_decoder_key", "_cached_decoder_state", "_store_decoder_state",
         "_persist_decoder_state",
@@ -1110,11 +1114,11 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
         stages.append((total, description))
 
     result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z,
+        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
         pbar_init=pbar_init, pbar_update=updates.append,
     )
     second_result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z,
+        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
         pbar_init=pbar_init, pbar_update=updates.append,
     )
 
@@ -1135,7 +1139,7 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
     widget._proposals = None
     widget._proposals_key = None
     third_result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z,
+        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
         pbar_init=pbar_init, pbar_update=updates.append,
     )
 
@@ -1196,9 +1200,11 @@ def test_tiled_apg_widget_hands_the_raw_image_and_embeddings_to_the_generator(mo
     widget = SimpleNamespace(
         _segmenter=None, _segmenter_key=None, _decoder_state=None, _decoder_state_key=None,
         _decoder_state_save_path=None, _proposals=None, _proposals_key=None,
-        _state_save_path=lambda state: "/tmp/embeddings.zarr",
-        _apg_kwargs=lambda ndim: {"candidate_threshold": 1.5, "score_threshold": 0.6},
     )
+    settings = {
+        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "z_tiling": (None, None),
+        "apg": {"candidate_threshold": 1.5, "score_threshold": 0.6},
+    }
     widget._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, widget)
 
     def pbar_init(total, desc):
@@ -1209,10 +1215,10 @@ def test_tiled_apg_widget_hands_the_raw_image_and_embeddings_to_the_generator(mo
 
     raw = np.zeros((8, 8), dtype="uint8")
     result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, pbar_init=pbar_init, pbar_update=pbar_update,
+        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
     )
     second_result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, pbar_init=pbar_init, pbar_update=pbar_update,
+        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
     )
 
     assert calls == {"factory": 1, "initialize": 1, "generate": 2}
@@ -1273,14 +1279,15 @@ def test_tiled_apg_widget_blocks_a_volume_in_z(monkeypatch, tile_z, halo_z, expe
     widget = SimpleNamespace(
         _segmenter=None, _segmenter_key=None, _proposals=None, _proposals_key=None,
         tile_z=tile_z, halo_z=halo_z,
-        _state_save_path=lambda state: None,
-        _apg_kwargs=lambda ndim: {"candidate_threshold": (1.5, 2.0), "n_objects_per_pass": 16},
     )
     widget._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, widget)
-    widget._z_tiling = MethodType(AutoSegmentWidget._z_tiling, widget)
 
     raw = np.zeros((10, 8, 8), dtype="uint8")
-    result = AutoSegmentWidget._run_apg(widget, state, raw, ndim=3, z=None)
+    settings = {
+        "mode": "apg", "save_path": None, "z_tiling": AutoSegmentWidget._z_tiling(widget, raw.shape[0]),
+        "apg": {"candidate_threshold": (1.5, 2.0), "n_objects_per_pass": 16},
+    }
+    result = AutoSegmentWidget._run_apg(widget, state, raw, ndim=3, z=None, settings=settings)
 
     assert prompt_generator.image is raw
     assert prompt_generator.initialize_kwargs == {
@@ -1593,7 +1600,7 @@ class TestAutoSegDefaultMode:
 
 
 @pytest.mark.parametrize("mode", ["apg", "sparse"])
-def test_tracking_progress_handles_apg_stages(monkeypatch, mode):
+def test_tracking_progress_handles_apg_stages(monkeypatch, run_jobs_inline, mode):
     from types import SimpleNamespace
     from micro_sam.sam_annotator import _widgets
 
@@ -1614,11 +1621,11 @@ def test_tracking_progress_handles_apg_stages(monkeypatch, mode):
         pbar_description=signal(descriptions.append),
         pbar_stop=signal(lambda: setattr(bar, "closed", True)),
     )
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (bar, signals))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (bar, signals))
     raw = np.zeros((2, 8, 8), dtype="uint8")
     layer = SimpleNamespace(data=np.zeros_like(raw, dtype="uint32"), refresh=lambda: None)
 
-    def segment(state, frame, frame_id, pbar_init, pbar_update):
+    def segment(state, frame, frame_id, settings, pbar_init, pbar_update):
         stages = [(3, "APG: prompting batches"), (1, "APG: merging masks")] if mode == "apg" else [(1, "Decoder")]
         for total, description in stages:
             pbar_init(total, description)
@@ -1629,6 +1636,7 @@ def test_tracking_progress_handles_apg_stages(monkeypatch, mode):
     widget = SimpleNamespace(
         mode=mode, _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
         _n_inplane_tiles=lambda state, raw: 1, _run_frame_segmentation=segment,
+        _run_settings=lambda ndim, n_slices=None: {"mode": mode},
         _empty_tracking_warning=lambda: None,
     )
     _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)

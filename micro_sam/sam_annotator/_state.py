@@ -80,6 +80,9 @@ class AnnotatorState(metaclass=Singleton):
     # annotator_class
     annotator: Optional["micro_sam.sam_annotator._annotator._AnnotatorBase"] = None
 
+    # The worker of the computation that runs in the background. Only one runs at a time.
+    job: Optional[Any] = None
+
     # Extra options for object classification.
     object_features: Optional[np.ndarray] = None
     seg_ids: Optional[np.ndarray] = None

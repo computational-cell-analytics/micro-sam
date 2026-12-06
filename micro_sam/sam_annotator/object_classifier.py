@@ -105,30 +105,37 @@ class ObjectClassifier(_ClassifierBase):
             return None
         return segmentation_layer
 
-    def _compute_features(self):
-        # Returns (features, seg_ids) for the current image+segmentation, computing/caching if needed.
+    def _prepare_features(self):
+        # The aux of the object features is the id of each object.
         state = AnnotatorState()
-        if state.object_features is None:
-            if widgets._validate_embeddings(self._viewer):
-                return None, None
-            segmentation_layer = self._get_selected_segmentation_layer()
-            if segmentation_layer is None:
-                return None, None
-            image, upsampler, classical_features, ok = self._resolve_feature_inputs()
-            if not ok:
-                return None, None
-            seg_ids, features = compute_object_features(
-                state.image_embeddings, segmentation_layer.data, image=image, upsampler=upsampler,
-                classical_features=classical_features,
-            )
-            state.seg_ids, state.object_features = seg_ids, features
-        return state.object_features, state.seg_ids
-
-    def _compute_training_labels(self, aux):
+        if state.object_features is not None:
+            features, seg_ids = state.object_features, state.seg_ids
+            return lambda: (features, seg_ids)
+        if widgets._validate_embeddings(self._viewer):
+            return None
         segmentation_layer = self._get_selected_segmentation_layer()
         if segmentation_layer is None:
             return None
-        return _accumulate_labels(segmentation_layer.data, self._viewer.layers["annotations"].data, aux)
+        image, upsampler, classical_features, ok = self._resolve_feature_inputs()
+        if not ok:
+            return None
+        segmentation = segmentation_layer.data
+
+        def compute():
+            seg_ids, features = compute_object_features(
+                state.image_embeddings, segmentation, image=image, upsampler=upsampler,
+                classical_features=classical_features,
+            )
+            state.seg_ids, state.object_features = seg_ids, features
+            return features, seg_ids
+        return compute
+
+    def _prepare_training_labels(self):
+        segmentation_layer = self._get_selected_segmentation_layer()
+        if segmentation_layer is None:
+            return None
+        segmentation, annotations = segmentation_layer.data, self._viewer.layers["annotations"].data.copy()
+        return lambda seg_ids: _accumulate_labels(segmentation, annotations, seg_ids)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return _train_rf(

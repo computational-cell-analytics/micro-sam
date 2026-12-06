@@ -187,7 +187,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     def _create_keybindings(self):
         @self._viewer.bind_key("s", overwrite=True)
         def _segment(viewer):
-            self._widgets["segment"](viewer)
+            if not widgets._job_running():
+                self._widgets["segment"](viewer)
 
         # Note: we also need to over-write the keybindings for specific layers.
         # See https://github.com/napari/napari/issues/7302 for details.
@@ -197,11 +198,13 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
 
         @prompt_layer.bind_key("s", overwrite=True)
         def _segment_prompts(event):
-            self._widgets["segment"](self._viewer)
+            if not widgets._job_running():
+                self._widgets["segment"](self._viewer)
 
         @point_prompt_layer.bind_key("s", overwrite=True)
         def _segment_point_prompts(event):
-            self._widgets["segment"](self._viewer)
+            if not widgets._job_running():
+                self._widgets["segment"](self._viewer)
 
         # The layer the key reached is the active one, so it goes first: only it relabels a selected
         # scribble. The viewer-level fallback below has no active prompt layer, so it relabels none.
@@ -215,7 +218,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
 
         @self._viewer.bind_key("c", overwrite=True)
         def _commit(viewer):
-            self._widgets["commit"](viewer)
+            if not widgets._job_running():
+                self._widgets["commit"](viewer)
 
         @self._viewer.bind_key("t", overwrite=True)
         def _toggle_label(event=None):
@@ -223,7 +227,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
 
         @self._viewer.bind_key("Shift-C", overwrite=True)
         def _clear_annotations(viewer):
-            self._widgets["clear"](viewer)
+            if not widgets._job_running():
+                self._widgets["clear"](viewer)
 
     # We could implement a better way of initializing the segmentation result,
     # so that instead of just passing a numpy array an existing layer from the napari
@@ -477,12 +482,22 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     # Hooks the subclasses implement.
     #
 
-    def _compute_features(self):
-        """Return (features, aux) for the current image, caching on the state; (None, None) on failure."""
+    def _prepare_features(self):
+        """Check the inputs of the features of the current image, in the main thread.
+
+        Returns:
+            The function that computes (features, aux) and caches them in the state, or None if the
+            inputs are not valid. The function can run in the thread of a background job.
+        """
         raise NotImplementedError
 
-    def _compute_training_labels(self, aux):
-        """Return the per-feature-row training labels (0 = unlabeled), or None on failure."""
+    def _prepare_training_labels(self):
+        """Read the inputs of the training labels from the layers, in the main thread.
+
+        Returns:
+            The function that computes the training label of each feature row (0 = unlabeled) from
+            the aux of the features, or None if the inputs are not valid.
+        """
         raise NotImplementedError
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
@@ -528,6 +543,16 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         use_image = upsampler is not None or classical_features is not None
         image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data if use_image else None
         return image, upsampler, classical_features, True
+
+    def _compute_features(self):
+        """Compute (features, aux) for the current image in the main thread, or return (None, None)."""
+        compute = self._prepare_features()
+        return (None, None) if compute is None else compute()
+
+    def _compute_training_labels(self, aux):
+        """Compute the training labels in the main thread, or return None."""
+        compute = self._prepare_training_labels()
+        return None if compute is None else compute(aux)
 
     def _feature_settings(self):
         # The settings that change the feature values. Training data from other settings is not mixed in.
@@ -1208,43 +1233,74 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if spinbox.value > n_features:
             spinbox.value = int(n_features)
 
-    def _run_train_and_predict(self, apply_to_volume=True):
+    def _run_train_and_predict(self, apply_to_volume=True, background=True):
+        """Train the classifier on the annotations and show its prediction.
+
+        Args:
+            apply_to_volume: Whether to show the prediction for the whole volume or only for the current slice.
+            background: Whether to train in a background job. The batch tasks train in the main thread,
+                because they save the result right after.
+
+        Returns:
+            The worker of the background job, or None if the training does not run as a job.
+        """
+        if widgets._job_running():
+            return None
         state = AnnotatorState()
         self._require_layers()
 
-        features, aux = self._compute_features()
-        if features is None:
+        compute_features = self._prepare_features()
+        if compute_features is None:
             return None
-        self._update_feature_cap(features.shape[1])
-        labels = self._compute_training_labels(aux)
-        if labels is None:
+        compute_labels = self._prepare_training_labels()
+        if compute_labels is None:
             return None
-
         # The batch data of the other images; the current image always contributes its live annotations.
         previous_features, previous_labels = self.batch_training_set(exclude_index=state.batch_index)
-        if (labels == 0).all() and (previous_labels is None):
-            return widgets._generate_message("error", "You have not provided any annotations.")
-        if previous_features is not None and previous_features.shape[1] != features.shape[1]:
-            return widgets._generate_message(
-                "error", "The features of the previous images do not match the current feature settings."
-            )
+        n_components, random_state = self._get_n_components(), self._get_random_state()
+        trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
+        pbar, pbar_signals = widgets._create_pbar_for_threadworker("Train and predict")
 
-        n_components = self._get_n_components()
-        random_state = self._get_random_state()
-        rf = self._train(features, labels, previous_features, previous_labels, n_components, random_state)
-        self._set_rf(rf)
-        self._trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
+        def train():
+            try:
+                features, aux = compute_features()
+                labels = compute_labels(aux)
+                if (labels == 0).all() and (previous_labels is None):
+                    return features, "You have not provided any annotations."
+                if previous_features is not None and previous_features.shape[1] != features.shape[1]:
+                    return features, "The features of the previous images do not match the current feature settings."
+                widgets._check_cancelled()
+                rf = self._train(features, labels, previous_features, previous_labels, n_components, random_state)
+                widgets._check_cancelled()
+                return features, (rf, aux, rf.predict(features))
+            finally:
+                pbar_signals.pbar_stop.emit()
 
-        self._predict_and_show(rf, features, aux, apply_to_volume=apply_to_volume)
+        def show(result):
+            features, trained = result
+            self._update_feature_cap(features.shape[1])
+            if isinstance(trained, str):
+                return widgets._generate_message("error", trained)
+            rf, aux, prediction = trained
+            self._set_rf(rf)
+            self._trained_annotations = trained_annotations
+            self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
+
+        if not background:
+            return show(train())
+        return widgets._start_job(self, train, show, viewer=self._viewer)
 
     def _predict_and_show(self, rf, features, aux, apply_to_volume=True):
         try:
-            pred = rf.predict(features)
+            prediction = rf.predict(features)
         except ValueError:
             return widgets._generate_message(
                 "error", "The loaded classifier does not match the current embeddings. Use the same model type."
             )
-        prediction = self._project_prediction(pred, aux)
+        self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
+
+    def _show_prediction(self, rf, prediction, aux, apply_to_volume=True):
+        prediction = self._project_prediction(prediction, aux)
         if prediction is None:
             return None
         layer = self._viewer.layers["prediction"]
@@ -1259,6 +1315,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._ensure_classes(rf.classes_)
 
     def _clear_annotations(self, apply_to_volume=True):
+        if widgets._job_running():
+            return None
         # Remove the annotation scribbles and the prediction: the whole volume, or only the current
         # slice for 3d data when 'apply_to_volume' is False.
         if "annotations" not in self._viewer.layers:

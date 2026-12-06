@@ -50,7 +50,7 @@ def add_positive_point(viewer, y, x):
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy):
+def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy, wait_for_job):
     image = two_objects_2d()
     viewer = annotator(
         image, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(),
@@ -65,6 +65,7 @@ def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy):
 
     add_positive_point(viewer, *first)
     widget.segment()
+    wait_for_job()
     first_seg = current_object.data.copy()
     assert first_seg.max() > 0, "the first prompt produced no segmentation"
 
@@ -74,6 +75,7 @@ def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy):
 
     add_positive_point(viewer, *second)
     widget.segment()
+    wait_for_job()
     second_seg = current_object.data.copy()
     assert second_seg.max() > 0, "the second prompt produced no segmentation"
 
@@ -96,7 +98,7 @@ def add_positive_point_3d(viewer, z, y, x):
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy):
+def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy, wait_for_job):
     """The 3d per-slice path keeps a persistent SAM2 state, so a cleared prompt must not survive."""
     volume = two_objects_3d()
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -115,6 +117,7 @@ def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy
 
     add_positive_point_3d(viewer, z, *first)
     widget.segment()
+    wait_for_job()
     first_seg = current_object.data[z].copy()
     assert first_seg.max() > 0, "the first prompt produced no segmentation"
     assert first_seg[first] > 0, "the first segmentation does not cover the first point"
@@ -125,6 +128,7 @@ def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy
 
     add_positive_point_3d(viewer, z, *second)
     widget.segment()
+    wait_for_job()
     second_seg = current_object.data[z].copy()
 
     assert second_seg.max() > 0, "the second prompt produced no segmentation"
@@ -137,7 +141,7 @@ def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_proxy):
+def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_proxy, wait_for_job):
     """Volume propagation reuses the persistent SAM2 state, so a cleared prompt must not survive."""
     volume = two_objects_3d()
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -156,6 +160,7 @@ def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_p
 
     add_positive_point_3d(viewer, z, *first)
     widget.segment()
+    wait_for_job()
     first_seg = current_object.data.copy()
     assert first_seg.max() > 0, "the first prompt produced no segmentation"
 
@@ -164,6 +169,7 @@ def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_p
 
     add_positive_point_3d(viewer, z, *second)
     widget.segment()
+    wait_for_job()
     second_seg = current_object.data.copy()
 
     assert second_seg.max() > 0, "the second prompt produced no segmentation"

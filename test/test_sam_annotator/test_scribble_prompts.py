@@ -582,7 +582,7 @@ def test_track_frame_segmentation_merges_scribbles_for_the_active_track(monkeypa
     assert mask is not None
 
 
-def test_sam2_volume_propagation_merges_3d_scribbles_points_and_boxes(monkeypatch):
+def test_sam2_volume_propagation_merges_3d_scribbles_points_and_boxes(monkeypatch, run_jobs_inline):
     from micro_sam.sam_annotator import _widgets
 
     class _Signal:
@@ -670,7 +670,7 @@ def test_sam2_volume_propagation_merges_3d_scribbles_points_and_boxes(monkeypatc
     )
     messages = []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, signals))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, signals))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
 
     _widgets.UnifiedSegmentWidget._run_volumetric_segmentation(widget)
