@@ -1,14 +1,15 @@
-"""View an MCF7 spheroid with its nucleus segmentation in napari, see 'segment_mcf7_spheroids.py'.
+"""View an MCF7 spheroid with its nucleus and cell segmentation in napari, see 'segment_mcf7_spheroids.py'.
 
 Usage:
     python view_mcf7_spheroids.py 21
 """
 
+import os
 import argparse
 
 import tifffile
 
-from segment_mcf7_spheroids import CHANNELS, NUCLEI_RUN, STACKS, VOXEL_SIZE, load_stack, output_path
+from segment_mcf7_spheroids import CELLS_RUN, CHANNELS, NUCLEI_RUN, STACKS, VOXEL_SIZE, load_stack, output_path
 
 COLORMAPS = ("gray", "green", "magenta")
 
@@ -20,7 +21,10 @@ def add_layers(viewer, stack):
             raw[:, channel], name=name, scale=VOXEL_SIZE, colormap=colormap, blending="additive",
             contrast_limits=(140, 2500), visible=channel == 0,
         )
-    viewer.add_labels(tifffile.imread(output_path(stack)), name=NUCLEI_RUN, scale=VOXEL_SIZE)
+    for run in (NUCLEI_RUN, CELLS_RUN):
+        path = output_path(stack, run=run)
+        if os.path.exists(path):
+            viewer.add_labels(tifffile.imread(path), name=run, scale=VOXEL_SIZE)
 
 
 def main():
