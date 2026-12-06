@@ -245,6 +245,35 @@ def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=T
     viewer.layers["current_object"].refresh()
 
 
+def merge_label_layers(layers: List[napari.layers.Labels], shape: Tuple[int, ...]) -> np.ndarray:
+    """Merge the label layers of the mask inputs into one segmentation.
+
+    The function merges the objects that have the same id in several layers.
+
+    Args:
+        layers: The label layers.
+        shape: The shape of the image.
+
+    Returns:
+        The merged segmentation.
+    """
+    merged = np.zeros(shape, dtype="uint32")
+    for layer in layers:
+        labels = np.asarray(layer.data)
+        if labels.shape != tuple(shape):
+            raise ValueError(
+                f"The layer '{layer.name}' has the shape {labels.shape}, but the image has the shape {tuple(shape)}. "
+                "Use a layer with the shape of the image."
+            )
+        if np.any((merged != 0) & (labels != 0) & (merged != labels)):
+            raise ValueError(
+                f"The layer '{layer.name}' has objects that overlap objects with a different id. "
+                "Remove the overlap, or give the objects the same id."
+            )
+        merged[merged == 0] = labels[merged == 0]
+    return merged
+
+
 #
 # Helper functions to extract prompts from napari layers.
 #
