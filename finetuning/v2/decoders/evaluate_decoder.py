@@ -180,36 +180,6 @@ def dataset_parameters(tuned, dataset):
     return params
 
 
-# The modules whose objects a training checkpoint may build. Everything else, e.g. the datasets and augmentations
-# that torch_em stores with the loaders in 'init', is replaced by a stub.
-_LOADABLE_MODULES = ("torch", "collections", "builtins", "__builtin__", "copyreg", "numpy", "_codecs")
-
-
-class _Stub:
-    """Stands in for an object of the training set-up that the evaluation does not need."""
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def __setstate__(self, state):
-        pass
-
-
-class _StubUnpickler(__import__("pickle").Unpickler):
-    def find_class(self, module, name):
-        if module.split(".")[0] in _LOADABLE_MODULES:
-            return super().find_class(module, name)
-        return _Stub
-
-
-class _StubPickleModule:
-    """A pickle module for torch.load that does not rebuild the training datasets of a checkpoint."""
-    Unpickler = _StubUnpickler
-
-    @staticmethod
-    def load(file, **kwargs):
-        return _StubUnpickler(file, **kwargs).load()
-
-
 # The entries of a training checkpoint that the evaluation keeps.
 _EVALUATION_KEYS = ("epoch", "best_metric", "decoder_state", "decoder_config", "encoder_model_type")
 
@@ -220,9 +190,9 @@ def load_training_checkpoint(checkpoint_path):
     torch_em stores the datasets of the loaders in the checkpoints ('init'), and loading them in full rebuilds all
     datasets of the training, which takes minutes and many GB. They are replaced by stubs here.
     """
-    import torch
+    from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False, pickle_module=_StubPickleModule)
+    checkpoint = load_decoder_checkpoint(checkpoint_path)
     return {key: checkpoint[key] for key in _EVALUATION_KEYS if key in checkpoint}
 
 

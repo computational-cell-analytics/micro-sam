@@ -3,6 +3,9 @@ import unittest
 from tempfile import TemporaryDirectory
 
 import numpy as np
+
+import pytest
+
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -29,6 +32,7 @@ class _RandomTargets(Dataset):
         return x, torch.cat([foreground, distances, boundaries], dim=0)
 
 
+@pytest.mark.slow
 class TestDecoderTraining(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -145,10 +149,12 @@ class TestDecoderTraining(unittest.TestCase):
             with torch.no_grad():
                 self.assertTrue(torch.allclose(new_model(x), expected, atol=1e-5))
 
-            # Resuming continues from the stored iteration.
+            # Resuming from the checkpoint without its training set-up continues from the stored iteration.
+            from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
             resumed = get_decoder_train_model(MODEL_TYPE, device=self.device)
             trainer = get_trainer(resumed, tmp)
-            trainer.fit(epochs=1, overwrite_training=True, load_from_checkpoint="latest")
+            stored = load_decoder_checkpoint(checkpoint_path)
+            trainer.fit(epochs=1, overwrite_training=True, load_from_checkpoint=stored)
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
             self.assertEqual(checkpoint["iteration"], 8)
             self.assertEqual(checkpoint["epoch"], 1)

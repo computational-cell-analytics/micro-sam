@@ -5,6 +5,7 @@ The image encoder is taken from a (finetuned) SAM2 model and is not updated; onl
 """
 
 import os
+import pickle
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
@@ -312,12 +313,51 @@ def get_decoder_trainer(
     )
 
 
-def _finished_epochs(save_root, name, checkpoint):
-    path = os.path.join("." if save_root is None else save_root, "checkpoints", name, f"{checkpoint}.pt")
-    if not os.path.exists(path):
-        return None
-    # The stored value is the index of the last finished epoch.
-    return torch.load(path, map_location="cpu", weights_only=False)["epoch"] + 1
+# The modules whose objects a training checkpoint may build. Everything else, e.g. the datasets and augmentations
+# that torch_em stores with the loaders in 'init', is replaced by a stub.
+CHECKPOINT_LOADABLE_MODULES = ("torch", "collections", "builtins", "__builtin__", "copyreg", "numpy", "_codecs")
+
+
+class _Stub:
+    """Stands in for an object of the training set-up, such as a dataset."""
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        pass
+
+
+class _StubUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module.split(".")[0] in CHECKPOINT_LOADABLE_MODULES:
+            return super().find_class(module, name)
+        return _Stub
+
+
+class _StubPickleModule:
+    """A pickle module for torch.load that does not rebuild the training datasets of a checkpoint."""
+    Unpickler = _StubUnpickler
+
+    @staticmethod
+    def load(file, **kwargs):
+        return _StubUnpickler(file, **kwargs).load()
+
+
+def load_decoder_checkpoint(checkpoint_path: Union[str, os.PathLike]) -> Dict:
+    """Load a checkpoint of the decoder training without its training set-up.
+
+    torch_em stores the datasets of the loaders in the checkpoints ('init'). Loading them in full rebuilds all
+    datasets of the training, which takes minutes and many GB. Here they are replaced by stubs. The weights,
+    the optimizer, scheduler and scaler states and the counters are loaded, so the result can be passed to
+    `fit(load_from_checkpoint=...)` of the trainer.
+
+    Args:
+        checkpoint_path: The path to the checkpoint.
+
+    Returns:
+        The checkpoint, with stubs in place of the training set-up.
+    """
+    return torch.load(checkpoint_path, map_location="cpu", weights_only=False, pickle_module=_StubPickleModule)
 
 
 def train_decoder(
@@ -372,12 +412,15 @@ def train_decoder(
     )
 
     fit_kwargs = {"epochs": n_epochs, "overwrite_training": True}
-    finished = _finished_epochs(save_root, name, "latest") if resume else None
-    if finished is not None:
+    latest = os.path.join("." if save_root is None else save_root, "checkpoints", name, "latest.pt")
+    if resume and os.path.exists(latest):
+        checkpoint = load_decoder_checkpoint(latest)
+        # The stored value is the index of the last finished epoch.
+        finished = checkpoint["epoch"] + 1
         if finished >= n_epochs:
             print(f"The training '{name}' has already finished {finished} epochs.")
             return
-        fit_kwargs.update(epochs=n_epochs - finished, load_from_checkpoint="latest")
+        fit_kwargs.update(epochs=n_epochs - finished, load_from_checkpoint=checkpoint)
     if save_every_kth_epoch is not None:
         fit_kwargs["save_every_kth_epoch"] = save_every_kth_epoch
     trainer.fit(**fit_kwargs)

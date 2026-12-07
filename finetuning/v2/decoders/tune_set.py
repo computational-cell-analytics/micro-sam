@@ -131,10 +131,8 @@ def write_command(args):
         for volume, start in sorted((volume, _start(start)) for volume, start in chosen):
             starts[volume].append(list(start))
         objects = rows.set_index("key").loc[[tile_key(dataset, v, _start(s)) for v, s in chosen], "n_objects"]
-        note = (
-            f"{len(chosen)} tiles of {len(volumes)} volumes, holding {int(objects.min())}-{int(objects.max())} "
-            f"objects; tune_set.py: {how}."
-        )
+        holding = f", holding {int(objects.min())}-{int(objects.max())} objects" if chosen else ""
+        note = f"{len(chosen)} tiles of {len(volumes)} volumes{holding}; tune_set.py: {how}."
         placed[dataset] = {"crop_shape": list(search.TUNING_CROP_3D), "note": note, "starts": starts}
         print(f"{dataset}: {note}")
     if args.dry_run:
