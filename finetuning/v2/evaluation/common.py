@@ -3191,12 +3191,7 @@ def predict_unisam2(model, raw, ndim, device, normalization=None, devices=None, 
     is_tiled = is_3d or any(size > TRAINING_PATCH_SHAPE[-1] for size in raw.shape[:2])
 
     if has_channels and raw.shape[-1] > 1 and not is_tiled:
-        # Real multi-channel data (e.g. RGB histopathology): keep the distinct channels, matching
-        # training's raw_transform. `_run_full_inference`'s tiling machinery is single-channel only
-        # (it averages a trailing channel axis to grayscale, then triplicates that single value into
-        # 3 identical channels), which discards exactly the color signal H&E staining encodes and the
-        # model was trained on. A non-tiled image is small enough to run directly instead, bypassing
-        # that machinery. Tiled (large or 3d) multi-channel inputs still take the grayscale path below.
+        # A multi-channel image that fits the training patch runs directly, with each channel normalized on its own.
         from micro_sam.v2.util import to_float32
         from micro_sam.v2.instance_segmentation import ResizeLongestSideWrapper
 
@@ -3209,9 +3204,9 @@ def predict_unisam2(model, raw, ndim, device, normalization=None, devices=None, 
             out = to_float32(resize_model(inp))
         return out[0, :, 0].cpu().numpy()
 
-    # UniSAM2 takes single-channel input, so a trailing channel axis is averaged away.
-    if has_channels:
-        raw = raw.mean(axis=-1)
+    # The channels are passed on as they are, as in training. A single channel is grayscale.
+    if has_channels and raw.shape[-1] == 1:
+        raw = raw[..., 0]
 
     segmenter = get_unisam2_segmentation_generator(
         model, is_tiled=is_tiled, device=device, inference_device=devices
@@ -3929,7 +3924,7 @@ def has_scored_objects(labels, slivers=None):
     """Return whether a ground truth holds an object that is scored, i.e. one that is no sliver."""
     if slivers is None or slivers[2] == 0:
         return bool(labels.max() > 0)
-    return bool(labels[~slivers[1]].max() > 0)
+    return bool(np.any(labels[~slivers[1]] > 0))
 
 
 def exclude_slivers(labels, seg, slivers):
