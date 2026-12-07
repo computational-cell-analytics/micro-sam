@@ -44,6 +44,8 @@ DEFAULTS = {
     ],
 }
 
+# The models cannot process prompts, embeddings or images blockwise. Since bioimageio.spec 0.5.15,
+# input axes are concatenable by default, so all input axes set 'concatenable=False'.
 ANY_SIZE = spec.ParameterizedSize(min=1, step=1)
 # The SAM2 mask decoder takes mask prompts as logits of this size.
 MASK_PROMPT_SIZE = 256
@@ -209,8 +211,8 @@ def _build_model_description(name, input_paths, output_paths, weights, doc_path,
     def _test_tensor(name):
         return spec.FileDescr(source=input_paths[name])
 
-    object_axis = spec.IndexInputAxis(id=spec.AxisId("object"), size=ANY_SIZE)
-    point_axis = spec.IndexInputAxis(id=spec.AxisId("point"), size=ANY_SIZE)
+    object_axis = spec.IndexInputAxis(id=spec.AxisId("object"), size=ANY_SIZE, concatenable=False)
+    point_axis = spec.IndexInputAxis(id=spec.AxisId("point"), size=ANY_SIZE, concatenable=False)
     inputs = [
         spec.InputTensorDescr(
             id=spec.TensorId("image"),
@@ -218,8 +220,8 @@ def _build_model_description(name, input_paths, output_paths, weights, doc_path,
             axes=[
                 spec.BatchAxis(size=1),
                 spec.ChannelAxis(channel_names=[spec.Identifier(c) for c in channel_names]),
-                spec.SpaceInputAxis(id=spec.AxisId("y"), size=ANY_SIZE),
-                spec.SpaceInputAxis(id=spec.AxisId("x"), size=ANY_SIZE),
+                spec.SpaceInputAxis(id=spec.AxisId("y"), size=ANY_SIZE, concatenable=False),
+                spec.SpaceInputAxis(id=spec.AxisId("x"), size=ANY_SIZE, concatenable=False),
             ],
             test_tensor=_test_tensor("image"),
             data=spec.IntervalOrRatioDataDescr(type="float32"),
@@ -261,8 +263,8 @@ def _build_model_description(name, input_paths, output_paths, weights, doc_path,
             axes=[
                 spec.BatchAxis(size=1), object_axis,
                 spec.ChannelAxis(channel_names=[spec.Identifier("mask")]),
-                spec.SpaceInputAxis(id=spec.AxisId("y"), size=MASK_PROMPT_SIZE),
-                spec.SpaceInputAxis(id=spec.AxisId("x"), size=MASK_PROMPT_SIZE),
+                spec.SpaceInputAxis(id=spec.AxisId("y"), size=MASK_PROMPT_SIZE, concatenable=False),
+                spec.SpaceInputAxis(id=spec.AxisId("x"), size=MASK_PROMPT_SIZE, concatenable=False),
             ],
             test_tensor=_test_tensor("mask_prompts"),
             data=spec.IntervalOrRatioDataDescr(type="float32"),
