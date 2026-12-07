@@ -146,7 +146,7 @@ def run_evaluation(
     if result_is_current(save_path, dataset_name):
         print(f"Results already stored at '{save_path}'.")
         return pd.read_csv(save_path)
-    if checkpoint_id is not None and os.path.exists(legacy_path):
+    if checkpoint_id is not None and result_is_current(legacy_path, dataset_name):
         warnings.warn(
             f"Using legacy evaluation result '{legacy_path}'. It has no checkpoint checksum, so its "
             "weights cannot be verified."
