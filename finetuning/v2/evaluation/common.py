@@ -3934,7 +3934,7 @@ def has_scored_objects(labels, slivers=None):
     """Return whether a ground truth holds an object that is scored, i.e. one that is no sliver."""
     if slivers is None or slivers[2] == 0:
         return bool(labels.max() > 0)
-    return bool(labels[~slivers[1]].max() > 0)
+    return bool(np.any(labels[~slivers[1]] > 0))
 
 
 def exclude_slivers(labels, seg, slivers):

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
-from micro_sam.v2.postprocessing import default_postprocessing, multicut_segmentation
+from micro_sam.v2.postprocessing import default_postprocessing, multicut_boundary_map, multicut_segmentation
 from micro_sam.v2.util import ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
     _set_image_predictor_from_backbone, AutomaticMaskGenerationSegmenter, InstanceSegmentationWithDecoder,
@@ -60,6 +60,30 @@ def test_multicut_segmentation_reports_slice_progress_to_callbacks(capsys):
     # The over-segmentation reports one step per slice to the callbacks and not to the terminal.
     assert ["Slice-wise oversegmentation", 3, 3] in stages
     assert "Slice-wise oversegmentation" not in capsys.readouterr().err
+
+
+def test_multicut_boundary_map_inverts_and_scales_the_foreground():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    expected = np.array([[1.0, 0.0], [0.5, 1.0]], dtype="float32")
+    for weight in (None, 0):
+        np.testing.assert_allclose(multicut_boundary_map(foreground, None, weight), expected, atol=1e-6)
+
+
+def test_multicut_boundary_map_mixes_in_the_clipped_boundary():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    boundary = np.array([[0.0, 1.5], [0.5, -0.5]], dtype="float32")
+    boundary_map = multicut_boundary_map(foreground, boundary, 0.25)
+    expected = 0.75 * np.array([[1.0, 0.0], [0.5, 1.0]]) + 0.25 * np.array([[0.0, 1.0], [0.5, 0.0]])
+    np.testing.assert_allclose(boundary_map, expected, atol=1e-6)
+    assert boundary_map.dtype == np.float32
+
+
+def test_multicut_boundary_map_rejects_a_missing_or_mismatched_boundary():
+    foreground = np.zeros((4, 4), dtype="float32")
+    with pytest.raises(ValueError, match="needs the predicted boundary"):
+        multicut_boundary_map(foreground, None, 0.5)
+    with pytest.raises(ValueError, match="must have the shape"):
+        multicut_boundary_map(foreground, np.zeros((4, 5), dtype="float32"), 0.5)
 
 
 class _FakeSAM2Model:
