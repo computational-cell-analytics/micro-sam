@@ -147,8 +147,8 @@ from common import (  # noqa
     DATASETS_2D_LM_CELL_ID, DATASETS_2D_LM_CELL_SUPPLEMENTARY, DATASETS_2D_LM_CELL_OOD,
     DATASETS_2D_LM_NUCLEUS_ID, DATASETS_2D_LM_NUCLEUS_SUPPLEMENTARY, DATASETS_2D_LM_NUCLEUS_OOD,
     DATASETS_2D_LM_NUCLEUS_HELD_OUT_PLATFORM, DATASETS_EM_MITO, DATASETS_EM_NUCLEUS, GT_MIN_SIZE_2D,
-    check_data_download, check_experiment_variables, drop_severed_objects, ensure_8bit_range, evaluate_samples,
-    load_data, n_samples, result_is_current,
+    check_data_download, check_experiment_variables, drop_severed_objects, drop_small_objects, ensure_8bit_range,
+    evaluate_samples, load_data, min_object_size_2d, n_samples, result_is_current, MIN_OBJECT_SIZE_3D,
 )
 
 LM_DATASETS = set(DATASETS_2D + DATASETS_3D_LM)
@@ -1037,7 +1037,10 @@ def tune_empanada_scale(method, dataset_name, data_root, experiment_folder, devi
             if valid_roi is not None:
                 seg[~valid_roi] = 0
             if ndim == 2:
+                seg = drop_small_objects(seg, min_object_size_2d(dataset_name))
                 seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
+            else:
+                seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
             msa.append(mean_segmentation_accuracy(seg, labels))
         scores[scale] = float(np.mean(msa))
         print(f"{method}, downsampling {scale}, {len(samples)} crops of '{dataset_name}': mSA {scores[scale]:.3f}")
