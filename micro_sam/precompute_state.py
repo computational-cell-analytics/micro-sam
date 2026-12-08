@@ -646,21 +646,28 @@ def _cache_ais_state_v2(
     return segmenter
 
 
-def _resolve_unisam2_decoder(model_type, checkpoint_path, device):
+def _resolve_unisam2_decoder(predictor, checkpoint_path, device):
     """Return a UniSAM2 decoder for the SAM2 model if one is available, else None (fall back to AMG).
 
     Uses `micro_sam.v2.instance_segmentation.get_decoder`: a decoder from a custom `checkpoint_path`
     (a joint checkpoint, or a model file with its '<name>_decoder' file next to it), or the registered
-    decoder of a finetuned model (e.g. 'hvit_t_cells'). Any failure (e.g. an interactive-only
-    checkpoint without a decoder) returns None.
+    decoder of a finetuned model (e.g. 'hvit_t_cells'). The decoder reuses the image encoder of the
+    predictor. Thus the function does not download or build the base backbone. Any failure (e.g. an
+    interactive-only checkpoint without a decoder) returns None.
     """
     from .v2.util import FINETUNED_MODELS, has_registered_decoder
     from .v2.instance_segmentation import get_decoder
 
+    # The 2d predictor holds the SAM2 model in '.model'. The 3d predictor is the SAM2 model.
+    sam2_model = getattr(predictor, "model", predictor)
+    # A custom checkpoint can hold a backbone that differs from the model type.
+    model_type = sam2_model.model_type
     if checkpoint_path is None and not (model_type in FINETUNED_MODELS and has_registered_decoder(model_type)):
         return None
     try:
-        return get_decoder(model_type, checkpoint=checkpoint_path, device=util.get_device(device))
+        return get_decoder(
+            model_type, checkpoint=checkpoint_path, device=util.get_device(device), encoder=sam2_model.image_encoder
+        )
     except Exception as e:
         print(f"Could not load a UniSAM2 decoder for '{model_type}': {e}")
         return None
@@ -764,10 +771,9 @@ def precompute_state(
         if name in supported
     }
 
-    # Resolve the UniSAM2 decoder once (AIS); when none is available the state is cached with AMG.
-    decoder = None
-    if precompute_autoseg_state and prefer_decoder:
-        decoder = _resolve_unisam2_decoder(model_type, checkpoint_path, device=None)
+    # Load the UniSAM2 decoder (AIS) once, and reuse the image encoder of the first predictor.
+    # If no decoder is available, the function caches the state for AMG.
+    decoder, decoder_resolved = None, False
 
     # Determine the input files and matching output embedding paths.
     single = pattern is None
@@ -795,6 +801,10 @@ def precompute_state(
                 checkpoint_path=checkpoint_path, decoder_path=None, use_cli=True,
             )
             current_ndim = file_ndim
+
+        if precompute_autoseg_state and prefer_decoder and not decoder_resolved:
+            decoder = _resolve_unisam2_decoder(predictor, checkpoint_path, device=None)
+            decoder_resolved = True
 
         save_path = str(Path(out_path).with_suffix(".zarr"))
         # Use the tiling of the annotation tools, so that they can reuse these embeddings.
