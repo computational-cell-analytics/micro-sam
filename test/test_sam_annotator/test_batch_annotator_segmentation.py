@@ -80,7 +80,10 @@ def test_batch_annotator(make_napari_viewer_proxy):
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_batch_navigation(make_napari_viewer_proxy):
-    """Drive the forward-only navigation harness: advancing saves and loads the next image."""
+    """Go forward and back in a segmentation batch.
+
+    Each step saves the current image and loads the next or the previous image.
+    """
     n_images = 3
     model_type = DEFAULT_MODEL
 
@@ -95,7 +98,7 @@ def test_batch_navigation(make_napari_viewer_proxy):
 
         state = AnnotatorState()
         next_image = state.widgets["batch_next"]
-        assert "batch_prev" not in state.widgets
+        previous_image = state.widgets["batch_previous"]
 
         # In a batch session the launcher owns the embedding settings, so the docked annotator's
         # embedding section is hidden (its wrapping group box is explicitly hidden).
@@ -123,6 +126,22 @@ def test_batch_navigation(make_napari_viewer_proxy):
         next_image()
         assert os.path.exists(_result_path(1))
         np.testing.assert_array_equal(imageio.imread(_result_path(1)), seg1)
+
+        # Go back from the empty item 2. The tool does not save it. It restores the result of item 1.
+        previous_image()
+        assert not os.path.exists(_result_path(2))
+        np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg1)
+
+        # Change item 1. Then go back to item 0. The tool saves the change. It restores the result of item 0.
+        seg1_changed = np.full((512, 512), 7, dtype="uint32")
+        viewer.layers["committed_objects"].data = seg1_changed
+        previous_image()
+        np.testing.assert_array_equal(imageio.imread(_result_path(1)), seg1_changed)
+        np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg0)
+
+        # At the first item, 'batch_previous' does nothing.
+        previous_image()
+        np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg0)
 
         viewer.close()  # must close the viewer at the end of tests
 

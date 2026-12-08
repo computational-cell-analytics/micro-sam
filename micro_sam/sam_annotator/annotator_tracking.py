@@ -1,4 +1,5 @@
 import os
+import copy
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -531,6 +532,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
     # A timeseries is loaded as a volume (T, H, W).
     ndim = 3
+    supports_previous = True
 
     def __init__(
         self, *, model_type, embedding_path=None, tile_shape=None, halo=None,
@@ -547,6 +549,8 @@ class TrackingBatchTask(BatchAnnotatorTask):
         self.device = device
         self.precompute_autoseg_state = precompute_autoseg_state
         self.batch_size = batch_size
+        # The lineages of the saved videos. The saved tif file contains only the label map.
+        self.lineages = {}
 
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
@@ -610,6 +614,12 @@ class TrackingBatchTask(BatchAnnotatorTask):
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
         annotator._update_image()
+        # Restore the result and the lineages if this session saved the video before.
+        if index in self.lineages:
+            save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
+            viewer.layers["committed_objects"].data = imageio.imread(save_path)
+            AnnotatorState().committed_lineages = copy.deepcopy(self.lineages[index])
+        widgets._update_tracks_layer(viewer)
 
     def has_unsaved_content(self, viewer):
         return viewer.layers["committed_objects"].data.sum() != 0
@@ -617,6 +627,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
     def save_item(self, viewer, entry, index):
         save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
         imageio.imwrite(save_path, viewer.layers["committed_objects"].data, compression="zlib")
+        self.lineages[index] = copy.deepcopy(AnnotatorState().committed_lineages)
 
 
 def batch_tracking_annotator(

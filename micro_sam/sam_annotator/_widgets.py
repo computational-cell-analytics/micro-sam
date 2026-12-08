@@ -1475,18 +1475,7 @@ def commit_track(
         )
         viewer.layers["auto_segmentation"].refresh()
 
-    # Create / update the tracking layer.
-    layer_name = "tracks"
-    segmentation = viewer.layers["committed_objects"].data
-    track_data, parent_graph = get_napari_track_data(
-        segmentation, state.committed_lineages
-    )
-    if layer_name in viewer.layers:
-        layer = viewer.layers[layer_name]
-        layer.data = track_data
-        layer.graph = parent_graph
-    else:
-        viewer.add_tracks(track_data, name=layer_name, graph=parent_graph)
+    _update_tracks_layer(viewer)
 
     # Reset the interactive tracking state, which an automatic result does not use.
     if layer == "current_object":
@@ -1494,6 +1483,24 @@ def commit_track(
 
     # Perform garbage collection.
     gc.collect()
+
+
+def _update_tracks_layer(viewer):
+    """Create, update or remove the tracks layer, so that it matches the committed lineages."""
+    layer_name = "tracks"
+    lineages = AnnotatorState().committed_lineages
+    if not lineages:
+        if layer_name in viewer.layers:
+            viewer.layers.remove(layer_name)
+        return
+    segmentation = viewer.layers["committed_objects"].data
+    track_data, parent_graph = get_napari_track_data(segmentation, lineages)
+    if layer_name in viewer.layers:
+        layer = viewer.layers[layer_name]
+        layer.data = track_data
+        layer.graph = parent_graph
+    else:
+        viewer.add_tracks(track_data, name=layer_name, graph=parent_graph)
 
 
 @magic_factory(
