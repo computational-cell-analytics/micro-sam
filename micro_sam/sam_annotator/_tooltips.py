@@ -11,10 +11,6 @@ tooltips = {
         "device": "The device for the computation. 'auto' uses all GPUs.",
         "embeddings_save_path": "File to save or load the embeddings.",
         "halo": "Tile overlap. Enter only x for a square overlap.",
-        "extend_over_tiles": (
-            "Continue an object that crosses a tile border in the next tile. Prompt the next tile with a point, "
-            "or with a point and the mask. 'none' cuts the objects at the tile borders."
-        ),
         "image": "The image layer.",
         "image_ndim": "'2d': read a multi-channel array as one image. '3d': read it as a volume.",
         "model_family": "The model family.",

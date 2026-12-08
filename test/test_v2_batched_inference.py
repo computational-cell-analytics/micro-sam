@@ -676,7 +676,7 @@ class TestInteractiveTileScheduling(unittest.TestCase):
         segmenter.shape = (2, 8, 8)
         segmenter.halo = (0, 0)
         segmenter.tiling = Blocking([0, 0], [8, 8], [4, 4])
-        segmenter.extend_over_tiles = None
+        segmenter.extend_over_tiles = False
         segmenter._predictor_devices = [(None, torch.device("cpu")), (None, torch.device("cpu"))]
         segmenter._active_worker = threading.local()
         segmenter._tile_workers = {tile_id: tile_id % 2 for tile_id in range(4)}
