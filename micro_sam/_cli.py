@@ -542,7 +542,8 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 )
 @click.option(
     "-n", "--ndim", type=int, default=None,
-    help="The number of spatial dimensions. Specify this if your data has a channel dimension."
+    help="The number of spatial dimensions. By default, the tool detects it from the image shape. "
+    "It reads a trailing axis of size 3 as RGB channels."
 )
 @click.option(
     "--engine", default="ais", type=click.Choice(["amg", "ais", "apg"]),
@@ -916,7 +917,8 @@ def inference_object_classification(
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the SAM2 model from.")
 @click.option(
     "-n", "--ndim", type=int, default=None,
-    help="The number of spatial dimensions. Specify this if your data has a channel dimension."
+    help="The number of spatial dimensions. By default, the tool detects it from the image shape. "
+    "It reads a trailing axis of size 3 as RGB channels."
 )
 @click.option(
     "--precompute_autoseg_state",

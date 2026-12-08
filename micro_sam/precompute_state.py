@@ -729,7 +729,8 @@ def precompute_state(
         checkpoint_path: Path to a checkpoint for a custom model.
         key: The key to the input file. This is needed for container files (e.g. hdf5 or zarr)
             or to load several images as 3d volume. Provide a glob pattern, e.g. "*.tif", for this case.
-        ndim: The dimensionality of the data. By default, computed from the input data.
+        ndim: The dimensionality of the data. By default, computed from the input data. Like the annotators,
+            the function reads a trailing axis of size 3 as the RGB channels of a 2D image.
         precompute_autoseg_state: Whether to also precompute the automatic-segmentation state in the
             embeddings (a longer start-up in exchange for a faster first automatic segmentation).
             Supported for SAM2 ('hvit_*') models.
@@ -791,7 +792,8 @@ def precompute_state(
         zip(input_files, output_paths), total=len(input_files), desc="Precompute embeddings", disable=single
     ):
         image_data = input_file if isinstance(input_file, np.ndarray) else util.load_image_data(input_file, key)
-        file_ndim = image_data.ndim if ndim is None else ndim
+        # Use the image rule of the annotators, so that a trailing RGB axis does not become the z axis.
+        image_data, file_ndim, _ = util.prepare_annotation_image(image_data, ndim=ndim)
 
         # Build the predictor for the data dimensionality (for SAM2 a 2d image vs. 3d video predictor).
         # We reuse the annotator's model loader so the embeddings match what the GUI / CLI expect.
