@@ -31,6 +31,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
     """Batch task for 2d/3d interactive segmentation."""
 
     empty_item_message = "Nothing is segmented yet. Do you wish to continue to the next image?"
+    supports_previous = True
 
     def __init__(
         self, *, ndim, model_type, embedding_path, tile_shape, halo,

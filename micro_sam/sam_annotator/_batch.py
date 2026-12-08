@@ -309,7 +309,12 @@ def run_batch(
     def _do_previous(*args):
         if current_index == 0:
             return
-        _save_current()
+        # Do not save an empty result. Otherwise 'skip_done' skips this item in the next session.
+        path = os.path.join(output_folder, task.result_filename(images[current_index], current_index))
+        if task.has_unsaved_content(viewer) or os.path.exists(path):
+            _save_current()
+        else:
+            task.on_leave_item(viewer, images[current_index], current_index)
         _go_to(current_index - 1)
 
     # Embed the navigation controls in the docked annotator, so they travel with the batch
