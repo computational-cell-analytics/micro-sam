@@ -16,22 +16,22 @@ The models are the registry models of `micro_sam.v2.util` with a decoder, e.g. '
 them first.
 
 'sweep' runs one sweep per dataset and writes it to '<tuning_root>/<mode>/<model_type>/<checkpoint_id>/', the layout
-that `common.read_tuned_params` reads. 'worker' is the Slurm worker of 'run --slurm'. 'prepare' writes the tuning
-crops (tuning_crops.json) and the mock 2d slices of the nucleus volumes that the EM organelle searches tune on, or
-with '--sliver_sizes' the size bound of the slivers (sliver_sizes.json).
+that `common.read_tuned_params` reads. 'worker' is the Slurm worker of 'run --slurm'.
+
+The data of the search is prepared by 'preprocess_data_for_evaluation.py': the tuning crops (tuning_crops.json),
+the mock 2d slices of the nucleus volumes that the EM organelle searches tune on, and the size bound of the slivers
+(sliver_sizes.json).
 
 Usage examples:
     python parameter_search.py run -e <exp> -m hvit_b_cells
     python parameter_search.py run -e <exp> -m hvit_t_cells --mode apg --data 3d --slurm --sbatch "-p gpu -G 1"
     python parameter_search.py sweep -e <exp> -m hvit_b --mode ais -d livecell
     python parameter_search.py run -e <exp> -m hvit_s_em_mito --data 2d -d probtem mitolab_tem --n_samples 10
-    python parameter_search.py prepare --mock_nucleus_2d
 """
 
 import os
 import sys
 import json
-import math
 import time
 import shlex
 import socket
@@ -44,18 +44,13 @@ from pathlib import Path
 from datetime import datetime
 from concurrent import futures
 
-import h5py
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
-from skimage.measure import label as label_components
 
 import torch
 
-from elf.io import open_file
 from elf.evaluation import mean_segmentation_accuracy
-
-from torch_em.util.image import load_image
 
 from bioimage_cpp.segmentation import label as connected_components, watershed
 
@@ -65,16 +60,14 @@ from micro_sam.v2.postprocessing import multicut_boundary_map, watershed_heightm
 from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, models as model_registry
 
 from common import (
-    DATASETS_SA50, cremi_metrics,
-    DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING, VAL_SPLITS, VAL_Z_RANGE,
-    EM_NUCLEUS_MOCK_2D_ROOT, GT_MIN_SIZE_2D, CROP_SHAPE_3D, DATA_ROOT, LABELLED_ONLY_DATASETS, MODEL_TYPES, MODES,
-    SLIVER_DATASETS, SLIVER_FRACTION, SLIVER_SIZES, TUNING_CROPS, VOLUME_SPEED_OPTIONS, build_model,
-    check_data_download, dataset_slivers, drop_severed_objects, em_roi, exclude_slivers, has_scored_objects,
-    cut_objects, get_data_paths, has_val_split, keep_labelled_objects, load_data, load_evaluation_sample_2d,
-    object_sizes,
-    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_unisam2, scoring_marker,
-    read_tuned_params, resolve_checkpoint_identity, sorted_path_pairs, use_tmpdir_for_embeddings, val_z_range,
-    _read_crops, _read_window,
+    DATASETS_SA50, cremi_metrics, DATASETS_2D_EM_MITO_MOCK, DATASETS_2D_EM_NEURITE_MOCK,
+    DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING,
+    VAL_SPLITS, VAL_Z_RANGE, GT_MIN_SIZE_2D, CROP_SHAPE_3D, DATA_ROOT, LABELLED_ONLY_DATASETS, MODEL_TYPES, MODES,
+    MIN_OBJECT_SIZE_2D, MIN_OBJECT_SIZE_3D, drop_small_objects, VOLUME_SPEED_OPTIONS, build_model,
+    check_data_download, dataset_slivers,
+    drop_severed_objects, exclude_slivers, has_scored_objects, has_val_split, keep_labelled_objects, load_data,
+    n_samples, pad_to_min_shape, predict_unisam2, scoring_marker, read_tuned_params, resolve_checkpoint_identity,
+    use_tmpdir_for_embeddings,
 )
 
 use_tmpdir_for_embeddings()
@@ -164,7 +157,7 @@ BROAD_GRIDS_2D = {
     },
 }
 # The broad 3d grids of the global search, keyed like the 2d presets plus '_3d' for volumes. The volumes are
-# 32 x 512 x 512 crops of the in-domain validation data, the shape of the test crops (PIPELINE_CROP_3D).
+# the tuning crops of the in-domain validation data (tuning_crops.json), of about 64 x 512 x 512 like the test crops.
 # Sparse goes past every edge the earlier per-dataset sweeps (LM_GRID) chose, and its flow travel covers 25 to 800
 # like the 2d grid. 'min_size' counts voxels. Dense goes past the edges of EM_GRID:
 # its earlier optimum sat at the lowest 'beta', 'density_threshold' and 'sigma'.
@@ -334,8 +327,12 @@ def compute_metrics(
     if labelled_only:
         seg = keep_labelled_objects(seg, labels)
     if seg.ndim == 2:
-        # Symmetric with the ground truth, which `load_evaluation_sample_2d` filtered the same way.
+        # Symmetric with the ground truth, which `load_evaluation_sample_2d` filtered the same way. No dataset of
+        # the search is upscaled, so the size is the one of the stored image.
+        seg = drop_small_objects(seg, MIN_OBJECT_SIZE_2D)
         seg = drop_severed_objects(seg, border_min_size)
+    elif metric_mode == "sparse":
+        seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
     n_slivers = None
     if slivers is not None:
         labels, seg, n_slivers = exclude_slivers(labels, seg, slivers)
@@ -1041,13 +1038,16 @@ def tune_parameters(
 REGISTRY_MODELS = [model for model in FINETUNED_MODELS if has_registered_decoder(model)]
 
 # The in-domain data of the micro-sam2 cell models, per data type. Out-of-domain data is never tuned on.
+# histo_miner is not in the 2d pool: its only held-out data is its test split.
 IN_DOMAIN_CELLS = {
     "2d": [
         "bitdepth_nucseg", "bmgd", "cell_acdc", "cellbindb", "cellular", "cpm17", "cvz_fluo_cell", "cvz_fluo_dapi",
-        "deepbacs_label_free", "dynamicnuclearnet", "enseg", "flywing", "glysac", "histo_miner", "ifnuclei",
-        "livecell", "microbeseg", "monuseg", "neurips_cellseg_fluorescence", "neurips_cellseg_label_free",
+        "deepbacs_fluorescence", "deepbacs_label_free", "dsb", "dynamicnuclearnet", "enseg", "flywing", "glysac",
+        "ifnuclei", "livecell", "microbeseg", "monuseg", "neurips_cellseg_fluorescence", "neurips_cellseg_label_free",
         "omnipose_bact_fluor", "omnipose_bact_phase", "pannuke", "puma", "tissuenet", "tsakiroglou", "u20s", "vicar",
         "astih", "tumor_spheroid", "orgline",
+        # Mock 2d slices of the neurite volumes, scored like every other 2d dataset.
+        *DATASETS_2D_EM_NEURITE_MOCK,
     ],
     "3d": [
         "plantseg_root", "pnas_arabidopsis", "cartocell", "phmamm", "wing_disc", "embedseg_organoid",
@@ -1063,7 +1063,7 @@ IN_DOMAIN_CELLS = {
 }
 # The in-domain data of the EM mitochondria model: the held-out parts of its training data.
 IN_DOMAIN_EM_MITO = {
-    "2d": ["probtem"],
+    "2d": ["probtem", *DATASETS_2D_EM_MITO_MOCK],
     "3d": [
         "densecell_mito", "lucchi", "mitoem_human", "mitoem_rat", "mitoemv2_beta", "mitoemv2_jurkat", "mitoemv2_macro",
         "mitoemv2_podo", "mitoemv2_sperm", "mitoemv2_stem", "mitoemv2_mossy", "asem_mito", "mitonet_kidney",
@@ -1083,8 +1083,8 @@ FAMILY_IN_DOMAIN = {"cells": IN_DOMAIN_CELLS, "em_mito": IN_DOMAIN_EM_MITO, "em_
 DATA_MODES = {"2d": ("ais", "apg"), "3d": ("ais", "apg"), "dense": ("ais",)}
 # The large 2d validation splits are scored on this many samples, spread evenly.
 MAX_SAMPLES = {"tissuenet": 500, "dynamicnuclearnet": 500, "pannuke": 500}
-# Volumes are tuned on crops of the shape of the test crops.
-PIPELINE_CROP_3D = (32, 512, 512)
+# Volumes are tuned on their crops in tuning_crops.json. This is the crop of a volume without an entry there.
+PIPELINE_CROP_3D = (64, 512, 512)
 # 3d APG runs every combo in full, so it screens its prompt axes on a few volumes first. The datasets with the most
 # objects per volume are scored on smaller blocks: (volumes of the screen, crop).
 APG_3D_SCREEN_VOLUMES = 2
@@ -1954,293 +1954,6 @@ def worker_command(args):
     run_worker(args.queue_dir, args.threads, args.slots, models=args.models)
 
 
-# 'prepare' writes the mock 2d nucleus slices, and as tuning crops the tiles with the most objects.
-TUNING_CROPS_PATH = Path(__file__).resolve().parent / "tuning_crops.json"
-TUNING_CROP_3D, MAX_TUNING_CROPS_3D = (32, 512, 512), 5
-TUNING_CROP_2D, MAX_TUNING_CROPS_2D = (512, 512), 10
-MOCK_SLICES, MOCK_MIN_Z_DISTANCE = 10, 4
-# The test crops with fewer objects than this fraction of the median count of their dataset are left out
-# (eval_crops.json), and so are the tuning tiles that are placed like them (`spread_tiles`).
-TEST_CROP_MIN_COUNT_FRACTION = 0.2
-TUNING_CROP_DATASETS = {
-    3: IN_DOMAIN_EM_MITO["3d"] + IN_DOMAIN_EM_NUCLEUS["3d"],
-    2: [
-        "probtem", "mitolab_tem", "cmito_dauer_manual", "tnbc_mito", "cardiomyocyte_tem_mito", "u2os_fibsem_nucleus",
-        *DATASETS_2D_EM_NUCLEUS_MOCK,
-    ],
-}
-
-
-def tile_starts(region, crop_shape, edge_aligned=False, centered=False):
-    """The starts of the tiles of a region, a tuple of slices.
-
-    The tiles do not overlap, so the rest of an axis that is no multiple of the crop stays uncovered. With
-    'edge_aligned' a last tile that ends at the region's end covers it, overlapping its neighbour, if the rest is at
-    least half a tile: a smaller rest would add a tile that mostly repeats its neighbour. With 'centered' the tiles
-    sit in the middle of the region instead of at its start, so that the rest is split between both ends. This is
-    how the test crops are placed (eval_crops.json).
-    """
-    if edge_aligned and centered:
-        raise ValueError("The tiles are either edge aligned or centered.")
-    axes = []
-    for sl, size in zip(region, crop_shape):
-        length = sl.stop - sl.start
-        if length <= size:
-            axes.append([sl.start])
-            continue
-        first = sl.start + (length % size) // 2 if centered else sl.start
-        starts = list(range(first, sl.stop - size + 1, size))
-        if edge_aligned and sl.stop - (starts[-1] + size) >= size / 2:
-            starts.append(sl.stop - size)
-        axes.append(starts)
-    return list(itertools.product(*axes))
-
-
-def spread_tiles(tiles, max_tiles, min_count_fraction=TEST_CROP_MIN_COUNT_FRACTION):
-    """Choose up to 'max_tiles' tiles as a sample of all tiles of a dataset, for tiles placed like the test crops.
-
-    The tiles below 'min_count_fraction' of the median object count are left out, like for the test crops. Every
-    volume gets a share of 'max_tiles' in proportion to its tiles, and at least one tile. Within a volume the tiles
-    at evenly spaced ranks of the object count are taken, so that the chosen tiles hold few to many objects like
-    all tiles do.
-
-    Args:
-        tiles: The (object count, volume, start) of every tile.
-        max_tiles: The number of tiles to choose at most.
-        min_count_fraction: The fraction of the median object count below which a tile is left out.
-
-    Returns:
-        The (volume, start) of the chosen tiles.
-    """
-    floor = min_count_fraction * np.median([n_objects for n_objects, _, _ in tiles])
-    groups = {}
-    for n_objects, volume, start in sorted(tiles, key=lambda tile: (tile[1], tile[0], tile[2])):
-        if n_objects >= floor:
-            groups.setdefault(volume, []).append(start)
-    n_tiles = sum(len(starts) for starts in groups.values())
-    if n_tiles <= max_tiles:
-        return [(volume, start) for volume, starts in groups.items() for start in starts]
-    if len(groups) > max_tiles:
-        raise ValueError(f"{len(groups)} volumes do not fit into {max_tiles} tiles.")
-    # One tile per volume, the rest by the largest remainder of the proportional share.
-    spare = max_tiles - len(groups)
-    shares = {volume: spare * (len(starts) - 1) / (n_tiles - len(groups)) for volume, starts in groups.items()}
-    counts = {volume: 1 + int(share) for volume, share in shares.items()}
-    by_remainder = sorted(groups, key=lambda volume: (int(shares[volume]) - shares[volume], volume))
-    for volume in by_remainder[:max_tiles - sum(counts.values())]:
-        counts[volume] += 1
-    chosen = []
-    for volume, starts in groups.items():
-        ranks = [int((i + 0.5) * len(starts) / counts[volume]) for i in range(counts[volume])]
-        chosen += [(volume, starts[rank]) for rank in ranks]
-    return chosen
-
-
-def tile_regions(dataset_name, data_root, ndim):
-    """The (sample name, loader arguments, tuning region) of every tuning sample of a dataset, in loader order."""
-    raw_paths, label_paths, raw_key, label_key = get_data_paths(dataset_name, data_root, split="val")
-    regions = []
-    for raw_path, label_path in sorted_path_pairs(raw_paths, label_paths):
-        paths = (raw_path, label_path, raw_key, label_key, dataset_name)
-        if ndim == 3:
-            source = load_image(label_path) if label_key is None else open_file(label_path, mode="r")[label_key]
-            z_range = val_z_range(dataset_name, raw_path, "val") or VAL_Z_RANGE.get(dataset_name)
-            region = _read_window(source.shape, em_roi(dataset_name, label_path, "val"), z_range, source.shape)
-        else:
-            z_range = None
-            image, _ = load_evaluation_sample_2d(*paths)
-            region = tuple(slice(0, size) for size in image.shape[:2])
-        regions.append((os.path.basename(raw_path), paths, z_range, region))
-    names = [name for name, *_ in regions]
-    if len(set(names)) != len(names):
-        raise RuntimeError(f"The tuning samples of '{dataset_name}' share file names, which name their crops.")
-    return regions
-
-
-def count_tile_objects(paths, ndim, z_range, start):
-    if ndim == 3:
-        _, labels, _ = load_evaluation_sample_3d(
-            *paths, crop_shape=TUNING_CROP_3D, z_range=z_range, split="val", crop_start=start
-        )
-    else:
-        _, labels = load_evaluation_sample_2d(*paths, crop_start=start, crop_shape=TUNING_CROP_2D)
-    return len(np.setdiff1d(np.unique(labels), [0]))
-
-
-def place_tuning_crops(dataset_name, data_root, ndim):
-    """The tuning crops of one dataset, as an entry of tuning_crops.json."""
-    crop_shape, max_crops = {3: (TUNING_CROP_3D, MAX_TUNING_CROPS_3D), 2: (TUNING_CROP_2D, MAX_TUNING_CROPS_2D)}[ndim]
-    regions = tile_regions(dataset_name, data_root, ndim)
-    per_sample = max_crops if ndim == 3 else math.ceil(max_crops / len(regions))
-    tiles = []
-    for name, paths, z_range, region in regions:
-        sample_tiles = [
-            (n_objects, name, start) for start in tile_starts(region, crop_shape)
-            if (n_objects := count_tile_objects(paths, ndim, z_range, start)) > 0
-        ]
-        tiles += sorted(sample_tiles, key=lambda tile: (-tile[0], tile[2]))[:per_sample]
-    kept = sorted(tiles, key=lambda tile: (-tile[0], tile[1], tile[2]))[:max_crops]
-    starts = {name: [] for name, *_ in regions}
-    for _, name, start in sorted(kept, key=lambda tile: (tile[1], tile[2])):
-        starts[name].append(list(start))
-    counts = [n for n, _, _ in kept]
-    note = f"{len(kept)} crops of {len(regions)} samples, holding {min(counts)}-{max(counts)} objects."
-    print(f"{dataset_name}: {note}")
-    return {"crop_shape": list(crop_shape), "note": note, "starts": starts}
-
-
-def _update_json(path, update):
-    """Apply 'update' to the content of a JSON file and replace the file in one step."""
-    with open(path) as f:
-        content = json.load(f)
-    update(content)
-    tmp_path = f"{path}.tmp{os.getpid()}"
-    with open(tmp_path, "w") as f:
-        json.dump(content, f, indent=1)
-        f.write("\n")
-    os.replace(tmp_path, path)
-
-
-def write_tuning_crops(placed):
-    """Add the placed crops to tuning_crops.json and to the crops this process loads with."""
-    _update_json(TUNING_CROPS_PATH, lambda crops: crops["datasets"].update(placed))
-    TUNING_CROPS.update(_read_crops(TUNING_CROPS_PATH.name))
-
-
-SLIVER_SIZES_PATH = Path(__file__).resolve().parent / "sliver_sizes.json"
-SLIVER_RULE = (
-    "The size bound of the slivers per dataset and split, measured by 'parameter_search.py prepare --sliver_sizes': "
-    "'min_size' is {fraction} of the median size of the ground-truth objects in all crops of the split (test: the "
-    "test crops, val: the tuning crops of the parameter search). An object that touches a face of its crop and has "
-    "fewer voxels is left out of the scoring, in the ground truth and in the segmentation (common.exclude_slivers); "
-    "'n_slivers' counts these objects in the ground truth."
-)
-
-
-def measure_sliver_size(dataset_name, data_root, split):
-    """The size bound of the slivers of one dataset and split, as an entry of sliver_sizes.json.
-
-    Returns None for a split without objects, which is not scored.
-    """
-    if split == "val":  # The crops of the search, see `tune_parameters`.
-        samples = load_data(
-            dataset_name, data_root, 3, split="val", crop_shape=PIPELINE_CROP_3D,
-            z_range=VAL_Z_RANGE.get(dataset_name),
-        )
-    else:
-        samples = load_data(dataset_name, data_root, 3)
-    sizes, is_cut, n_crops = [], [], 0
-    for _, labels, _ in samples:
-        ids, crop_sizes = object_sizes(labels)
-        sizes.append(crop_sizes)
-        is_cut.append(np.isin(ids, cut_objects(labels)))
-        n_crops += 1
-    sizes = np.concatenate(sizes) if sizes else np.array([])
-    if sizes.size == 0:
-        return None
-    median = float(np.median(sizes))
-    min_size = round(SLIVER_FRACTION * median, 1)
-    return {
-        "min_size": min_size, "median_size": median, "n_objects": int(sizes.size),
-        "n_slivers": int((np.concatenate(is_cut) & (sizes < min_size)).sum()), "n_crops": n_crops,
-    }
-
-
-def write_sliver_sizes(datasets, data_root, n_workers=1, dry=False):
-    """Measure the size bound of the slivers of the datasets, for every split they have, and add it to the file."""
-    tasks = [
-        (name, split) for name in datasets for split in ("test", "val") if split == "test" or has_val_split(name)
-    ]
-    with futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
-        jobs = {task: pool.submit(measure_sliver_size, task[0], data_root, task[1]) for task in tasks}
-        measured = {}
-        for (name, split), job in jobs.items():
-            entry = job.result()
-            if entry is None:
-                print(f"{name} {split}: no object, so no size.", flush=True)
-                continue
-            measured.setdefault(name, {})[split] = entry
-            print(
-                f"{name} {split}: min_size {entry['min_size']} (median {entry['median_size']:.0f}), "
-                f"{entry['n_slivers']} of {entry['n_objects']} objects in {entry['n_crops']} crops are slivers",
-                flush=True,
-            )
-    if dry:
-        return measured
-
-    def update(stored):
-        stored["rule"] = SLIVER_RULE.format(fraction=SLIVER_FRACTION)
-        stored["datasets"] = dict(sorted({**stored["datasets"], **measured}.items()))
-
-    _update_json(SLIVER_SIZES_PATH, update)
-    SLIVER_SIZES.update(measured)
-    print(f"Written to {SLIVER_SIZES_PATH}")
-    return measured
-
-
-def mock_slice_labels(labels, min_size):
-    """The connected components of a 2d label slice, without the ones below 'min_size' pixels."""
-    components = label_components(labels > 0)
-    sizes = np.bincount(components.ravel())
-    small = np.nonzero(sizes < min_size)[0]
-    components[np.isin(components, small[small > 0])] = 0
-    return label_components(components > 0).astype("uint32")
-
-
-def write_mock_slices(dataset_name, data_root, split):
-    """Write the mock 2d slices of one split of an in-domain 3d nucleus set, see 'prepare'."""
-    source = dataset_name[:-len("_2d")]
-    crop = TUNING_CROP_3D if split == "val" else None
-    z_range = VAL_Z_RANGE.get(source) if split == "val" else None
-    samples = load_data(source, data_root, 3, split=split, crop_shape=crop, z_range=z_range)
-    volumes = [(raw, labels) for raw, labels, _ in samples]
-    min_size = GT_MIN_SIZE_2D[dataset_name]
-    candidates = sorted(
-        (
-            (n_objects, volume_index, z)
-            for volume_index, (_, labels) in enumerate(volumes) for z in range(labels.shape[0])
-            if (n_objects := int(mock_slice_labels(labels[z], min_size).max())) > 0
-        ),
-        key=lambda candidate: (-candidate[0], candidate[1], candidate[2]),
-    )
-    picked = []
-    for _, volume_index, z in candidates:
-        if all(v != volume_index or abs(z - pz) >= MOCK_MIN_Z_DISTANCE for v, pz in picked):
-            picked.append((volume_index, z))
-        if len(picked) == MOCK_SLICES:
-            break
-    out_dir = os.path.join(data_root, EM_NUCLEUS_MOCK_2D_ROOT, dataset_name)
-    os.makedirs(out_dir, exist_ok=True)
-    for index, (volume_index, z) in enumerate(sorted(picked)):
-        raw, labels = volumes[volume_index]
-        path = os.path.join(out_dir, f"{split}_{index:02d}.h5")
-        with h5py.File(f"{path}.tmp", "w") as f:
-            f.create_dataset("raw", data=np.clip(raw[z], 0, 255).astype("uint8"), compression="gzip")
-            f.create_dataset("labels", data=mock_slice_labels(labels[z], min_size), compression="gzip")
-            f.attrs["source"] = f"{source} {split} volume {volume_index} z {z}"
-        os.replace(f"{path}.tmp", path)
-    print(f"{dataset_name} {split}: {len(picked)} slices from {len(volumes)} crops.")
-
-
-def prepare_command(args):
-    """The 3d crops come first, since the mock 2d slices are cut from them."""
-    if args.sliver_sizes:  # Only this: the sizes are measured on the crops that are placed already.
-        write_sliver_sizes(args.datasets or sorted(SLIVER_DATASETS), args.input_path, args.threads, args.dry)
-        return
-    if 3 in args.ndim:
-        placed = {name: place_tuning_crops(name, args.input_path, 3) for name in TUNING_CROP_DATASETS[3]}
-        if not args.dry:
-            write_tuning_crops(placed)
-    if args.mock_nucleus_2d and not args.dry:
-        for dataset_name in DATASETS_2D_EM_NUCLEUS_MOCK:
-            for split in ("val", "test"):
-                write_mock_slices(dataset_name, args.input_path, split)
-    if 2 in args.ndim:
-        placed = {name: place_tuning_crops(name, args.input_path, 2) for name in TUNING_CROP_DATASETS[2]}
-        if not args.dry:
-            write_tuning_crops(placed)
-
-
 def add_weight_arguments(parser):
     parser.add_argument("-c", "--checkpoint", type=str, default=None, help="Weights instead of the joint export.")
     parser.add_argument("--joint_checkpoint", type=str, default="best", help="Joint checkpoint name, without '.pt'.")
@@ -2330,29 +2043,14 @@ def add_worker_arguments(parser):
     parser.add_argument("--models", nargs="+", default=None, help="Run only the tasks of these backbones.")
 
 
-def add_prepare_arguments(parser):
-    parser.add_argument("-i", "--input_path", type=str, default=DATA_ROOT, help="The root the data lives in.")
-    parser.add_argument("--ndim", type=int, nargs="+", default=[3, 2], choices=(2, 3), help="The crops to place.")
-    parser.add_argument("--mock_nucleus_2d", action="store_true", help="Write the mock 2d nucleus slices too.")
-    parser.add_argument("--dry", action="store_true", help="Print the crops without writing anything.")
-    parser.add_argument(
-        "--sliver_sizes", action="store_true",
-        help="Measure the size bound of the slivers (sliver_sizes.json) instead of placing crops. It has to be "
-        "measured again for a dataset whose test or tuning crops change.",
-    )
-    parser.add_argument("-d", "--datasets", nargs="+", default=None, help="The datasets of --sliver_sizes.")
-    parser.add_argument("--threads", type=int, default=1, help="The processes of --sliver_sizes.")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     add_run_arguments(commands.add_parser("run", help="Search the best parameters over a set of datasets."))
     add_sweep_arguments(commands.add_parser("sweep", help="Sweep one grid or list of combos per dataset."))
     add_worker_arguments(commands.add_parser("worker", help="The Slurm worker of 'run --slurm'."))
-    add_prepare_arguments(commands.add_parser("prepare", help="Write the mock 2d slices and the tuning crops."))
     args = parser.parse_args()
-    commands = {"run": run_command, "sweep": sweep_command, "worker": worker_command, "prepare": prepare_command}
+    commands = {"run": run_command, "sweep": sweep_command, "worker": worker_command}
     commands[args.command](args)
 
 

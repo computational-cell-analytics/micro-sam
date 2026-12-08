@@ -18,14 +18,15 @@ The parameter search and the test score the same way (`parameter_search.compute_
   without annotation (53 % of the `xpress`, 43 % of the `liconn`, 35 % of the `synapseweb` test crops; `cremi` and
   `fafb` have none). The dense segmentation has no background, so its segments there would count as splits of one
   object. The results hold `ignored_fraction`, the share of these voxels.
-- **Slivers**: the light microscopy volumes and `densecell` (`common.SLIVER_DATASETS`) are scored on crops of 32
+- **Slivers**: the light microscopy volumes, `densecell` and the EM organelle volumes (`common.SLIVER_DATASETS`) are
+  scored on crops of up to 64
   slices, which cut almost every object, and a part of the pieces is a sliver of a cell that lies outside the crop.
   An object that touches a face of its crop and is smaller than a tenth of the median object of its dataset
   (`common.SLIVER_FRACTION`) is a sliver (`common.exclude_slivers`): it is cleared in the ground truth, the
   segmentation is cleared in its place, and the predicted objects on a crop face below the same size are dropped.
   A crop whose objects are all slivers is skipped. The size per dataset and split is measured on the ground truth
   of all crops of the split and stored in `evaluation/sliver_sizes.json`. The results hold `gt_slivers`, the number
-  of ground-truth slivers left out. The EM organelle volumes keep their scoring.
+  of ground-truth slivers left out.
 - **SA50 for `cartocell`** (`common.DATASETS_SA50`): its cells are thin (about 12 x 17 x 17 voxels), so the ground
   truth shrunk by one voxel already scores mSA 0.01. It is ranked and reported by SA50 instead of mSA.
 - **Annotated regions**: the search scores inside `valid_roi` and with `common.LABELLED_ONLY_DATASETS` like the
@@ -33,37 +34,51 @@ The parameter search and the test score the same way (`parameter_search.compute_
 - **Connected components** are applied to the labels of every tuning and test crop after cropping
   (`common.load_volume`; label zero is kept), so the pieces of an id that do not touch in the crop are separate
   objects.
+- **Smallest object**: objects below 10 pixels (2D) or 10 voxels (3D) are removed from the ground truth and from
+  the segmentation (`common.MIN_OBJECT_SIZE_2D`, `MIN_OBJECT_SIZE_3D`). The dense datasets keep every segment of the
+  segmentation, because a removed segment would count as one segment with label zero in the CREMI score.
+- **Label seams**: the labels of `zebrafinch_j0126` are an automatic segmentation that was made in blocks. At some
+  block faces the id of an object changes, so the object is cut in two. Tuning and test tiles with such a seam are
+  left out (`preprocess_data_for_evaluation.SEAM_DATASETS`): 75 of 200 test tiles and 38 of 100 tuning tiles.
+- **Semantic 3d labels**: `lucchi`, `asem_mito`, `human_liver_em` and `macrophage_a431_mito` have mitochondria
+  masks without instances. Their instances come from the neck watershed, which separates mitochondria that touch
+  (`common.NECK_WATERSHED_DATASETS`, written by `preprocess_data_for_evaluation.py --instance_labels`). `snemi_mito`
+  stays on connected components.
 - **Stored results**: a result, sample row or sweep of a dense dataset without `ignored_fraction`, or of a sliver
   dataset without `gt_slivers`, was scored before these rules and is computed again (`common.result_is_current`,
   `parameter_search.sweep_cache_is_current`, `sweep_is_done`).
 
 ## Tuning crops
 
-OOD datasets are never tuned on. The 3D and dense datasets tune on crops of up to 32 x 512 x 512 of their held-out
-data; where one center crop per volume does not represent the data, the crops are pinned in
-`evaluation/tuning_crops.json` (the `note` of an entry says how it was placed).
+OOD datasets are never tuned on. The 3D and dense datasets tune on the crops in `evaluation/tuning_crops.json`,
+which `evaluation/preprocess_data_for_evaluation.py --split val` places with the rule of the test crops (the `note`
+of an entry gives its numbers):
 
-- `plantseg_root`, `nucverse3d`, `gonuclear`, `celegans_atlas` and `embedseg_platy_nuclei` tune on up to 10 tiles
-  that are placed like their test crops (`tune_set.py`): tiles centered in the tuning region, without the tiles
-  below 20 % of the median object count, spread over the volumes and over the object counts
-  (`parameter_search.spread_tiles`). No model score enters the choice. The center crops of `plantseg_root` sit in
-  the dense core of the root (36 and 46 cells, while 72 of the 98 test crops hold at most 20), and one crop per
-  collection of `nucverse3d` made the glia slab a third of the tuning data (2 of its 54 test crops).
-- `nis3d` and `densecell` take all edge-aligned tiles of their slab (`tune_set.py`).
+- The crops tile the bounding box of the objects in the tuning region, for the dense datasets the largest box
+  inside the labelled core. The z axis is split into round(depth / 64) equal tiles, each in-plane axis into the
+  fewest equal tiles of at most 512 pixels. EM: a blank raw section splits the z axis.
+- Per dataset at most 10 tiles stay for the cells models and 5 for the organelle models, shared over the volumes in
+  proportion to their tiles. The sparse 3D datasets of the cells models take the tiles at evenly spaced ranks of
+  the object count (`parameter_search.spread_tiles`), so that they hold few to many objects like the test crops.
+  The other datasets take the tiles with the most objects, like their test crops. No model score enters the choice.
 - `cartocell` ships only two small validation volumes of another acquisition, so six of its 60 test volumes tune
-  instead (`common.CARTOCELL_TUNING_TEST_VOLUMES`, 9 tiles placed by hand); the test split holds the other 54.
+  instead (`common.CARTOCELL_TUNING_TEST_VOLUMES`); the two validation volumes get no crop
+  (`TUNING_VOLUMES_LEFT_OUT`) and the test split holds the other 54.
 - `platynereis_cells` is read inside the bounding boxes of its labels (`common.PLATYNEREIS_CELLS_VAL_ROIS`; half of
-  each tuning volume is an unlabelled halo) and tunes on the 6 tiles of these boxes. `synapsenet_compartments`
-  tunes on one tile per tuning tomogram, its whole tuning region.
+  each tuning volume is an unlabelled halo).
 - `orgline` is in the 2D pool because a third of its test images hold one organoid of about 100000 pixels, which
   needs a longer flow travel than any other 2D tuning dataset.
-- Of the 2D tuning samples, 31 have no labelled object and are not scored.
+- Of the 2D tuning samples, 28 have no labelled object and are not scored.
+- `histo_miner` is not tuned on: the dataset has a train and a validation folder only, and the validation
+  folder is its test split.
 
 After a change of the test or tuning crops:
 
 ```bash
-python tune_set.py candidates && python tune_set.py write        # only for the crops that tune_set.py places
-python ../evaluation/parameter_search.py prepare --sliver_sizes --threads 4 [-d <datasets>]   # about 5 minutes
+python ../evaluation/preprocess_data_for_evaluation.py --instance_labels   # only for a new data root or rule
+python ../evaluation/preprocess_data_for_evaluation.py                # the 3D test crops, first
+python ../evaluation/preprocess_data_for_evaluation.py --split val    # the 3D tuning crops
+python ../evaluation/preprocess_data_for_evaluation.py --sliver_sizes --n_workers 4 [-d <datasets>]   # about 5 minutes
 ```
 
 `tune_decoder.py` refuses stored predictions that belong to other tuning crops, so a checkpoint that was searched
@@ -73,11 +88,11 @@ before needs a new session folder (`-e`) for the datasets whose crops changed.
 
 | setting | segmentation | ranked by | tuning datasets | tuning samples |
 |---|---|---|---|---|
-| 2D | flow | mSA | 31 | 3609 |
-| 3D | flow | mSA (13 datasets), SA50 (1 dataset) | 14 | 105 |
-| dense (3D EM) | multicut | CREMI (label zero ignored) | 8 | 21 |
+| 2D | flow | mSA | 35 | 3488 |
+| 3D | flow | mSA (13 datasets), SA50 (1 dataset) | 14 | 84 |
+| dense (3D EM) | multicut | CREMI (label zero ignored) | 8 | 61 |
 
-Tuning samples are images (2D) or crops of up to 32 x 512 x 512 (3D, dense). OOD datasets are never tuned on.
+Tuning samples are images (2D) or crops of up to 64 x 512 x 512 (3D, dense). OOD datasets are never tuned on.
 
 ## Tuning data
 
@@ -93,12 +108,13 @@ Tuning samples are images (2D) or crops of up to 32 x 512 x 512 (3D, dense). OOD
 | `cpm17` | 32 | mSA | images | histopathology nuclei |
 | `cvz_fluo_cell` | 15 | mSA | images | fluorescence cells |
 | `cvz_fluo_dapi` | 9 | mSA | images | not in a panel |
+| `deepbacs_fluorescence` | 10 | mSA | images | fluorescence cells |
 | `deepbacs_label_free` | 3 | mSA | images | not in a panel |
+| `dsb` | 51 | mSA | images | fluorescence nuclei |
 | `dynamicnuclearnet` | 500 of 1417 | mSA | images | fluorescence nuclei |
 | `enseg` | 31 | mSA | images | not in a panel |
 | `flywing` | 252 | mSA | images | fluorescence cells |
 | `glysac` | 34 | mSA | images | histopathology nuclei |
-| `histo_miner` | 212 | mSA | images | histopathology nuclei |
 | `ifnuclei` | 5 | mSA | images | fluorescence nuclei |
 | `livecell` | 540 | mSA | images | label-free cells |
 | `microbeseg` | 5 | mSA | images | not in a panel |
@@ -116,6 +132,14 @@ Tuning samples are images (2D) or crops of up to 32 x 512 x 512 (3D, dense). OOD
 | `astih` | 5 | mSA | images | not in a panel |
 | `tumor_spheroid` | 2 | mSA | images | not in a panel |
 | `orgline` | 515 | mSA | images | label-free cells |
+| `cremi_2d` | 10 | mSA | images | not in a panel (mock 2D slices of `cremi`) |
+| `fafb_2d` | 10 | mSA | images | not in a panel (mock 2D slices of `fafb`) |
+| `hemibrain_2d` | 10 | mSA | images | not in a panel (mock 2D slices of `hemibrain`) |
+
+The `_2d` datasets are mock 2D slices: per dataset the 10 sections with the most objects of its 3D tuning crops,
+at least 4 sections apart inside one crop (`preprocess_data_for_evaluation.py --mock_2d`). They are tuning data
+only. `zebrafinch_j0126`, `liconn` and `xpress` have none: less than 95 % of their sections is labelled, so a
+correct object in a part without labels would count as a false positive.
 
 ### 3D (flow)
 
@@ -186,7 +210,7 @@ Extended Data Fig. 1 uses the same datasets. The EM cell datasets are scored for
 | label-free cells | OOD | `cellapp` | 184 | flow | mSA | - |
 | label-free cells | OOD | `bac_mother` | 534 | flow | mSA | - |
 | label-free cells | OOD | `ecoli_microcolony_lineage` | 156 | flow | mSA | - |
-| fluorescence nuclei | ID | `dsb` | 49 | flow | mSA | - |
+| fluorescence nuclei | ID | `dsb` | 49 | flow | mSA | 2D |
 | fluorescence nuclei | ID | `dynamicnuclearnet` | 717 | flow | mSA | 2D |
 | fluorescence nuclei | ID | `bmgd` | 69 | flow | mSA | 2D |
 | fluorescence nuclei | ID | `ifnuclei` | 37 | flow | mSA | 2D |
@@ -199,7 +223,7 @@ Extended Data Fig. 1 uses the same datasets. The EM cell datasets are scored for
 | fluorescence nuclei | OOD | `mif_tonsil` | 10 | flow | mSA | - |
 | fluorescence nuclei | OOD | `micro_bench` | 1105 | flow | mSA | - |
 | histopathology nuclei | ID | `glysac` | 25 | flow | mSA | 2D |
-| histopathology nuclei | ID | `histo_miner` | 212 | flow | mSA | 2D |
+| histopathology nuclei | ID | `histo_miner` | 212 | flow | mSA | - |
 | histopathology nuclei | ID | `monuseg` | 14 | flow | mSA | 2D |
 | histopathology nuclei | ID | `cpm17` | 32 | flow | mSA | 2D |
 | histopathology nuclei | ID | `puma` | 42 | flow | mSA | 2D |
@@ -215,7 +239,7 @@ Extended Data Fig. 1 uses the same datasets. The EM cell datasets are scored for
 | fluorescence cells | ID | `flywing` | 42 | flow | mSA | 2D |
 | fluorescence cells | ID | `omnipose_bact_fluor` | 17 | flow | mSA | 2D |
 | fluorescence cells | ID | `cvz_fluo_cell` | 23 | flow | mSA | 2D |
-| fluorescence cells | ID | `deepbacs_fluorescence` | 15 | flow | mSA | - |
+| fluorescence cells | ID | `deepbacs_fluorescence` | 15 | flow | mSA | 2D |
 | fluorescence cells | OOD | `covid_if_cells` | 44 | flow | mSA | - |
 | fluorescence cells | OOD | `hpa` | 9 | flow | mSA | - |
 | fluorescence cells | OOD | `medussa` | 51 | flow | mSA | - |

@@ -366,15 +366,44 @@ TNBC_MITO_EXCLUDED_TEST_IMAGES = ("R20_72_G01_2913_03.tif", "R20_72_G01_2913_05.
 # The tuning crops are not adjacent in z.
 U2OS_FIBSEM_NUCLEUS_ROOT = "u2os_fibsem_nucleus"
 U2OS_FIBSEM_NUCLEUS_TUNING_CROPS = ("05", "11", "17")
-# Mock 2d slices of the in-domain 3d nucleus sets, see 'parameter_search.py prepare'.
+# Mock 2d slices of the in-domain 3d nucleus sets, see 'preprocess_data_for_evaluation.py --mock_2d'.
 EM_NUCLEUS_MOCK_2D_ROOT = "em_nucleus_mock_2d"
 DATASETS_2D_EM_NUCLEUS_MOCK = [
     f"{name}_2d" for name in ("cellmap_nucleus", "fafb_nuclei", "microns_nuclei", "platynereis_nuclei")
 ]
 DATASETS_2D_EM_NUCLEUS = ["u2os_fibsem_nucleus"] + DATASETS_2D_EM_NUCLEUS_MOCK
 DATASETS_2D_EM = ["astih", "tumor_spheroid"] + DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS
+# Mock 2d slices of the 3d volumes that the mitochondria model and the cells model (neurites) tune on, so that the 2d
+# parameter searches cover these data, see 'preprocess_data_for_evaluation.py --mock_2d'. They are tuning data only:
+# they have no test slices and are in no test list. The sources are the in-domain 3d sets of the searches
+# (`parameter_search.FAMILY_IN_DOMAIN`), without the ones that are not fully annotated in 2d: mitoemv2_mossy is
+# annotated only inside the boutons, and less than 95 % of a section of zebrafinch_j0126, liconn and xpress is
+# labelled. A correct object in a part without labels would count as a false positive there.
+EM_MITO_MOCK_2D_ROOT = "em_mito_mock_2d"
+DATASETS_2D_EM_MITO_MOCK = [
+    f"{name}_2d" for name in (
+        "densecell_mito", "lucchi", "mitoem_human", "mitoem_rat", "mitoemv2_beta", "mitoemv2_jurkat",
+        "mitoemv2_macro", "mitoemv2_podo", "mitoemv2_sperm", "mitoemv2_stem", "asem_mito", "mitonet_kidney",
+        "snemi_mito",
+    )
+]
+EM_NEURITE_MOCK_2D_ROOT = "em_neurite_mock_2d"
+DATASETS_2D_EM_NEURITE_MOCK = [f"{name}_2d" for name in ("cremi", "fafb", "hemibrain")]
+DATASETS_2D_TUNING_ONLY = DATASETS_2D_EM_MITO_MOCK + DATASETS_2D_EM_NEURITE_MOCK
+# The folder of every mock 2d dataset in the data root.
+MOCK_2D_ROOTS = {
+    **{name: EM_NUCLEUS_MOCK_2D_ROOT for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: EM_MITO_MOCK_2D_ROOT for name in DATASETS_2D_EM_MITO_MOCK},
+    **{name: EM_NEURITE_MOCK_2D_ROOT for name in DATASETS_2D_EM_NEURITE_MOCK},
+}
 
-DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM
+DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY
+
+# The smallest object of the 2d ground truth in pixels of the stored image. The labels of many datasets hold stray
+# pixels next to an object, and a crop border leaves pieces of a few pixels of an object. Relabelling makes each of
+# them an object that no method can find (14 % of the fusionx objects, 11 % of the hpa objects). Smaller objects are
+# removed from the ground truth and from the segmentations, see `drop_small_objects`.
+MIN_OBJECT_SIZE_2D = 10
 
 # Ground-truth size floor that drops the crop-severed slivers relabelling promotes to objects. It
 # defines the ground truth, so it is measured, never tuned.
@@ -383,7 +412,7 @@ GT_MIN_SIZE_2D = {
     "deepbacs_label_free": 50, "deepbacs_fluorescence": 50, "dynamicnuclearnet": 50, "tissuenet": 10,
     "u20s": 10, "vicar": 25, "yeaz": 10, "probtem": 25, "tnbc_mito": 25, "elmi_mito": 25, "lewy_mito": 25,
     "perez_mito": 25, "cardiomyocyte_tem_mito": 25, "u2os_fibsem_nucleus": 25,
-    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK + DATASETS_2D_EM_MITO_MOCK},
 }
 
 # Light microscopy, 3d, grouped as the 2d datasets. nis3d is the Drosophila pair the loader trains on. Of MorphoNet
@@ -549,15 +578,17 @@ DATASETS_SA50 = {"cartocell"}
 # `exclude_slivers`. Their volumes are scored on crops of 32 slices, which cut almost every object (99 % of the
 # plantseg_root cells), and a part of the pieces is a sliver of a cell that lies outside the crop: a quarter of the
 # plantseg_root test objects has fewer than 500 voxels, the smallest whole cell of its tuning volumes has 31000.
-# These are the light microscopy volumes and densecell, i.e. the volumes the cells models segment with the
-# flow-based post-processing. The EM organelle volumes keep the scoring of their reported results.
-SLIVER_DATASETS = frozenset(DATASETS_3D_LM + ["densecell"])
+# These are the light microscopy volumes, densecell and the EM organelle volumes, i.e. all volumes that are scored
+# per object. In the EM organelle volumes up to 12 % of the objects are such pieces (malecns_nuclei, zheng_ca3_nuclei).
+SLIVER_DATASETS = frozenset(
+    DATASETS_3D_LM + ["densecell"] + DATASETS_3D_EM_MITO + DATASETS_3D_EM_MITO_SUPPLEMENTARY + DATASETS_3D_EM_NUCLEUS
+)
 # An object that a crop face cuts is a sliver if it is smaller than this fraction of the median object of its
 # dataset: the median over the ground-truth objects in all crops of the split, measured by
-# 'parameter_search.py prepare --sliver_sizes' and stored in sliver_sizes.json (SLIVER_SIZES). The bound defines the
-# ground truth, so it is measured and never tuned. It is one size per dataset and split, since the median of a
-# single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000 voxels, and a
-# tenth of that is more than the smallest whole cell.
+# 'preprocess_data_for_evaluation.py --sliver_sizes' and stored in sliver_sizes.json (SLIVER_SIZES). The bound
+# defines the ground truth, so it is measured and never tuned. It is one size per dataset and split, since the
+# median of a single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000
+# voxels, and a tenth of that is more than the smallest whole cell.
 SLIVER_FRACTION = 0.1
 # The label that the CREMI score does not score, for every dense dataset, see `cremi_metrics`.
 # Zero marks voxels without annotation: the unlabelled parts of a partially annotated volume (up to half of the
@@ -598,8 +629,7 @@ VAL_SPLITS.update({
     "dic_hepg2": "val", "bac_mother": "val", "plantseg_ovules": "val", "cshaper": "train", "mouse_embryo": "train",
     "mouse_embryo_membrane": "train", "mucic_mda231": "val", "blastospim": "val", "bbbc010": "val", "bbbc050": "train",
     "wing_disc": None, "embedseg_mouse_skull": None, "embedseg_platy_ish": None, "nis3d": None,
-    "humanneurons": None, "bbbc032": None, "bbbc033": None, "morphonet_patiria": None, "nus_organoids": None,
-    "microns_basil": None, "ionsem": None, "cortex_human_stg": None,
+    "bbbc032": None, "bbbc033": None,
 })
 
 # Volumes whose tuning data is a z-slab of the test volume, as (file name, z-slab), following the loader; the
@@ -618,18 +648,18 @@ LM_VAL_Z_SLABS = {
 
 # EM: None means the tuning data is a different region (EM_ROIS, EM_VOLUME_ROIS) or different files (see
 # _get_3d_em_data_paths) of the same dataset, both disjoint from the blind test region. fib25 has no validation data
-# and is not listed.
+# and is not listed. placenta_nucleus is not listed either: it has no annotated volume apart from its test volumes.
 VAL_SPLITS.update({
     name: None for name in (
         "cremi", "snemi", "axonem", "fafb", "hemibrain", "manc", "malecns", "wafer4", "minnie65",
         "zebrafinch_j0126", "zebrafinch_j0251", "wildenberg", "liconn", "xpress", "nisb", "platynereis_cells",
         "densecell", "synapsenet_compartments", *DATASETS_3D_EM_MITO, *DATASETS_3D_EM_MITO_SUPPLEMENTARY,
-        *DATASETS_3D_EM_NUCLEUS,
+        *(name for name in DATASETS_3D_EM_NUCLEUS if name != "placenta_nucleus"),
     )
 })
 # The 2d EM resolvers return their tuning images for any split other than 'test', and a None split resolves to
 # 'test', so they need 'val' here.
-VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM})
+VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY})
 
 # Histopathology tuning splits. The 'val' splits are the loader's validation data, 'train' is used where a
 # dataset has no val split (cpm17, monuseg, glysac); both are disjoint from the scored test split. pannuke
@@ -643,9 +673,8 @@ VAL_SPLITS.update({
 
 # The tuning slab for volumes with no splits, disjoint from the slab the evaluation scores. Indices
 # count from what load_volume keeps, so snemi starts at slice 70, and gonuclear skips its sparse start.
-VAL_Z_RANGE = {
-    "humanneurons": (0, 16),
-}
+# humanneurons has no tuning slab: it is out of domain and its whole volume is scored.
+VAL_Z_RANGE = {}
 
 # The regions of the EM volumes the evaluation scores ('test', blind for training) and the parameter search tunes on
 # ('val', the loader's validation region), as (z, y, x) slices in the cached volume. Datasets whose test and tuning
@@ -1369,9 +1398,16 @@ def _get_2d_data_paths(
         ]
         return sorted(tiles), sorted(tiles), "raw", "labels"
 
-    if dataset_name in DATASETS_2D_EM_NUCLEUS_MOCK:
+    if dataset_name in MOCK_2D_ROOTS:
+        if split == "test" and dataset_name in DATASETS_2D_TUNING_ONLY:
+            raise ValueError(f"'{dataset_name}' has tuning data only, see DATASETS_2D_TUNING_ONLY.")
         prefix = "test" if split == "test" else "val"
-        paths = sorted(glob(os.path.join(p, EM_NUCLEUS_MOCK_2D_ROOT, dataset_name, f"{prefix}_*.h5")))
+        paths = sorted(glob(os.path.join(p, MOCK_2D_ROOTS[dataset_name], dataset_name, f"{prefix}_*.h5")))
+        if not paths:
+            raise RuntimeError(
+                f"'{dataset_name}' has no slices. Write them with 'python preprocess_data_for_evaluation.py "
+                f"--mock_2d -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     if dataset_name == "u2os_fibsem_nucleus":
@@ -2268,8 +2304,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels/compartments"
 
     if dataset_name == "lucchi":
-        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS);
-        # 'load_volume' turns the binary labels into instances.
+        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS).
+        # Binary labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         path = em.lucchi.get_lucchi_paths(
             path=os.path.join(p, "lucchi"), split="train" if is_val else "test", download=download,
         )
@@ -2332,8 +2368,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "human_liver_em":
-        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255), which
-        # 'load_volume' turns into instances.
+        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255):
+        # 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = [
             em.human_liver_em.get_human_liver_em_data(os.path.join(p, "human_liver_em_boxes"), bbox, download=download)
             for bbox in HUMAN_LIVER_EM_BOXES["val" if is_val else "test"]
@@ -2356,8 +2392,8 @@ def _get_3d_em_data_paths(
         return [os.path.join(root, "microns1_im.h5")], [os.path.join(root, "microns1_mito.h5")], "main", "main"
 
     if dataset_name == "macrophage_a431_mito":
-        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels, which 'load_volume'
-        # turns into instances.
+        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels: 'load_volume' reads
+        # their instances, see NECK_WATERSHED_DATASETS.
         path = os.path.join(p, MACROPHAGE_A431_MITO_PATH)
         return [path], [path], "raw", "labels/mitochondria"
 
@@ -2439,7 +2475,7 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "placenta_nucleus":
-        # Both volumes are scored and also tune: the dataset has no other annotated volume.
+        # Both volumes are scored. The dataset has no other annotated volume, so it has no tuning data.
         paths = sorted(glob(os.path.join(p, PLACENTA_NUCLEUS_ROOT, "placenta*.h5")))
         return paths, paths, "raw", "labels/nuclei"
 
@@ -2469,7 +2505,7 @@ def _get_3d_em_data_paths(
 
     if dataset_name == "asem_mito":
         # The ASEM evaluation crops (64 and the 61 hold-out block), scored and tuned in the regions of
-        # EM_VOLUME_ROIS. Semantic labels, which 'load_volume' turns into instances.
+        # EM_VOLUME_ROIS. Semantic labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = datasets.asem.get_asem_paths(
             os.path.join(p, "asem"), list(ASEM_MITO_EVAL_VOLUMES), download=download, organelles="mito",
             bounding_boxes={volume: ASEM_MITO_BOXES[volume] for volume in ASEM_MITO_EVAL_VOLUMES},
@@ -2578,6 +2614,7 @@ def load_volume(
     z_range: Optional[Tuple[int, int]] = None,
     split: str = "test",
     crop_start: Optional[Tuple[int, ...]] = None,
+    trim_z: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Load a 3D volume, apply dataset-specific preprocessing, and center-crop.
 
@@ -2588,12 +2625,16 @@ def load_volume(
     'split' selects the test or the tuning region of the EM volumes, see EM_ROIS. 'z_range' restricts the
     volume to a z-slab before the center crop, which is how a dataset without splits holds tuning data out
     of the evaluated slab. See VAL_Z_RANGE. 'crop_start' places the crop at these stored array coordinates
-    instead of the center. See EVAL_CROPS.
+    instead of the center. See EVAL_CROPS. Without 'trim_z' the window keeps its slices without labels, so that
+    its z axis maps to the stored volume (preprocess_data_for_evaluation.py).
     """
     # Only the scored region is read: the dataset roi, the z-slab and the center crop are composed into one
     # window first, so the multi-gigavoxel connectome volumes are never loaded whole.
     raw_source = load_image(raw_path) if raw_key is None else open_file(raw_path, mode="r")[raw_key]
     label_source = load_image(label_path) if label_key is None else open_file(label_path, mode="r")[label_key]
+    if dataset_name in NECK_WATERSHED_DATASETS:
+        # The instances of the semantic labels. They exist only in the region of the split.
+        label_source = instance_label_source(dataset_name, label_path, split, label_source.shape)
     roi = em_roi(dataset_name, label_path, split)
     if crop_start is None:
         window = _read_window(label_source.shape, roi, z_range, crop_shape)
@@ -2662,7 +2703,7 @@ def load_volume(
 
     # Restrict to the annotated z-range. Interior empty slices stay, or the volume is not contiguous.
     annotated = np.any(labels != 0, axis=tuple(range(1, labels.ndim)))
-    if annotated.any():
+    if trim_z and annotated.any():
         z_start = int(np.argmax(annotated))
         z_stop = len(annotated) - int(np.argmax(annotated[::-1]))
         raw, labels = raw[z_start:z_stop], labels[z_start:z_stop]
@@ -3419,9 +3460,14 @@ def evaluate_samples(
         if dataset_name in LABELLED_ONLY_DATASETS:
             seg = keep_labelled_objects(seg, labels)
         if ndim == 2:
-            # The ground truth has no severed objects either, so predicting one is not a false positive.
+            # The ground truth has no small or severed objects either, so predicting one is not a false positive.
+            seg = drop_small_objects(seg, min_object_size_2d(dataset_name))
             seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
         else:
+            if dataset_name not in DATASETS_DENSE:
+                # The ground truth has no objects below this size either. The dense datasets keep every segment:
+                # a removed segment would become label zero, which the CREMI score counts as one segment.
+                seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
             if sample_slivers is not None:
                 # The slivers of cut objects are scored neither in the ground truth nor in the segmentation.
                 labels, seg, n_slivers = exclude_slivers(labels, seg, sample_slivers)
@@ -3665,7 +3711,14 @@ upscale_override = os.environ.get("EVAL_UPSCALE_2D")
 
 # The 2d datasets scored on the whole stored image instead of the center crop, e.g. the TEM benchmark images (most of
 # them 1024 x 1024, whose center crop drops half of the mitochondria).
-FULL_IMAGE_2D = frozenset(DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + list(GRID_TILE_SHAPE_2D) + ["hpa"])
+FULL_IMAGE_2D = frozenset(
+    DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + DATASETS_2D_TUNING_ONLY + list(GRID_TILE_SHAPE_2D) + ["hpa"]
+)
+
+# The smallest object of the 3d ground truth in voxels, for the datasets without a larger floor in GT_MIN_SIZE_3D.
+# It removes the pieces of a few voxels that the labels hold next to the objects, like MIN_OBJECT_SIZE_2D. The
+# segmentations of the datasets with instance metrics are filtered with it as well, see `drop_small_objects`.
+MIN_OBJECT_SIZE_3D = 10
 
 # Ground-truth size floor of 3d datasets whose instances come from semantic labels: the connected components of
 # a semantic mask include specks of a few voxels that are no objects.
@@ -3681,7 +3734,38 @@ GT_MIN_SIZE_3D = {
     "morphonet_patiria": 500,
     # The nuclei have at least 500 voxels; some labels are specks of a few voxels.
     "nus_organoids": 100,
+    # Specks of a few voxels next to the objects, which have thousands of voxels: 60 % of the labels of
+    # mitolab_salivary_gland, 28 % of embedseg_organoid, 22 % of wing_disc, 12 % of nucverse3d, 4 % of blastospim.
+    **{name: 100 for name in [
+        "mitolab_c_elegans", "mitolab_fly_brain", "mitolab_glycolytic_muscle", "mitolab_hela_cell",
+        "mitolab_salivary_gland", "embedseg_organoid", "wing_disc", "nucverse3d", "blastospim",
+    ]},
 }
+
+
+# The 3d mitochondria datasets with semantic labels whose instances come from the neck watershed. It separates
+# mitochondria that touch, which connected components would merge into one object. The instance labels are written
+# by 'preprocess_data_for_evaluation.py --instance_labels'. snemi_mito also has semantic labels and stays on
+# connected components: the watershed changes only two of its objects, and one of the two splits is doubtful.
+NECK_WATERSHED_DATASETS = ("lucchi", "asem_mito", "human_liver_em", "macrophage_a431_mito")
+INSTANCE_LABELS_ROOT = os.path.join(EVAL_CACHE_ROOT, "instance_labels")
+
+
+def instance_labels_path(dataset_name, label_path):
+    """Return the file with the instance labels of one volume of NECK_WATERSHED_DATASETS."""
+    return os.path.join(INSTANCE_LABELS_ROOT, dataset_name, f"{os.path.basename(label_path)}.h5")
+
+
+def instance_label_source(dataset_name, label_path, split, shape):
+    """Open the instance labels of the region of a split, as an array with the shape of the stored labels."""
+    path = instance_labels_path(dataset_name, label_path)
+    command = f"'python preprocess_data_for_evaluation.py --instance_labels -d {dataset_name}'"
+    if not os.path.exists(path):
+        raise RuntimeError(f"'{dataset_name}' has no instance labels at {path}. Write them with {command}.")
+    source = open_file(path, mode="r")
+    if split not in source or tuple(source[split].shape) != tuple(shape):
+        raise RuntimeError(f"The instance labels at {path} do not match the {split} labels. Rewrite them: {command}.")
+    return source[split]
 
 
 # The fixed crops per dataset: the crop shape of the dataset and the (crop start, crop shape) pairs per sample, in
@@ -3703,7 +3787,7 @@ def _read_crops(file_name):
 
 # The test crops replace the center crop, and also hold the rule that placed them and a note per dataset.
 EVAL_CROPS = _read_crops("eval_crops.json")
-# The tuning crops, see 'parameter_search.py prepare'.
+# The tuning crops, see 'preprocess_data_for_evaluation.py'.
 TUNING_CROPS = _read_crops("tuning_crops.json")
 
 
@@ -3829,6 +3913,23 @@ def apply_min_size(labels, min_size, dataset_name):
     return filtered
 
 
+def drop_small_objects(labels, min_size):
+    """Remove the objects with fewer than 'min_size' pixels, in a ground truth or a prediction."""
+    ids, sizes = object_sizes(labels)
+    small = ids[sizes < min_size]
+    if small.size == 0:
+        return labels
+    labels = labels.copy()
+    labels[np.isin(labels, small)] = 0
+    return labels
+
+
+def min_object_size_2d(dataset_name):
+    """The smallest scored object of a 2d dataset, in pixels of the image the methods segment (see UPSCALE_2D)."""
+    factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
+    return MIN_OBJECT_SIZE_2D * factor ** 2
+
+
 def drop_severed_objects(labels, min_size):
     """Drop the objects that a crop face cut down to a sliver, in a ground truth or a prediction.
 
@@ -3891,7 +3992,7 @@ def sliver_min_size(dataset_name, split="test"):
     except KeyError:
         raise RuntimeError(
             f"sliver_sizes.json has no size for the {split} split of '{dataset_name}'. "
-            f"Measure it with 'parameter_search.py prepare --sliver_sizes -d {dataset_name}'."
+            f"Measure it with 'preprocess_data_for_evaluation.py --sliver_sizes -d {dataset_name}'."
         )
 
 
@@ -4090,6 +4191,7 @@ def load_evaluation_sample_2d(
     elif dataset_name == "lewy_mito":
         labels = _lewy_mito_instances(labels)
     gt = connected_components(labels).astype("uint32")
+    gt = drop_small_objects(gt, MIN_OBJECT_SIZE_2D)
     gt = drop_severed_objects(gt, GT_MIN_SIZE_2D.get(dataset_name, 0))
     image = image[roi]
     factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
@@ -4109,7 +4211,7 @@ def load_evaluation_sample_3d(
         raw_path, label_path, raw_key, label_key, dataset_name, crop_shape, z_range=z_range, split=split,
         crop_start=crop_start,
     )
-    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, 0))
+    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, MIN_OBJECT_SIZE_3D))
     return raw, apply_min_size(labels, min_size, dataset_name), valid_roi
 
 
