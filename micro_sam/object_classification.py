@@ -19,7 +19,7 @@ from bioimage_cpp.transformation import resample
 from bioimage_cpp.utils import Blocking, take_dict
 
 from . import util
-from .v1.util import precompute_image_embeddings
+from .v2.util import DEFAULT_MODEL
 from .classical_features import compute_classical_object_features
 
 
@@ -328,7 +328,7 @@ def run_prediction_with_object_classifier(
     project_prediction: bool = True,
     ndim: Optional[int] = None,
     upsampler=None,
-    model_type: Optional[str] = None,
+    model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
 ) -> List[np.ndarray]:
     """Run prediction with a pretrained object classifier on a series of images.
@@ -346,6 +346,7 @@ def run_prediction_with_object_classifier(
             upsample the embeddings with the image as guidance instead of plain interpolation.
             Use the same setting that the classifier was trained with.
         model_type: The model family of `predictor`, used to pick the matching embedding function.
+            By default, the function uses the SAM2 model `DEFAULT_MODEL`.
         classical_features: The classical object features to append to the embedding features.
             Use the same features that the classifier was trained with.
 
@@ -356,8 +357,7 @@ def run_prediction_with_object_classifier(
     # Stored as {'rf': ..., 'model_spec': ...}; older files are a bare classifier.
     obj = load(rf_path)
     rf = obj["rf"] if isinstance(obj, dict) and "rf" in obj else obj
-    compute_embeddings = util.get_embedding_function(model_type) if model_type is not None \
-        else precompute_image_embeddings
+    compute_embeddings = util.get_embedding_function(model_type)
     predictions = []
     for image, segmentation in tqdm(
         zip(images, segmentations), total=len(images), desc="Run prediction with object classifier"

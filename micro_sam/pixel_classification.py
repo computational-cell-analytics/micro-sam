@@ -18,7 +18,7 @@ except ImportError:
 from bioimage_cpp.utils import Blocking
 
 from . import util
-from .v1.util import precompute_image_embeddings
+from .v2.util import DEFAULT_MODEL
 from .classical_features import compute_classical_pixel_features
 
 # Default in-plane grid size (longest side) for the per-pixel feature grid.
@@ -378,7 +378,7 @@ def run_training_with_pixel_classifier(
     random_state: Optional[int] = 0,
     upsampler=None,
     classical_features: Optional[Sequence[str]] = None,
-    model_type: Optional[str] = None,
+    model_type: str = DEFAULT_MODEL,
     **rf_kwargs,
 ):
     """Train a pixel classifier on a series of images and (sparse) annotations.
@@ -408,7 +408,7 @@ def run_training_with_pixel_classifier(
         classical_features: The classical filter features to append to the embedding features, a subset
             of `classical_features.PIXEL_FEATURES`. By default no classical features are used.
         model_type: The model family of `predictor`, used to pick the matching embedding function
-            (SAM1 / SAM2 / VFM). If not given, the SAM1 embedding function is used.
+            (SAM1 / SAM2 / VFM). By default, the function uses the SAM2 model `DEFAULT_MODEL`.
         rf_kwargs: Additional keyword arguments for the `RandomForestClassifier`.
 
     Returns:
@@ -419,8 +419,7 @@ def run_training_with_pixel_classifier(
             f"Expect the same number of images and annotations, got {len(images)}, {len(annotations)}."
         )
 
-    compute_embeddings = util.get_embedding_function(model_type) if model_type is not None \
-        else precompute_image_embeddings
+    compute_embeddings = util.get_embedding_function(model_type)
     all_features, all_labels = [], []
     for image, annotation in tqdm(
         zip(images, annotations), total=len(images), desc="Compute features for pixel classifier training"
@@ -473,7 +472,7 @@ def run_prediction_with_pixel_classifier(
     image_key: Optional[str] = None,
     ndim: Optional[int] = None,
     upsampler=None,
-    model_type: Optional[str] = None,
+    model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
 ) -> List[np.ndarray]:
     """Run prediction with a pretrained pixel classifier on a series of images.
@@ -488,7 +487,7 @@ def run_prediction_with_pixel_classifier(
             with the image as guidance instead of plain interpolation. Use the same setting that
             the classifier was trained with.
         model_type: The model family of `predictor`, used to pick the matching embedding function
-            (SAM1 / SAM2 / VFM). If not given, the SAM1 embedding function is used.
+            (SAM1 / SAM2 / VFM). By default, the function uses the SAM2 model `DEFAULT_MODEL`.
         classical_features: The classical filter features to append to the embedding features.
             Use the same features that the classifier was trained with.
 
@@ -498,8 +497,7 @@ def run_prediction_with_pixel_classifier(
     # Stored as {'rf': ..., 'model_spec': ...} by the GUI. Older or backend files are a bare classifier.
     obj = load(rf_path)
     rf = obj["rf"] if isinstance(obj, dict) and "rf" in obj else obj
-    compute_embeddings = util.get_embedding_function(model_type) if model_type is not None \
-        else precompute_image_embeddings
+    compute_embeddings = util.get_embedding_function(model_type)
     predictions = []
     for image in tqdm(images, total=len(images), desc="Run prediction with pixel classifier"):
         if isinstance(image, (str, os.PathLike)):
