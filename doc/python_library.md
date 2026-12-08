@@ -25,6 +25,7 @@ segmentation = automatic_instance_segmentation(predictor, segmenter, input_path=
 ```
 
 The functionality of the previous version for SAM1 models is in the `micro_sam.v1` subpackage, for example `micro_sam.v1.instance_segmentation` and `micro_sam.v1.training`.
+For a multi-GPU training example using this API, see the [LIVECell multi-GPU finetuning script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v1/specialists/training/light_microscopy/livecell_multi_gpu_finetuning.py).
 
 We provide jupyter notebooks that demonstrate how to use the library [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/notebooks), and example scripts [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples). You can find the full library documentation by scrolling to the end of this page.
 
@@ -83,3 +84,5 @@ To share your model, export it to the [BioImage.IO](https://bioimage.io) model f
 
 Check out [the finetuning notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) and [the finetuning examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for more details.
 The training needs a GPU for reasonable training times. The number of objects per image (`max_num_objects`), the batch size, the patch shape and the model size have a strong impact on the GPU memory that is needed. If the training runs out of memory, reduce them. You can find further information on model training in the [FAQ section](#fine-tuning-questions).
+
+`micro_sam.v2.training` also has functions for training on multiple GPUs: `train_sam2_multi_gpu`, `train_automatic_multi_gpu` and `train_joint_sam2_multi_gpu`. They train on the generalist training data (`input_path`), not on your own data loaders. Start them with `torchrun`, for example `torchrun --nproc_per_node=4 my_training_script.py`. See [the joint training script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v2/generalist/train_joint.py) for an example.
