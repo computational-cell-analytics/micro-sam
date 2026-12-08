@@ -912,7 +912,7 @@ def inference_object_classification(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to use: SAM1 ('vit_*'), SAM2 ('hvit_*') or a VFM (DINO / UNI) encoder. "
-    "By default the base backbone 'hvit_t' is used."
+    "By default the model of the annotators, 'hvit_t_cells', is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the SAM2 model from.")
 @click.option(
@@ -954,11 +954,9 @@ def precompute_embeddings(
 ):
     """Precompute image embeddings (and optionally the automatic-segmentation state)."""
     from .precompute_state import precompute_state
-    from .v2.util import DEFAULT_BASE_MODEL
 
     precompute_state(
-        input_path, embedding_path,
-        model_type=model_type or DEFAULT_BASE_MODEL, checkpoint_path=checkpoint_path,
+        input_path, embedding_path, model_type=model_type, checkpoint_path=checkpoint_path,
         pattern=pattern, key=key, ndim=ndim,
         precompute_autoseg_state=precompute_autoseg_state,
         prefer_decoder=prefer_decoder,

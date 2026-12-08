@@ -698,7 +698,7 @@ def precompute_state(
     input_path: Union[os.PathLike, str],
     output_path: Union[os.PathLike, str],
     pattern: Optional[str] = None,
-    model_type: str = "hvit_t",
+    model_type: Optional[str] = None,
     checkpoint_path: Optional[Union[os.PathLike, str]] = None,
     key: Optional[str] = None,
     ndim: Optional[int] = None,
@@ -725,7 +725,7 @@ def precompute_state(
         pattern: Glob pattern to select files in a folder. The embeddings will be computed
             for each of these files. To select all files in a folder pass "*".
         model_type: The model to use. Supports SAM1 ('vit_*'), SAM2 ('hvit_*') and VFM (DINO / UNI)
-            encoders. By default the `hvit_t` model is used.
+            encoders. By default the default model of the annotators (`hvit_t_cells`) is used.
         checkpoint_path: Path to a checkpoint for a custom model.
         key: The key to the input file. This is needed for container files (e.g. hdf5 or zarr)
             or to load several images as 3d volume. Provide a glob pattern, e.g. "*.tif", for this case.
@@ -750,8 +750,9 @@ def precompute_state(
         halo: The in-plane tile overlap. By default, the overlap of cached embeddings, or the default
             overlap for tiled embeddings.
     """
-    from .v2.util import resolve_default_tiling
+    from .v2.util import DEFAULT_MODEL, resolve_default_tiling
 
+    model_type = model_type or DEFAULT_MODEL
     is_sam2 = model_type.startswith("hvit")
     if precompute_autoseg_state and not is_sam2:
         raise ValueError(
