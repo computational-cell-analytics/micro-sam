@@ -141,10 +141,14 @@ def _interactive_options(f):
     "--prefer_decoder", is_flag=True, default=True, flag_value=False,
     help="Whether to use decoder based instance segmentation if the model has an additional decoder for that purpose."
 )
+@click.option(
+    "--view_decoder_predictions", is_flag=True, default=False,
+    help="Whether to show the decoder predictions as image layers. You must use a model with a decoder."
+)
 @_interactive_options
 def annotator_segmentation(
     input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo,
-    segmentation_result, segmentation_key, ndim, precompute_autoseg_state, prefer_decoder,
+    segmentation_result, segmentation_key, ndim, precompute_autoseg_state, prefer_decoder, view_decoder_predictions,
 ):
     """Interactively segment a 2d or 3d image."""
     _require_napari()
@@ -168,6 +172,7 @@ def annotator_segmentation(
         decoder_path=decoder_path,
         device=device,
         prefer_decoder=prefer_decoder,
+        view_decoder_predictions=view_decoder_predictions,
     )
 
 
@@ -477,14 +482,22 @@ def _resolve_output_paths(input_paths, output_path):
     return [os.path.join(output_folder, f"{Path(p).stem}.tif") for p in input_paths]
 
 
-def _view_result(image_path, key, segmentation):
-    """Open a napari viewer showing an image and a segmentation for a quick look at the result."""
+def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
+    """Open a napari viewer that shows an image and a segmentation, so that you can inspect the result.
+
+    If you pass a 'decoder_prediction_path', the viewer also shows the stored decoder predictions.
+    Napari reads them lazily from disk.
+    """
     import napari
     from .util import load_image_data
 
     image = load_image_data(image_path, key=key)
     viewer = napari.Viewer()
     viewer.add_image(image, name="image")
+    if decoder_prediction_path is not None:
+        from .visualization import add_decoder_predictions
+        from .precompute_state import open_decoder_predictions
+        add_decoder_predictions(viewer, open_decoder_predictions(decoder_prediction_path))
     viewer.add_labels(segmentation, name="segmentation")
     napari.run()
 
@@ -553,11 +566,16 @@ def _view_result(image_path, key, segmentation):
     help="Comma-separated devices for inference, e.g. 'cuda:0,cuda:1'. By default all visible GPUs are used."
 )
 @click.option("--view", is_flag=True, default=False, help="Whether to open the results in napari after segmentation.")
+@click.option(
+    "--view_decoder_predictions", is_flag=True, default=False,
+    help="Whether to also show the decoder predictions in napari. This flag also sets '--view'. "
+    "It does not work with '--engine amg'."
+)
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_segmentation(
     ctx, input_path, output_path, embedding_path, pattern, key, model_type, checkpoint_path,
-    tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view, verbose,
+    tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view, view_decoder_predictions, verbose,
 ):
     """Run automatic instance segmentation.
 
@@ -568,13 +586,20 @@ def inference_segmentation(
     to the segmenter.
     """
     import os
+    import shutil
 
     from tqdm import tqdm
 
-    from .util import load_image_data
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
+    from .util import load_image_data, make_temp_embedding_path
 
+    if view_decoder_predictions and engine == "amg":
+        raise click.UsageError(
+            "The engine 'amg' has no decoder, so '--view_decoder_predictions' cannot show its predictions. "
+            "Use '--engine ais' or '--engine apg'."
+        )
+    view = view or view_decoder_predictions
     if view:
         _require_napari()
     from .v1.automatic_segmentation import _get_inputs_from_paths
@@ -620,6 +645,11 @@ def inference_segmentation(
             os.makedirs(embedding_folder, exist_ok=True)
             embedding_fpath = os.path.join(embedding_folder, f"{os.path.splitext(os.path.basename(path))[0]}.zarr")
 
+        # Store the predictions in the embedding Zarr, so the annotator can reuse them. Otherwise, use a temporary Zarr.
+        decoder_prediction_path = None
+        if view_decoder_predictions:
+            decoder_prediction_path = embedding_fpath or make_temp_embedding_path()
+
         segmentation = automatic_instance_segmentation(
             predictor=predictor,
             segmenter=segmenter,
@@ -637,10 +667,13 @@ def inference_segmentation(
             batch_size=batch_size,
             devices=devices,
             verbose=verbose,
+            decoder_prediction_path=decoder_prediction_path,
             **generate_kwargs,
         )
         if view:
-            _view_result(path, key, segmentation)
+            _view_result(path, key, segmentation, decoder_prediction_path)
+        if decoder_prediction_path is not None and decoder_prediction_path != embedding_fpath:
+            shutil.rmtree(decoder_prediction_path, ignore_errors=True)
 
 
 @inference_group.command(

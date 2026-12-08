@@ -295,7 +295,7 @@ class AnnotatorState(metaclass=Singleton):
 
         # AIS: the decoder over the whole image / volume (per tile / z-block).
         device = next(self.decoder.parameters()).device
-        cache_autoseg_state(
+        return cache_autoseg_state(
             "ais", self.decoder, image_data, self.image_embeddings, save_path, ndim=ndim,
             model_type=resolved_model_type, device=device, devices=self.inference_devices,
             pbar_init=init_cb, pbar_update=pbar_update,
