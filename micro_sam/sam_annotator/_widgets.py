@@ -5453,7 +5453,8 @@ class AutoTrackWidget(AutoSegmentWidget):
         if track and state.committed_lineages:
             return _generate_message(
                 "error",
-                "Automatic tracking can only be called if you have not committed interactive tracking results yet.",
+                "Automatic tracking can only run before the first commit. "
+                "Restart the annotator to start a new tracking result.",
             )
 
         image_name = state.get_image_name(self._viewer)

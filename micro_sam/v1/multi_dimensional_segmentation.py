@@ -827,8 +827,11 @@ def get_napari_track_data(
     # The graph representation of napari uses the children as keys and the parents as values,
     # whereas our representation uses parents as keys and children as values.
     # Hence, we need to translate the representation.
+    # napari fails for a graph node without track data, e.g. a mother or daughter that the user erased.
+    present_ids = set(track_data[:, 0].astype(int).tolist())
     parent_graph = {
         child: [parent] for lineage in lineages for parent, children in lineage.items() for child in children
+        if parent in present_ids and child in present_ids
     }
 
     return track_data, parent_graph
@@ -883,6 +886,8 @@ def export_tracking_result_to_ctc(
     with open(os.path.join(tra_folder, "man_track.txt"), "w") as f:
         for label_id in sorted(first_frame.keys()):
             parent = child_to_parent.get(label_id, 0)
+            # The parent can be missing from the segmentation, e.g. if the user erased it.
+            parent = parent if parent in first_frame else 0
             f.write(f"{label_id} {first_frame[label_id]} {last_frame[label_id]} {parent}\n")
 
     # Write the per-frame masks, using uint16 if the track ids fit and uint32 otherwise.

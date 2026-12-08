@@ -123,6 +123,31 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         self.assertEqual(len(division), 1)
         self.assertEqual(sorted(division[0][1]), [2, 3])
 
+    def test_track_data_with_erased_tracks(self):
+        import os
+        import tempfile
+
+        from napari.layers import Tracks
+        from micro_sam.v1.multi_dimensional_segmentation import export_tracking_result_to_ctc, get_napari_track_data
+
+        # Track 1 divides into 2 and 3. The user erased daughter 3 and mother 4 of the division into 5 and 6.
+        seg = np.zeros((3, 8, 8), dtype="uint16")
+        seg[0, 2, 2] = 1
+        seg[1, 2, 2] = 1
+        seg[2, 1, 4] = 2
+        seg[2, 6, 6] = 5
+        lineages = [{1: [2, 3], 2: [], 3: []}, {4: [5, 6], 5: [], 6: []}]
+
+        track_data, parent_graph = get_napari_track_data(seg, lineages)
+        self.assertEqual(parent_graph, {2: [1]})
+        Tracks(track_data, graph=parent_graph)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            export_tracking_result_to_ctc(seg, lineages, tmp_dir)
+            with open(os.path.join(tmp_dir, "TRA", "man_track.txt")) as f:
+                rows = [line.split() for line in f.read().splitlines()]
+        self.assertEqual(rows, [["1", "0", "1", "0"], ["2", "2", "2", "1"], ["5", "2", "2", "0"]])
+
 
 if __name__ == "__main__":
     unittest.main()
