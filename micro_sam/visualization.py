@@ -1,6 +1,6 @@
-"""Visualization of the image embeddings."""
+"""Visualization of the image embeddings and the decoder predictions."""
 
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 
@@ -8,6 +8,9 @@ from sklearn.decomposition import PCA
 
 from . import util
 from .pixel_classification import compute_pixel_features
+
+if TYPE_CHECKING:
+    import napari
 
 
 def compute_feature_pca(
@@ -57,3 +60,34 @@ def compute_feature_pca(
         low, high = np.percentile(projected, [1, 99], axis=0)
         projected = np.clip((projected - low) / np.maximum(high - low, 1e-8), 0, 1)
     return projected.reshape(tuple(grid_shape) + (n_components,)).astype("float32")
+
+
+DECODER_PREDICTION_NAMES = ("foreground", "distance_z", "distance_y", "distance_x", "boundary")
+
+
+def add_decoder_predictions(viewer: "napari.viewer.Viewer", prediction) -> List["napari.layers.Image"]:
+    """Add the decoder predictions to a napari viewer, one image layer per channel.
+
+    The layers read the predictions lazily, so an on-disk prediction stays on disk until napari shows it.
+
+    Args:
+        viewer: The napari viewer.
+        prediction: The decoder predictions, shape (5, *spatial), for example the on-disk dataset from
+            `precompute_state.open_decoder_predictions`. The channels are the foreground probability,
+            the directed distances (z, y, x) and the boundary.
+
+    Returns:
+        The added image layers.
+    """
+    import dask.array as da
+
+    if prediction.shape[0] != len(DECODER_PREDICTION_NAMES):
+        raise ValueError(
+            f"The decoder predictions have {prediction.shape[0]} channels, but they must have "
+            f"{len(DECODER_PREDICTION_NAMES)} channels. Pass the predictions with the shape (5, *spatial)."
+        )
+    lazy_prediction = da.from_array(prediction, chunks=getattr(prediction, "chunks", "auto"))
+    return [
+        viewer.add_image(lazy_prediction[channel], name=f"decoder_{name}", visible=channel == 0)
+        for channel, name in enumerate(DECODER_PREDICTION_NAMES)
+    ]

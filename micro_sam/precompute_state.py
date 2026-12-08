@@ -300,6 +300,26 @@ def _load_ais_state_v2(save_path, key):
     }
 
 
+def open_decoder_predictions(save_path, state_index=None):
+    """Open the stored decoder predictions from the embedding Zarr.
+
+    The function does not load the predictions into memory.
+
+    Args:
+        save_path: The Zarr path that holds the predictions.
+        state_index: The slice index of a per-slice state, or None for the whole image / volume.
+
+    Returns:
+        The on-disk prediction dataset, shape (5, *spatial), or None if there are no predictions.
+    """
+    embeddings = util._open_embeddings(save_path, mode="r")
+    group = _get_autoseg_state_group(embeddings, "ais")
+    key = _autoseg_state_key(state_index)
+    if group is None or key not in group:
+        return None
+    return group[key]["prediction"]
+
+
 def _has_autoseg_state(save_path, mode, state_count=1):
     """Check cache completeness from Zarr metadata without loading state arrays or bitstreams."""
     if save_path is None or not os.path.exists(save_path):

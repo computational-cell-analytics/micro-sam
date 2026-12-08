@@ -174,6 +174,7 @@ def automatic_instance_segmentation(
     num_prefetch_workers: int = 4,
     num_write_workers: int = 2,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    decoder_prediction_path: Optional[Union[str, os.PathLike]] = None,
     **generate_kwargs,
 ) -> np.ndarray:
     """Run automatic instance segmentation for a single input and save the result.
@@ -216,6 +217,10 @@ def automatic_instance_segmentation(
             `batched_inference._volume_normalization_bounds`), computed from the input when not given.
             Pass the bounds of the whole volume when the input is only one block of it, so that a
             block of mostly background is not stretched to its own bounds.
+        decoder_prediction_path: The optional Zarr path for the decoder predictions. Open them with
+            `precompute_state.open_decoder_predictions`. The function frees the predictions from memory
+            after it stores them. Pass the embedding path, so that the annotation tools can reuse the
+            predictions. You cannot use this path with 'amg', because 'amg' has no decoder.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 
     Returns:
@@ -224,9 +229,13 @@ def automatic_instance_segmentation(
     import shutil
     import warnings
 
-    from ..util import load_image_data, make_temp_embedding_path, prepare_annotation_image
     from .util import precompute_image_embeddings
-    from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
+    from ..precompute_state import save_ais_state
+    from ..util import load_image_data, make_temp_embedding_path, prepare_annotation_image
+    from .instance_segmentation import (
+        UniSAM2InstanceSegmentation, amg_3d_segmentation, get_unisam2_segmentation_generator,
+        retile_instance_segmentation_generator,
+    )
 
     raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
     # Normalize the input the same way the annotation tools do: squeeze singleton axes and move a
@@ -268,6 +277,12 @@ def automatic_instance_segmentation(
     # Tiled APG encodes every block itself, unless there are cached embeddings to read them from.
     precompute_embeddings = getattr(segmenter, "_precompute_embeddings_in_frontend", True)
     takes_mode = getattr(segmenter, "_has_postprocessing_mode", True)
+
+    if decoder_prediction_path is not None and not is_decoder_based:
+        raise ValueError(
+            f"The segmenter {type(segmenter).__name__} has no decoder, so it has no decoder predictions. "
+            "Use the 'ais' or the 'apg' engine."
+        )
 
     if is_decoder_based:
         # One selection for the whole staged workflow; without either the segmenter's intent stands.
@@ -326,6 +341,21 @@ def automatic_instance_segmentation(
                 segmentation = segmenter.generate(mode=mode, **generate_kwargs)
             else:
                 segmentation = segmenter.generate(**generate_kwargs)
+            if decoder_prediction_path is not None:
+                prediction_segmenter = segmenter
+                if not isinstance(segmenter, UniSAM2InstanceSegmentation):
+                    # Tiled APG keeps no prediction of the whole image, so run the decoder once for it.
+                    prediction_segmenter = get_unisam2_segmentation_generator(
+                        segmenter._model, is_tiled=True, device=segmenter._device, inference_device=inference_devices,
+                    )
+                    prediction_segmenter.initialize(
+                        raw, ndim=ndim, image_embeddings=image_embeddings, tile_shape=tile_shape, halo=halo,
+                        batch_size=batch_size, devices=inference_devices,
+                        num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+                    )
+                model_type = getattr(predictor, "model_type", model_type)
+                save_ais_state(prediction_segmenter.get_state(), decoder_prediction_path, model_type=model_type)
+                prediction_segmenter.clear_state()
         finally:
             # Close all handles. Remove only a store created implicitly for this call.
             if image_embeddings is not None:

@@ -257,6 +257,27 @@ class Annotator(_AnnotatorBase):
         self._rebuild_for_ndim(ndim, force=True)
 
 
+def _store_decoder_predictions(state, image, ndim, model_type):
+    """Store the decoder predictions on disk and open them lazily."""
+    from ..precompute_state import open_decoder_predictions, save_ais_state
+
+    if state.decoder is None:
+        name = getattr(state.predictor, "model_type", model_type)
+        raise ValueError(
+            f"There is no decoder for the model '{name}', so the annotator cannot show the decoder predictions. "
+            "Use a model that has a decoder, with 'prefer_decoder=True'."
+        )
+
+    # The embedding Zarr caches the predictions for the automatic segmentation widget too.
+    save_path = state.embedding_path
+    segmenter = state._precompute_autoseg_state(image, ndim, save_path, model_type)
+    if save_path is None:
+        save_path = util.make_temp_embedding_path()
+        save_ais_state(segmenter.get_state(), save_path, model_type=getattr(state.predictor, "model_type", model_type))
+    segmenter.clear_state()
+    return open_decoder_predictions(save_path)
+
+
 def annotator(
     image: np.ndarray,
     *,
@@ -273,6 +294,7 @@ def annotator(
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
     prefer_decoder: bool = True,
+    view_decoder_predictions: bool = False,
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the annotation tool for a given image.
 
@@ -306,6 +328,9 @@ def annotator(
         prefer_decoder: Whether to use decoder based instance segmentation if
             the model used has an additional decoder for instance segmentation.
             By default, set to 'True'.
+        view_decoder_predictions: Whether to add the decoder predictions as image layers. You must use a model
+            with a decoder. The annotator stores the predictions in the embedding Zarr. If there is no embedding
+            path, it uses a temporary Zarr. Napari reads the predictions lazily from disk. By default, set to 'False'.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -344,6 +369,9 @@ def annotator(
         prefer_decoder=prefer_decoder,
         use_cli=True,
     )
+    decoder_predictions = None
+    if view_decoder_predictions:
+        decoder_predictions = _store_decoder_predictions(state, image, ndim, model_type)
 
     # Create or get viewer
     if viewer is None:
@@ -371,6 +399,13 @@ def annotator(
         tile_shape=tile_shape,
         halo=halo,
     )
+
+    # Add the layers last, so that the annotator does not use them as its image. Move them under the annotation layers.
+    if decoder_predictions is not None:
+        from ..visualization import add_decoder_predictions
+        layers = add_decoder_predictions(viewer, decoder_predictions)
+        sources = [viewer.layers.index(layer) for layer in layers]
+        viewer.layers.move_multiple(sources, viewer.layers.index("image") + 1)
 
     if return_viewer:
         return viewer
