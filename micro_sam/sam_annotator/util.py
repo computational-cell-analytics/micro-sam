@@ -226,6 +226,50 @@ def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
     viewer.layers["current_object"].refresh()
 
 
+def parse_label_ids(text: str) -> List[int]:
+    """Parse label ids from text, for example '3, 7 12-15'.
+
+    Args:
+        text: The label ids, separated by commas or spaces. A range 'a-b' includes both ends.
+
+    Returns:
+        The sorted label ids, without the background id 0.
+
+    Raises:
+        ValueError: If the text contains an invalid id or range.
+    """
+    label_ids = set()
+    for token in text.replace(",", " ").split():
+        start, sep, stop = token.partition("-")
+        if not start.isdigit() or (sep and not stop.isdigit()):
+            raise ValueError(f"'{token}' is not a valid id or range.")
+        start, stop = int(start), int(stop) if sep else int(start)
+        if stop < start:
+            raise ValueError(f"The range '{token}' is empty.")
+        label_ids.update(range(start, stop + 1))
+    label_ids.discard(0)
+    return sorted(label_ids)
+
+
+def remove_label_ids(layer: napari.layers.Labels, label_ids: List[int]) -> np.ndarray:
+    """Set all pixels of the given label ids in a label layer to 0.
+
+    The change goes into the edit history of the layer, so napari's undo restores it.
+
+    Args:
+        layer: The label layer.
+        label_ids: The label ids to remove.
+
+    Returns:
+        The label ids that were present in the layer and were removed.
+    """
+    mask = np.isin(layer.data, label_ids)
+    removed_ids = np.unique(layer.data[mask])
+    if removed_ids.size > 0:
+        layer.data_setitem(np.nonzero(mask), 0)
+    return removed_ids
+
+
 def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=True) -> None:
     """@private"""
     point_layer = viewer.layers["point_prompts"]
