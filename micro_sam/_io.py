@@ -11,6 +11,9 @@ An output path that ends with '.ome.zarr' stores a result as an ome-zarr label i
 - In a new file, as the root image, with a single scale level.
 Any other output path stores a result as an image file, by default a tif.
 
+A whole slide image (svs, ndpi or scn) is read by pyramid level with tifffile. The key selects the level:
+'0' is the full resolution and is used without a key. Each higher level has a lower resolution.
+
 An input can be a remote ome-zarr file, given as a URL with the protocol 's3', 'http' or 'https':
 - Remote data must be ome-zarr. A zarr file without ome-zarr metadata is not supported.
 - The access is anonymous.
@@ -33,6 +36,7 @@ import clearscale as cs
 import numpy as np
 import z5py
 import zarr
+import tifffile
 import imageio.v3 as imageio
 from elf.io import open_file
 
@@ -44,6 +48,7 @@ MAX_LISTED_KEYS = 10
 DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
 REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
+WSI_EXTENSIONS = (".svs", ".ndpi", ".scn")
 
 PathLike = Union[str, os.PathLike]
 
@@ -305,6 +310,49 @@ def load_container_data(
     return data if lazy_loading else data[:]
 
 
+def is_wsi(path) -> bool:
+    """Check if a path is a local whole slide image: an svs, ndpi or scn file.
+
+    Args:
+        path: The path to check.
+
+    Returns:
+        Whether the path is a whole slide image.
+    """
+    return isinstance(path, (str, os.PathLike)) and not is_remote(path) and str(path).lower().endswith(WSI_EXTENSIONS)
+
+
+def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool = False):
+    """Load a pyramid level of a whole slide image.
+
+    Only the main image of the slide is read: the largest image in the file, not its label, macro or thumbnail image.
+
+    Args:
+        path: The path to the whole slide image.
+        key: The pyramid level: '0' is the full resolution, and each higher level has a lower resolution.
+            If None, the full resolution is loaded.
+        lazy_loading: Whether to return the level as a zarr array that reads the tiles on demand.
+
+    Returns:
+        The image data, with the axes (y, x, channel) for an RGB slide.
+    """
+    with tifffile.TiffFile(path) as f:
+        series = max(range(len(f.series)), key=lambda i: np.prod(f.series[i].shape))
+    store = tifffile.imread(path, aszarr=True, series=series)
+    root = zarr.open(store, mode="r")
+    levels = ["0"] if _is_array(root) else sorted(root.keys(), key=int)
+    key = "0" if key is None else str(key)
+    if key not in levels:
+        store.close()
+        raise KeyError(f"'{path}' has no pyramid level '{key}'. Its levels are {_format_keys(levels)}.")
+    data = root if _is_array(root) else root[key]
+    if lazy_loading:
+        return data
+    data = data[:]
+    store.close()
+    return data
+
+
 def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...]:
     """Get the shape of image data without loading it.
 
@@ -317,6 +365,8 @@ def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...
     """
     if is_container(path):
         return tuple(load_container_data(path, key, lazy_loading=True).shape)
+    if is_wsi(path):
+        return tuple(load_wsi_data(path, key, lazy_loading=True).shape)
     if key is None:
         return tuple(imageio.improps(path).shape)
     with open_file(path, mode="r") as f:
