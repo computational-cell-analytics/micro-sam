@@ -43,7 +43,8 @@ KEY_HELP = (
     "For an ome-zarr file, it is the path or the name of an image, or the full path of an array. "
     "A file with several images needs a key. "
     "Without a key, an ome-zarr file loads the highest resolution of its image, "
-    "and a zarr / n5 file loads its single array."
+    "and a zarr / n5 file loads its single array. "
+    "For a whole slide image (svs / ndpi / scn), the pyramid level: '0', the default, is the full resolution."
 )
 SEGMENTATION_KEY_HELP = (
     "The key of the segmentation in container files. For an ome-zarr file, it is the path of a label image "
@@ -58,8 +59,8 @@ SELECT_HELP = (
     "The indices are pixel coordinates at this scale level."
 )
 INPUTS_HELP = (
-    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), folders, together with '--pattern', "
-    "or URLs of remote ome-zarr files ('s3', 'http' or 'https')"
+    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), whole slide images (svs, ndpi, scn), "
+    "folders, together with '--pattern', or URLs of remote ome-zarr files ('s3', 'http' or 'https')"
 )
 PATTERN_HELP = (
     "Glob pattern to select files in a folder, e.g. '*.tif' or '*.ome.zarr'. "

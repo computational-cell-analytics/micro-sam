@@ -444,7 +444,7 @@ def automatic_instance_segmentation(
     import warnings
 
     from .._io import (
-        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output,
+        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, is_wsi, load_output,
         resolve_selection, skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
@@ -470,7 +470,8 @@ def automatic_instance_segmentation(
     # is what the tiling decision and the segmenters need. An ome-zarr image gives its axes. For any other
     # input, 'ndim' disambiguates a 3d array; without it a trailing axis of size 2, 3 or 4 is taken as
     # channels and anything else as a volume.
-    raw, ndim, is_rgb, selection = load_input(input_path, key, selection, ndim)
+    # A whole slide image stays lazy: the tiled inference reads it tile by tile.
+    raw, ndim, is_rgb, selection = load_input(input_path, key, selection, ndim, lazy_loading=is_wsi(input_path))
     spatial_shape = raw.shape[:-1] if is_rgb else raw.shape
     mask = load_mask(mask_path, spatial_shape, mask_key=mask_key, selection=selection)
 
