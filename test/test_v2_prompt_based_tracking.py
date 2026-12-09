@@ -5,7 +5,9 @@ import pytest
 
 import torch
 
-from micro_sam.v2.prompt_based_tracking import OnDemandEmbeddings, _subset_embeddings
+from micro_sam.v2.prompt_based_tracking import (
+    FlatPlanes, OnDemandEmbeddings, PromptableTracking3D, _subset_embeddings,
+)
 
 IMAGE_SIZE = 32
 
@@ -110,5 +112,74 @@ def test_store_has_the_attributes_that_the_annotator_validates(tmp_path):
     assert attrs["input_size"] == IMAGE_SIZE
     assert list(attrs["original_size"]) == [16, 16]
     assert attrs["model_name"] == Encoder.model_type
+    assert attrs["precision"] == "fp32"
     # The annotator compares the signature with the one of the (T, Z, Y, X) image.
     assert attrs["data_signature"] == _compute_data_signature(volume.reshape(3, 4, 16, 16))
+
+
+def test_flat_planes_read_the_timeseries_lazily():
+    from micro_sam.util import _compute_data_signature
+
+    timeseries = make_volume().reshape(3, 4, 16, 16)
+    planes = FlatPlanes(timeseries)
+    assert planes.shape == (12, 16, 16) and planes.ndim == 3 and len(planes) == 12
+    np.testing.assert_array_equal(planes[6], timeseries[1, 2])
+    np.testing.assert_array_equal(planes[3:9], timeseries.reshape(12, 16, 16)[3:9])
+    assert _compute_data_signature(planes) == _compute_data_signature(timeseries)
+
+
+def test_on_compute_gets_the_planes_before_the_encoder(tmp_path):
+    encoder = Encoder()
+    embeddings = OnDemandEmbeddings(encoder, make_volume(), tmp_path / "embeddings.zarr", group_size=4, batch_size=2)
+    calls = []
+    embeddings.on_compute = lambda planes: calls.append((list(planes), len(encoder.batch_sizes)))
+    embeddings["features"][9]
+    assert calls == [([8, 9], 1)]
+
+
+def test_default_batch_size_is_the_recommended_one(tmp_path):
+    embeddings = OnDemandEmbeddings(Encoder(), make_volume(), tmp_path / "embeddings.zarr", group_size=4)
+    # A device without CUDA computes one plane at a time.
+    assert embeddings.batch_size == 1
+    assert embeddings.n_computed == 1
+
+
+def make_tracker(calls):
+    """Build a tracker whose volume segmentation only records its calls."""
+    tracker = PromptableTracking3D.__new__(PromptableTracking3D)
+    tracker.shape = (3, 4, 16, 16)
+    tracker._points, tracker._boxes = {}, {}
+    tracker._volumes, tracker._run_keys = {}, None
+
+    def segment(t):
+        calls.append(t)
+        mask = np.zeros(tracker.shape[1:], dtype=bool)
+        mask[t, :t + 1] = True
+        return mask
+
+    tracker._segment_timepoint = segment
+    tracker._segment_from_mask = lambda t, z, mask: segment(t)
+    return tracker
+
+
+def test_tracker_segments_a_volume_again_only_if_its_prompts_change():
+    calls = []
+    tracker = make_tracker(calls)
+    tracker.add_point_prompts(1, 2, np.array([[3.0, 4.0]]), np.array([1]))
+    first = tracker.segment_timepoint(1)
+    second = tracker.segment_timepoint(1)
+    assert calls == [1]
+    np.testing.assert_array_equal(first, second)
+
+    tracker.add_point_prompts(1, 3, np.array([[5.0, 6.0]]), np.array([0]))
+    tracker.segment_timepoint(1)
+    assert calls == [1, 1]
+
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[2, 2] = True
+    tracker._volume_from_mask(2, 1, mask)
+    tracker._volume_from_mask(2, 1, mask)
+    assert calls == [1, 1, 2]
+    mask[3, 3] = True
+    tracker._volume_from_mask(2, 1, mask)
+    assert calls == [1, 1, 2, 2]

@@ -10,6 +10,7 @@ through time follows an object that moves in z.
 """
 
 import os
+import hashlib
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -17,7 +18,7 @@ import numpy as np
 import torch
 
 from micro_sam.v2.normalization import VIDEO_PREPROCESSING
-from micro_sam.v2.util import _normalization_bounds_digest
+from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size
 from micro_sam.util import (
     _open_embeddings, _compute_data_signature, _create_dataset_with_data, make_temp_embedding_path,
 )
@@ -26,6 +27,37 @@ from micro_sam.v2.batched_inference import (
     _create_feature_dataset, _create_feature_levels, _forward_video_batch, _load_feature_levels,
     _prepare_video_frame, _volume_normalization_bounds,
 )
+
+
+class FlatPlanes:
+    """The planes of a 3d timeseries, (T, Z, Y, X), as a volume, (T * Z, Y, X), that reads its data lazily.
+
+    So a dask or zarr timeseries is not loaded into memory.
+
+    Args:
+        timeseries: The timeseries with the shape (T, Z, Y, X).
+    """
+
+    def __init__(self, timeseries):
+        if timeseries.ndim != 4:
+            raise ValueError(f"The timeseries has the shape {timeseries.shape}. It must have the shape (T, Z, Y, X).")
+        self.timeseries = timeseries
+        n_timepoints, self.n_planes = (int(size) for size in timeseries.shape[:2])
+        self.shape = (n_timepoints * self.n_planes, *(int(size) for size in timeseries.shape[2:]))
+        self.dtype = timeseries.dtype
+        self.ndim = 3
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            planes = range(*index.indices(self.shape[0]))
+            if not planes:
+                return np.zeros((0, *self.shape[1:]), dtype=self.dtype)
+            return np.stack([self[plane] for plane in planes])
+        t, z = divmod(int(index), self.n_planes)
+        return np.asarray(self.timeseries[t, z])
 
 
 class _OnDemandLevel:
@@ -53,19 +85,25 @@ class OnDemandEmbeddings(dict):
             temporary store.
         group_size: The number of planes in one group, e.g. the planes of one timepoint. A missing plane is
             computed together with its neighbors in the same group. None uses one group for all planes.
-        batch_size: The largest number of planes that the encoder computes at a time.
+        batch_size: The largest number of planes that the encoder computes at a time. None uses the
+            recommended batch size of the device.
     """
 
     def __init__(
         self, predictor, volume, save_path: Optional[Union[str, os.PathLike]] = None,
-        group_size: Optional[int] = None, batch_size: int = 8,
+        group_size: Optional[int] = None, batch_size: Optional[int] = None,
     ):
         self.volume = volume
         self.model = getattr(predictor, "model", predictor)
         self.image_size = int(predictor.image_size)
         self.n_planes = int(volume.shape[0])
         self.group_size = self.n_planes if group_size is None else int(group_size)
-        self.batch_size = batch_size
+        device = next(self.model.parameters()).device
+        if batch_size is None:
+            batch_size = recommend_batch_size(getattr(self.model, "model_type", ""), device, n_jobs=self.group_size)
+        self.batch_size = max(1, int(batch_size))
+        # Called with the planes before the encoder computes them, e.g. to show the progress.
+        self.on_compute = None
         self.bounds = _volume_normalization_bounds(volume)
         self.path = make_temp_embedding_path() if save_path is None else str(save_path)
         self.root = _open_embeddings(self.path, mode="a")
@@ -75,6 +113,8 @@ class OnDemandEmbeddings(dict):
             "model_name": getattr(self.model, "model_type", ""),
             "normalization": VIDEO_PREPROCESSING,
             "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
+            # The encoder precision changes the stored values, so planes of another precision do not match.
+            "precision": precision_name(device),
             # The annotator reads 'input_size' as the mark of a usable store.
             "input_size": self.image_size,
             "original_size": [int(size) for size in volume.shape[1:3]],
@@ -129,6 +169,8 @@ class OnDemandEmbeddings(dict):
         start = max(group_start, min(index - self.batch_size // 2, group_stop - self.batch_size))
         stop = min(start + self.batch_size, group_stop)
         planes = [plane for plane in range(start, stop) if not self._computed[plane]]
+        if self.on_compute is not None:
+            self.on_compute(planes)
 
         device = next(self.model.parameters()).device
         items = []
@@ -179,6 +221,9 @@ class PromptableTracking3D:
     The prompts of a timepoint give the volume of the object in it. The tracker propagates the object forward in
     time from the first prompted timepoint. A later prompted timepoint corrects the track.
 
+    The tracker keeps the volumes of its last run. A new run segments a volume again only if its prompts changed,
+    so a correction is fast on the timepoints that it does not change.
+
     Args:
         predictor: The SAM2 video predictor.
         timeseries: The timeseries with the shape (T, Z, Y, X). The tracker only reads its shape.
@@ -214,6 +259,8 @@ class PromptableTracking3D:
         )
         self._points = {}  # (t, z) -> list of (y, x, label)
         self._boxes = {}  # (t, z) -> list of boxes
+        # The volumes of the last run, packed: the key of the volume prompts -> packed boolean mask.
+        self._volumes, self._run_keys = {}, None
 
     def add_point_prompts(self, t: int, z: int, points: np.ndarray, point_labels: np.ndarray):
         """Add point prompts, (N, 2) in (y, x) order, on the plane z of the timepoint t."""
@@ -231,7 +278,7 @@ class PromptableTracking3D:
         self._boxes = {key: value for key, value in self._boxes.items() if key[0] != t}
 
     def reset_predictor(self):
-        """Remove all prompts and free the device memory of the propagation."""
+        """Remove all prompts and free the device memory of the propagation. The volumes of the last run stay."""
         self._points, self._boxes = {}, {}
         self._volume_segmenter.reset_predictor()
         self._time_segmenter.reset_predictor()
@@ -244,12 +291,34 @@ class PromptableTracking3D:
         self._volume_segmenter.release()
         self._volume_planes[:] = range(t * self.shape[1], (t + 1) * self.shape[1])
 
+    def _cached_volume(self, key, segment):
+        """Get the volume of the last run with the same prompts, or segment it."""
+        key = hashlib.sha1(repr(key).encode()).hexdigest()
+        packed = self._volumes.get(key)
+        if packed is None:
+            volume_mask = segment()
+            packed = np.packbits(volume_mask)
+            self._volumes[key] = packed
+        else:
+            volume_shape = self.shape[1:]
+            volume_mask = np.unpackbits(packed, count=int(np.prod(volume_shape))).reshape(volume_shape) == 1
+        if self._run_keys is not None:
+            self._run_keys.add(key)
+        return volume_mask
+
     def segment_timepoint(self, t: int) -> np.ndarray:
         """Segment the object at the timepoint t from the prompts on its planes, without tracking.
 
         Returns:
             The boolean mask of the object with the shape (Z, Y, X).
         """
+        prompts = (
+            [(key, [box.tolist() for box in boxes]) for key, boxes in self._boxes.items() if key[0] == t],
+            [(key, points) for key, points in self._points.items() if key[0] == t],
+        )
+        return self._cached_volume(("prompts", t, prompts), lambda: self._segment_timepoint(t))
+
+    def _segment_timepoint(self, t):
         self._enter_timepoint(t)
         segmenter = self._volume_segmenter
         for (prompt_t, z), boxes in self._boxes.items():
@@ -263,6 +332,10 @@ class PromptableTracking3D:
 
     def _volume_from_mask(self, t, z, mask):
         """Segment the volume of the object at a timepoint from its mask on one plane."""
+        mask_digest = hashlib.sha1(np.packbits(mask).tobytes()).hexdigest()
+        return self._cached_volume(("mask", t, z, mask_digest), lambda: self._segment_from_mask(t, z, mask))
+
+    def _segment_from_mask(self, t, z, mask):
         self._enter_timepoint(t)
         self._volume_segmenter.add_mask_prompts(frame_ids=z, masks=[mask], refine=False)
         return self._volume_segmenter.predict(early_stop_patience=self.z_patience) == 1
@@ -284,7 +357,14 @@ class PromptableTracking3D:
         """
         n_timepoints, n_planes, height, width = self.shape
         t_min, t_max = (0, n_timepoints - 1) if t_range is None else t_range
+        self._run_keys = set()
+        yield from self._propagate(t_min, t_max)
+        # Keep only the volumes of this run, which bounds the memory to one track.
+        self._volumes = {key: value for key, value in self._volumes.items() if key in self._run_keys}
+        self._run_keys = None
 
+    def _propagate(self, t_min, t_max):
+        n_timepoints, n_planes, height, width = self.shape
         time_segmenter = self._time_segmenter
         time_segmenter.release()
         prompted_volumes = {}

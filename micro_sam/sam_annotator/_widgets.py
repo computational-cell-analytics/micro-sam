@@ -7,6 +7,7 @@ import json
 import hashlib
 import threading
 import traceback
+import contextlib
 from pathlib import Path
 from typing import Optional
 import multiprocessing as mp
@@ -1016,6 +1017,32 @@ def _check_cancelled():
     """
     if CANCEL_JOB.is_set():
         raise JobCancelled()
+
+
+@contextlib.contextmanager
+def _report_plane_encoding(embeddings, pbar_signals, description):
+    """Show in the progress bar the timepoint whose planes the encoder computes on demand.
+
+    It also stops the job if the user closed napari, because the encoding of a timepoint takes long.
+
+    Args:
+        embeddings: The embeddings. Only the on-demand embeddings of a 3d timeseries report the encoding.
+        pbar_signals: The signals of the napari progress bar.
+        description: The description of the job.
+    """
+    if not hasattr(embeddings, "on_compute"):
+        yield
+        return
+
+    def on_compute(planes):
+        _check_cancelled()
+        pbar_signals.pbar_description.emit(f"{description}: encode timepoint {planes[0] // embeddings.group_size}")
+
+    embeddings.on_compute = on_compute
+    try:
+        yield
+    finally:
+        embeddings.on_compute = None
 
 
 def _progress_init(pbar_signals):
@@ -3884,13 +3911,22 @@ class UnifiedSegmentWidget(_WidgetBase):
             print("The track has no valid prompts on this timepoint. The annotator skips the segmentation.")
             return None
 
-        segmenter = state.interactive_segmenter
+        description = f"Segment object {track_id}"
+        pbar, pbar_signals = _create_pbar_for_threadworker(description)
+        segmenter, embeddings = state.interactive_segmenter, state.image_embeddings
 
         def segment():
-            self._push_prompts_3d(segmenter, plan)
-            return segmenter.segment_timepoint(t)
+            try:
+                with _report_plane_encoding(embeddings, pbar_signals, description):
+                    self._push_prompts_3d(segmenter, plan)
+                    return segmenter.segment_timepoint(t)
+            finally:
+                pbar_signals.pbar_stop.emit()
 
         def finish(mask):
+            if not mask.any():
+                show_info("The segmentation found no object on this timepoint. The annotator keeps the old mask.")
+                return
             layer.data[t][layer.data[t] == track_id] = 0
             layer.data[t][mask] = track_id
             layer.refresh()
@@ -3938,26 +3974,38 @@ class UnifiedSegmentWidget(_WidgetBase):
         if t_hi < t_lo:
             return None
 
-        pbar, pbar_signals = _create_pbar_for_threadworker(f"Track object {track_id}")
-        segmenter = state.interactive_segmenter
+        description = f"Track object {track_id}"
+        pbar, pbar_signals = _create_pbar_for_threadworker(description)
+        segmenter, embeddings = state.interactive_segmenter, state.image_embeddings
+        progress_update = _progress_update(pbar_signals)
+
+        def update_progress(n):
+            # The encoding of a timepoint changes the description.
+            pbar_signals.pbar_description.emit(description)
+            progress_update(n)
 
         def propagate():
             try:
-                self._push_prompts_3d(segmenter, plan)
-                pbar_signals.pbar_total.emit(segmenter.get_progress_total((t_lo, t_hi)))
-                return segmenter.predict(t_range=(t_lo, t_hi), update_progress=_progress_update(pbar_signals))
+                with _report_plane_encoding(embeddings, pbar_signals, description):
+                    self._push_prompts_3d(segmenter, plan)
+                    pbar_signals.pbar_total.emit(segmenter.get_progress_total((t_lo, t_hi)))
+                    return segmenter.predict(t_range=(t_lo, t_hi), update_progress=update_progress)
             finally:
                 pbar_signals.pbar_stop.emit()
 
         def finish(track):
+            # A division seeds two daughter tracks, so the user can continue from the division.
+            if division_frame is not None:
+                _update_lineage(self._viewer, mother=track_id)
+            if not any(mask.any() for mask in track.values()):
+                show_info("The tracking found no object. The annotator keeps the old track.")
+                return
             # A daughter starts on the timepoint after the division of its mother.
             mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
             layer.data[layer.data == track_id] = 0
             for t, mask in track.items():
                 if mother_division is None or t > mother_division:
                     layer.data[t][mask] = track_id
-            if division_frame is not None:
-                _update_lineage(self._viewer, mother=track_id)
             layer.refresh()
 
         return _start_job(self, propagate, finish, viewer=self._viewer)

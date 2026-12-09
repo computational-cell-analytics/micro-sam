@@ -237,10 +237,10 @@ class AnnotatorState(metaclass=Singleton):
 
             if ndim == 4:
                 # The encoder computes the planes that a track needs when the tracker reads them.
-                from micro_sam.v2.prompt_based_tracking import OnDemandEmbeddings
+                from micro_sam.v2.prompt_based_tracking import FlatPlanes, OnDemandEmbeddings
                 self.image_embeddings = OnDemandEmbeddings(
-                    self.predictor, np.asarray(image_data).reshape(-1, *image_data.shape[2:]),
-                    save_path=save_path, group_size=image_data.shape[1],
+                    self.predictor, FlatPlanes(image_data), save_path=save_path,
+                    group_size=image_data.shape[1], batch_size=batch_size,
                 )
             else:
                 self.image_embeddings = _comp_embed_fn(

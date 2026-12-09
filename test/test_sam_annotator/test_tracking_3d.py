@@ -12,7 +12,8 @@ SHAPE = (5, 4, 32, 32)
 class Tracker:
     """Records the prompts routed to the 3d tracker and returns a full mask for each timepoint."""
 
-    def __init__(self):
+    def __init__(self, found=True):
+        self.found = found
         self.point_calls, self.box_calls, self.predict_calls, self.timepoint_calls = [], [], [], []
 
     def reset_predictor(self):
@@ -29,11 +30,11 @@ class Tracker:
 
     def predict(self, t_range, update_progress=None):
         self.predict_calls.append(t_range)
-        return {t: np.ones(SHAPE[1:], dtype=bool) for t in range(t_range[0], t_range[1] + 1)}
+        return {t: np.full(SHAPE[1:], self.found) for t in range(t_range[0], t_range[1] + 1)}
 
     def segment_timepoint(self, t):
         self.timepoint_calls.append(t)
-        return np.ones(SHAPE[1:], dtype=bool)
+        return np.full(SHAPE[1:], self.found)
 
 
 def point_layer(data, labels=None, states=None, track_ids=None):
@@ -55,14 +56,15 @@ def box_layer(boxes=()):
     return Shapes(data=data or None, shape_type="rectangle", properties=properties, ndim=4)
 
 
-def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t=0):
+def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t=0, found=True):
     from micro_sam.sam_annotator import _widgets
 
     current_object = SimpleNamespace(data=np.zeros(SHAPE, dtype="uint32"), refresh=lambda: None)
     viewer = SimpleNamespace(layers={"current_object": current_object, "point_prompts": points, "prompts": shapes})
-    tracker = Tracker()
+    tracker = Tracker(found=found)
     state = SimpleNamespace(
         image_shape=SHAPE, current_track_id=track_id, lineage=lineage or {1: []}, interactive_segmenter=tracker,
+        image_embeddings=None,
     )
     signal = SimpleNamespace(emit=lambda *args: None)
     signals = SimpleNamespace(pbar_total=signal, pbar_description=signal, pbar_update=signal, pbar_stop=signal)
@@ -184,3 +186,40 @@ def test_timepoint_segmentation_only_changes_the_current_timepoint(monkeypatch):
     assert [call[0] for call in tracker.point_calls] == [3]
     assert (current_object.data[3] == 1).all()
     assert not current_object.data[:3].any() and not current_object.data[4:].any()
+
+
+def test_tracking_without_an_object_keeps_the_old_track(monkeypatch):
+    points = point_layer([[1, 2, 10, 12]])
+    widget, tracker, current_object, _, messages = make_widget(monkeypatch, points, box_layer(), found=False)
+    current_object.data[:] = 1
+
+    widget._run_tracking_3d()
+
+    assert tracker.predict_calls == [(1, SHAPE[0] - 1)]
+    assert (current_object.data == 1).all()
+    assert len(messages) == 1
+
+
+def test_timepoint_segmentation_without_an_object_keeps_the_old_mask(monkeypatch):
+    points = point_layer([[3, 2, 10, 12]])
+    widget, _, current_object, _, messages = make_widget(
+        monkeypatch, points, box_layer(), current_t=3, found=False,
+    )
+    current_object.data[3] = 1
+
+    widget._run_timepoint_segmentation()
+
+    assert (current_object.data[3] == 1).all()
+    assert len(messages) == 1
+
+
+def test_encoding_report_names_the_timepoint_and_resets():
+    from micro_sam.sam_annotator._widgets import _report_plane_encoding
+
+    descriptions = []
+    signals = SimpleNamespace(pbar_description=SimpleNamespace(emit=descriptions.append))
+    embeddings = SimpleNamespace(on_compute=None, group_size=4)
+    with _report_plane_encoding(embeddings, signals, "Track object 1"):
+        embeddings.on_compute([9, 10])
+    assert descriptions == ["Track object 1: encode timepoint 2"]
+    assert embeddings.on_compute is None
