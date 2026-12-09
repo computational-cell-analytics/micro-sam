@@ -311,7 +311,7 @@ def automatic_instance_segmentation(
     import warnings
 
     from .._io import (
-        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output,
+        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, is_wsi, load_output,
         skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
@@ -327,7 +327,10 @@ def automatic_instance_segmentation(
             return load_output(output_path, label_name, input_path, key)
     started = timestamp()
 
-    raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
+    # A whole slide image stays lazy: the tiled embeddings read it tile by tile.
+    raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(
+        input_path, key=key, lazy_loading=is_wsi(input_path)
+    )
     # Normalize the input the same way the annotation tools do: squeeze singleton axes and move a
     # channel axis to the trailing RGB position, so a channels-first (C, Y, X) array is read as an
     # image rather than a volume. The spatial shape below is then the real (y, x) / (z, y, x), which

@@ -25,6 +25,7 @@ The commands read these input data:
 - Container files: hdf5, zarr, OME-Zarr or n5. Use `-k` / `--key` to select the data in the file.
 - Folders with image or container files. Use `--pattern` to select the files, for example `--pattern '*.ome.zarr'`. Without a pattern, the commands use all image files in the folder, but no container files.
 - Remote OME-Zarr files, given as a URL that starts with `s3://`, `http://` or `https://`.
+- Whole slide images: svs, ndpi or scn. The commands use the full resolution. Use `-k` / `--key` to select a lower level of the image pyramid, for example `-k 1`. Level `0` is the full resolution.
 
 The key is optional for zarr, OME-Zarr and n5 files:
 - For an OME-Zarr file, the commands use the highest resolution of the image. For a segmentation input, for example `--segmentation_key`, they use the single label image in `labels/`, or the image if the file has no `labels/` group.

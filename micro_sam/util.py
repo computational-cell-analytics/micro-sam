@@ -39,7 +39,7 @@ from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
-from ._io import is_container, load_container_data
+from ._io import is_container, is_wsi, load_container_data, load_wsi_data
 
 try:
     # Avoid import warnigns from mobile_sam
@@ -671,7 +671,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
 
     Returns:
         A tuple of the normalized image, its spatial dimensionality (2 or 3), and whether
-        it has a trailing RGB channel axis.
+        it has a trailing RGB channel axis. An image that needs no change is returned as it is,
+        so a lazy array, e.g. a zarr array, is not loaded into memory.
 
     Raises:
         ValueError: If the (overridden) dimensionality cannot be applied to the image shape, or the
@@ -681,7 +682,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
         raise ValueError(f"Invalid ndim override: {ndim}. Expected None, 2 or 3.")
 
     input_ndim = image.ndim
-    image = np.squeeze(image)
+    if 1 in image.shape:
+        image = np.squeeze(image)
 
     # Forced 2D: read a 3D array as a 2D multi-channel image. The channel axis is taken to be the
     # smallest axis (so both channels-first (C, H, W) and channels-last (H, W, C) work); it is moved
@@ -911,10 +913,12 @@ def load_image_data(
         path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
             e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
             It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
+            A whole slide image (svs, ndpi or scn) is read by pyramid level.
         key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
             It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
             ome-zarr file, or the single array of a zarr or n5 file is loaded.
-        lazy_loading: Whether to lazyly load data. Only supported for n5 and zarr data.
+            For a whole slide image, it is the pyramid level: '0', the default, is the full resolution.
+        lazy_loading: Whether to lazyly load data. Only supported for n5, zarr and whole slide image data.
         is_segmentation: Whether the data is a segmentation. Without a key, the single label image of an ome-zarr
             file is then loaded instead of the image, if the file has a 'labels' group.
 
@@ -923,6 +927,8 @@ def load_image_data(
     """
     if is_container(path):
         return load_container_data(path, key, lazy_loading=lazy_loading, is_segmentation=is_segmentation)
+    if is_wsi(path):
+        return load_wsi_data(path, key, lazy_loading=lazy_loading)
 
     if key is None:
         image_data = imageio.imread(path)

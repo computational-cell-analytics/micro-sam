@@ -37,7 +37,8 @@ Examples:
 KEY_HELP = (
     "The key of the image data in container files, e.g. the internal path for hdf5 / zarr / n5. "
     "Without a key, an ome-zarr file loads the highest resolution of its image, "
-    "and a zarr / n5 file loads its single array."
+    "and a zarr / n5 file loads its single array. "
+    "For a whole slide image (svs / ndpi / scn), the pyramid level: '0', the default, is the full resolution."
 )
 SEGMENTATION_KEY_HELP = (
     "The key of the segmentation in container files. Without a key, an ome-zarr file loads the highest "
@@ -45,8 +46,8 @@ SEGMENTATION_KEY_HELP = (
     "and a zarr / n5 file loads its single array."
 )
 INPUTS_HELP = (
-    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), folders, together with '--pattern', "
-    "or URLs of remote ome-zarr files ('s3', 'http' or 'https')"
+    "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), whole slide images (svs, ndpi, scn), "
+    "folders, together with '--pattern', or URLs of remote ome-zarr files ('s3', 'http' or 'https')"
 )
 PATTERN_HELP = (
     "Glob pattern to select files in a folder, e.g. '*.tif' or '*.ome.zarr'. "
