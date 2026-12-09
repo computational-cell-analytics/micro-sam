@@ -427,10 +427,7 @@ class AnnotatorTracking(_AnnotatorBase):
     def _update_image(self):
         # The image can change between a 2d and a 3d timeseries.
         state = AnnotatorState()
-        if (
-            not state.skip_recomputing_embeddings and state.image_shape is not None
-            and len(state.image_shape) != self._ndim
-        ):
+        if state.image_shape is not None and len(state.image_shape) != self._ndim:
             # The new prompt layers read the lineage.
             self._init_track_state()
             self._rebuild_for_ndim(len(state.image_shape))
