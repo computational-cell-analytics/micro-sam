@@ -504,9 +504,17 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         """Train and return the classifier."""
         raise NotImplementedError
 
-    def _project_prediction(self, prediction, aux):
-        """Map the flat per-row prediction back to an image-shaped array, or None on failure."""
+    def _predict(self, rf, features, aux):
+        """Predict with the classifier and return an image-shaped prediction, or None on failure."""
         raise NotImplementedError
+
+    def _prepare_predict(self):
+        """Read the widgets in the main thread and return the prediction function for the background job.
+
+        Returns:
+            A function with the signature of `_predict` that does not access the widgets, or None on failure.
+        """
+        return self._predict
 
     def _extra_classification_sections(self):
         """Extra widgets/layouts shown above the settings dropdown (e.g. the segmentation selector)."""
@@ -1256,6 +1264,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if compute_labels is None:
             return None
         # The batch data of the other images; the current image always contributes its live annotations.
+        predict = self._prepare_predict()
+        if predict is None:
+            return None
         previous_features, previous_labels = self.batch_training_set(exclude_index=state.batch_index)
         n_components, random_state = self._get_n_components(), self._get_random_state()
         trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
@@ -1272,7 +1283,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 widgets._check_cancelled()
                 rf = self._train(features, labels, previous_features, previous_labels, n_components, random_state)
                 widgets._check_cancelled()
-                return features, (rf, aux, rf.predict(features))
+                return features, (rf, aux, predict(rf, features, aux))
             finally:
                 pbar_signals.pbar_stop.emit()
 
@@ -1292,7 +1303,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _predict_and_show(self, rf, features, aux, apply_to_volume=True):
         try:
-            prediction = rf.predict(features)
+            prediction = self._predict(rf, features, aux)
         except ValueError:
             return widgets._generate_message(
                 "error", "The loaded classifier does not match the current embeddings. Use the same model type."
@@ -1300,7 +1311,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
     def _show_prediction(self, rf, prediction, aux, apply_to_volume=True):
-        prediction = self._project_prediction(prediction, aux)
         if prediction is None:
             return None
         layer = self._viewer.layers["prediction"]
