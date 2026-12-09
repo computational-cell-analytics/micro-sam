@@ -129,6 +129,7 @@ tooltips = {
         "forward_classifier_state": "Use the annotations of all images. Clear to classify each image alone.",
         "segmentation": "The segmentation with the objects to classify.",
         "train_button": "Train and predict. Shortcut: Shift + T.",
+        "predict_button": "Predict with the current classifier. Add annotations to train. Shortcut: Shift + T.",
         "clear_button": "Clear the annotations and the prediction. Shortcut: Shift + C.",
         "apply_to_volume": "Predict and clear in the full volume. Clear: current slice only.",
         "use_top_features_pixel": "Reduce the features with PCA.",

@@ -57,16 +57,14 @@ def test_batch_object_classifier_navigation(make_napari_viewer_proxy, wait_for_j
         state.widgets["batch_next"]()
         wait_for_job()
 
-        # The prediction, the classifier and the accumulated features/labels are saved.
+        # The prediction, the classifier and the training data are saved.
         assert os.path.exists(os.path.join(output_folder, "prediction_00000.tif"))
-        assert os.path.exists(os.path.join(output_folder, "features.npy"))
-        assert os.path.exists(os.path.join(output_folder, "labels.npy"))
         rf_path = os.path.join(output_folder, "rf.joblib")
         assert os.path.exists(rf_path)
         stored = load(rf_path)
         assert "rf" in stored and "model_spec" in stored
-        # Two labeled objects were accumulated into the running training set.
-        assert np.load(os.path.join(output_folder, "labels.npy")).shape[0] == 2
+        # The training data has the two labeled objects of image 0.
+        assert load(os.path.join(output_folder, "training_data.joblib"))["00000"][1].shape[0] == 2
 
         # We advanced to the second image. With state forwarding on (the default), the carried-forward
         # classifier auto-predicts on it without any new annotations.
@@ -108,7 +106,7 @@ def test_batch_pixel_classifier_navigation(make_napari_viewer_proxy, wait_for_jo
 
         assert os.path.exists(os.path.join(output_folder, "prediction_00000.tif"))
         assert os.path.exists(os.path.join(output_folder, "rf.joblib"))
-        assert os.path.exists(os.path.join(output_folder, "features.npy"))
+        assert os.path.exists(os.path.join(output_folder, "training_data.joblib"))
         # With state forwarding on (the default), advancing auto-predicts on the second image.
         np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
         assert viewer.layers["prediction"].data.sum() > 0
@@ -147,7 +145,7 @@ def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, w
         wait_for_job()
         assert viewer.layers["annotations"].data.sum() == 0  # no annotations on image 1
         assert viewer.layers["prediction"].data.sum() > 0  # ...but it is predicted
-        assert state.batch_training_data[0][1].shape[0] == 2
+        assert state.batch_training_data["00000"][1].shape[0] == 2
 
         viewer.close()
 
@@ -248,7 +246,7 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         # Going back from the first image does nothing.
         state.widgets["batch_previous"]()
         wait_for_job()
-        assert state.batch_index == 0
+        assert state.batch_item == "00000"
 
         # Annotate image 0 without training: leaving it retrains, so the saved classifier includes it.
         viewer.layers["annotations"].data = ann0
@@ -257,19 +255,19 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         assert os.path.exists(os.path.join(output_folder, "annotations_00000.tif"))
         assert load(os.path.join(output_folder, "rf.joblib"))["rf"] is not None
         assert imageio.imread(os.path.join(output_folder, "prediction_00000.tif")).any()
-        assert state.batch_training_data[0][1].shape[0] == 4
+        assert state.batch_training_data["00000"][1].shape[0] == 4
 
         viewer.layers["annotations"].data = ann1
         state.widgets["batch_next"]()
         wait_for_job()
-        assert state.batch_index == 2
+        assert state.batch_item == "00002"
 
         # Go back twice: image 0 shows its own annotations and segmentation again.
         state.widgets["batch_previous"]()
         wait_for_job()
         state.widgets["batch_previous"]()
         wait_for_job()
-        assert state.batch_index == 0
+        assert state.batch_item == "00000"
         np.testing.assert_array_equal(viewer.layers["image"].data, images[0])
         np.testing.assert_array_equal(viewer.layers["segmentation"].data, segmentations[0])
         np.testing.assert_array_equal(viewer.layers["annotations"].data, ann0)
@@ -279,10 +277,11 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         viewer.layers["annotations"].data = _object_annotations(segmentations[0], 2)
         state.widgets["batch_next"]()
         wait_for_job()
-        assert state.batch_index == 1  # visited items are not skipped
-        assert sorted(state.batch_training_data) == [0, 1]
-        assert state.batch_training_data[0][1].shape[0] == 2
-        assert np.load(os.path.join(output_folder, "labels.npy")).shape[0] == 4
+        assert state.batch_item == "00001"  # visited items are not skipped
+        assert sorted(state.batch_training_data) == ["00000", "00001"]
+        assert state.batch_training_data["00000"][1].shape[0] == 2
+        saved = load(os.path.join(output_folder, "training_data.joblib"))
+        assert sum(labels.shape[0] for _, labels, _ in saved.values()) == 4
         np.testing.assert_array_equal(viewer.layers["annotations"].data, ann1)
 
         viewer.close()
@@ -309,7 +308,7 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
 
         state.widgets["batch_next"]()
         wait_for_job()
-        n_rows = state.batch_training_data[0][1].shape[0]
+        n_rows = state.batch_training_data["00000"][1].shape[0]
         state.widgets["batch_previous"]()
         wait_for_job()
         np.testing.assert_array_equal(viewer.layers["image"].data, images[0])
@@ -319,7 +318,7 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         # Leaving again without changes keeps the same training data.
         state.widgets["batch_next"]()
         wait_for_job()
-        assert state.batch_training_data[0][1].shape[0] == n_rows
+        assert state.batch_training_data["00000"][1].shape[0] == n_rows
 
         viewer.close()
 
@@ -385,4 +384,45 @@ def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, wait_
         wait_for_job()
         assert load(os.path.join(tmpdir, "results", "rf.joblib"))["rf"].named_steps["pca"].n_components == 8
 
+        viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job):
+    """A later session with the same output folder trains on the training data of the earlier session."""
+    images = _images(3)
+    ann = np.zeros((256, 256), dtype="uint32")
+    ann[10:60, 10:60] = 1
+    ann[120:170, 120:170] = 2
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_folder = os.path.join(tmpdir, "results")
+        viewer = make_napari_viewer_proxy()
+        viewer = batch_pixel_classifier(
+            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+        )
+        viewer.layers["annotations"].data = ann
+        AnnotatorState().widgets["batch_next"]()
+        wait_for_job()
+        n_rows = AnnotatorState().batch_training_data["00000"][1].shape[0]
+        viewer.close()
+
+        # The new session skips image 0. It trains on the saved data of image 0 and predicts on image 1.
+        viewer = make_napari_viewer_proxy()
+        viewer = batch_pixel_classifier(
+            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True, skip_done=True,
+        )
+        state = AnnotatorState()
+        assert state.batch_item == "00001"
+        np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
+        assert state.batch_training_data["00000"][1].shape[0] == n_rows
+        assert state.pixel_rf is not None
+        assert viewer.layers["prediction"].data.any()
+
+        # Annotate image 1 and leave it. The saved training data now has both images.
+        viewer.layers["annotations"].data = ann
+        state.widgets["batch_next"]()
+        wait_for_job()
+        assert sorted(load(os.path.join(output_folder, "training_data.joblib"))) == ["00000", "00001"]
         viewer.close()
