@@ -98,3 +98,17 @@ def test_subset_reads_the_planes_of_its_index_list(tmp_path):
     indices[1] = 10
     np.testing.assert_array_equal(subset["features"][1], embeddings["features"][10])
     np.testing.assert_array_equal(subset["fpn"][0][0], embeddings["fpn"][0][3])
+
+
+def test_store_has_the_attributes_that_the_annotator_validates(tmp_path):
+    from micro_sam.util import _compute_data_signature, _open_embeddings
+
+    volume, path = make_volume(), tmp_path / "embeddings.zarr"
+    OnDemandEmbeddings(Encoder(), volume, path, group_size=4)
+
+    attrs = _open_embeddings(str(path), mode="r").attrs
+    assert attrs["input_size"] == IMAGE_SIZE
+    assert list(attrs["original_size"]) == [16, 16]
+    assert attrs["model_name"] == Encoder.model_type
+    # The annotator compares the signature with the one of the (T, Z, Y, X) image.
+    assert attrs["data_signature"] == _compute_data_signature(volume.reshape(3, 4, 16, 16))

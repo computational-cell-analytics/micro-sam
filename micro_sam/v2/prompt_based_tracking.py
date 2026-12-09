@@ -75,6 +75,9 @@ class OnDemandEmbeddings(dict):
             "model_name": getattr(self.model, "model_type", ""),
             "normalization": VIDEO_PREPROCESSING,
             "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
+            # The annotator reads 'input_size' as the mark of a usable store.
+            "input_size": self.image_size,
+            "original_size": [int(size) for size in volume.shape[1:3]],
         }
         if "computed" in self.root:
             for key, value in signature.items():
