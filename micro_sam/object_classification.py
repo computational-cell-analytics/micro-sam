@@ -19,7 +19,7 @@ from bioimage_cpp.transformation import resample
 from bioimage_cpp.utils import Blocking, take_dict
 
 from . import util
-from .v2.util import DEFAULT_MODEL
+from .v2.util import DEFAULT_MODEL, resolve_default_tiling
 from .classical_features import compute_classical_object_features
 
 
@@ -316,7 +316,6 @@ def project_prediction_to_segmentation(
 
 # TODO handle images / segmentations as file paths
 # TODO think about the function signature, specially how exactly we pass model and optional embedding path.
-# TODO halo and tile shape
 # TODO add heuristic for ndim
 def run_prediction_with_object_classifier(
     images: Sequence[Union[str, os.PathLike, np.ndarray]],
@@ -327,6 +326,8 @@ def run_prediction_with_object_classifier(
     segmentation_key: Optional[str] = None,
     project_prediction: bool = True,
     ndim: Optional[int] = None,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
     upsampler=None,
     model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
@@ -342,6 +343,10 @@ def run_prediction_with_object_classifier(
         segmentation_key:
         project_prediction:
         ndim:
+        tile_shape: The in-plane tile shape for computing the embeddings. By default, the tiling of the annotation
+            tools is used: images larger than `DEFAULT_TILING_THRESHOLD` in-plane are tiled. Pass (0, 0) to turn
+            tiling off.
+        halo: The in-plane overlap of the tiles. By default, the overlap of the annotation tools is used.
         upsampler: An optional upsampler (see `upsampling.get_upsampler`) to
             upsample the embeddings with the image as guidance instead of plain interpolation.
             Use the same setting that the classifier was trained with.
@@ -369,7 +374,11 @@ def run_prediction_with_object_classifier(
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         segmentation = util.match_image_shape(segmentation, image.shape[:this_ndim])
-        embeddings = compute_embeddings(predictor, image, verbose=False, ndim=this_ndim)
+        # Tile in the same way as the annotation tools, so the features match those of the GUI.
+        this_tile_shape, this_halo = resolve_default_tiling(image.shape[:this_ndim], tile_shape, halo)
+        embeddings = compute_embeddings(
+            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        )
         use_image = upsampler is not None or classical_features is not None
         seg_ids, features = compute_object_features(
             embeddings, segmentation, verbose=False, image=image if use_image else None,

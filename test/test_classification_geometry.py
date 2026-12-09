@@ -12,7 +12,7 @@ import numpy as np
 
 from bioimage_cpp.utils import Blocking
 
-from micro_sam.pixel_classification import compute_pixel_features
+from micro_sam.pixel_classification import compute_pixel_features, project_prediction_to_image
 from micro_sam.object_classification import compute_object_features
 
 IMAGE_SHAPE = (48, 64)  # Non-square, so a quarter of the square embedding is padding.
@@ -119,3 +119,55 @@ def test_object_area_is_pixel_count(mode):
 
     assert seg_ids.tolist() == list(range(1, segmentation.max() + 1))
     assert np.array_equal(features[:, 0], np.full(len(seg_ids), expected_size))
+
+
+@pytest.mark.parametrize("shape,halo", [((1000, 1300), (32, 32)), ((1000, 1300), (0, 0)), ((520, 770), (64, 64))])
+def test_tiled_pixel_features_cover_the_image(shape, halo):
+    # Includes thin edge tiles (520 = 2 * 256 + 8) and tiling without overlap.
+    embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=halo)
+    features, grid_shape = compute_pixel_features(embeddings, shape, max_grid_size=128, verbose=False)
+    assert features.shape == (grid_shape[0] * grid_shape[1], N_CHANNELS)
+    assert np.allclose(features, 1.0), f"tiled features have gaps or wrong weights: {features.min()}, {features.max()}"
+
+
+def test_tiled_pixel_features_blend_over_the_overlap():
+    # Each tile has a different constant embedding: the features must change gradually across the
+    # overlap of two tiles, without a jump at the tile border (issue #219).
+    shape, tile_shape, halo = (256, 512), (256, 256), (64, 64)
+    embeddings = _tiled_embeddings(shape, tile_shape=tile_shape, halo=halo)
+    embeddings["features"]["1"] = embeddings["features"]["1"] * 2.0
+    features, grid_shape = compute_pixel_features(embeddings, shape, max_grid_size=512, verbose=False)
+    row = features.reshape(grid_shape + (N_CHANNELS,))[grid_shape[0] // 2, :, 0]
+
+    assert np.isclose(row[0], 1.0) and np.isclose(row[-1], 2.0)
+    assert np.all(np.diff(row) >= -1e-6), "the blended features must increase monotonically"
+    # The transition spans the full overlap (2 * halo cells), so no step between neighbour cells is large.
+    assert np.abs(np.diff(row)).max() < 2.0 / (2 * halo[1])
+
+
+def test_project_prediction_to_image_is_smooth():
+    # Class 5 on the left half of the grid and class 9 on the right half.
+    grid_shape, image_shape = (4, 8), (40, 80)
+    probabilities = np.zeros(grid_shape + (2,), dtype="float32")
+    probabilities[:, :4, 0], probabilities[:, 4:, 1] = 1.0, 1.0
+    classes = np.array([5, 9], dtype="uint8")
+
+    prediction = project_prediction_to_image(probabilities.reshape(-1, 2), classes, grid_shape, image_shape)
+    assert prediction.shape == image_shape and prediction.dtype == classes.dtype
+    assert (prediction[:, :40] == 5).all() and (prediction[:, 40:] == 9).all()
+
+    # The result does not depend on the row blocks.
+    rng = np.random.default_rng(0)
+    probabilities = rng.random((grid_shape[0] * grid_shape[1], 2)).astype("float32")
+    full = project_prediction_to_image(probabilities, classes, grid_shape, image_shape, block_rows=1000)
+    blocked = project_prediction_to_image(probabilities, classes, grid_shape, image_shape, block_rows=7)
+    assert (full == blocked).all()
+
+
+def test_project_prediction_to_image_3d():
+    grid_shape, image_shape = (2, 4, 4), (2, 16, 16)
+    probabilities = np.zeros(grid_shape + (2,), dtype="float32")
+    probabilities[0, ..., 0], probabilities[1, ..., 1] = 1.0, 1.0
+    prediction = project_prediction_to_image(probabilities.reshape(-1, 2), np.array([1, 2]), grid_shape, image_shape)
+    assert prediction.shape == image_shape
+    assert (prediction[0] == 1).all() and (prediction[1] == 2).all()
