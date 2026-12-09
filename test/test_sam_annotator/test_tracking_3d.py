@@ -68,13 +68,17 @@ def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t
     signals = SimpleNamespace(pbar_total=signal, pbar_description=signal, pbar_update=signal, pbar_stop=signal)
     mothers, messages = [], []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, signals))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, signals))
+    # Run the background job in the calling thread.
+    monkeypatch.setattr(
+        _widgets, "_start_job", lambda widget, work, on_done=None, viewer=None: on_done(work()),
+    )
     monkeypatch.setattr(_widgets, "show_info", messages.append)
     monkeypatch.setattr(_widgets, "_update_lineage", lambda viewer, mother: mothers.append(mother))
     monkeypatch.setattr(_widgets.vutil, "current_slice", lambda viewer, layer: current_t)
 
-    widget = SimpleNamespace(_viewer=viewer)
-    for name in ("_push_prompts_3d", "_run_tracking_3d", "_run_timepoint_segmentation"):
+    widget = SimpleNamespace(_viewer=viewer, _push_prompts_3d=_widgets.UnifiedSegmentWidget._push_prompts_3d)
+    for name in ("_collect_prompts_3d", "_run_tracking_3d", "_run_timepoint_segmentation"):
         method = getattr(_widgets.UnifiedSegmentWidget, name)
         setattr(widget, name, lambda *args, method=method, **kwargs: method(widget, *args, **kwargs))
     return widget, tracker, current_object, mothers, messages
