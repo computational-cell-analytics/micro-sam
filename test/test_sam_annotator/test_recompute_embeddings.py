@@ -107,6 +107,8 @@ def test_failed_computation_keeps_annotations(make_napari_viewer_proxy, fake_com
     # The error refers to the viewer. Clear it, so that pytest can free the viewer after the test.
     exceptions.clear()
     sys.last_type = sys.last_value = sys.last_traceback = None
+    # Python 3.12 and newer also keep the error in 'sys.last_exc'.
+    sys.last_exc = None
     assert _is_annotated(viewer)
 
     # The next successful computation for the same image keeps them as well.
