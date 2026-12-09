@@ -117,7 +117,7 @@ def test_no_cpu_popup_for_classifiers(make_napari_viewer_proxy, popups, ndim, ti
     ],
 )
 def test_cpu_popup_counts_normalized_tiles(
-    make_napari_viewer_proxy, monkeypatch, shape, tile, expected_tile_shape, expected_n_tiles
+    make_napari_viewer_proxy, monkeypatch, wait_for_job, shape, tile, expected_tile_shape, expected_n_tiles
 ):
     # '_process_tiling_inputs' floors the tile shape at 256, so the tile count must be derived from the
     # normalized shape that is actually computed, not from the raw value the user typed.
@@ -138,9 +138,10 @@ def test_cpu_popup_counts_normalized_tiles(
         lambda self, ndim, tile_shape, shape: seen.update(ndim=ndim, tile_shape=tile_shape, shape=shape),
     )
     monkeypatch.setattr(AnnotatorState, "initialize_predictor", lambda self, *args, **kwargs: None)
-    monkeypatch.setattr(EmbeddingWidget, "_update_model", lambda self, state: None)
+    monkeypatch.setattr(EmbeddingWidget, "_update_model", lambda self, *args: None)
 
     widget(skip_validate=True)
+    wait_for_job()
 
     assert tuple(seen["tile_shape"]) == expected_tile_shape
     assert widget._n_tiles(seen["tile_shape"], seen["shape"]) == expected_n_tiles

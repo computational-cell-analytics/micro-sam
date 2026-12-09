@@ -1,0 +1,192 @@
+"""The long computations of the annotators run as background jobs, one at a time."""
+
+import platform
+import threading
+from types import SimpleNamespace
+
+import pytest
+import numpy as np
+
+from superqt import QCollapsible
+from qtpy import QtCore, QtWidgets
+
+from micro_sam import util
+from micro_sam.sam_annotator import _widgets
+from micro_sam.sam_annotator._state import AnnotatorState
+from micro_sam.sam_annotator.annotator import Annotator
+
+pytestmark = [
+    pytest.mark.gui,
+    pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows."),
+]
+
+
+def _dock(qtbot):
+    """A dock widget with a panel that holds a button and a setting, like the annotator in the napari window."""
+    dock = QtWidgets.QDockWidget()
+    panel = QtWidgets.QWidget()
+    panel.setLayout(QtWidgets.QVBoxLayout())
+    button = QtWidgets.QPushButton("Run")
+    panel.layout().addWidget(button)
+    panel.layout().addWidget(QtWidgets.QSpinBox(objectName="setting"))
+    disabled = QtWidgets.QPushButton("Disabled", objectName="disabled")
+    disabled.setEnabled(False)
+    panel.layout().addWidget(disabled)
+    panel.layout().addWidget(QCollapsible("Settings"))
+    dock.setWidget(panel)
+    qtbot.addWidget(dock)
+    return dock, panel, button
+
+
+def test_job_runs_in_a_background_thread(qtbot, wait_for_job):
+    dock, panel, button = _dock(qtbot)
+    setting = panel.findChild(QtWidgets.QSpinBox, "setting")
+    disabled = panel.findChild(QtWidgets.QPushButton, "disabled")
+    header = panel.findChild(QCollapsible).toggleButton()
+    main_thread = threading.get_ident()
+    release = threading.Event()
+    results = []
+
+    def work():
+        release.wait(10)
+        return threading.get_ident()
+
+    _widgets._start_job(button, work, lambda thread: results.append((thread, threading.get_ident())))
+    # The job disables the buttons of the panel, but not the settings.
+    assert AnnotatorState().job is not None
+    assert not button.isEnabled()
+    assert setting.isEnabled() and header.isEnabled()
+
+    release.set()
+    wait_for_job()
+    # The job enables only the buttons that it disabled.
+    assert button.isEnabled() and not disabled.isEnabled()
+    [(job_thread, done_thread)] = results
+    assert job_thread != main_thread
+    assert done_thread == main_thread
+
+
+def test_job_error_is_raised_and_releases_the_panel(qtbot, wait_for_job):
+    dock, panel, button = _dock(qtbot)
+
+    def work():
+        raise RuntimeError("download failed")
+
+    done = []
+    with qtbot.capture_exceptions() as exceptions:
+        _widgets._start_job(button, work, done.append)
+        wait_for_job()
+    assert [type(error) for _, error, _ in exceptions] == [RuntimeError]
+    assert done == []
+    assert button.isEnabled()
+    assert AnnotatorState().job is None
+
+
+def test_closing_the_annotator_stops_the_job(qtbot, wait_for_job):
+    dock, panel, button = _dock(qtbot)
+    signals = SimpleNamespace(pbar_update=SimpleNamespace(emit=lambda n: None))
+    update = _widgets._progress_update(signals)
+    started, steps, done = threading.Event(), [], []
+
+    def work():
+        for _ in range(1000):
+            started.set()
+            update(1)
+            steps.append(1)
+            threading.Event().wait(0.01)
+
+    with qtbot.capture_exceptions() as exceptions:
+        _widgets._start_job(button, work, done.append)
+        started.wait(10)
+        # The user closes the annotator: Qt deletes the panel.
+        dock.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        wait_for_job()
+    assert exceptions == []
+    assert done == []
+    assert len(steps) < 1000
+
+
+def test_a_request_during_a_job_is_refused(monkeypatch):
+    messages = []
+    monkeypatch.setattr(_widgets, "show_info", messages.append)
+    assert not _widgets._job_running()
+    assert messages == []
+
+    AnnotatorState().job = object()
+    assert _widgets._job_running()
+    assert messages == [_widgets.JOB_RUNNING_MESSAGE]
+
+
+def _blocking_initialize_predictor(calls, release):
+    def initialize_predictor(self, image_data, model_type, ndim, **kwargs):
+        calls.append(model_type)
+        release.wait(10)
+        self.image_embeddings = {"features": None}
+        self.predictor = SimpleNamespace(model_type=model_type)
+        self.data_signature = util._compute_data_signature(image_data)
+    return initialize_predictor
+
+
+def test_a_second_compute_click_is_ignored(make_napari_viewer_proxy, monkeypatch, wait_for_job):
+    calls, release = [], threading.Event()
+    monkeypatch.setattr(AnnotatorState, "initialize_predictor", _blocking_initialize_predictor(calls, release))
+    monkeypatch.setattr(_widgets.EmbeddingWidget, "warn_on_cpu", False)
+    monkeypatch.setattr(_widgets, "_download_model", lambda model_type: None)
+    messages = []
+    monkeypatch.setattr(_widgets, "show_info", messages.append)
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((64, 64), dtype="uint8"), name="image")
+    annotator = Annotator(viewer)
+    embeddings = annotator._embedding_widget
+
+    assert embeddings() is not None
+    # The job disables the button. The widgets also refuse a call from code or from a key.
+    assert not embeddings.run_button.isEnabled()
+    assert embeddings() is None
+    assert annotator._widgets["interactive"].segment() is None
+    assert messages.count(_widgets.JOB_RUNNING_MESSAGE) == 2
+
+    release.set()
+    wait_for_job()
+    assert len(calls) == 1
+    assert embeddings.run_button.isEnabled()
+    assert AnnotatorState().image_embeddings is not None
+    viewer.close()
+
+
+def test_download_progress_counts_megabytes():
+    events = []
+    signal = lambda name: SimpleNamespace(emit=lambda *args: events.append((name, *args)))  # noqa
+    signals = SimpleNamespace(
+        pbar_reset=signal("reset"), pbar_total=signal("total"), pbar_update=signal("update"),
+        pbar_description=signal("description"),
+    )
+
+    # The calls pooch makes for a download of 2.5 MB in chunks of 1 MB.
+    bar = _widgets._DownloadProgress("hvit_t_cells", signals)
+    bar.total = 2_500_000
+    for _ in range(3):
+        bar.update(1_000_000)
+    bar.reset()
+    bar.update(2_500_000)
+    bar.close()
+
+    assert events == [
+        ("reset",), ("description", "Download 'hvit_t_cells'"), ("total", 3),
+        ("update", 1), ("update", 1), ("update", 1), ("reset",), ("update", 2),
+    ]
+
+
+def test_cached_model_is_not_downloaded(monkeypatch, tmp_path):
+    from micro_sam.v2.util import registry_files
+
+    monkeypatch.setattr(util, "get_model_cache_directory", lambda: tmp_path)
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, None))
+    assert _widgets._download_model("hvit_t_cells") is not None
+    for name in registry_files("hvit_t_cells"):
+        (tmp_path / name).touch()
+    assert _widgets._download_model("hvit_t_cells") is None
+    # Custom models and the models of the classification tools are not in the registry.
+    assert _widgets._download_model("vit_b_lm") is None

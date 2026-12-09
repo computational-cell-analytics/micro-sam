@@ -110,7 +110,8 @@ class Annotator(_AnnotatorBase):
 
         @self._viewer.bind_key("c", overwrite=True)
         def _commit(viewer):
-            self._widgets["commit"](viewer)
+            if not widgets._job_running():
+                self._widgets["commit"](viewer)
 
         @self._viewer.bind_key("t", overwrite=True)
         def _toggle_label(event=None):

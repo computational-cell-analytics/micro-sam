@@ -36,24 +36,30 @@ class PixelClassifier(_ClassifierBase):
     tool_key = "pixel"
     classical_feature_choices = PIXEL_FEATURES
 
-    def _compute_features(self):
-        # Returns (features, grid_shape) for the current image, computing and caching them if needed.
+    def _prepare_features(self):
+        # The aux of the pixel features is the shape of their grid.
         state = AnnotatorState()
-        if state.pixel_features is None:
-            if widgets._validate_embeddings(self._viewer):
-                return None, None
-            image, upsampler, classical_features, ok = self._resolve_feature_inputs()
-            if not ok:
-                return None, None
+        if state.pixel_features is not None:
+            features, grid_shape = state.pixel_features, state.pixel_grid_shape
+            return lambda: (features, grid_shape)
+        if widgets._validate_embeddings(self._viewer):
+            return None
+        image, upsampler, classical_features, ok = self._resolve_feature_inputs()
+        if not ok:
+            return None
+
+        def compute():
             features, grid_shape = compute_pixel_features(
                 state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
                 classical_features=classical_features,
             )
             state.pixel_features, state.pixel_grid_shape = features, grid_shape
-        return state.pixel_features, state.pixel_grid_shape
+            return features, grid_shape
+        return compute
 
-    def _compute_training_labels(self, aux):
-        return accumulate_pixel_labels(self._viewer.layers["annotations"].data, aux)
+    def _prepare_training_labels(self):
+        annotations = self._viewer.layers["annotations"].data.copy()
+        return lambda grid_shape: accumulate_pixel_labels(annotations, grid_shape)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return train_pixel_classifier(

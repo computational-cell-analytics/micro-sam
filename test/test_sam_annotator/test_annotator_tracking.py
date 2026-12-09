@@ -312,7 +312,7 @@ def tracking_viewer(make_napari_viewer_proxy, monkeypatch):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_automatic_segmentation_of_all_frames_without_tracking(tracking_viewer, monkeypatch):
+def test_automatic_segmentation_of_all_frames_without_tracking(tracking_viewer, monkeypatch, wait_for_job):
     from micro_sam.sam_annotator import _widgets
     from micro_sam.sam_annotator._state import AnnotatorState
 
@@ -321,6 +321,7 @@ def test_automatic_segmentation_of_all_frames_without_tracking(tracking_viewer, 
     monkeypatch.setattr(_widgets, "track_across_frames", lambda *args, **kwargs: pytest.fail("Frames were tracked."))
     widget.all_frames_checkbox.setChecked(True)
     widget()
+    wait_for_job()
 
     segmentation = viewer.layers["auto_segmentation"].data
     assert [sorted(np.unique(seg[seg != 0])) for seg in segmentation] == [[1, 2], [3, 4], [5, 6]]
@@ -334,11 +335,12 @@ def test_automatic_segmentation_of_all_frames_without_tracking(tracking_viewer, 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_automatic_segmentation_of_single_frames_keeps_ids_unique(tracking_viewer):
+def test_automatic_segmentation_of_single_frames_keeps_ids_unique(tracking_viewer, wait_for_job):
     viewer, widget, frame = tracking_viewer
     for z in (0, 2, 2):
         viewer.dims.set_point(0, z)
         widget()
+        wait_for_job()
 
     segmentation = viewer.layers["auto_segmentation"].data
     assert sorted(np.unique(segmentation[0][segmentation[0] != 0])) == [1, 2]

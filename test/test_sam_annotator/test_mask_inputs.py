@@ -141,7 +141,7 @@ def iou(a, b):
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_mask_inputs_2d(make_napari_viewer_proxy):
+def test_mask_inputs_2d(make_napari_viewer_proxy, wait_for_job):
     image, labels = squares_image()
     viewer = annotator(
         image, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
@@ -157,6 +157,7 @@ def test_mask_inputs_2d(make_napari_viewer_proxy):
     np.testing.assert_array_equal(viewer.layers["current_object"].data, labels)
 
     widget.segment()
+    wait_for_job()
     seg = viewer.layers["current_object"].data
     for object_id, (lo, hi) in SQUARES.items():
         target = np.zeros(seg.shape, dtype=bool)
@@ -175,7 +176,7 @@ def test_mask_inputs_2d(make_napari_viewer_proxy):
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_mask_inputs_3d(make_napari_viewer_proxy):
+def test_mask_inputs_3d(make_napari_viewer_proxy, wait_for_job):
     image, labels = squares_image()
     volume = np.stack([image] * 4)
     masks = np.zeros(volume.shape, dtype="uint32")
@@ -191,6 +192,7 @@ def test_mask_inputs_3d(make_napari_viewer_proxy):
     widget.mask_layers.set_selected(["cellpose"])
 
     widget.segment()
+    wait_for_job()
     seg = viewer.layers["current_object"].data
     assert not seg[0].any() and not seg[3].any()
     for z in (1, 2):
@@ -205,7 +207,7 @@ def test_mask_inputs_3d(make_napari_viewer_proxy):
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
 @pytest.mark.parametrize("prompt", ["negative_point", "box"])
-def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, prompt):
+def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, prompt, wait_for_job):
     image, labels = squares_image()
     # A second object right of object 7, which the input mask of object 7 wrongly includes.
     image[48:88, 96:124] = 1.0
@@ -219,6 +221,7 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     widget.mask_layers.update_items()
     widget.mask_layers.set_selected(["cellpose"])
     widget.segment()
+    wait_for_job()
     object_300 = viewer.layers["current_object"].data == 300
     target = np.zeros(image.shape, dtype=bool)
     target[48:88, 48:88] = True
@@ -231,6 +234,7 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     else:
         viewer.layers["prompts"].add(np.array([[46.0, 46.0], [46.0, 90.0], [90.0, 90.0], [90.0, 46.0]]))
     widget.segment()
+    wait_for_job()
     seg = viewer.layers["current_object"].data
     assert iou(seg == 7, target) > 0.8
     np.testing.assert_array_equal(seg == 300, object_300)
@@ -239,7 +243,9 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_a_new_object_id_with_the_same_prompts_restores_the_last_object(make_napari_viewer_proxy, monkeypatch):
+def test_a_new_object_id_with_the_same_prompts_restores_the_last_object(
+    make_napari_viewer_proxy, monkeypatch, wait_for_job
+):
     from micro_sam.sam_annotator.annotator import Annotator
 
     def _refine_masks(masks, prompts, object_id, seg, *args):
@@ -266,11 +272,13 @@ def test_a_new_object_id_with_the_same_prompts_restores_the_last_object(make_nap
     viewer.layers["point_prompts"].data = np.array([[15.0, 15.0]])
     widget.mask_object_id_param.setValue(5)
     widget.segment()
+    wait_for_job()
     assert not (current.data[labels == 5] == 5).any()
 
     # The same prompts with the right id: object 5 goes back to its mask.
     widget.mask_object_id_param.setValue(7)
     widget.segment()
+    wait_for_job()
     np.testing.assert_array_equal(current.data == 5, labels == 5)
     refined_7 = current.data == 7
 
@@ -278,6 +286,7 @@ def test_a_new_object_id_with_the_same_prompts_restores_the_last_object(make_nap
     viewer.layers["point_prompts"].data = np.array([[12.0, 12.0]])
     widget.mask_object_id_param.setValue(5)
     widget.segment()
+    wait_for_job()
     np.testing.assert_array_equal(current.data == 7, refined_7)
 
     # With an id, only this object is copied unchanged.
@@ -323,7 +332,7 @@ def test_pick_mode_selects_the_object_id(make_napari_viewer_proxy, qtbot):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_refining_the_committed_objects_replaces_them(make_napari_viewer_proxy, monkeypatch):
+def test_refining_the_committed_objects_replaces_them(make_napari_viewer_proxy, monkeypatch, wait_for_job):
     from micro_sam.sam_annotator.annotator import Annotator
 
     def _refine_masks(masks, prompts, object_id, seg, *args):
@@ -344,6 +353,7 @@ def test_refining_the_committed_objects_replaces_them(make_napari_viewer_proxy, 
     widget.mask_layers.set_selected(["committed_objects"])
 
     widget.segment()
+    wait_for_job()
     AnnotatorState().widgets["commit"](viewer)
     np.testing.assert_array_equal(viewer.layers["committed_objects"].data, np.roll(labels, 2, axis=1))
     viewer.close()

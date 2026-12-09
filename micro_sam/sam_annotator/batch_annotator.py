@@ -81,7 +81,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
             return initial if isinstance(initial, np.ndarray) else imageio.imread(initial)
         return None
 
-    def _init_predictor(self, viewer, image, embedding_path):
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Only the first item loads the model and its decoder. The later items reuse them.
         if self.predictor is not None:
@@ -97,18 +97,21 @@ class SegmentationBatchTask(BatchAnnotatorTask):
             ndim=self.ndim,
             precompute_autoseg_state=self.precompute_autoseg_state,
             checkpoint_path=self.checkpoint_path, batch_size=self.batch_size,
-            device=self.device, use_cli=True, **kwargs,
+            device=self.device, use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         # Capture the loaded model so subsequent items reuse it instead of reloading.
         self.predictor, self.decoder = state.predictor, state.decoder
+        return tile_shape, halo
+
+    def _set_image_scale(self, viewer):
         # Establish the scale for this image (matching the segmentation annotator) so the layers do not
         # inherit a stale 'image_scale' of a different dimensionality from a previous image / session.
-        state.image_scale = tuple(viewer.layers["image"].scale)
-        return tile_shape, halo
+        AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
 
     def start(self, viewer, entry, image, embedding_path, index):
         viewer.add_image(image, name="image", rgb=image.ndim > self.ndim)
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path)
+        tile_shape, halo = self.prepare(image, embedding_path)
+        self._set_image_scale(viewer)
 
         annotator = Annotator(viewer, ndim=self.ndim, reset_state=False)
         annotator._update_image(segmentation_result=self._resolve_initial_result(entry, index))
@@ -123,12 +126,13 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         )
         return annotator
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index):
+    def advance(self, viewer, annotator, entry, image, index, prepared):
+        tile_shape, halo = prepared
         # Clear the committed segmentation first to avoid laggy removal of the previous result.
         viewer.layers["committed_objects"].data = np.zeros_like(viewer.layers["committed_objects"].data)
         segmentation_result = self._resolve_initial_result(entry, index)
         viewer.layers["image"].data = image
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path)
+        self._set_image_scale(viewer)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image(segmentation_result=segmentation_result)
 

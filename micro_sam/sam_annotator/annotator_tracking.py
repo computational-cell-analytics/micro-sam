@@ -378,7 +378,8 @@ class AnnotatorTracking(_AnnotatorBase):
 
         @self._viewer.bind_key("c", overwrite=True)
         def _commit(viewer):
-            self._widgets["commit"](viewer)
+            if not widgets._job_running():
+                self._widgets["commit"](viewer)
 
         @self._viewer.bind_key("t", overwrite=True)
         def _toggle_label(event=None):
@@ -569,7 +570,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
             os.path.join(self.embedding_path, os.path.splitext(os.path.basename(p))[0] + ".zarr") for p in images
         ]
 
-    def _init_predictor(self, image, embedding_path, reuse):
+    def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Reuse the loaded model and decoder on subsequent videos (only the embeddings and the
         # interactive segmenter are rebuilt per video).
@@ -586,9 +587,12 @@ class TrackingBatchTask(BatchAnnotatorTask):
             tile_shape=tile_shape, ndim=3, checkpoint_path=self.checkpoint_path,
             decoder_path=self.decoder_path, device=self.device, batch_size=self.batch_size,
             precompute_autoseg_state=self.precompute_autoseg_state,
-            use_cli=True, **kwargs,
+            use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         return tile_shape, halo
+
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
+        return self._init_predictor(image, embedding_path, True, pbar_init, pbar_update)
 
     def start(self, viewer, entry, image, embedding_path, index):
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
@@ -608,9 +612,9 @@ class TrackingBatchTask(BatchAnnotatorTask):
         )
         return annotator
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index):
+    def advance(self, viewer, annotator, entry, image, index, prepared):
+        tile_shape, halo = prepared
         viewer.layers["image"].data = image
-        tile_shape, halo = self._init_predictor(image, embedding_path, reuse=True)
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
         annotator._update_image()

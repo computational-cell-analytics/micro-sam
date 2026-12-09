@@ -2,9 +2,15 @@
 
 from types import SimpleNamespace
 
-import torch
+import pytest
 import numpy as np
+
 from napari.layers import Points, Shapes
+
+import torch
+
+# These tests check the prompt logic. Thus the propagation jobs run in the thread of the test.
+pytestmark = pytest.mark.usefixtures("run_jobs_inline")
 
 
 class Signal:
@@ -93,7 +99,7 @@ def run_volume_segmentation(monkeypatch, point_layer, prompt_layer, batched, sha
     )
     messages = []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: messages.append(msg))
 
@@ -454,7 +460,7 @@ def run_tracking(monkeypatch, point_layer, prompt_layer, shape=(6, 32, 32)):
     widget = SimpleNamespace(_viewer=viewer)
     messages = []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
 
     _widgets.UnifiedSegmentWidget._run_tracking(widget)
@@ -603,7 +609,7 @@ def run_volume_segmentation_twice(monkeypatch, first_points, second_points, seco
     viewer = SimpleNamespace(layers={"current_object": current_object, "prompts": empty_shape_layer()})
     widget = SimpleNamespace(_viewer=viewer, batched=False, early_stop_patience=0, z_range=None, _last_volume_run=None)
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", lambda msg: None)
 
     for points, z_range in ((first_points, None), (second_points, second_z_range)):
@@ -641,9 +647,9 @@ def test_pressing_segment_during_a_run_is_ignored(monkeypatch):
 
     calls, messages = [], []
     widget = SimpleNamespace(
-        is_running=True, apply_to_volume=True, tracking=False,
-        _run_volumetric_segmentation=lambda: calls.append("volume"),
+        apply_to_volume=True, tracking=False, _run_volumetric_segmentation=lambda: calls.append("volume"),
     )
+    monkeypatch.setattr(_widgets, "AnnotatorState", lambda: SimpleNamespace(job=object()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
 
     _widgets.UnifiedSegmentWidget.__call__(widget)

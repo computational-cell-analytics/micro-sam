@@ -14,7 +14,7 @@ from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking, batch_
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_tracking_navigation(make_napari_viewer_proxy):
+def test_batch_tracking_navigation(make_napari_viewer_proxy, wait_for_job):
     """Go forward and back in a tracking batch.
 
     Each item is a video. Each step saves the tracks of the current video.
@@ -44,6 +44,7 @@ def test_batch_tracking_navigation(make_napari_viewer_proxy):
         viewer.layers["committed_objects"].data = tracks
         state.committed_lineages = lineages
         state.widgets["batch_next"]()
+        wait_for_job()
 
         assert os.path.exists(os.path.join(output_folder, "tracks_00000.tif"))
         np.testing.assert_array_equal(imageio.imread(os.path.join(output_folder, "tracks_00000.tif")), tracks)
@@ -56,6 +57,7 @@ def test_batch_tracking_navigation(make_napari_viewer_proxy):
 
         # Go back from the empty second video. The tool does not save it. It restores the first video.
         state.widgets["batch_previous"]()
+        wait_for_job()
         assert not os.path.exists(os.path.join(output_folder, "tracks_00001.tif"))
         np.testing.assert_array_equal(viewer.layers["image"].data, videos[0])
         np.testing.assert_array_equal(viewer.layers["committed_objects"].data, tracks)

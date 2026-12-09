@@ -71,7 +71,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
             return [None] * len(images)
         return list(self.embedding_paths)
 
-    def _init_predictor(self, viewer, image, embedding_path, reuse):
+    def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Reuse the already-loaded model on subsequent items so it is not re-downloaded/rebuilt.
         kwargs = {"predictor": state.predictor} if (reuse and state.predictor is not None) else {}
@@ -84,9 +84,12 @@ class ClassificationBatchTask(BatchAnnotatorTask):
             image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, precompute_autoseg_state=False, ndim=self.ndim,
             checkpoint_path=self.checkpoint_path, device=self.device, batch_size=self.batch_size,
-            use_cli=True, **kwargs,
+            use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         return tile_shape, halo
+
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
+        return self._init_predictor(image, embedding_path, True, pbar_init, pbar_update)
 
     def _restore_annotations(self, viewer, entry, index):
         # Restore the annotations of a revisited item, from this session or from an earlier one.
@@ -102,7 +105,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def start(self, viewer, entry, image, embedding_path, index):
         AnnotatorState().batch_index = index
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path, reuse=False)
+        tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
         viewer.add_image(image, name="image", rgb=image.ndim > self.ndim)
         self._set_layers(viewer, index)
 
@@ -118,7 +121,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
             device=self.device, tile_shape=tile_shape, halo=halo,
         )
         if self._restore_annotations(viewer, entry, index):
-            annotator._run_train_and_predict()
+            annotator._run_train_and_predict(background=False)
         return annotator
 
     def nav_extra_widgets(self):
@@ -133,12 +136,11 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         widget = getattr(self, "_forward_state", None)
         return True if widget is None else bool(widget.value)
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index):
+    def advance(self, viewer, annotator, entry, image, index, prepared):
+        tile_shape, halo = prepared
         state = AnnotatorState()
         state.batch_index = index
         viewer.layers["image"].data = image
-        # The predictor first, because it sets the image shape that a new empty layer is made with.
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path, reuse=True)
         self._set_layers(viewer, index)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image()
@@ -176,7 +178,8 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         forward = self._forward_state_enabled()
         has_data = annotations.any() or (forward and self._has_other_training_data(index))
         if has_data and annotator.is_prediction_stale():
-            annotator._run_train_and_predict()
+            # This function saves the result right after, so the training runs in the main thread.
+            annotator._run_train_and_predict(background=False)
 
         if forward:
             # Replace this image's entry in the training set, which is forwarded to the other images.
