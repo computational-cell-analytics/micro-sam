@@ -489,8 +489,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         """Train and return the classifier."""
         raise NotImplementedError
 
-    def _project_prediction(self, prediction, aux):
-        """Map the flat per-row prediction back to an image-shaped array, or None on failure."""
+    def _predict(self, rf, features, aux):
+        """Predict with the classifier and return an image-shaped prediction, or None on failure."""
         raise NotImplementedError
 
     def _extra_classification_sections(self):
@@ -1239,12 +1239,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _predict_and_show(self, rf, features, aux, apply_to_volume=True):
         try:
-            pred = rf.predict(features)
+            prediction = self._predict(rf, features, aux)
         except ValueError:
             return widgets._generate_message(
                 "error", "The loaded classifier does not match the current embeddings. Use the same model type."
             )
-        prediction = self._project_prediction(pred, aux)
         if prediction is None:
             return None
         layer = self._viewer.layers["prediction"]

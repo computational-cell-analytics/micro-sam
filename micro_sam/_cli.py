@@ -774,13 +774,15 @@ def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo
     """Build the predictor, upsampler and classical features for classifier inference from the training config."""
     from .util import _get_sam_model
     from .upsampling import get_upsampler
+    from .v2.util import tiling_is_turned_off
 
     spec = _classifier_model_spec(rf_path)
     model_type = model_type or spec.get("model_type")
     checkpoint_path = checkpoint_path or spec.get("custom_weights")
     if tile_shape is None and spec.get("tile_shape") is not None:
         tile_shape = tuple(spec["tile_shape"])
-    if halo is None and spec.get("halo") is not None:
+    # The overlap of the training run only applies when tiling is on.
+    if halo is None and spec.get("halo") is not None and not tiling_is_turned_off(tile_shape):
         halo = tuple(spec["halo"])
     if model_type is None:
         from .v2.util import DEFAULT_MODEL
@@ -853,8 +855,8 @@ def inference_pixel_classification(
     output_paths = _resolve_output_paths(input_paths, output_path)
 
     predictions = run_prediction_with_pixel_classifier(
-        images=input_paths, predictor=predictor, rf_path=rf_path, image_key=key, ndim=ndim,
-        upsampler=upsampler, model_type=model_type, classical_features=classical_features,
+        images=input_paths, predictor=predictor, rf_path=rf_path, image_key=key, ndim=ndim, tile_shape=tile_shape,
+        halo=halo, upsampler=upsampler, model_type=model_type, classical_features=classical_features,
     )
     for prediction, output_fpath in zip(predictions, output_paths):
         imageio.imwrite(output_fpath, prediction, compression="zlib")
@@ -897,8 +899,8 @@ def inference_object_classification(
 
     predictions = run_prediction_with_object_classifier(
         images=input_paths, segmentations=segmentation_paths, predictor=predictor, rf_path=rf_path,
-        image_key=key, segmentation_key=segmentation_key, ndim=ndim, upsampler=upsampler, model_type=model_type,
-        classical_features=classical_features,
+        image_key=key, segmentation_key=segmentation_key, ndim=ndim, tile_shape=tile_shape, halo=halo,
+        upsampler=upsampler, model_type=model_type, classical_features=classical_features,
     )
     for prediction, output_fpath in zip(predictions, output_paths):
         imageio.imwrite(output_fpath, prediction, compression="zlib")

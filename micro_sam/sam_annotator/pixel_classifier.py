@@ -17,7 +17,7 @@ from ..classical_features import PIXEL_FEATURES
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..pixel_classification import (
-    accumulate_pixel_labels, compute_pixel_features, project_prediction_to_image, train_pixel_classifier,
+    accumulate_pixel_labels, compute_pixel_features, predict_pixel_classifier, train_pixel_classifier,
 )
 
 # The SAM and SAM2 image encoders project every model size down to a fixed 256-channel image
@@ -61,8 +61,8 @@ class PixelClassifier(_ClassifierBase):
             n_components=n_components, random_state=random_state,
         )
 
-    def _project_prediction(self, prediction, aux):
-        return project_prediction_to_image(prediction, aux, AnnotatorState().image_shape)
+    def _predict(self, rf, features, aux):
+        return predict_pixel_classifier(rf, features, aux, AnnotatorState().image_shape)
 
 
 def pixel_classifier(

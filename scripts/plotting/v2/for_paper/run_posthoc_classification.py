@@ -936,9 +936,9 @@ def predict_image(rf, task, embedding, raw, instances, semantic, upsampler):
             for seg_id, value in zip(seg_ids, rf.predict(features)):
                 prediction[instances == seg_id] = value
         return prediction
-    from micro_sam.pixel_classification import project_prediction_to_image
+    from micro_sam.pixel_classification import predict_pixel_classifier
     features, grid_shape = pixel_features(embedding, raw, upsampler)
-    return project_prediction_to_image(rf.predict(features), grid_shape, raw.shape[:2]).astype("uint8")
+    return predict_pixel_classifier(rf, features, grid_shape, raw.shape[:2]).astype("uint8")
 
 
 def forest_path(name, budget, method):
@@ -1206,7 +1206,7 @@ def predict_slide(name, budget, method, slide, part=(0, 1), row_range=None):
     """
     from skimage.transform import resize
     from micro_sam.upsampling import get_upsampler
-    from micro_sam.pixel_classification import project_prediction_to_image
+    from micro_sam.pixel_classification import predict_pixel_classifier
     task = DATASETS[name][0]
     assert task == "pixel", "Only pixel classification is supported for slides."
     budget = budget or DEFAULT_BUDGET[task]
@@ -1258,7 +1258,7 @@ def predict_slide(name, budget, method, slide, part=(0, 1), row_range=None):
                     embedding = embedder.encoder(window)
                 features, grid_shape = pixel_features(embedding.astype("float32"), window, upsampler)
                 full = PATCH_SIZE // SLIDE_DOWNSCALE
-                prediction = project_prediction_to_image(rf.predict(features), grid_shape, (full, full))
+                prediction = predict_pixel_classifier(rf, features, grid_shape, (full, full))
                 classes[region] = prediction[small_halo:small_halo + small, small_halo:small_halo + small]
             f["classes"][row * small:(row + 1) * small] = classes
             f["thumbnail"][row * small:(row + 1) * small] = thumbnail

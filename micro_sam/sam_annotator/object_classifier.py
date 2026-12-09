@@ -136,11 +136,11 @@ class ObjectClassifier(_ClassifierBase):
             n_estimators=200, max_depth=10, n_jobs=cpu_count(), n_components=n_components, random_state=random_state,
         )
 
-    def _project_prediction(self, prediction, aux):
+    def _predict(self, rf, features, aux):
         segmentation_layer = self._get_selected_segmentation_layer()
         if segmentation_layer is None:
             return None
-        return project_prediction_to_segmentation(segmentation_layer.data, prediction, aux)
+        return project_prediction_to_segmentation(segmentation_layer.data, rf.predict(features), aux)
 
     #
     # The segmentation-layer selector (object classifier only).

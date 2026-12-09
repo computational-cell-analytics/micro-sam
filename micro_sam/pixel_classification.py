@@ -18,7 +18,7 @@ except ImportError:
 from bioimage_cpp.utils import Blocking
 
 from . import util
-from .v2.util import DEFAULT_MODEL
+from .v2.util import DEFAULT_MODEL, resolve_default_tiling
 from .classical_features import compute_classical_pixel_features
 
 # Default in-plane grid size (longest side) for the per-pixel feature grid.
@@ -81,54 +81,70 @@ def _block_to_grid(embeddings, block_hw, target_hw, image_region=None, upsampler
     return _resize_to_grid(block, target_hw)
 
 
+def _blend_weights(n, ramp, at_start, at_end):
+    """1d weights of a tile over its 'n' grid cells: a linear ramp over each overlap with a neighbour tile."""
+    weights = np.ones(n, dtype="float32")
+    if ramp <= 0:
+        return weights
+    pos = np.arange(n, dtype="float32") + 0.5
+    if not at_start:
+        weights = np.minimum(weights, pos / ramp)
+    if not at_end:
+        weights = np.minimum(weights, (n - pos) / ramp)
+    # Keep the weights positive, so that a cell covered by a single tile still gets its features.
+    return np.clip(weights, 1e-3, 1.0)
+
+
 def _compute_tiled_feature_image(
     features, image_hw, max_grid_size, z=None, image=None, upsampler=None, pbar_update=None
 ):
     """Assemble a downsampled (GH, GW, C) feature image for a single 2d (tiled) plane.
 
+    The features of each full (outer) tile are blended with the features of its neighbours over the
+    overlap. Placing only the inner blocks causes jumps in the features, and so seams in the prediction.
+
     For 3d data 'z' selects the slice of each tile's embedding. For 2d data 'z' is None.
-    With `upsampler`, each tile's inner block is upsampled using the matching image crop.
+    With `upsampler`, each tile is upsampled using the matching image crop.
     """
     tile_shape, halo, shape = features.attrs["tile_shape"], features.attrs["halo"], features.attrs["shape"]
     # A 3d volume stores (z, y, x), but the tiling is in-plane.
     tiling = Blocking([0, 0], list(shape)[-2:], list(tile_shape))
     grid, scale = _grid_shape(image_hw, max_grid_size)
+    # Neighbouring outer blocks overlap by twice the halo.
+    ramp_y, ramp_x = 2 * halo[0] * scale, 2 * halo[1] * scale
 
-    feature_image = None
+    feature_image, weight_image = None, np.zeros(grid, dtype="float32")
     for block_id in range(tiling.number_of_blocks):
         tile_embeds = features[str(block_id)]
         embeds = np.asarray(tile_embeds[:] if z is None else tile_embeds[z]).squeeze()
         if feature_image is None:
             feature_image = np.zeros(grid + (embeds.shape[0],), dtype="float32")
 
-        block = tiling.get_block_with_halo(block_id, list(halo))
-        outer, inner_local = block.outer_block, block.inner_block_local
-        outer_hw = (outer.end[0] - outer.begin[0], outer.end[1] - outer.begin[1])
+        outer = tiling.get_block_with_halo(block_id, list(halo)).outer_block
+        oy0, ox0, oy1, ox1 = outer.begin[0], outer.begin[1], outer.end[0], outer.end[1]
+        by0, by1 = int(round(oy0 * scale)), int(round(oy1 * scale))
+        bx0, bx1 = int(round(ox0 * scale)), int(round(ox1 * scale))
+        target_hw = (by1 - by0, bx1 - bx0)
+        if min(target_hw) == 0:
+            continue
 
         # The tile is padded to a square, so crop to the outer block aspect.
-        embeds = _aspect_crop(embeds, outer_hw)
-        tile_scale = (embeds.shape[-2] / outer_hw[0], embeds.shape[-1] / outer_hw[1])
-        iy0, iy1 = int(round(inner_local.begin[0] * tile_scale[0])), int(round(inner_local.end[0] * tile_scale[0]))
-        ix0, ix1 = int(round(inner_local.begin[1] * tile_scale[1])), int(round(inner_local.end[1] * tile_scale[1]))
-        # A thin edge tile can round its inner region to zero feature rows or columns. Keep at least one
-        # real row or column so the strip gets coarse (but valid) features instead of an empty, un-resizable block.
-        iy0, ix0 = min(iy0, embeds.shape[-2] - 1), min(ix0, embeds.shape[-1] - 1)
-        iy1, ix1 = max(iy1, iy0 + 1), max(ix1, ix0 + 1)
-        inner_embeds = embeds[:, iy0:iy1, ix0:ix1]
-
-        # Map the inner block to its position in the global grid and place the features there.
-        gy0, gy1 = outer.begin[0] + inner_local.begin[0], outer.begin[0] + inner_local.end[0]
-        gx0, gx1 = outer.begin[1] + inner_local.begin[1], outer.begin[1] + inner_local.end[1]
-        by0, by1 = int(round(gy0 * scale)), int(round(gy1 * scale))
-        bx0, bx1 = int(round(gx0 * scale)), int(round(gx1 * scale))
+        embeds = _aspect_crop(embeds, (oy1 - oy0, ox1 - ox0))
         if upsampler is not None:
-            image_crop = image[gy0:gy1, gx0:gx1] if z is None else image[z, gy0:gy1, gx0:gx1]
-            feature_image[by0:by1, bx0:bx1] = upsampler(inner_embeds, image_crop, (by1 - by0, bx1 - bx0))
+            image_crop = image[oy0:oy1, ox0:ox1] if z is None else image[z, oy0:oy1, ox0:ox1]
+            tile_features = upsampler(embeds, image_crop, target_hw)
             if pbar_update is not None:
                 pbar_update(1)
         else:
-            feature_image[by0:by1, bx0:bx1] = _resize_to_grid(inner_embeds, (by1 - by0, bx1 - bx0))
+            tile_features = _resize_to_grid(embeds, target_hw)
 
+        weights_y = _blend_weights(target_hw[0], ramp_y, oy0 == 0, oy1 == shape[-2])
+        weights_x = _blend_weights(target_hw[1], ramp_x, ox0 == 0, ox1 == shape[-1])
+        weights = weights_y[:, None] * weights_x[None, :]
+        feature_image[by0:by1, bx0:bx1] += tile_features * weights[..., None]
+        weight_image[by0:by1, bx0:bx1] += weights
+
+    feature_image /= weight_image[..., None]
     return feature_image, grid
 
 
@@ -269,31 +285,74 @@ def accumulate_pixel_labels(annotation: np.ndarray, grid_shape: Tuple[int, ...])
     return labels.reshape(-1)
 
 
+def _linear_interpolation(n_out, n_in):
+    """The source indices and weights to linearly interpolate 'n_in' pixel centers to 'n_out' pixel centers."""
+    coords = np.clip((np.arange(n_out) + 0.5) * n_in / n_out - 0.5, 0, n_in - 1)
+    low = np.floor(coords).astype("int64")
+    high = np.minimum(low + 1, n_in - 1)
+    return low, high, (coords - low).astype("float32")
+
+
 def project_prediction_to_image(
-    grid_prediction: np.ndarray, grid_shape: Tuple[int, ...], image_shape: Tuple[int, ...]
+    probabilities: np.ndarray,
+    classes: np.ndarray,
+    grid_shape: Tuple[int, ...],
+    image_shape: Tuple[int, ...],
+    block_rows: int = 256,
 ) -> np.ndarray:
-    """Project a per-grid-pixel prediction back to the full image resolution.
+    """Project the per-grid-pixel class probabilities to a prediction at the full image resolution.
+
+    The probabilities are linearly interpolated to the image resolution and each pixel gets the most likely
+    class. This gives smooth class borders, instead of the blocky borders of the upsampled grid labels.
+    The rows are processed in blocks, so the full resolution probabilities are never kept in memory.
 
     Args:
-        grid_prediction: The flat prediction over the grid (one entry per grid pixel).
+        probabilities: The class probabilities over the grid, of shape (N, K), from `predict_proba`.
+        classes: The class ids that match the K columns of the probabilities, `classes_` of the classifier.
         grid_shape: The feature grid shape returned by `compute_pixel_features`.
+        image_shape: The full image spatial shape, (H, W) or (Z, H, W).
+        block_rows: The number of image rows to process at once.
+
+    Returns:
+        The pixel level prediction at the image resolution, a semantic segmentation.
+    """
+    classes = np.asarray(classes)
+    probabilities = np.asarray(probabilities, dtype="float32").reshape(tuple(grid_shape) + (-1,))
+    if probabilities.ndim == 3:
+        probabilities = probabilities[None]
+    planes_shape = (1,) + tuple(image_shape) if len(image_shape) == 2 else tuple(image_shape)
+    _, height, width = planes_shape
+
+    low_y, high_y, frac_y = _linear_interpolation(height, probabilities.shape[1])
+    low_x, high_x, frac_x = _linear_interpolation(width, probabilities.shape[2])
+    frac_x = frac_x[None, :, None]
+
+    prediction = np.empty(planes_shape, dtype=classes.dtype)
+    for z, plane in enumerate(probabilities):
+        for y0 in range(0, height, block_rows):
+            rows = slice(y0, min(y0 + block_rows, height))
+            fy = frac_y[rows, None, None]
+            block = plane[low_y[rows]] * (1 - fy) + plane[high_y[rows]] * fy
+            block = block[:, low_x] * (1 - frac_x) + block[:, high_x] * frac_x
+            prediction[z, rows] = classes[block.argmax(axis=-1)]
+    return prediction.reshape(image_shape)
+
+
+def predict_pixel_classifier(
+    rf, features: np.ndarray, grid_shape: Tuple[int, ...], image_shape: Tuple[int, ...]
+) -> np.ndarray:
+    """Predict the classes of all pixels with a trained pixel classifier.
+
+    Args:
+        rf: The trained classifier, from `train_pixel_classifier`.
+        features: The per-pixel features, from `compute_pixel_features`.
+        grid_shape: The feature grid shape, from `compute_pixel_features`.
         image_shape: The full image spatial shape, (H, W) or (Z, H, W).
 
     Returns:
         The pixel level prediction at the image resolution, a semantic segmentation.
     """
-    grid = np.asarray(grid_prediction).reshape(grid_shape)
-
-    def resize_plane(plane, target_hw):
-        return resize(plane, target_hw, order=0, anti_aliasing=False, preserve_range=True).astype(grid.dtype)
-
-    if len(grid_shape) == 2:
-        return resize_plane(grid, image_shape)
-
-    prediction = np.empty(image_shape, dtype=grid.dtype)
-    for z in range(image_shape[0]):
-        prediction[z] = resize_plane(grid[z], image_shape[1:])
-    return prediction
+    return project_prediction_to_image(rf.predict_proba(features), rf.classes_, grid_shape, image_shape)
 
 
 def train_pixel_classifier(
@@ -362,7 +421,6 @@ def train_pixel_classifier(
 
 
 # TODO think about the function signature, specially how exactly we pass model and optional embedding path.
-# TODO halo and tile shape.
 def run_training_with_pixel_classifier(
     images: Sequence[Union[str, os.PathLike, np.ndarray]],
     annotations: Sequence[Union[str, os.PathLike, np.ndarray]],
@@ -371,6 +429,8 @@ def run_training_with_pixel_classifier(
     image_key: Optional[str] = None,
     annotation_key: Optional[str] = None,
     ndim: Optional[int] = None,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
     n_estimators: int = 200,
     max_depth: int = 10,
     n_jobs: Optional[int] = None,
@@ -396,6 +456,10 @@ def run_training_with_pixel_classifier(
         image_key: The key for the image data, for filepath inputs (e.g. an internal dataset path).
         annotation_key: The key for the annotation data, for filepath inputs.
         ndim: The dimensionality of the data. If not given will be derived from the data.
+        tile_shape: The in-plane tile shape for computing the embeddings. By default, the tiling of the annotation
+            tools is used: images larger than `DEFAULT_TILING_THRESHOLD` in-plane are tiled. Pass (0, 0) to turn
+            tiling off.
+        halo: The in-plane overlap of the tiles. By default, the overlap of the annotation tools is used.
         n_estimators: The number of trees in the random forest.
         max_depth: The maximum depth of each tree.
         n_jobs: The number of parallel jobs for training. By default uses all available cores.
@@ -433,7 +497,11 @@ def run_training_with_pixel_classifier(
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         image_shape = image.shape[:this_ndim]
         annotation = util.match_image_shape(annotation, image_shape)
-        embeddings = compute_embeddings(predictor, image, verbose=False, ndim=this_ndim)
+        # Tile in the same way as the annotation tools, so the features match those of the GUI.
+        this_tile_shape, this_halo = resolve_default_tiling(image_shape, tile_shape, halo)
+        embeddings = compute_embeddings(
+            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        )
         use_image = upsampler is not None or classical_features is not None
         features, grid_shape = compute_pixel_features(
             embeddings, image_shape, image=image if use_image else None,
@@ -463,7 +531,6 @@ def run_training_with_pixel_classifier(
 
 # TODO handle images as file paths.
 # TODO think about the function signature, specially how exactly we pass model and optional embedding path.
-# TODO halo and tile shape.
 # TODO add heuristic for ndim.
 def run_prediction_with_pixel_classifier(
     images: Sequence[Union[str, os.PathLike, np.ndarray]],
@@ -471,6 +538,8 @@ def run_prediction_with_pixel_classifier(
     rf_path: Union[str, os.PathLike],
     image_key: Optional[str] = None,
     ndim: Optional[int] = None,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
     upsampler=None,
     model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
@@ -483,6 +552,10 @@ def run_prediction_with_pixel_classifier(
         rf_path: The filepath to the trained random forest.
         image_key: The key for the image data, for filepath inputs (e.g. an internal dataset path).
         ndim: The dimensionality of the data. If not given will be derived from the data.
+        tile_shape: The in-plane tile shape for computing the embeddings. By default, the tiling of the annotation
+            tools is used: images larger than `DEFAULT_TILING_THRESHOLD` in-plane are tiled. Pass (0, 0) to turn
+            tiling off.
+        halo: The in-plane overlap of the tiles. By default, the overlap of the annotation tools is used.
         upsampler: An optional upsampler (see `upsampling.get_upsampler`) to upsample the embeddings
             with the image as guidance instead of plain interpolation. Use the same setting that
             the classifier was trained with.
@@ -505,12 +578,15 @@ def run_prediction_with_pixel_classifier(
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         image_shape = image.shape[:this_ndim]
-        embeddings = compute_embeddings(predictor, image, verbose=False, ndim=this_ndim)
+        # Tile in the same way as the annotation tools, so the features match those of the GUI.
+        this_tile_shape, this_halo = resolve_default_tiling(image_shape, tile_shape, halo)
+        embeddings = compute_embeddings(
+            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        )
         use_image = upsampler is not None or classical_features is not None
         features, grid_shape = compute_pixel_features(
             embeddings, image_shape, image=image if use_image else None,
             upsampler=upsampler, verbose=False, classical_features=classical_features,
         )
-        prediction = rf.predict(features)
-        predictions.append(project_prediction_to_image(prediction, grid_shape, image_shape))
+        predictions.append(predict_pixel_classifier(rf, features, grid_shape, image_shape))
     return predictions
