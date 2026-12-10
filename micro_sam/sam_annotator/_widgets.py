@@ -2186,7 +2186,7 @@ def _segment_object_2d(viewer, batched=False):
         seg = tiled_promptable_segmentation_2d(
             predictor=predictor, image_embeddings=image_embeddings,
             points=points, labels=labels, boxes=boxes, masks=masks, batched=batched,
-            devices=state.inference_devices, extend_over_tiles=state.extend_over_tiles,
+            devices=state.inference_devices,
         )
     else:
         from micro_sam.v2.prompt_based_segmentation import promptable_segmentation_2d
@@ -2276,9 +2276,6 @@ class EmbeddingWidget(_WidgetBase):
     # Whether to offer the 'cache automatic segmentation state' option (segmentation / tracking only,
     # not the classification tools which have no automatic segmentation).
     supports_state_caching = True
-
-    # The 'extend_over_tiles' values, with 'none' for None.
-    _extend_over_tiles_options = ["none", "points", "points & mask"]
 
     def __init__(self, parent=None, ndim_choice=False, is_timeseries=False):
         super().__init__(parent=parent)
@@ -2408,8 +2405,7 @@ class EmbeddingWidget(_WidgetBase):
             else:
                 state.autoseg_state = None
 
-        # Now that the (possibly tiled) embeddings are known, refresh the 'Batched' control on the
-        # segment/track widgets: batched prompting is unsupported with tiling, so it is hidden then.
+        # Now that the embeddings exist, refresh the 'Batched' control on the segment/track widgets.
         for widget in state.widgets.values():
             update_batched = getattr(widget, "_update_batched_visibility", None)
             if callable(update_batched):
@@ -2481,15 +2477,6 @@ class EmbeddingWidget(_WidgetBase):
             tooltip=get_tooltip("embedding", "halo"),
         )
         self._tiling_widget.layout().addLayout(halo_layout)
-
-        # Read when segmenting, so a change needs no new embeddings.
-        self.extend_over_tiles = AnnotatorState().extend_over_tiles or "none"
-        self.extend_over_tiles_dropdown, extend_layout = self._add_choice_param(
-            "extend_over_tiles", self.extend_over_tiles, self._extend_over_tiles_options,
-            title="Extend objects over tiles", update=self._on_extend_over_tiles_changed,
-            tooltip=get_tooltip("embedding", "extend_over_tiles"),
-        )
-        self._tiling_widget.layout().addLayout(extend_layout)
 
         self._tiling_widget.setVisible(False)
         setting_values.layout().addWidget(self._tiling_widget)
@@ -2604,16 +2591,6 @@ class EmbeddingWidget(_WidgetBase):
         dropdown = getattr(self, "image_ndim_dropdown", None)
         mode = dropdown.currentText() if dropdown is not None else "auto"
         return {"auto": None, "2d": 2, "3d": 3}.get(mode)
-
-    def _on_extend_over_tiles_changed(self, index):
-        """Apply the setting to the next segmentation, also for an existing tiled volume segmenter."""
-        # Indexed, because the dropdown calls this while it is built.
-        self.extend_over_tiles = self._extend_over_tiles_options[index]
-        mode = None if self.extend_over_tiles == "none" else self.extend_over_tiles
-        annotator_state = AnnotatorState()
-        annotator_state.extend_over_tiles = mode
-        if hasattr(annotator_state.interactive_segmenter, "extend_over_tiles"):
-            annotator_state.interactive_segmenter.extend_over_tiles = mode
 
     def _update_tiling_visibility(self, index=None):
         # Show the in-plane tile shape and halo fields only when tiling is enabled.
@@ -4205,7 +4182,6 @@ def _refine_masks(masks, prompts, object_id=None, seg=None, pbar_init=None, pbar
             pred = tiled_promptable_segmentation_2d(
                 state.predictor, state.image_embeddings, points=points, labels=labels, boxes=[box],
                 masks=[plane == this_id], devices=state.inference_devices,
-                extend_over_tiles=state.extend_over_tiles,
             )
         else:
             pred = promptable_segmentation_2d(

@@ -13,6 +13,7 @@ from micro_sam.v2.prompt_based_segmentation import (
     TiledPromptableSegmentation3D,
     _find_hand_offs,
     promptable_segmentation_2d,
+    tiled_promptable_segmentation_2d,
 )
 
 
@@ -175,28 +176,77 @@ def test_hand_off_goes_to_the_neighbour_once():
     seg[0, 4:12, 10:19] = 7
 
     done = {(7, 0)}
-    hand_offs = _find_hand_offs(tiling, halo, 0, seg, done)
+    hand_offs = _find_hand_offs(tiling, halo, 0, seg, done, min_size=1)
     assert len(hand_offs) == 1
-    neighbour, object_id, zs, (point,), (mask,) = hand_offs[0]
+    neighbour, object_id, zs, (point,) = hand_offs[0]
     assert (neighbour, object_id, zs) == (1, 7, [0])
     # The outer block of tile 1 starts at x = 12, so the point lies in its inner block, which starts at x = 4.
-    assert mask.shape == (16, 20) and mask[point[0], point[1]] and point[1] >= 4
-    assert mask.sum() == 8 * 7
+    assert 4 <= point[0] < 12 and 4 <= point[1] < 7
     assert (7, 1) in done
-    assert _find_hand_offs(tiling, halo, 0, seg, done) == []
+    assert _find_hand_offs(tiling, halo, 0, seg, done, min_size=1) == []
 
 
-def make_tiled_segmenter():
+class RecordingTileSegmenter(FakeTileSegmenter):
+    """Records the (object id, frame, y, x, label) point prompts of a tile, skipping a repeated one."""
+
+    def __init__(self):
+        self.points = []
+
+    def add_point_prompts(self, frame_ids, points, point_labels, object_id, **kwargs):
+        for frame_id, (y, x), label, obj_id in zip(frame_ids, points, point_labels, object_id):
+            prompt = (obj_id, frame_id, int(y), int(x), int(label))
+            if prompt not in self.points:
+                self.points.append(prompt)
+
+    def _anchor_per_object(self):
+        anchors = {}
+        for obj_id, frame_id, *_ in self.points:
+            anchors[obj_id] = min(anchors.get(obj_id, frame_id), frame_id)
+        return anchors
+
+
+@pytest.mark.parametrize("all_slices", (False, True))
+def test_hand_off_skips_an_overlap_below_the_minimal_size(all_slices):
+    tiling, halo = Blocking([0, 0], [16, 32], [16, 16]), (0, 4)
+    # The object covers 8 x 3 pixels of the inner block of tile 1 on slice 0, and 8 x 1 pixels on slice 1.
+    seg = np.zeros((2, 16, 20), dtype="uint32")
+    seg[0, 4:12, 10:19] = 7
+    seg[1, 4:12, 10:17] = 7
+
+    assert _find_hand_offs(tiling, halo, 0, seg, {(7, 0)}, all_slices=all_slices, min_size=25) == []
+    (hand_off,) = _find_hand_offs(tiling, halo, 0, seg, {(7, 0)}, all_slices=all_slices, min_size=24)
+    assert hand_off[2] == [0]
+
+
+def test_tiled_2d_batched_box_is_segmented_in_every_tile_it_overlaps(monkeypatch):
+    predictor, tiles = FakeImagePredictor(shape=(8, 8)), []
+    monkeypatch.setattr("micro_sam.v2.util.set_precomputed", lambda *args, tile_id: tiles.append(tile_id))
+    monkeypatch.setattr(
+        "micro_sam.v2.prompt_based_segmentation._get_image_predictor_devices",
+        lambda predictor_, devices: [(predictor, torch.device("cpu"))],
+    )
+    features = SimpleNamespace(attrs={"shape": (8, 16), "tile_shape": (8, 8), "halo": (0, 0)})
+
+    seg = tiled_promptable_segmentation_2d(
+        predictor, {"features": features}, boxes=[np.array([2, 2, 6, 12])], masks=[None], batched=True,
+        extend_over_tiles=False,
+    )
+
+    assert sorted(tiles) == [0, 1]
+    assert (seg == 1).all()
+
+
+def make_tiled_segmenter(halo=(0, 0), tile_segmenter=FakeTileSegmenter):
     segmenter_cls = TiledPromptableSegmentation3D
     segmenter = segmenter_cls.__new__(segmenter_cls)
     segmenter.shape = (8, 16, 16)
-    segmenter.halo = (0, 0)
+    segmenter.halo = halo
     segmenter.tiling = Blocking([0, 0], [16, 16], [8, 8])
     segmenter._segmenters = {}
     segmenter._negative_points = set()
 
     def get_segmenter(tile_id):
-        return segmenter._segmenters.setdefault((tile_id, 0), FakeTileSegmenter())
+        return segmenter._segmenters.setdefault((tile_id, 0), tile_segmenter())
 
     segmenter._get_segmenter = get_segmenter
     return segmenter
@@ -256,6 +306,125 @@ def test_tiled_promptable_segmentation_3d_box_progress_total():
 
     assert len(segmenter._segmenters) == 2
     assert segmenter.get_progress_total() == 16
+
+
+def test_tiled_negative_point_does_not_claim_its_tile():
+    # Tile 0 has the outer block [0, 10) x [0, 10) and tile 1 the outer block [0, 10) x [6, 16).
+    segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingTileSegmenter)
+    segmenter.add_point_prompts(frame_ids=[0, 2, 2], points=[[3, 3], [3, 9], [3, 13]], point_labels=[1, 0, 0])
+
+    # Tile 1 has only negative points, so it stays free for the hand-off of the object.
+    assert segmenter.active_tiles == [0]
+    assert segmenter._segmenters[(0, 0)].points == [(1, 0, 3, 3, 1), (1, 2, 3, 9, 0)]
+    assert segmenter._negative_points == {(1, 2, 3.0, 9.0), (1, 2, 3.0, 13.0)}
+
+
+def test_tiled_negative_point_reaches_a_tile_that_gets_its_object_later():
+    segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingTileSegmenter)
+    segmenter.add_point_prompts(frame_ids=[0, 2, 2], points=[[3, 3], [3, 9], [3, 13]], point_labels=[1, 0, 0])
+    segmenter.add_point_prompts(frame_ids=4, points=[[3, 12]], point_labels=[1])
+
+    assert segmenter.active_tiles == [0, 1]
+    # The points are local to the outer block of tile 1, which starts at x = 6.
+    assert segmenter._segmenters[(1, 0)].points == [(1, 4, 3, 6, 1), (1, 2, 3, 3, 0), (1, 2, 3, 7, 0)]
+    assert segmenter._segmenters[(0, 0)].points == [(1, 0, 3, 3, 1), (1, 2, 3, 9, 0)]
+
+
+def test_tiled_negative_point_goes_only_to_its_object():
+    segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingTileSegmenter)
+    segmenter.add_point_prompts(
+        frame_ids=0, points=[[3, 3], [3, 12], [3, 9]], point_labels=[1, 1, 0], object_id=[1, 2, 2],
+    )
+
+    assert segmenter._segmenters[(0, 0)].points == [(1, 0, 3, 3, 1)]
+    assert segmenter._segmenters[(1, 0)].points == [(2, 0, 3, 6, 1), (2, 0, 3, 3, 0)]
+
+
+class PromptedTile:
+    """A tile whose object 1 reaches into the inner block of its right neighbour on every slice."""
+
+    def predict(self, **kwargs):
+        seg = np.zeros((4, 8, 10), dtype="uint64")
+        seg[:, 2:6, 4:10] = 1
+        return seg
+
+    def _anchor_per_object(self):
+        return {1: 0}
+
+
+class HandOffTile:
+    """Tracks the handed-off object on the slices 0 to 2, and records the prompts and the passes."""
+
+    def __init__(self):
+        self.points = []
+        self.n_propagations = 0
+
+    def _image_style_predict(self, frame_idx, points=None, labels=None):
+        seg = np.zeros((8, 10), dtype="uint32")
+        seg[2:6, :6] = 1
+        return seg
+
+    def add_mask_prompts(self, **kwargs):
+        pass
+
+    def add_point_prompts(self, frame_ids, points, point_labels, object_id):
+        self.points.extend(zip(object_id, frame_ids, points.tolist(), point_labels.tolist()))
+
+    def propagate_prompts(self, **kwargs):
+        self.n_propagations += 1
+        masks = np.zeros((4, 1, 8, 10), dtype=bool)
+        masks[:3, :, 2:6, :6] = True
+        return {frame_id: {1: mask} for frame_id, mask in enumerate(masks)}
+
+    def reset_tracking(self):
+        pass
+
+    def release(self):
+        pass
+
+
+def make_hand_off_segmenter(monkeypatch, negative_points):
+    # Tile 0 has the outer block x in [0, 10) and tile 1 the outer block x in [6, 16).
+    segmenter = TiledPromptableSegmentation3D.__new__(TiledPromptableSegmentation3D)
+    segmenter.shape = (4, 8, 16)
+    segmenter.halo = (0, 2)
+    segmenter.tiling = Blocking([0, 0], [8, 16], [8, 8])
+    segmenter.extend_over_tiles = True
+    segmenter.propagate_hand_offs = True
+    segmenter.min_hand_off_size = 1
+    segmenter._predictor_devices = [(None, torch.device("cpu"))]
+    segmenter._active_worker = threading.local()
+    segmenter._tile_workers = {0: 0}
+    segmenter._segmenters = {(0, 0): PromptedTile()}
+    segmenter._hand_off_segmenters = {}
+    segmenter._negative_points = set(negative_points)
+    hand_off_tiles = {}
+    monkeypatch.setattr(
+        segmenter, "_build_segmenter", lambda tile_id, worker_id: hand_off_tiles.setdefault(tile_id, HandOffTile())
+    )
+    return segmenter, hand_off_tiles
+
+
+def test_hand_off_is_corrected_by_negative_points_on_other_slices(monkeypatch):
+    # Slice 2 is tracked, slice 3 is not, and object 2 is another object.
+    negative_points = {(1, 2, 4.0, 12.0), (1, 3, 4.0, 12.0), (2, 1, 4.0, 12.0)}
+    segmenter, hand_off_tiles = make_hand_off_segmenter(monkeypatch, negative_points)
+
+    segmentation = segmenter.predict()
+
+    hand_off = hand_off_tiles[1]
+    assert hand_off.points == [(1, 2, [4.0, 6.0], 0)]
+    assert hand_off.n_propagations == 2
+    assert segmentation[:3, 2:6, 8:12].all() and not segmentation[3, :, 8:].any()
+
+
+def test_hand_off_without_negative_points_propagates_once(monkeypatch):
+    segmenter, hand_off_tiles = make_hand_off_segmenter(monkeypatch, set())
+
+    segmenter.predict()
+
+    assert hand_off_tiles[1].points == []
+    assert hand_off_tiles[1].n_propagations == 1
 
 
 class RecordingPredictor:
