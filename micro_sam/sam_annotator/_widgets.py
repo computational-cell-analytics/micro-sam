@@ -3978,33 +3978,37 @@ class UnifiedSegmentWidget(_WidgetBase):
         pbar, pbar_signals = _create_pbar_for_threadworker(description)
         segmenter, embeddings = state.interactive_segmenter, state.image_embeddings
         progress_update = _progress_update(pbar_signals)
-
-        def update_progress(n):
-            # The encoding of a timepoint changes the description.
-            pbar_signals.pbar_description.emit(description)
-            progress_update(n)
+        volume_shape = state.image_shape[1:]
+        volume_size = int(np.prod(volume_shape))
 
         def propagate():
             try:
                 with _report_plane_encoding(embeddings, pbar_signals, description):
                     self._push_prompts_3d(segmenter, plan)
                     pbar_signals.pbar_total.emit(segmenter.get_progress_total((t_lo, t_hi)))
-                    return segmenter.predict(t_range=(t_lo, t_hi), update_progress=update_progress)
+                    packed_track = {}
+                    for t, mask in segmenter.propagate(t_range=(t_lo, t_hi)):
+                        if mask.any():
+                            packed_track[t] = np.packbits(mask)
+                        pbar_signals.pbar_description.emit(description)
+                        progress_update(1)
+                    return packed_track
             finally:
                 pbar_signals.pbar_stop.emit()
 
-        def finish(track):
+        def finish(packed_track):
             # A division seeds two daughter tracks, so the user can continue from the division.
             if division_frame is not None:
                 _update_lineage(self._viewer, mother=track_id)
-            if not any(mask.any() for mask in track.values()):
+            if not packed_track:
                 show_info("The tracking found no object. The annotator keeps the old track.")
                 return
             # A daughter starts on the timepoint after the division of its mother.
             mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
             layer.data[layer.data == track_id] = 0
-            for t, mask in track.items():
+            for t, packed_mask in packed_track.items():
                 if mother_division is None or t > mother_division:
+                    mask = np.unpackbits(packed_mask, count=volume_size).reshape(volume_shape).astype(bool)
                     layer.data[t][mask] = track_id
             layer.refresh()
 

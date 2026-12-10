@@ -89,6 +89,17 @@ def test_store_of_another_volume_is_rejected(tmp_path):
         OnDemandEmbeddings(Encoder(), make_volume() + 1, path)
 
 
+def test_store_of_another_checkpoint_is_rejected(tmp_path):
+    volume, path = make_volume(), tmp_path / "embeddings.zarr"
+    encoder = Encoder()
+    encoder._hash = "first-checkpoint"
+    OnDemandEmbeddings(encoder, volume, path)
+
+    encoder._hash = "second-checkpoint"
+    with pytest.raises(RuntimeError, match="model_hash"):
+        OnDemandEmbeddings(encoder, volume, path)
+
+
 def test_subset_reads_the_planes_of_its_index_list(tmp_path):
     volume = make_volume()
     embeddings = OnDemandEmbeddings(Encoder(), volume, tmp_path / "embeddings.zarr", batch_size=2)

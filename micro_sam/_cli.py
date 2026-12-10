@@ -191,7 +191,8 @@ def annotator_tracking(
     from .sam_annotator.annotator_tracking import annotator_tracking as run_annotator_tracking
     from .v2.util import DEFAULT_MODEL
 
-    image = load_image_data(input_, key=key)
+    lazy_loading = key is not None and input_.rstrip("/").lower().endswith((".zarr", ".n5"))
+    image = load_image_data(input_, key=key, lazy_loading=lazy_loading)
     run_annotator_tracking(
         image,
         embedding_path=embedding_path,

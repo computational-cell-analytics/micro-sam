@@ -1,6 +1,7 @@
 """Tests for the tracking annotator on a 3d timeseries, (T, Z, Y, X), without a model."""
 
 from types import SimpleNamespace
+from importlib import import_module
 
 import numpy as np
 
@@ -28,9 +29,10 @@ class Tracker:
     def get_progress_total(self, t_range):
         return t_range[1] - t_range[0] + 1
 
-    def predict(self, t_range, update_progress=None):
+    def propagate(self, t_range):
         self.predict_calls.append(t_range)
-        return {t: np.full(SHAPE[1:], self.found) for t in range(t_range[0], t_range[1] + 1)}
+        for t in range(t_range[0], t_range[1] + 1):
+            yield t, np.full(SHAPE[1:], self.found)
 
     def segment_timepoint(self, t):
         self.timepoint_calls.append(t)
@@ -84,6 +86,29 @@ def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t
         method = getattr(_widgets.UnifiedSegmentWidget, name)
         setattr(widget, name, lambda *args, method=method, **kwargs: method(widget, *args, **kwargs))
     return widget, tracker, current_object, mothers, messages
+
+
+def test_tracking_cli_requests_lazy_zarr_loading(monkeypatch):
+    from click.testing import CliRunner
+
+    from micro_sam._cli import cli
+    from micro_sam import util
+
+    tracking_module = import_module("micro_sam.sam_annotator.annotator_tracking")
+    movie, load_calls = object(), []
+    images = []
+
+    def load_image_data(path, key, lazy_loading):
+        load_calls.append((path, key, lazy_loading))
+        return movie
+
+    monkeypatch.setattr(util, "load_image_data", load_image_data)
+    monkeypatch.setattr(tracking_module, "annotator_tracking", lambda image, **kwargs: images.append(image))
+    result = CliRunner().invoke(cli, ["annotator", "tracking", "-i", "movie.zarr", "-k", "raw"])
+
+    assert result.exit_code == 0, result.exception
+    assert load_calls == [("movie.zarr", "raw", True)]
+    assert images == [movie]
 
 
 def test_prompt_readers_select_a_plane():

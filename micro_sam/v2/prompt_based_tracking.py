@@ -111,6 +111,7 @@ class OnDemandEmbeddings(dict):
         signature = {
             "data_signature": _compute_data_signature(volume),
             "model_name": getattr(self.model, "model_type", ""),
+            "model_hash": getattr(self.model, "_hash", None),
             "normalization": VIDEO_PREPROCESSING,
             "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
             # The encoder precision changes the stored values, so planes of another precision do not match.
@@ -121,7 +122,7 @@ class OnDemandEmbeddings(dict):
         }
         if "computed" in self.root:
             for key, value in signature.items():
-                if self.root.attrs.get(key) != value:
+                if key not in self.root.attrs or self.root.attrs[key] != value:
                     raise RuntimeError(
                         f"The embeddings at '{self.path}' have another '{key}'. Use a new path for the embeddings."
                     )
