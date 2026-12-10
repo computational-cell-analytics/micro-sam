@@ -181,13 +181,13 @@ def batch_pixel_classifier(
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the pixel classifier for a list of images.
 
-    This function saves the per-pixel features and labels across the batch, so a random forest can be
-    trained on multiple images, plus the per-image prediction and the trained classifier.
+    This function saves the features and labels of the annotated pixels of each image, so that a random
+    forest trains on multiple images. It also saves the prediction of each image and the trained classifier.
+    A later session with the same output folder continues to train on the saved features and labels.
 
     Args:
         images: The input images.
-        output_folder: The folder where predictions, the trained random forest and the accumulated
-            features/labels are saved.
+        output_folder: The folder for the predictions, the trained random forest and the training data.
         embedding_paths: Filepaths where to save/load the embeddings, one per image.
         model_type: The Segment Anything model to use. For details on the available models check out
             https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#finetuned-models.

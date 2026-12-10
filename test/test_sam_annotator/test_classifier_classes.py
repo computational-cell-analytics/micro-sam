@@ -20,14 +20,14 @@ pytestmark = [
 @pytest.fixture
 def annotator(make_napari_viewer_proxy, request):
     state = AnnotatorState()
-    state.batch_training_data, state.batch_index = {}, None
+    state.batch_training_data, state.batch_item = {}, None
     viewer = make_napari_viewer_proxy()
     annotator = request.param(viewer)
     # The classifier is kept in the state, so a classifier of an earlier test must not leak into this one.
     annotator._set_rf(None)
     yield annotator, viewer
     annotator._set_rf(None)
-    state.batch_training_data, state.batch_index = {}, None
+    state.batch_training_data, state.batch_item = {}, None
     viewer.close()
 
 
@@ -108,8 +108,8 @@ def test_remove_class(annotator, monkeypatch):
     messages = []
     monkeypatch.setattr(widgets, "_generate_message", lambda kind, msg: messages.append(kind))
     state = AnnotatorState()
-    state.batch_index = 1
-    state.batch_training_data = {0: (np.zeros((2, 3)), np.array([1, 4]), {})}
+    state.batch_item = "00001"
+    state.batch_training_data = {"00000": (np.zeros((2, 3)), np.array([1, 4]), {})}
     annotator._refresh_label_widget()
     annotator._remove_class(4)
     assert messages == ["error"] and 4 in _row_ids(annotator)

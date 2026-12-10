@@ -90,10 +90,10 @@ class AnnotatorState(metaclass=Singleton):
     object_rf: Optional[Any] = None
     # TODO use proper class
     segmentation_selection: Optional[Any] = None
-    # For the batch classifiers: per-item training data {index: (features, labels, feature_settings)}
-    # and the index of the item currently shown.
-    batch_training_data: Optional[Dict[int, Tuple[np.ndarray, np.ndarray, Dict[str, Any]]]] = None
-    batch_index: Optional[int] = None
+    # For the batch classifiers: per-item training data {item name: (features, labels, feature_settings)}
+    # and the name of the item currently shown.
+    batch_training_data: Optional[Dict[str, Tuple[np.ndarray, np.ndarray, Dict[str, Any]]]] = None
+    batch_item: Optional[str] = None
 
     # Extra options for pixel classification.
     pixel_features: Optional[np.ndarray] = None
@@ -429,7 +429,7 @@ class AnnotatorState(metaclass=Singleton):
         self.is_vfm = None
         self.upsamplers = None
         self.batch_training_data = None
-        self.batch_index = None
+        self.batch_item = None
         # Note: we don't clear the widgets here, because they are fixed for a viewer session.
         for name, value in kept.items():
             setattr(self, name, value)
