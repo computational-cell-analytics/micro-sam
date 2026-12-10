@@ -49,16 +49,15 @@ class ClassificationBatchTask(BatchAnnotatorTask):
     def _set_layers(self, viewer, index):
         """Hook: add or update task-specific layers (e.g. the segmentation layer) for this item."""
 
-    def _item_filename(self, entry, index, suffix):
-        if self.have_inputs_as_arrays:
-            return f"{suffix}_{index:05}.tif"
-        return os.path.splitext(os.path.basename(entry))[0] + f"_{suffix}.tif"
-
-    def _item_name(self, entry, index):
-        # The key of the item in the batch training data. It stays the same across sessions.
+    def _item_key(self, entry, index):
+        # The key of the item in the batch training data and in its file names. It stays the same across sessions.
         if self.have_inputs_as_arrays:
             return f"{index:05}"
         return os.path.splitext(os.path.basename(entry))[0]
+
+    def _item_filename(self, entry, index, suffix):
+        key = self._item_key(entry, index)
+        return f"{suffix}_{key}.tif" if self.have_inputs_as_arrays else f"{key}_{suffix}.tif"
 
     def _training_data_path(self):
         return os.path.join(self.output_folder, "training_data.joblib")
@@ -72,6 +71,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         path = self._training_data_path()
         state.batch_training_data = load(path) if os.path.exists(path) else {}
         state.batch_item = None
+        state.batch_use_other_images = True
         self.annotations = {}
         setattr(state, self.features_attr, None)
         setattr(state, self.aux_attr, None)
@@ -113,8 +113,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         return bool(annotations.any())
 
     def start(self, viewer, entry, image, embedding_path, index):
-        item = self._item_name(entry, index)
-        AnnotatorState().batch_item = item
+        AnnotatorState().batch_item = self._item_key(entry, index)
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
         viewer.add_image(image, name="image", rgb=image.ndim > self.ndim)
         self._set_layers(viewer, index)
@@ -132,27 +131,26 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         )
         # Train on the restored annotations and on the training data of earlier sessions. Then predict.
         has_annotations = self._restore_annotations(viewer, entry, index)
-        if has_annotations or (self._forward_state_enabled() and self._has_other_training_data(item)):
+        if has_annotations or self._has_other_training_data(annotator):
             annotator._run_train_and_predict(background=False)
         return annotator
 
     def nav_extra_widgets(self):
-        # A checkbox next to the navigation buttons (classification tasks only), on by default, to carry
-        # the classifier state forward across the batch. Tracked in the state so it is reachable in tests.
-        self._forward_state = CheckBox(value=True, text="Keep Classifier")
-        self._forward_state.native.setToolTip(get_tooltip("classification", "forward_classifier_state"))
-        AnnotatorState().widgets["batch_forward_state"] = self._forward_state
-        return [self._forward_state]
+        # A checkbox next to the navigation buttons (classification tasks only), on by default, to train
+        # the classifier on the annotations of all images. Tracked in the state so it is reachable in tests.
+        forward_state = CheckBox(value=True, text="Keep Classifier")
+        forward_state.native.setToolTip(get_tooltip("classification", "forward_classifier_state"))
+        forward_state.changed.connect(self._set_forward_state)
+        AnnotatorState().widgets["batch_forward_state"] = forward_state
+        return [forward_state]
 
-    def _forward_state_enabled(self):
-        widget = getattr(self, "_forward_state", None)
-        return True if widget is None else bool(widget.value)
+    def _set_forward_state(self, value):
+        AnnotatorState().batch_use_other_images = bool(value)
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
         tile_shape, halo = prepared
         state = AnnotatorState()
-        item = self._item_name(entry, index)
-        state.batch_item = item
+        state.batch_item = self._item_key(entry, index)
         viewer.layers["image"].data = image
         self._set_layers(viewer, index)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
@@ -160,9 +158,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         # Drop the cached features/aux of the previous image.
         setattr(state, self.features_attr, None)
         setattr(state, self.aux_attr, None)
-        if not self._forward_state_enabled():
-            # Independent per image: drop the training set and the classifier of the other images.
-            state.batch_training_data = {}
+        if not state.batch_use_other_images:
+            # Independent per image: drop the classifier of the other images. Their training data is kept,
+            # but the classifier does not use it.
             annotator._set_rf(None)
 
         # Retrain a fresh random forest on the annotations of this image (if revisited) and, when the
@@ -170,11 +168,11 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         has_annotations = self._restore_annotations(viewer, entry, index)
         if has_annotations:
             annotator._set_predict_only(False)
-        if has_annotations or (self._forward_state_enabled() and self._has_other_training_data(item)):
+        if has_annotations or self._has_other_training_data(annotator):
             annotator._run_train_and_predict()
 
-    def _has_other_training_data(self, item):
-        return any(other != item for other in AnnotatorState().batch_training_data)
+    def _has_other_training_data(self, annotator):
+        return bool(annotator._other_training_data()[0])
 
     def has_unsaved_content(self, viewer):
         # Classification always has a prediction to save, so it never prompts on advance.
@@ -190,20 +188,18 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
         # Retrain if the annotations changed since the last run, so the saved classifier and prediction
         # include all annotations.
-        item = self._item_name(entry, index)
-        forward = self._forward_state_enabled()
-        has_data = annotations.any() or (forward and self._has_other_training_data(item))
+        has_data = annotations.any() or self._has_other_training_data(annotator)
         if has_data and annotator.is_prediction_stale():
             # This function saves the result right after, so the training runs in the main thread.
             annotator._run_train_and_predict(background=False)
 
-        if forward:
-            # Replace the entry of this image in the training data, and save the training data for a later session.
-            # Write a temporary file first, so that a crash cannot corrupt the saved training data.
-            annotator.store_batch_training_data(item)
-            path = self._training_data_path()
-            dump(AnnotatorState().batch_training_data, path + ".tmp")
-            os.replace(path + ".tmp", path)
+        # Replace the entry of this image in the training data, and save the training data for a later session.
+        # This is also done without 'Keep Classifier', which only selects the training data that is used.
+        # Write a temporary file first, so that a crash cannot corrupt the saved training data.
+        annotator.store_batch_training_data(self._item_key(entry, index))
+        path = self._training_data_path()
+        dump(state.batch_training_data, path + ".tmp")
+        os.replace(path + ".tmp", path)
 
     def on_close(self, viewer, entry, index):
         # Save the annotations and the classifier, but not the prediction, so the item is not marked as

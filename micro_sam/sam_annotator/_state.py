@@ -94,6 +94,8 @@ class AnnotatorState(metaclass=Singleton):
     # and the name of the item currently shown.
     batch_training_data: Optional[Dict[str, Tuple[np.ndarray, np.ndarray, Dict[str, Any]]]] = None
     batch_item: Optional[str] = None
+    # Whether the batch classifiers train on the training data of the other images ('Keep Classifier').
+    batch_use_other_images: bool = True
 
     # Extra options for pixel classification.
     pixel_features: Optional[np.ndarray] = None
@@ -430,6 +432,7 @@ class AnnotatorState(metaclass=Singleton):
         self.upsamplers = None
         self.batch_training_data = None
         self.batch_item = None
+        self.batch_use_other_images = True
         # Note: we don't clear the widgets here, because they are fixed for a viewer session.
         for name, value in kept.items():
             setattr(self, name, value)

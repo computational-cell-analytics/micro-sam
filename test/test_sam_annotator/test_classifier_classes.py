@@ -109,10 +109,52 @@ def test_remove_class(annotator, monkeypatch):
     monkeypatch.setattr(widgets, "_generate_message", lambda kind, msg: messages.append(kind))
     state = AnnotatorState()
     state.batch_item = "00001"
-    state.batch_training_data = {"00000": (np.zeros((2, 3)), np.array([1, 4]), {})}
+    state.batch_training_data = {"00000": (np.zeros((2, 3)), np.array([1, 4]), annotator._feature_settings())}
     annotator._refresh_label_widget()
     annotator._remove_class(4)
     assert messages == ["error"] and 4 in _row_ids(annotator)
+
+
+@both
+def test_other_training_data(annotator, monkeypatch):
+    """The classifier uses the training data of the other images only for the same feature settings."""
+    annotator, viewer = annotator
+    warnings = []
+    monkeypatch.setattr(_annotator, "show_warning", warnings.append)
+    state = AnnotatorState()
+    settings = annotator._feature_settings()
+    other_settings = {**settings, "classical_features": ["gaussian"], "n_channels": 3}
+    state.batch_item = "c"
+    state.batch_training_data = {
+        "a": (np.zeros((2, 4), dtype="float32"), np.array([1, 2]), settings),
+        "b": (np.zeros((3, 7), dtype="float32"), np.array([1, 3, 3]), other_settings),
+        "c": (np.zeros((5, 4), dtype="float32"), np.array([1, 2, 2, 2, 2]), settings),
+        "d": (np.ones((1, 4), dtype="float32"), np.array([2]), settings),
+    }
+
+    # The current image and the image with other feature settings are not used. The two feature widths do not raise.
+    usable, skipped = annotator._other_training_data()
+    assert sorted(usable) == ["a", "d"] and skipped == {"b": other_settings}
+    features, labels = annotator.batch_training_set()
+    assert features.shape == (3, 4) and labels.tolist() == [1, 2, 2]
+    assert len(warnings) == 1 and "classical_features" in warnings[0] and "model_type" not in warnings[0]
+
+    # The warning for the same skipped images shows only once.
+    annotator.batch_training_set()
+    assert len(warnings) == 1
+
+    # Without 'Keep Classifier' the classifier does not use the other images. Their data stays in the state.
+    state.batch_use_other_images = False
+    assert annotator._other_training_data() == ({}, {})
+    assert annotator.batch_training_set() == (None, None)
+    assert sorted(state.batch_training_data) == ["a", "b", "c", "d"]
+    state.batch_use_other_images = True
+    assert sorted(annotator._other_training_data()[0]) == ["a", "d"]
+
+    # The training data of an image without annotations is removed, without a feature computation.
+    monkeypatch.setattr(annotator, "_compute_features", lambda: pytest.fail("The features must not be computed."))
+    annotator.store_batch_training_data("c")
+    assert sorted(state.batch_training_data) == ["a", "b", "d"]
 
 
 @both

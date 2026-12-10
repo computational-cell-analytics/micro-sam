@@ -586,10 +586,22 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         compute = self._prepare_training_labels()
         return None if compute is None else compute(aux)
 
+    def _image_channels(self):
+        image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data
+        return image.shape[-1] if image.ndim > self._ndim else 1
+
     def _feature_settings(self):
         # The settings that change the feature values. Training data from other settings is not mixed in.
-        model_type = getattr(AnnotatorState().predictor, "model_type", None)
-        return {"model_type": model_type, "upsampling": self._get_upsampling()}
+        state = AnnotatorState()
+        classical_features = self._get_classical_features()
+        return {
+            "model_type": getattr(state.predictor, "model_type", None),
+            "custom_weights": getattr(state.widgets.get("embeddings"), "custom_weights", None) or None,
+            "upsampling": self._get_upsampling(),
+            "classical_features": classical_features,
+            # The classical features are computed per channel, so the number of channels changes the features.
+            "n_channels": None if classical_features is None else self._image_channels(),
+        }
 
     def store_batch_training_data(self, item):
         """Store the current image's labeled features as the batch training data of `item`.
@@ -598,6 +610,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         annotations exactly once. Removes the entry when the image has no annotations.
         """
         state = AnnotatorState()
+        if not self._viewer.layers["annotations"].data.any():
+            state.batch_training_data.pop(item, None)
+            return
         features, aux = self._compute_features()
         if features is None:
             return
@@ -610,32 +625,49 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             return
         state.batch_training_data[item] = (features[valid], labels[valid], self._feature_settings())
 
-    def batch_training_set(self, exclude_item=None):
-        """Return the concatenated batch training data of all items except `exclude_item`.
+    def _other_training_data(self):
+        """Return the batch training data of the other images that the classifier uses.
 
-        Returns (None, None) when there is no such data. Skips items whose features were computed with
-        other feature settings, and warns about them.
+        The classifier does not use the other images while `Keep Classifier` is off. It skips an image
+        when the features of the image were computed with other feature settings.
+
+        Returns:
+            The usable training data, as {item: (features, labels)}.
+            The feature settings of the skipped items, as {item: feature settings}.
         """
-        data = AnnotatorState().batch_training_data
-        if not data:
-            return None, None
+        state = AnnotatorState()
+        others = {item: v for item, v in (state.batch_training_data or {}).items() if item != state.batch_item}
+        if not others or not state.batch_use_other_images:
+            return {}, {}
         settings = self._feature_settings()
-        entries = [(item, v) for item, v in sorted(data.items()) if item != exclude_item]
-        skipped = [item for item, v in entries if v[2] != settings]
-        if skipped:
+        usable = {item: v[:2] for item, v in others.items() if v[2] == settings}
+        skipped = {item: v[2] for item, v in others.items() if v[2] != settings}
+        return usable, skipped
+
+    def batch_training_set(self):
+        """Return the concatenated training data of the other batch images.
+
+        Returns (None, None) when there is no such data. Warns once about each set of skipped images.
+        """
+        usable, skipped = self._other_training_data()
+        if skipped and sorted(skipped) != self._warned_skipped:
+            settings = self._feature_settings()
+            changed = sorted({key for other in skipped.values() for key in settings if other.get(key) != settings[key]})
             show_warning(
-                f"Skipping the annotations of the images {skipped} for training, because their features were "
-                f"computed with other settings ({[data[item][2] for item in skipped]}, current: {settings})."
+                f"Skipping the annotations of the images {sorted(skipped)} for training, because their features "
+                f"were computed with other settings. The settings that differ: {changed}."
             )
-        entries = [v for item, v in entries if item not in skipped]
-        if not entries:
+        self._warned_skipped = sorted(skipped)
+        if not usable:
             return None, None
+        entries = [usable[item] for item in sorted(usable)]
         return np.concatenate([v[0] for v in entries], axis=0), np.concatenate([v[1] for v in entries], axis=0)
 
     def _training_settings(self):
         return {
             **self._feature_settings(),
             "n_components": self._get_n_components(), "random_state": self._get_random_state(),
+            "use_other_images": AnnotatorState().batch_use_other_images,
         }
 
     def is_prediction_stale(self):
@@ -909,13 +941,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # of the other images, so a class that is annotated there cannot be removed here. For a class of the current
         # classifier only the annotations are removed: the prediction can still show it, so its row stays until
         # the classifier is retrained without it.
-        state = AnnotatorState()
         rf = self._get_rf()
         in_classifier = rf is not None and class_id in rf.classes_
 
         other_images = [
-            item for item, (_, labels, _) in (state.batch_training_data or {}).items()
-            if item != state.batch_item and np.any(labels == class_id)
+            item for item, (_, labels) in self._other_training_data()[0].items() if np.any(labels == class_id)
         ]
         if other_images:
             return widgets._generate_message(
@@ -957,13 +987,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _refresh_label_widget(self, event=None):
         # Add a class row for each id in the annotations, the training data of the other images, the classes
         # of the classifier and the selected label. Rows are removed only with their 'x' button.
-        state = AnnotatorState()
         self._connect_annotations_layer()
         layer = self._viewer.layers["annotations"]
         ids = [np.unique(layer.data), [layer.selected_label]]
-        for item, (_, labels, _) in (state.batch_training_data or {}).items():
-            if item != state.batch_item:
-                ids.append(np.unique(labels))
+        for _, labels in self._other_training_data()[0].values():
+            ids.append(np.unique(labels))
         rf = self._get_rf()
         if rf is not None:
             ids.append(np.asarray(rf.classes_))
@@ -1212,6 +1240,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
+        self._warned_skipped = []
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
         # to the correct shape once an image is set.
@@ -1272,109 +1301,101 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if spinbox.value > n_features:
             spinbox.value = int(n_features)
 
-    def _run_train_and_predict(self, apply_to_volume=True, background=True):
-        """Train the classifier on the annotations and show its prediction.
+    def _prepare_training(self):
+        """Read the inputs of the training in the main thread.
+
+        Returns:
+            The function that trains the classifier on the features and their aux, for the background job.
+            It returns the classifier, or an error message. None if the inputs are not valid.
+        """
+        compute_labels = self._prepare_training_labels()
+        if compute_labels is None:
+            return None
+        # The batch data of the other images; the current image always contributes its live annotations.
+        previous_features, previous_labels = self.batch_training_set()
+        n_components, random_state = self._get_n_components(), self._get_random_state()
+
+        def fit(features, aux):
+            labels = compute_labels(aux)
+            if (labels == 0).all() and (previous_labels is None):
+                return "You have not provided any annotations."
+            if previous_features is not None and previous_features.shape[1] != features.shape[1]:
+                return "The features of the previous images do not match the current feature settings."
+            widgets._check_cancelled()
+            return self._train(features, labels, previous_features, previous_labels, n_components, random_state)
+
+        return fit
+
+    def _run_classification(self, train, apply_to_volume=True, background=True):
+        """Predict with a new or with the current classifier and show the prediction.
 
         Args:
+            train: Whether to train a new classifier on the annotations. Otherwise the current classifier predicts.
             apply_to_volume: Whether to show the prediction for the whole volume or only for the current slice.
-            background: Whether to train in a background job. The batch tasks train in the main thread,
+            background: Whether to run in a background job. The batch tasks train in the main thread,
                 because they save the result right after.
 
         Returns:
-            The worker of the background job, or None if the training does not run as a job.
+            The worker of the background job, or None if the function does not run as a job.
         """
         if widgets._job_running():
             return None
-        state = AnnotatorState()
+        current_rf = None if train else self._get_rf()
+        if not train and current_rf is None:
+            return widgets._generate_message("error", "You have not trained or loaded a classifier yet.")
         self._require_layers()
 
         compute_features = self._prepare_features()
         if compute_features is None:
             return None
-        compute_labels = self._prepare_training_labels()
-        if compute_labels is None:
-            return None
         predict = self._prepare_predict()
         if predict is None:
             return None
-        # The batch data of the other images; the current image always contributes its live annotations.
-        previous_features, previous_labels = self.batch_training_set(exclude_item=state.batch_item)
-        n_components, random_state = self._get_n_components(), self._get_random_state()
-        trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
-        pbar, pbar_signals = widgets._create_pbar_for_threadworker("Train and predict")
+        fit, trained_annotations = None, None
+        if train:
+            fit = self._prepare_training()
+            if fit is None:
+                return None
+            trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
+        pbar, pbar_signals = widgets._create_pbar_for_threadworker("Train and predict" if train else "Predict")
 
-        def train():
+        def run():
             try:
                 features, aux = compute_features()
-                labels = compute_labels(aux)
-                if (labels == 0).all() and (previous_labels is None):
-                    return features, "You have not provided any annotations."
-                if previous_features is not None and previous_features.shape[1] != features.shape[1]:
-                    return features, "The features of the previous images do not match the current feature settings."
                 widgets._check_cancelled()
-                rf = self._train(features, labels, previous_features, previous_labels, n_components, random_state)
+                rf = fit(features, aux) if train else current_rf
+                if isinstance(rf, str):
+                    return features, rf
+                n_features = getattr(rf, "n_features_in_", None)
+                if n_features is not None and n_features != features.shape[1]:
+                    return features, "The classifier does not match the features. Use the model of the classifier."
                 widgets._check_cancelled()
                 return features, (rf, aux, predict(rf, features, aux))
             finally:
                 pbar_signals.pbar_stop.emit()
 
         def show(result):
-            features, trained = result
+            features, outcome = result
             self._update_feature_cap(features.shape[1])
-            if isinstance(trained, str):
-                return widgets._generate_message("error", trained)
-            rf, aux, prediction = trained
-            self._set_rf(rf)
-            self._trained_annotations = trained_annotations
+            if isinstance(outcome, str):
+                return widgets._generate_message("error", outcome)
+            rf, aux, prediction = outcome
+            if train:
+                self._set_rf(rf)
+                self._trained_annotations = trained_annotations
             self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
         if not background:
-            return show(train())
-        return widgets._start_job(self, train, show, viewer=self._viewer)
+            return show(run())
+        return widgets._start_job(self, run, show, viewer=self._viewer)
+
+    def _run_train_and_predict(self, apply_to_volume=True, background=True):
+        """Train the classifier on the annotations and show its prediction. See `_run_classification`."""
+        return self._run_classification(True, apply_to_volume, background)
 
     def _run_predict(self, apply_to_volume=True):
-        """Predict with the current classifier and show the prediction. This function does not train.
-
-        Args:
-            apply_to_volume: Whether to show the prediction for the whole volume or only for the current slice.
-
-        Returns:
-            The worker of the background job, or None if the prediction does not run as a job.
-        """
-        if widgets._job_running():
-            return None
-        rf = self._get_rf()
-        if rf is None:
-            return widgets._generate_message("error", "You have not trained or loaded a classifier yet.")
-        self._require_layers()
-        compute_features = self._prepare_features()
-        if compute_features is None:
-            return None
-        predict = self._prepare_predict()
-        if predict is None:
-            return None
-        pbar, pbar_signals = widgets._create_pbar_for_threadworker("Predict")
-
-        def run():
-            try:
-                features, aux = compute_features()
-                widgets._check_cancelled()
-                try:
-                    return features, (aux, predict(rf, features, aux))
-                except ValueError:
-                    return features, "The classifier does not match the features. Use the model of the classifier."
-            finally:
-                pbar_signals.pbar_stop.emit()
-
-        def show(result):
-            features, predicted = result
-            self._update_feature_cap(features.shape[1])
-            if isinstance(predicted, str):
-                return widgets._generate_message("error", predicted)
-            aux, prediction = predicted
-            self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
-
-        return widgets._start_job(self, run, show, viewer=self._viewer)
+        """Predict with the current classifier and show the prediction. See `_run_classification`."""
+        return self._run_classification(False, apply_to_volume)
 
     def _show_prediction(self, rf, prediction, aux, apply_to_volume=True):
         if prediction is None:

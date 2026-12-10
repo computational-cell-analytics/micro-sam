@@ -153,11 +153,11 @@ def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, w
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy, wait_for_job):
-    """With 'Forward Classifier State' off, advancing resets the classifier state, so the next image
-    is classified independently (no carried-over training set / RF, no auto-prediction).
+    """With 'Keep Classifier' off, advancing resets the classifier, so the next image is classified
+    independently (no carried-over RF, no auto-prediction). The saved training data is kept.
     """
-    images = _images(2)
-    segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(2)]
+    images = _images(3)
+    segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(3)]
     ann = np.zeros((256, 256), dtype="uint32")
     object_ids = np.unique(segmentations[0])[1:3]
     ann[segmentations[0] == object_ids[0]] = 1
@@ -179,10 +179,19 @@ def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy
         state.widgets["batch_next"]()
         wait_for_job()
 
-        # The accumulated training set and the classifier are reset. Image 1 is not auto-predicted.
-        assert state.batch_training_data == {}
+        # The classifier is reset and image 1 is not auto-predicted. The training data of image 0 is kept.
+        training_data_path = os.path.join(tmpdir, "results", "training_data.joblib")
         assert state.object_rf is None
         assert viewer.layers["prediction"].data.sum() == 0
+        assert sorted(load(training_data_path)) == ["00000"]
+
+        # Turn on forwarding again, then advance. Image 2 is predicted with the training data of image 0.
+        state.widgets["batch_forward_state"].value = True
+        state.widgets["batch_next"]()
+        wait_for_job()
+        np.testing.assert_array_equal(viewer.layers["image"].data, images[2])
+        assert viewer.layers["prediction"].data.sum() > 0
+        assert sorted(load(training_data_path)) == ["00000"]
 
         viewer.close()
 
