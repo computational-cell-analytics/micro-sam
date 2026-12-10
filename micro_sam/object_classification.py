@@ -19,7 +19,7 @@ from bioimage_cpp.transformation import resample
 from bioimage_cpp.utils import Blocking, take_dict
 
 from . import util
-from .v2.util import DEFAULT_MODEL, resolve_default_tiling
+from .v2.util import DEFAULT_MODEL
 from .classical_features import compute_classical_object_features
 
 
@@ -362,7 +362,6 @@ def run_prediction_with_object_classifier(
     # Stored as {'rf': ..., 'model_spec': ...}; older files are a bare classifier.
     obj = load(rf_path)
     rf = obj["rf"] if isinstance(obj, dict) and "rf" in obj else obj
-    compute_embeddings = util.get_embedding_function(model_type)
     predictions = []
     for image, segmentation in tqdm(
         zip(images, segmentations), total=len(images), desc="Run prediction with object classifier"
@@ -374,10 +373,8 @@ def run_prediction_with_object_classifier(
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         segmentation = util.match_image_shape(segmentation, image.shape[:this_ndim])
-        # Tile in the same way as the annotation tools, so the features match those of the GUI.
-        this_tile_shape, this_halo = resolve_default_tiling(image.shape[:this_ndim], tile_shape, halo)
-        embeddings = compute_embeddings(
-            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        embeddings = util.compute_embeddings_with_default_tiling(
+            predictor, image, this_ndim, model_type, tile_shape=tile_shape, halo=halo
         )
         use_image = upsampler is not None or classical_features is not None
         seg_ids, features = compute_object_features(

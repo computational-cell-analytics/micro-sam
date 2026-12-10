@@ -156,12 +156,41 @@ def test_project_prediction_to_image_is_smooth():
     assert prediction.shape == image_shape and prediction.dtype == classes.dtype
     assert (prediction[:, :40] == 5).all() and (prediction[:, 40:] == 9).all()
 
-    # The result does not depend on the row blocks.
+
+def _interpolate_all_pixels(probabilities, classes, grid_shape, image_shape):
+    probabilities = probabilities.reshape(grid_shape + (-1,))
+
+    def interpolate(values, n_out, axis):
+        n_in = values.shape[axis]
+        coords = np.clip((np.arange(n_out) + 0.5) * n_in / n_out - 0.5, 0, n_in - 1)
+        low = np.floor(coords).astype("int64")
+        high = np.minimum(low + 1, n_in - 1)
+        frac = np.expand_dims((coords - low).astype("float32"), tuple(range(axis + 1, 0)))
+        return np.take(values, low, axis=axis) * (1 - frac) + np.take(values, high, axis=axis) * frac
+
+    full = interpolate(interpolate(probabilities, image_shape[-2], axis=-3), image_shape[-1], axis=-2)
+    return classes[full.argmax(axis=-1)]
+
+
+@pytest.mark.parametrize("grid_shape,image_shape", [
+    ((16, 24), (200, 301)), ((32, 32), (20, 27)), ((3, 16, 16), (3, 70, 64)), ((1, 5), (9, 40)),
+])
+@pytest.mark.parametrize("smooth", [True, False])
+def test_project_prediction_to_image_matches_interpolation_of_all_pixels(grid_shape, image_shape, smooth):
+    # The projection interpolates only at the class borders. The result must be the same as for the
+    # interpolation of all pixels, for large class regions (smooth) and for noise.
     rng = np.random.default_rng(0)
-    probabilities = rng.random((grid_shape[0] * grid_shape[1], 2)).astype("float32")
-    full = project_prediction_to_image(probabilities, classes, grid_shape, image_shape, block_rows=1000)
-    blocked = project_prediction_to_image(probabilities, classes, grid_shape, image_shape, block_rows=7)
-    assert (full == blocked).all()
+    n_classes = 4
+    probabilities = rng.random(grid_shape + (n_classes,)).astype("float32")
+    if smooth:
+        for axis in (-3, -2):
+            probabilities = sum(np.roll(probabilities, shift, axis=axis) for shift in range(-3, 4))
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    classes = np.array([3, 1, 7, 2], dtype="uint8")
+
+    prediction = project_prediction_to_image(probabilities.reshape(-1, n_classes), classes, grid_shape, image_shape)
+    expected = _interpolate_all_pixels(probabilities, classes, grid_shape, image_shape)
+    assert np.array_equal(prediction, expected)
 
 
 def test_project_prediction_to_image_3d():
