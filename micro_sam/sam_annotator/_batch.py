@@ -12,7 +12,8 @@ import numpy as np
 import imageio.v3 as imageio
 
 import napari
-from magicgui.widgets import Container, PushButton
+from napari.utils.notifications import show_info
+from magicgui.widgets import Container, PushButton, Label
 
 from qtpy import QtWidgets
 from qtpy.QtCore import QEvent, QObject, Qt, QTimer
@@ -257,6 +258,12 @@ def run_batch(
     def _load_pixels(index):
         return load_batch_image(images[index], ndim=task.ndim)[0]
 
+    def _item_name(index):
+        name = f"Image {index + 1}/{n_images}"
+        if not have_inputs_as_arrays:
+            name += f": {os.path.basename(images[index])}"
+        return name
+
     # Prepare the shared model and per-item embeddings (task-specific).
     embedding_paths = task.precompute(images)
 
@@ -277,6 +284,12 @@ def run_batch(
 
     if viewer is None:
         viewer = napari.Viewer()
+
+    # The first image is prepared in the main thread, so tell the user that it can take a while.
+    message = f"Computing the embeddings of {_item_name(current_index)}. This can take a while for large images."
+    print(message)
+    show_info(message)
+    QtWidgets.QApplication.processEvents()
 
     visited.add(current_index)
     image = _load_pixels(current_index)
@@ -308,6 +321,7 @@ def run_batch(
             visited.add(index)
             image, prepared = result
             task.advance(viewer, annotator, images[index], image, index, prepared)
+            item_label.value = _item_name(index)
             if prev_button is not None:
                 prev_button.enabled = index > 0
 
@@ -370,7 +384,11 @@ def run_batch(
     # Task-specific controls placed next to Next (e.g. the classifiers' 'Keep Classifier').
     nav_buttons.extend(task.nav_extra_widgets())
 
-    nav_container = Container(layout="horizontal", widgets=nav_buttons, labels=False)
+    # Show the name of the current image above the navigation buttons.
+    item_label = Label(value=_item_name(current_index))
+    buttons = Container(layout="horizontal", widgets=nav_buttons, labels=False)
+    buttons.native.layout().setContentsMargins(0, 0, 0, 0)
+    nav_container = Container(widgets=[item_label, buttons], labels=False)
     nav_container.native.layout().setContentsMargins(0, 0, 0, 0)
     _embed_navigation(viewer, annotator, nav_container)
 
