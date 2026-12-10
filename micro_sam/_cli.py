@@ -178,16 +178,21 @@ def annotator_segmentation(
 
 @annotator_group.command("tracking")
 @_interactive_options
+@click.option(
+    "--volumetric/--no-volumetric", default=None,
+    help="Whether the input is a 3d timeseries (T, Z, Y, X). By default the tool derives this from its shape.",
+)
 def annotator_tracking(
-    input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo,
+    input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo, volumetric,
 ):
-    """Interactively track cells in a timeseries."""
+    """Interactively track cells in a 2d or 3d timeseries."""
     _require_napari()
     from .util import load_image_data
     from .sam_annotator.annotator_tracking import annotator_tracking as run_annotator_tracking
     from .v2.util import DEFAULT_MODEL
 
-    image = load_image_data(input_, key=key)
+    lazy_loading = key is not None and input_.rstrip("/").lower().endswith((".zarr", ".n5"))
+    image = load_image_data(input_, key=key, lazy_loading=lazy_loading)
     run_annotator_tracking(
         image,
         embedding_path=embedding_path,
@@ -197,6 +202,7 @@ def annotator_tracking(
         checkpoint_path=checkpoint_path,
         decoder_path=decoder_path,
         device=device,
+        volumetric=volumetric,
     )
 
 
