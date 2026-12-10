@@ -535,7 +535,29 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _set_rf(self, rf):
         setattr(AnnotatorState(), self.rf_attr, rf)
-        self._update_train_button()
+        if rf is None:
+            self._set_predict_only(False)
+
+    def _set_predict_only(self, predict_only):
+        # While the flag is set, the train button only predicts with the classifier. The flag needs a classifier.
+        self._predict_only = bool(predict_only) and self._get_rf() is not None
+        button = getattr(self, "_train_button", None)
+        if button is None:
+            return
+        if self._predict_only:
+            button.text, key = "Predict [Shift + T]", "predict_button"
+        else:
+            button.text, key = "Train and Predict [Shift + T]", "train_button"
+        button.native.setToolTip(get_tooltip("classification", key))
+
+    def _on_paint(self, event=None):
+        if self._predict_only:
+            self._set_predict_only(False)
+
+    def _on_train_button(self, apply_to_volume=True):
+        if self._predict_only:
+            return self._run_predict(apply_to_volume)
+        return self._run_train_and_predict(apply_to_volume)
 
     def _current_slice(self):
         # The z index currently shown in the viewer (for 3d per-slice operations).
@@ -714,6 +736,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             self._viewer.layers["annotations"].scale = scale
             self._viewer.layers["prediction"].scale = scale
         self._annotated_signature = state.data_signature
+        # A classifier that is kept for the new image can predict on it right away.
+        self._set_predict_only(True)
 
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
@@ -840,10 +864,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             return
         layer.events.selected_label.connect(self._on_selected_label)
         layer.events.data.connect(self._refresh_label_widget)
-        # napari emits 'paint' before it writes the label, and no paint event on undo or redo. 'set_data' follows
-        # each change of a visible layer. A timer checks the annotations once after a brush stroke.
-        layer.events.data.connect(self._schedule_train_button_update)
-        layer.events.set_data.connect(self._schedule_train_button_update)
+        # napari emits 'paint' for the brush, the eraser and the fill bucket, but not for changes from code.
+        layer.events.paint.connect(self._on_paint)
         self._connected_annotations = layer
 
     def _select_class(self, class_id):
@@ -972,12 +994,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         def _volume_value():
             return True if apply_to_volume is None else apply_to_volume.value
 
-        train_button.clicked.connect(lambda: self._run_train_and_predict(_volume_value()))
+        train_button.clicked.connect(lambda: self._on_train_button(_volume_value()))
         clear_button.clicked.connect(lambda: self._clear_annotations(_volume_value()))
 
         @self._viewer.bind_key("Shift-T", overwrite=True)
         def _train_and_predict(event=None):
-            self._run_train_and_predict(_volume_value())
+            self._on_train_button(_volume_value())
 
         @self._viewer.bind_key("Shift-C", overwrite=True)
         def _clear(event=None):
@@ -1189,10 +1211,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._classes = {}
         self._class_group = None
         self._connected_annotations = None
-        self._train_button_timer = QtCore.QTimer(self)
-        self._train_button_timer.setSingleShot(True)
-        self._train_button_timer.setInterval(100)
-        self._train_button_timer.timeout.connect(self._update_train_button)
+        self._predict_only = False
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
         # to the correct shape once an image is set.
@@ -1269,11 +1288,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         state = AnnotatorState()
         self._require_layers()
 
-        # The batch data of the other images; the current image always contributes its live annotations.
-        previous_features, previous_labels = self.batch_training_set(exclude_item=state.batch_item)
-        if self._is_predict_only(has_other_data=previous_labels is not None):
-            return self._run_predict(apply_to_volume, background)
-
         compute_features = self._prepare_features()
         if compute_features is None:
             return None
@@ -1283,6 +1297,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         predict = self._prepare_predict()
         if predict is None:
             return None
+        # The batch data of the other images; the current image always contributes its live annotations.
+        previous_features, previous_labels = self.batch_training_set(exclude_item=state.batch_item)
         n_components, random_state = self._get_n_components(), self._get_random_state()
         trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
         pbar, pbar_signals = widgets._create_pbar_for_threadworker("Train and predict")
@@ -1316,34 +1332,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             return show(train())
         return widgets._start_job(self, train, show, viewer=self._viewer)
 
-    def _is_predict_only(self, has_other_data):
-        # Without annotations or training data of other images, the train button only predicts with the classifier.
-        return (
-            self._get_rf() is not None and not has_other_data and "annotations" in self._viewer.layers
-            and not self._viewer.layers["annotations"].data.any()
-        )
-
-    def _schedule_train_button_update(self, event=None):
-        self._train_button_timer.start()
-
-    def _update_train_button(self, event=None):
-        button = getattr(self, "_train_button", None)
-        if button is None:
-            return
-        state = AnnotatorState()
-        has_other_data = any(item != state.batch_item for item in (state.batch_training_data or {}))
-        if self._is_predict_only(has_other_data):
-            button.text, key = "Predict [Shift + T]", "predict_button"
-        else:
-            button.text, key = "Train and Predict [Shift + T]", "train_button"
-        button.native.setToolTip(get_tooltip("classification", key))
-
-    def _run_predict(self, apply_to_volume=True, background=True):
+    def _run_predict(self, apply_to_volume=True):
         """Predict with the current classifier and show the prediction. This function does not train.
 
         Args:
             apply_to_volume: Whether to show the prediction for the whole volume or only for the current slice.
-            background: Whether to predict in a background job.
 
         Returns:
             The worker of the background job, or None if the prediction does not run as a job.
@@ -1381,8 +1374,6 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             aux, prediction = predicted
             self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
-        if not background:
-            return show(run())
         return widgets._start_job(self, run, show, viewer=self._viewer)
 
     def _show_prediction(self, rf, prediction, aux, apply_to_volume=True):
@@ -1418,6 +1409,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 data[self._current_slice()] = 0
                 layer.data = data
             layer.refresh()
+        if whole:
+            self._set_predict_only(True)
 
     def _load_rf(self, model_path):
         # An empty path field resolves to the current directory, so we check for an actual file here.
@@ -1432,6 +1425,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         else:
             rf, spec = obj, {}
         self._set_rf(rf)
+        self._set_predict_only(True)
         # A loaded classifier can contain classes that have no annotations in this session.
         self._ensure_classes(rf.classes_)
         if spec:

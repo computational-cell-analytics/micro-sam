@@ -1,32 +1,98 @@
 import os
-import time
 import platform
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import numpy as np
+from joblib import dump
 from skimage.data import binary_blobs
-
-from qtpy.QtWidgets import QApplication
+from sklearn.ensemble import RandomForestClassifier
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
-from micro_sam.sam_annotator.pixel_classifier import pixel_classifier
+from micro_sam.sam_annotator.pixel_classifier import PixelClassifier, pixel_classifier
+
+TRAIN_TEXT = "Train and Predict [Shift + T]"
+PREDICT_TEXT = "Predict [Shift + T]"
 
 
-def _wait_for_text(button, text, timeout=5):
-    # The button changes after a short timer, so process the Qt events until it shows the text.
-    start = time.monotonic()
-    while button.text != text:
-        assert time.monotonic() - start < timeout, f"The button shows '{button.text}', not '{text}'."
-        QApplication.processEvents()
-        time.sleep(0.01)
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_train_button_follows_predict_flag(make_napari_viewer_proxy, monkeypatch):
+    """The train button shows 'Predict' for a classifier without new annotations. This test needs no model."""
+    state = AnnotatorState()
+    monkeypatch.setattr(state, "image_shape", (64, 64))
+    monkeypatch.setattr(state, "image_scale", None)
+    monkeypatch.setattr(state, "ndim", 2)
+
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._set_rf(None)
+    calls = []
+    monkeypatch.setattr(annotator, "_run_predict", lambda *args: calls.append("predict"))
+    monkeypatch.setattr(annotator, "_run_train_and_predict", lambda *args: calls.append("train"))
+    button = annotator._train_button
+    classifier = SimpleNamespace(classes_=np.array([1, 2]))
+
+    def pressed():
+        calls.clear()
+        annotator._on_train_button()
+        return calls
+
+    # The flag needs a classifier.
+    annotator._set_predict_only(True)
+    assert button.text == TRAIN_TEXT and pressed() == ["train"]
+
+    # A new classifier alone does not set the flag. Clearing the annotations does.
+    annotator._set_rf(classifier)
+    assert button.text == TRAIN_TEXT
+    annotator._clear_annotations()
+    assert button.text == PREDICT_TEXT and pressed() == ["predict"]
+
+    # Changes from code and a refresh keep the flag. A paint action clears it, and undo does not set it again.
+    layer = viewer.layers["annotations"]
+    layer.data = np.ones_like(layer.data)
+    layer.data = np.zeros_like(layer.data)
+    layer.refresh()
+    assert button.text == PREDICT_TEXT
+    layer.paint((30, 30), 1)
+    assert button.text == TRAIN_TEXT and pressed() == ["train"]
+    layer.undo()
+    assert not layer.data.any()
+    assert button.text == TRAIN_TEXT
+
+    # A new image sets the flag when the classifier is kept. The fill bucket clears it.
+    annotator._update_image()
+    assert button.text == PREDICT_TEXT
+    viewer.layers["annotations"].fill((5, 5), 2)
+    assert button.text == TRAIN_TEXT
+
+    # Without a classifier the button trains, also for a new image.
+    annotator._clear_annotations()
+    assert button.text == PREDICT_TEXT
+    annotator._set_rf(None)
+    assert button.text == TRAIN_TEXT
+    annotator._update_image()
+    assert button.text == TRAIN_TEXT
+
+    # Loading a classifier sets the flag and predicts.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rf_path = os.path.join(tmpdir, "rf.joblib")
+        rf = RandomForestClassifier(n_estimators=2).fit(np.random.rand(8, 4), np.array(4 * [1, 2]))
+        dump({"rf": rf}, rf_path)
+        calls.clear()
+        annotator._load_rf(rf_path)
+    assert button.text == PREDICT_TEXT and calls == ["predict"]
+
+    annotator._set_rf(None)
+    viewer.close()
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_classifier_predicts_without_annotations(make_napari_viewer_proxy, wait_for_job):
-    """Without annotations, the train button only predicts with a trained or loaded classifier."""
+    """The train button only predicts with a loaded classifier, until the user adds annotations."""
     image = binary_blobs(256).astype("float32")
     ann = np.zeros((256, 256), dtype="uint32")
     ann[10:60, 10:60] = 1
@@ -37,45 +103,38 @@ def test_classifier_predicts_without_annotations(make_napari_viewer_proxy, wait_
         viewer = pixel_classifier(image, model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True)
         annotator = AnnotatorState().annotator
         button = annotator._train_button
-        assert button.text == "Train and Predict [Shift + T]"
+        assert button.text == TRAIN_TEXT
 
         viewer.layers["annotations"].data = ann
-        annotator._run_train_and_predict()
+        annotator._on_train_button()
         wait_for_job()
         annotator._save_rf(tmpdir)
         (rf_path,) = [os.path.join(tmpdir, name) for name in os.listdir(tmpdir) if name.endswith(".joblib")]
 
         # Start again without a classifier. The loaded classifier predicts on the image.
         annotator._clear_annotations()
+        assert button.text == PREDICT_TEXT
         annotator._set_rf(None)
-        assert button.text == "Train and Predict [Shift + T]"
+        assert button.text == TRAIN_TEXT
         assert not viewer.layers["prediction"].data.any()
         annotator._load_rf(rf_path)
         wait_for_job()
         assert viewer.layers["prediction"].data.any()
-        assert button.text == "Predict [Shift + T]"
+        assert button.text == PREDICT_TEXT
 
-        # The train button predicts again without annotations, and does not train a new classifier.
+        # The train button predicts again, and does not train a new classifier.
         rf = annotator._get_rf()
         viewer.layers["prediction"].data = np.zeros_like(viewer.layers["prediction"].data)
-        annotator._run_train_and_predict()
+        annotator._on_train_button()
         wait_for_job()
         assert viewer.layers["prediction"].data.any()
         assert annotator._get_rf() is rf
 
-        # A brush stroke changes the button to train again. Undo removes the stroke and changes the button back.
-        layer = viewer.layers["annotations"]
-        layer.paint((30, 30), 1)
-        _wait_for_text(button, "Train and Predict [Shift + T]")
-        layer.undo()
-        assert not layer.data.any()
-        _wait_for_text(button, "Predict [Shift + T]")
-        layer.redo()
-        _wait_for_text(button, "Train and Predict [Shift + T]")
-
-        # Annotations set from code also change the button.
-        annotator._clear_annotations()
-        _wait_for_text(button, "Predict [Shift + T]")
-        layer.data = ann
-        _wait_for_text(button, "Train and Predict [Shift + T]")
+        # A brush stroke changes the button to train again. The button trains a new classifier.
+        viewer.layers["annotations"].data = ann
+        viewer.layers["annotations"].paint((200, 30), 1)
+        assert button.text == TRAIN_TEXT
+        annotator._on_train_button()
+        wait_for_job()
+        assert annotator._get_rf() is not rf
         viewer.close()

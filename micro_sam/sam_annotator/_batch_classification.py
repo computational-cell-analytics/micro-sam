@@ -134,7 +134,6 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         has_annotations = self._restore_annotations(viewer, entry, index)
         if has_annotations or (self._forward_state_enabled() and self._has_other_training_data(item)):
             annotator._run_train_and_predict(background=False)
-        annotator._update_train_button()
         return annotator
 
     def nav_extra_widgets(self):
@@ -164,14 +163,15 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         if not self._forward_state_enabled():
             # Independent per image: drop the training set and the classifier of the other images.
             state.batch_training_data = {}
-            setattr(state, self.rf_attr, None)
+            annotator._set_rf(None)
 
         # Retrain a fresh random forest on the annotations of this image (if revisited) and, when the
         # classifier is carried forward, of all other images. Then predict right away.
         has_annotations = self._restore_annotations(viewer, entry, index)
+        if has_annotations:
+            annotator._set_predict_only(False)
         if has_annotations or (self._forward_state_enabled() and self._has_other_training_data(item)):
             annotator._run_train_and_predict()
-        annotator._update_train_button()
 
     def _has_other_training_data(self, item):
         return any(other != item for other in AnnotatorState().batch_training_data)
