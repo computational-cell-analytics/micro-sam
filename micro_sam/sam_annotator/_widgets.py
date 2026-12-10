@@ -898,22 +898,26 @@ class InfoDialog(QtWidgets.QDialog):
 # Set up the progress bar. We handle this via custom signals that are passed as callbacks to the
 # function that does the actual work. We need callbacks for initializing the progress bar,
 # updating it and for stopping the progress bar.
-def _create_pbar_for_threadworker(initial_description=None):
+def _create_pbar_for_threadworker(initial_description=None, total=1):
     """Create a napari progress bar that a background job updates through signals.
 
     Call this function in the main thread. The job can emit the signals from its own thread.
-    Qt then updates the bar in the main thread. The bar has no total until the job sets one.
+    Qt then updates the bar in the main thread.
+
+    The bar always has a total of at least 1. napari animates a bar without total. Each frame of the
+    animation repaints the window in the main thread, which holds the GIL and slows down the job.
 
     Args:
         initial_description: The description to show until the job sets its own.
+        total: The total to show until the job sets its own.
 
     Returns:
         The progress bar and its signals.
     """
-    pbar = progress(desc=initial_description)
+    pbar = progress(desc=initial_description, total=max(total, 1))
     pbar_signals = PBarSignals()
     pbar_signals.pbar_total.connect(
-        lambda total: setattr(pbar, "total", total)
+        lambda total: setattr(pbar, "total", max(total, 1))
     )
     pbar_signals.pbar_update.connect(lambda update: pbar.update(update))
     pbar_signals.pbar_description.connect(
@@ -946,7 +950,7 @@ class _DownloadProgress:
 
     @total.setter
     def total(self, total):
-        # pooch passes 0 when the server does not send the size. The bar then has no total.
+        # pooch passes 0 when the server does not send the size. The bar then keeps its total.
         if total > 0:
             self._signals.pbar_total.emit(math.ceil(total / 1e6))
 
@@ -1088,6 +1092,25 @@ def _job_running():
     if AnnotatorState().job is None:
         return False
     show_info(JOB_RUNNING_MESSAGE)
+    return True
+
+
+def _run_after_job(callback):
+    """Call a function in the main thread when the running background job finishes.
+
+    The job calls the function also after an error or a cancel. `on_done` of the job runs first.
+    It can start a new job, so the function must check again whether a job runs.
+
+    Args:
+        callback: The function, without arguments.
+
+    Returns:
+        Whether a job runs. If no job runs, the function does not call `callback`.
+    """
+    job = AnnotatorState().job
+    if job is None:
+        return False
+    job.finished.connect(callback)
     return True
 
 
@@ -3015,7 +3038,7 @@ class EmbeddingWidget(_WidgetBase):
         download = None if self.custom_weights else _download_model(self.model_type)
 
         # Model and decoder preparation happens before the backend knows the tile / slice count, so
-        # start with an indeterminate status instead of leaving napari's activity display empty.
+        # the bar starts with a total of 1 until the backend sets the count.
         pbar, pbar_signals = _create_pbar_for_threadworker("Computing image embeddings")
 
         def pbar_init(total, description):

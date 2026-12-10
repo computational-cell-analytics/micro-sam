@@ -49,12 +49,10 @@ class PixelClassifier(_ClassifierBase):
             return None
 
         def compute():
-            features, grid_shape = compute_pixel_features(
+            return compute_pixel_features(
                 state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
                 classical_features=classical_features,
             )
-            state.pixel_features, state.pixel_grid_shape = features, grid_shape
-            return features, grid_shape
         return compute
 
     def _prepare_training_labels(self):

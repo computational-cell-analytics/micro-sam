@@ -179,7 +179,7 @@ def test_progress_bar_initial_description(monkeypatch):
 
     monkeypatch.setattr(_widgets, "progress", fake_progress)
     _widgets._create_pbar_for_threadworker("Preparing image embeddings")
-    assert captured["kwargs"] == {"desc": "Preparing image embeddings"}
+    assert captured["kwargs"] == {"desc": "Preparing image embeddings", "total": 1}
 
 
 class TestLoadBatchImage:

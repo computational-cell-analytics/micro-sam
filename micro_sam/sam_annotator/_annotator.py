@@ -473,6 +473,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     rf_attr = None  # state attribute holding the trained classifier
     features_attr = None  # state attribute caching the features
     aux_attr = None  # state attribute caching the per-tool aux data (grid_shape | seg_ids)
+
+    # '_invalidate_features' replaces this token. A background job uses it to detect that its features are outdated.
+    _feature_token = None
     label_widget_title = "Label Names"
     max_components = 256  # PCA upper bound (256 pixel channels, 257 object features)
     tool_key = None  # "pixel" | "object", selects the tool-specific tooltips
@@ -488,8 +491,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         """Check the inputs of the features of the current image, in the main thread.
 
         Returns:
-            The function that computes (features, aux) and caches them in the state, or None if the
-            inputs are not valid. The function can run in the thread of a background job.
+            The function that computes (features, aux), or None if the inputs are not valid. The function
+            can run in the thread of a background job. Thus it must not store the features in the state.
+            The caller does that with `_cache_features`.
         """
         raise NotImplementedError
 
@@ -527,9 +531,25 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     #
 
     def _invalidate_features(self, *args):
+        self._feature_token = object()
         state = AnnotatorState()
         setattr(state, self.features_attr, None)
         setattr(state, self.aux_attr, None)
+
+    def _cache_features(self, features, aux, token):
+        """Store the features of the current image in the state. Call this function in the main thread.
+
+        Args:
+            features: The features.
+            aux: The aux of the features.
+            token: The value of `_feature_token` from before the computation. If the features were
+                invalidated since then, they are outdated and the function does not store them.
+        """
+        if token is not self._feature_token:
+            return
+        state = AnnotatorState()
+        setattr(state, self.features_attr, features)
+        setattr(state, self.aux_attr, aux)
 
     def _get_rf(self):
         return getattr(AnnotatorState(), self.rf_attr)
@@ -594,7 +614,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _compute_features(self):
         """Compute (features, aux) for the current image in the main thread, or return (None, None)."""
         compute = self._prepare_features()
-        return (None, None) if compute is None else compute()
+        if compute is None:
+            return None, None
+        token = self._feature_token
+        features, aux = compute()
+        self._cache_features(features, aux, token)
+        return features, aux
 
     def _compute_training_labels(self, aux):
         """Compute the training labels in the main thread, or return None."""
@@ -1389,32 +1414,42 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             if fit is None:
                 return None
             trained_annotations = (self._viewer.layers["annotations"].data.copy(), self._training_settings())
-        pbar, pbar_signals = widgets._create_pbar_for_threadworker("Train and predict" if train else "Predict")
+        feature_token = self._feature_token
+        # The stages are the features, the training if any, and the prediction.
+        n_stages = 3 if train else 2
+        description = "Train and predict" if train else "Predict"
+        pbar, pbar_signals = widgets._create_pbar_for_threadworker(description, n_stages)
+        update = widgets._progress_update(pbar_signals)
 
         def run():
             try:
                 features, aux = compute_features()
-                widgets._check_cancelled()
+                update()
                 if features.shape[0] == 0:
                     target = "objects" if self.tool_key == "object" else "pixels"
-                    return features, f"There are no {target} to classify."
-                rf = fit(features, aux) if train else current_rf
-                if isinstance(rf, str):
-                    return features, rf
+                    return features, aux, f"There are no {target} to classify."
+                rf = current_rf
+                if train:
+                    rf = fit(features, aux)
+                    if isinstance(rf, str):
+                        return features, aux, rf
+                    update()
                 n_features = getattr(rf, "n_features_in_", None)
                 if n_features is not None and n_features != features.shape[1]:
-                    return features, "The classifier does not match the features. Use the model of the classifier."
-                widgets._check_cancelled()
-                return features, (rf, aux, predict(rf, features, aux))
+                    return features, aux, "The classifier does not match the features. Use the model of the classifier."
+                prediction = predict(rf, features, aux)
+                update()
+                return features, aux, (rf, prediction)
             finally:
                 pbar_signals.pbar_stop.emit()
 
         def show(result):
-            features, outcome = result
+            features, aux, outcome = result
+            self._cache_features(features, aux, feature_token)
             self._update_feature_cap(features.shape[1])
             if isinstance(outcome, str):
                 return widgets._generate_message("error", outcome)
-            rf, aux, prediction = outcome
+            rf, prediction = outcome
             if train:
                 self._set_rf(rf, trained_annotations[1])
                 self._trained_annotations = trained_annotations
