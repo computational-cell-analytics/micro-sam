@@ -10,6 +10,7 @@ from bioimage_cpp.segmentation import label
 from skimage.data import binary_blobs
 
 from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam.sam_annotator import _annotator
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import batch_pixel_classifier
 from micro_sam.sam_annotator.object_classifier import batch_object_classifier
@@ -484,3 +485,31 @@ def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job
         wait_for_job()
         assert sorted(load(training_path)) == ["00000", "00001"]
         viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_batch_resume_warns_when_no_training_data_matches(make_napari_viewer_proxy, tmp_path, monkeypatch):
+    images = _images(2)
+    imageio.imwrite(tmp_path / "prediction_00000.tif", np.zeros(images[0].shape, dtype="uint32"))
+    settings = {
+        "model_type": "hvit_l", "model_weights": None, "upsampling": "interpolation",
+        "classical_features": None, "n_channels": None,
+    }
+    data = {"00000": (np.ones((2, 256), dtype="float32"), np.array([1, 2]), settings)}
+    dump(data, tmp_path / "training_data.joblib")
+
+    warnings = []
+    monkeypatch.setattr(_annotator, "show_warning", warnings.append)
+    viewer = batch_pixel_classifier(
+        images, tmp_path, model_type=MODEL_TYPE, viewer=make_napari_viewer_proxy(), return_viewer=True,
+        embedding_paths=[None, str(tmp_path / "image-1.zarr")], skip_done=True,
+    )
+    state = AnnotatorState()
+    assert state.batch_item == "00001"
+    assert state.pixel_rf is None
+    assert not viewer.layers["prediction"].data.any()
+    assert len(warnings) == 1 and "00000" in warnings[0] and "model_type" in warnings[0]
+    assert state.annotator.batch_training_set() == (None, None)
+    assert len(warnings) == 1
+    viewer.close()

@@ -250,7 +250,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
             annotator._run_train_and_predict()
 
     def _has_other_training_data(self, annotator):
-        return bool(annotator._other_training_data()[0])
+        usable, skipped = annotator._other_training_data()
+        annotator._warn_about_skipped_training_data(skipped)
+        return bool(usable)
 
     def has_unsaved_content(self, viewer):
         # Classification always has a prediction to save, so it never prompts on advance.

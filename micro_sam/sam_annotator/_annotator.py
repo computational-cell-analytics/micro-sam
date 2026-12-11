@@ -658,20 +658,24 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         skipped = {item: v[2] for item, v in others.items() if v[2] != settings}
         return usable, skipped
 
+    def _warn_about_skipped_training_data(self, skipped):
+        skipped_items = sorted(skipped)
+        if skipped_items and skipped_items != self._warned_skipped:
+            settings = self._feature_settings()
+            changed = sorted({key for other in skipped.values() for key in settings if other.get(key) != settings[key]})
+            show_warning(
+                f"Skipping the annotations of the images {skipped_items} for training, because their features "
+                f"were computed with other settings. The settings that differ: {changed}."
+            )
+        self._warned_skipped = skipped_items
+
     def batch_training_set(self):
         """Return the concatenated training data of the other batch images.
 
         Returns (None, None) when there is no such data. Warns once about each set of skipped images.
         """
         usable, skipped = self._other_training_data()
-        if skipped and sorted(skipped) != self._warned_skipped:
-            settings = self._feature_settings()
-            changed = sorted({key for other in skipped.values() for key in settings if other.get(key) != settings[key]})
-            show_warning(
-                f"Skipping the annotations of the images {sorted(skipped)} for training, because their features "
-                f"were computed with other settings. The settings that differ: {changed}."
-            )
-        self._warned_skipped = sorted(skipped)
+        self._warn_about_skipped_training_data(skipped)
         if not usable:
             return None, None
         entries = [usable[item] for item in sorted(usable)]
