@@ -188,18 +188,21 @@ class Annotator(_AnnotatorBase):
 
         def run():
             self._deferred_image_handlers.discard(name)
-            # The user can close the annotator while the job runs.
+            # Qt raises a RuntimeError if the user closed the annotator while the job ran.
             try:
-                handler()
+                self.isVisible()
             except RuntimeError:
-                pass
+                return
+            handler()
 
         if name in self._deferred_image_handlers:
             return True
         if not widgets._run_after_job(run):
             return False
+        # The user sees one message, also if both image handlers wait.
+        if not self._deferred_image_handlers:
+            show_info("The annotator changes the image when the running computation finishes.")
         self._deferred_image_handlers.add(name)
-        show_info("The annotator changes the image when the running computation finishes.")
         return True
 
     def _on_image_selection_changed(self, *args):
