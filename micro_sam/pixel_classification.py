@@ -18,7 +18,7 @@ except ImportError:
 from bioimage_cpp.utils import Blocking
 
 from . import util
-from .v2.util import DEFAULT_MODEL, resolve_default_tiling
+from .v2.util import DEFAULT_MODEL
 from .classical_features import compute_classical_pixel_features
 
 # Default in-plane grid size (longest side) for the per-pixel feature grid.
@@ -128,15 +128,13 @@ def _compute_tiled_feature_image(
         if min(target_hw) == 0:
             continue
 
-        # The tile is padded to a square, so crop to the outer block aspect.
-        embeds = _aspect_crop(embeds, (oy1 - oy0, ox1 - ox0))
+        image_crop = None
         if upsampler is not None:
             image_crop = image[oy0:oy1, ox0:ox1] if z is None else image[z, oy0:oy1, ox0:ox1]
-            tile_features = upsampler(embeds, image_crop, target_hw)
-            if pbar_update is not None:
-                pbar_update(1)
-        else:
-            tile_features = _resize_to_grid(embeds, target_hw)
+        tile_features = _block_to_grid(
+            embeds, (oy1 - oy0, ox1 - ox0), target_hw, image_region=image_crop,
+            upsampler=upsampler, pbar_update=pbar_update,
+        )
 
         weights_y = _blend_weights(target_hw[0], ramp_y, oy0 == 0, oy1 == shape[-2])
         weights_x = _blend_weights(target_hw[1], ramp_x, ox0 == 0, ox1 == shape[-1])
@@ -298,20 +296,21 @@ def project_prediction_to_image(
     classes: np.ndarray,
     grid_shape: Tuple[int, ...],
     image_shape: Tuple[int, ...],
-    block_rows: int = 256,
 ) -> np.ndarray:
     """Project the per-grid-pixel class probabilities to a prediction at the full image resolution.
 
     The probabilities are linearly interpolated to the image resolution and each pixel gets the most likely
     class. This gives smooth class borders, instead of the blocky borders of the upsampled grid labels.
-    The rows are processed in blocks, so the full resolution probabilities are never kept in memory.
+
+    The interpolation of a pixel is a convex combination of the four grid cells around it. If these cells have
+    the same most likely class, then the pixel has this class too. So the probabilities are interpolated only
+    where the four grid cells disagree, which is a small part of the image for a typical prediction.
 
     Args:
         probabilities: The class probabilities over the grid, of shape (N, K), from `predict_proba`.
         classes: The class ids that match the K columns of the probabilities, `classes_` of the classifier.
         grid_shape: The feature grid shape returned by `compute_pixel_features`.
         image_shape: The full image spatial shape, (H, W) or (Z, H, W).
-        block_rows: The number of image rows to process at once.
 
     Returns:
         The pixel level prediction at the image resolution, a semantic segmentation.
@@ -322,19 +321,33 @@ def project_prediction_to_image(
         probabilities = probabilities[None]
     planes_shape = (1,) + tuple(image_shape) if len(image_shape) == 2 else tuple(image_shape)
     _, height, width = planes_shape
+    grid_h = probabilities.shape[1]
 
-    low_y, high_y, frac_y = _linear_interpolation(height, probabilities.shape[1])
+    low_y, high_y, frac_y = _linear_interpolation(height, grid_h)
     low_x, high_x, frac_x = _linear_interpolation(width, probabilities.shape[2])
-    frac_x = frac_x[None, :, None]
+    # The image rows 'row_starts[gy]:row_starts[gy + 1]' interpolate between the grid rows 'gy' and 'gy + 1'.
+    row_starts = np.searchsorted(low_y, np.arange(grid_h + 1))
 
     prediction = np.empty(planes_shape, dtype=classes.dtype)
     for z, plane in enumerate(probabilities):
-        for y0 in range(0, height, block_rows):
-            rows = slice(y0, min(y0 + block_rows, height))
-            fy = frac_y[rows, None, None]
-            block = plane[low_y[rows]] * (1 - fy) + plane[high_y[rows]] * fy
-            block = block[:, low_x] * (1 - frac_x) + block[:, high_x] * frac_x
-            prediction[z, rows] = classes[block.argmax(axis=-1)]
+        winner = plane.argmax(axis=-1)
+        # Marks a grid cell if its right, lower or lower right neighbour has another most likely class.
+        padded = np.pad(winner, ((0, 1), (0, 1)), mode="edge")
+        mixed = (winner != padded[1:, :-1]) | (winner != padded[:-1, 1:]) | (winner != padded[1:, 1:])
+
+        np.take(classes[winner][low_y], low_x, axis=1, out=prediction[z])
+        for gy in np.flatnonzero(mixed.any(axis=1)):
+            y0, y1 = row_starts[gy], row_starts[gy + 1]
+            if y0 == y1:
+                continue
+            xs = np.flatnonzero(mixed[gy][low_x])
+            lx, hx, fx = low_x[xs], high_x[xs], frac_x[xs, None]
+            fy = frac_y[y0:y1, None, None]
+            top, bottom = plane[gy], plane[high_y[y0]]
+            left = top[lx] * (1 - fy) + bottom[lx] * fy
+            right = top[hx] * (1 - fy) + bottom[hx] * fy
+            block = left * (1 - fx) + right * fx
+            prediction[z, y0:y1][:, xs] = classes[block.argmax(axis=-1)]
     return prediction.reshape(image_shape)
 
 
@@ -483,7 +496,6 @@ def run_training_with_pixel_classifier(
             f"Expect the same number of images and annotations, got {len(images)}, {len(annotations)}."
         )
 
-    compute_embeddings = util.get_embedding_function(model_type)
     all_features, all_labels = [], []
     for image, annotation in tqdm(
         zip(images, annotations), total=len(images), desc="Compute features for pixel classifier training"
@@ -497,10 +509,8 @@ def run_training_with_pixel_classifier(
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         image_shape = image.shape[:this_ndim]
         annotation = util.match_image_shape(annotation, image_shape)
-        # Tile in the same way as the annotation tools, so the features match those of the GUI.
-        this_tile_shape, this_halo = resolve_default_tiling(image_shape, tile_shape, halo)
-        embeddings = compute_embeddings(
-            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        embeddings = util.compute_embeddings_with_default_tiling(
+            predictor, image, this_ndim, model_type, tile_shape=tile_shape, halo=halo
         )
         use_image = upsampler is not None or classical_features is not None
         features, grid_shape = compute_pixel_features(
@@ -570,7 +580,6 @@ def run_prediction_with_pixel_classifier(
     # Stored as {'rf': ..., 'model_spec': ...} by the GUI. Older or backend files are a bare classifier.
     obj = load(rf_path)
     rf = obj["rf"] if isinstance(obj, dict) and "rf" in obj else obj
-    compute_embeddings = util.get_embedding_function(model_type)
     predictions = []
     for image in tqdm(images, total=len(images), desc="Run prediction with pixel classifier"):
         if isinstance(image, (str, os.PathLike)):
@@ -578,10 +587,8 @@ def run_prediction_with_pixel_classifier(
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
         image_shape = image.shape[:this_ndim]
-        # Tile in the same way as the annotation tools, so the features match those of the GUI.
-        this_tile_shape, this_halo = resolve_default_tiling(image_shape, tile_shape, halo)
-        embeddings = compute_embeddings(
-            predictor, image, verbose=False, ndim=this_ndim, tile_shape=this_tile_shape, halo=this_halo
+        embeddings = util.compute_embeddings_with_default_tiling(
+            predictor, image, this_ndim, model_type, tile_shape=tile_shape, halo=halo
         )
         use_image = upsampler is not None or classical_features is not None
         features, grid_shape = compute_pixel_features(

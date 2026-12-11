@@ -345,6 +345,36 @@ def get_embedding_function(model_type: str) -> callable:
     )
 
 
+def compute_embeddings_with_default_tiling(
+    predictor,
+    image: np.ndarray,
+    ndim: int,
+    model_type: str,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
+) -> ImageEmbeddings:
+    """Compute the embeddings of an image with the tiling of the annotation tools.
+
+    The headless classifier functions use this function, so that their features match those of the GUI.
+
+    Args:
+        predictor: The predictor used to compute the embeddings.
+        image: The image, prepared with `prepare_annotation_image`.
+        ndim: The number of spatial dimensions of the image.
+        model_type: The model name of `predictor`, see `get_embedding_function`.
+        tile_shape: The in-plane tile shape, see `v2.util.resolve_default_tiling`.
+        halo: The in-plane overlap of the tiles, see `v2.util.resolve_default_tiling`.
+
+    Returns:
+        The image embeddings.
+    """
+    from .v2.util import resolve_default_tiling
+
+    tile_shape, halo = resolve_default_tiling(image.shape[:ndim], tile_shape, halo)
+    compute_embeddings = get_embedding_function(model_type)
+    return compute_embeddings(predictor, image, verbose=False, ndim=ndim, tile_shape=tile_shape, halo=halo)
+
+
 # TODO: refactor this once we decide which models to support.
 # (Likely only SAM2 models)
 def _get_sam_model(model_type, ndim, device, checkpoint_path, decoder_path, use_cli):
