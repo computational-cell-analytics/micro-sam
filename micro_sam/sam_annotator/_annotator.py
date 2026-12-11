@@ -586,11 +586,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         compute = self._prepare_training_labels()
         return None if compute is None else compute(aux)
 
-    def _image_channels(self):
-        image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data
+    def _image_channels(self, image=None):
+        if image is None:
+            image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data
         return image.shape[-1] if image.ndim > self._ndim else 1
 
-    def _feature_settings(self):
+    def _feature_settings(self, image=None):
         # The settings that change the feature values. Training data from other settings is not mixed in.
         state = AnnotatorState()
         classical_features = self._get_classical_features()
@@ -600,7 +601,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             "upsampling": self._get_upsampling(),
             "classical_features": classical_features,
             # The classical features are computed per channel, so the number of channels changes the features.
-            "n_channels": None if classical_features is None else self._image_channels(),
+            "n_channels": None if classical_features is None else self._image_channels(image),
         }
 
     def store_batch_training_data(self, item):

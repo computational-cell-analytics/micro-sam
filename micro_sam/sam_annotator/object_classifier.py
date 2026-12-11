@@ -329,18 +329,30 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
         self.visited_segmentations[index] = viewer.layers["segmentation"].data.copy()
         super().on_leave_item(viewer, entry, index)
 
-    def _set_layers(self, viewer, index):
-        # Load (or carry over) the per-item segmentation. When none is provided, start from an empty
-        # segmentation the user can fill in-tool (the 'produce' path).
+    def _load_segmentation(self, index, shape):
         seg = None if self.segmentations is None else self.segmentations[index]
         seg = self.visited_segmentations.get(index, seg)
         if seg is not None and not isinstance(seg, np.ndarray):
             seg = imageio.imread(seg)
-        if seg is not None:
-            seg = util.match_image_shape(seg, AnnotatorState().image_shape)
+        return None if seg is None else util.match_image_shape(seg, shape)
+
+    def _compute_legacy_samples(self, index, image, annotations, embeddings, upsampler, classical_features):
+        segmentation = self._load_segmentation(index, annotations.shape)
+        if segmentation is None or not segmentation.any():
+            return None
+        use_image = upsampler is not None or classical_features is not None
+        seg_ids, features = compute_object_features(
+            embeddings, segmentation, image=image if use_image else None, upsampler=upsampler,
+            classical_features=classical_features, verbose=False,
+        )
+        return features, _accumulate_labels(segmentation, annotations, seg_ids)
+
+    def _set_layers(self, viewer, index):
+        shape = AnnotatorState().image_shape
+        seg = self._load_segmentation(index, shape)
         # Without a segmentation, an empty one, so the objects of the previous item are not carried over.
         if seg is None:
-            seg = np.zeros(tuple(AnnotatorState().image_shape), dtype="uint32")
+            seg = np.zeros(shape, dtype="uint32")
         if "segmentation" in viewer.layers:
             viewer.layers["segmentation"].data = seg
         else:

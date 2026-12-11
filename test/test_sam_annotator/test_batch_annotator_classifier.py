@@ -4,7 +4,7 @@ import tempfile
 
 import pytest
 import numpy as np
-from joblib import load
+from joblib import dump, load
 import imageio.v3 as imageio
 from bioimage_cpp.segmentation import label
 from skimage.data import binary_blobs
@@ -398,40 +398,61 @@ def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, wait_
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job):
+@pytest.mark.parametrize("classifier, legacy", [("pixel", False), ("pixel", True), ("object", True)])
+def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job, classifier, legacy):
     """A later session with the same output folder trains on the training data of the earlier session."""
     images = _images(3)
     ann = np.zeros((256, 256), dtype="uint32")
     ann[10:60, 10:60] = 1
     ann[120:170, 120:170] = 2
 
+    if classifier == "pixel":
+        start_batch = batch_pixel_classifier
+        kwargs = {}
+    else:
+        start_batch = batch_object_classifier
+        kwargs = {"segmentations": [ann.copy() for _ in images]}
+
     with tempfile.TemporaryDirectory() as tmpdir:
         output_folder = os.path.join(tmpdir, "results")
+        training_path = os.path.join(output_folder, "training_data.joblib")
+        kwargs["embedding_paths"] = [os.path.join(tmpdir, f"{i}.zarr") for i in range(len(images))]
         viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+        viewer = start_batch(
+            images, output_folder=output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True, **kwargs,
         )
         viewer.layers["annotations"].data = ann
         AnnotatorState().widgets["batch_next"]()
         wait_for_job()
-        n_rows = AnnotatorState().batch_training_data["00000"][1].shape[0]
         viewer.close()
+
+        training_data = load(training_path)
+        features, labels, settings = training_data["00000"]
+        if legacy:
+            old_settings = {key: settings[key] for key in ("model_type", "upsampling")}
+            training_data["00000"] = (np.full_like(features, -1), labels, old_settings)
+            dump(training_data, training_path)
 
         # The new session skips image 0. It trains on the saved data of image 0 and predicts on image 1.
         viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True, skip_done=True,
+        viewer = start_batch(
+            images, output_folder=output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+            skip_done=True, **kwargs,
         )
         state = AnnotatorState()
         assert state.batch_item == "00001"
         np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
-        assert state.batch_training_data["00000"][1].shape[0] == n_rows
-        assert state.pixel_rf is not None
+        assert not viewer.layers["annotations"].data.any()
+        resumed_features, resumed_labels, resumed_settings = load(training_path)["00000"]
+        np.testing.assert_allclose(resumed_features, features)
+        np.testing.assert_array_equal(resumed_labels, labels)
+        assert resumed_settings == settings
+        assert state.annotator._get_rf() is not None
         assert viewer.layers["prediction"].data.any()
 
         # Annotate image 1 and leave it. The saved training data now has both images.
         viewer.layers["annotations"].data = ann
         state.widgets["batch_next"]()
         wait_for_job()
-        assert sorted(load(os.path.join(output_folder, "training_data.joblib"))) == ["00000", "00001"]
+        assert sorted(load(training_path)) == ["00000", "00001"]
         viewer.close()
