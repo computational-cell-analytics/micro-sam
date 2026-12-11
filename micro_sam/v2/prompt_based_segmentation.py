@@ -755,6 +755,10 @@ class PromptableSegmentation3D:
             anchors[object_id] = min(anchors.get(object_id, frame_id), frame_id)
         return anchors
 
+    def _prompted_frames(self):
+        """The slices that any object of the current state is conditioned on."""
+        return {frame_id for _, frame_id in (*self._pushed_points, *self._pushed_boxes, *self._pushed_masks)}
+
     def _replay_prompts(self, snapshot, object_ids):
         """Replay these objects' successful predictor operations onto a fresh state.
 
@@ -1146,7 +1150,9 @@ class PromptableSegmentation3D:
             update_progress: Optional callback invoked with the number of newly processed frames.
             early_stop_patience: If given, stop this direction after this many consecutive frames
                 in which every tracked object's mask is empty (i.e. the object has left the volume).
-                'None' disables early stopping and propagates to the end of the volume.
+                Only slices past the outermost prompted slice in this direction count, so propagation
+                always reaches every prompted slice. 'None' disables early stopping and propagates
+                to the end of the volume.
             z_range: If given, an inclusive '(z_min, z_max)' bound on the slice indices propagation
                 may cover. Propagation stops at the range edge in this direction. 'None' propagates
                 to the end of the volume.
@@ -1161,6 +1167,11 @@ class PromptableSegmentation3D:
         """
         video_segments = {}
         consecutive_empty = 0
+        outermost_prompt = None
+        if early_stop_patience is not None:
+            prompted_frames = self._prompted_frames()
+            if prompted_frames:
+                outermost_prompt = min(prompted_frames) if reverse else max(prompted_frames)
         for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
             self.inference_state, reverse=reverse, release_stale_mask_memory=self.release_stale_mask_memory,
             verbose=verbose,
@@ -1183,8 +1194,12 @@ class PromptableSegmentation3D:
             if seen_frames is not None:
                 seen_frames.add(out_frame_idx)
 
+            # Empty slices between prompted slices never stop propagation: a later prompt can recover the object.
+            past_prompts = outermost_prompt is None or (
+                out_frame_idx < outermost_prompt if reverse else out_frame_idx > outermost_prompt
+            )
             # A run of empty frames, not one: SAM2 can drop a mask momentarily and recover it.
-            if early_stop_patience is not None:
+            if early_stop_patience is not None and past_prompts:
                 frame_is_empty = not binary.any()
                 consecutive_empty = consecutive_empty + 1 if frame_is_empty else 0
                 if consecutive_empty >= early_stop_patience:

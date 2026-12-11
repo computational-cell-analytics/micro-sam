@@ -732,17 +732,20 @@ class TrackingPropagationPredictor:
 
     def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False, verbose=True):
         self.verbose = verbose
-        for frame_idx, occupied in enumerate(self.occupancy):
+        frames = range(len(self.occupancy))
+        for frame_idx in (reversed(frames) if reverse else frames):
             self.frames_yielded += 1
-            logits = torch.full((1, 1, 4, 4), 1.0 if occupied else -1.0)
+            logits = torch.full((1, 1, 4, 4), 1.0 if self.occupancy[frame_idx] else -1.0)
             yield frame_idx, [1], logits
 
 
-def _propagate_with_patience(occupancy, patience):
+def _propagate_with_patience(occupancy, patience, prompted_frames=(), reverse=False):
     segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
     segmenter.predictor = TrackingPropagationPredictor(occupancy)
     segmenter.inference_state = {}
-    segments = segmenter._propagate_in_direction(reverse=False, early_stop_patience=patience)
+    segmenter._clear_pushed_prompts()
+    segmenter._pushed_points = {(1, frame): set() for frame in prompted_frames}
+    segments = segmenter._propagate_in_direction(reverse=reverse, early_stop_patience=patience)
     return segments, segmenter.predictor.frames_yielded
 
 
@@ -821,6 +824,27 @@ def test_early_stopping_tolerates_a_single_dropped_mask():
     assert segments[3][1].any() and segments[4][1].any()
 
 
+def test_early_stopping_never_stops_between_prompted_slices():
+    # Prompts on slices 5 and 12, the object is lost on slices 8-11 and recovered by the prompt on 12.
+    occupancy = [False] * 5 + [True] * 3 + [False] * 4 + [True] * 4 + [False] * 4
+
+    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(5, 12))
+
+    # Propagation runs through the gap and stops only after two empty slices past the last prompt.
+    assert sorted(segments) == list(range(18))
+    assert [frame for frame, per_object in segments.items() if per_object[1].any()] == [5, 6, 7, 12, 13, 14, 15]
+
+
+def test_early_stopping_backwards_counts_only_below_the_lowest_prompt():
+    # Prompts on slices 3 and 9, the object is lost on slices 4-7 and the reverse pass starts at slice 9.
+    occupancy = [False, True, True, True, False, False, False, False, True, True]
+
+    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(3, 9), reverse=True)
+
+    # The gap above slice 3 is crossed, the stop comes on slice 0 below the lowest prompt.
+    assert sorted(segments) == list(range(10))
+
+
 class LogitPropagationPredictor:
     """A stand-in predictor whose propagation yields fixed per-frame logits for two objects."""
 
@@ -880,6 +904,7 @@ def test_early_stopping_uses_the_mask_threshold():
     segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
     segmenter.predictor = TrackingPropagationPredictor([True] * 6)
     segmenter.inference_state = {}
+    segmenter._clear_pushed_prompts()
 
     kept = segmenter._propagate_in_direction(reverse=False, early_stop_patience=2, mask_threshold=0.5)
     stopped = segmenter._propagate_in_direction(
