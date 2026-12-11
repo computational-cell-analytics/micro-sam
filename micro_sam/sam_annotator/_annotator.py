@@ -1393,6 +1393,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             try:
                 features, aux = compute_features()
                 widgets._check_cancelled()
+                if features.shape[0] == 0:
+                    target = "objects" if self.tool_key == "object" else "pixels"
+                    return features, f"There are no {target} to classify."
                 rf = fit(features, aux) if train else current_rf
                 if isinstance(rf, str):
                     return features, rf

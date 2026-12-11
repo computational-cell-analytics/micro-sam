@@ -13,6 +13,8 @@ from napari.utils.key_bindings import coerce_keybinding
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
+from micro_sam.sam_annotator import _widgets as widgets
+from micro_sam.sam_annotator.object_classifier import ObjectClassifier
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier, pixel_classifier
 
 TRAIN_TEXT = "Train and Predict [Shift + T]"
@@ -123,6 +125,41 @@ def test_clearing_last_annotated_slice_allows_prediction(make_napari_viewer_prox
     assert annotator._train_button.text == PREDICT_TEXT
     annotator._train_button.native.click()
     assert prediction_calls == [False]
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("tiny_object", [False, True])
+def test_object_prediction_reports_no_objects(
+    make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch, tiny_object
+):
+    shape = (512, 512)
+    segmentation = np.zeros(shape, dtype="uint32")
+    if tiny_object:
+        segmentation[0, 0] = 1  # This object disappears when the segmentation is resized.
+
+    state = AnnotatorState()
+    state.image_shape, state.ndim = shape, 2
+    state.image_embeddings = {
+        "features": np.zeros((1, 3, 8, 8), dtype="float32"), "input_size": shape, "original_size": shape,
+    }
+    viewer = make_napari_viewer_proxy()
+    viewer.add_labels(segmentation, name="segmentation")
+    annotator = ObjectClassifier(viewer)
+    annotator._update_image()
+
+    model_path = tmp_path / "classifier.joblib"
+    rf = RandomForestClassifier(n_estimators=2, random_state=0).fit(np.zeros((2, 4)), [1, 2])
+    dump({"rf": rf}, model_path)
+    messages = []
+    monkeypatch.setattr(widgets, "_generate_message", lambda kind, message: messages.append((kind, message)))
+    annotator._load_rf(model_path)
+    wait_for_job()
+
+    assert state.object_features.shape == (0, rf.n_features_in_)
+    assert messages == [("error", "There are no objects to classify.")]
+    assert not viewer.layers["prediction"].data.any()
     viewer.close()
 
 
