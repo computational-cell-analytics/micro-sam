@@ -624,6 +624,11 @@ def _compute_data_signature(input_):
     return signature.hexdigest()
 
 
+def _get_model_weights_id(predictor):
+    """Identify the weights loaded by a predictor or encoder."""
+    return getattr(predictor, "_hash", None) or getattr(predictor, "checkpoint_path", None)
+
+
 # Create all metadata that is stored along with the embeddings.
 def _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature=None):
     if data_signature is None:

@@ -22,7 +22,7 @@ from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._titles import get_dock_title
 from ._tooltips import get_tooltip
-from ..util import prepare_annotation_image
+from ..util import prepare_annotation_image, read_cached_tiling
 
 
 def load_batch_image(entry, ndim=None):
@@ -258,7 +258,7 @@ def run_batch(
     def _load_pixels(index):
         return load_batch_image(images[index], ndim=task.ndim)[0]
 
-    def _item_name(index):
+    def _item_title(index):
         name = f"Image {index + 1}/{n_images}"
         if not have_inputs_as_arrays:
             name += f": {os.path.basename(images[index])}"
@@ -285,8 +285,10 @@ def run_batch(
     if viewer is None:
         viewer = napari.Viewer()
 
-    # The first image is prepared in the main thread, so tell the user that it can take a while.
-    message = f"Computing the embeddings of {_item_name(current_index)}. This can take a while for large images."
+    # The first image is prepared in the main thread, so tell the user when this can take a while.
+    message = f"Loading {_item_title(current_index)}."
+    if read_cached_tiling(embedding_paths[current_index]) is None:
+        message += " Computing the embeddings can take a while for large images."
     print(message)
     show_info(message)
     QtWidgets.QApplication.processEvents()
@@ -321,7 +323,7 @@ def run_batch(
             visited.add(index)
             image, prepared = result
             task.advance(viewer, annotator, images[index], image, index, prepared)
-            item_label.value = _item_name(index)
+            item_label.value = _item_title(index)
             if prev_button is not None:
                 prev_button.enabled = index > 0
 
@@ -385,7 +387,7 @@ def run_batch(
     nav_buttons.extend(task.nav_extra_widgets())
 
     # Show the name of the current image above the navigation buttons.
-    item_label = Label(value=_item_name(current_index))
+    item_label = Label(value=_item_title(current_index))
     buttons = Container(layout="horizontal", widgets=nav_buttons, labels=False)
     buttons.native.layout().setContentsMargins(0, 0, 0, 0)
     nav_container = Container(widgets=[item_label, buttons], labels=False)
