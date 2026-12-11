@@ -81,6 +81,12 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         state = AnnotatorState()
         path = self._training_data_path()
         state.batch_training_data = load(path) if os.path.exists(path) else {}
+        # Older caches also stored a channel count for morphology-only features.
+        for item, (features, labels, settings) in state.batch_training_data.items():
+            classical_features = settings.get("classical_features")
+            uses_channels = self.classifier_class._classical_features_use_channels(classical_features)
+            if settings.get("n_channels") is not None and not uses_channels:
+                state.batch_training_data[item] = (features, labels, {**settings, "n_channels": None})
         state.batch_item = None
         state.batch_use_other_images = True
         self.annotations = {}
@@ -229,7 +235,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         tile_shape, halo = prepared
         state = AnnotatorState()
         state.batch_item = self._item_key(entry, index)
-        viewer.layers["image"].data = image
+        image_layer = viewer.layers["image"]
+        image_layer.rgb = image.ndim > self.ndim
+        image_layer.data = image
         self._set_layers(viewer, index)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image()

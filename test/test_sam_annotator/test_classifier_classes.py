@@ -10,7 +10,7 @@ from qtpy import QtWidgets
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator import _annotator, _widgets as widgets
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier
-from micro_sam.sam_annotator.object_classifier import ObjectClassifier
+from micro_sam.sam_annotator.object_classifier import ObjectClassifier, ObjectClassificationBatchTask
 
 
 pytestmark = [
@@ -157,6 +157,41 @@ def test_other_training_data(annotator, monkeypatch):
     monkeypatch.setattr(annotator, "_compute_features", lambda: pytest.fail("The features must not be computed."))
     annotator.store_batch_training_data("c")
     assert sorted(state.batch_training_data) == ["a", "b", "d"]
+
+
+@pytest.mark.parametrize("annotator", [ObjectClassifier], indirect=True)
+def test_object_training_data_checks_channels_for_intensity_only(annotator, tmp_path):
+    annotator, viewer = annotator
+    gray = np.zeros((16, 16), dtype="uint8")
+    rgb = np.zeros((16, 16, 3), dtype="uint8")
+
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "solidity"])
+    morphology_settings = annotator._feature_settings(gray)
+    assert morphology_settings == annotator._feature_settings(rgb)
+    assert morphology_settings["n_channels"] is None
+
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "intensity_mean"])
+    intensity_settings = annotator._feature_settings(gray)
+    assert intensity_settings["n_channels"] == 1
+    assert annotator._feature_settings(rgb)["n_channels"] == 3
+
+    features, labels = np.zeros((2, 4), dtype="float32"), np.array([1, 2])
+    dump(
+        {
+            "morphology": (features, labels, {**morphology_settings, "n_channels": 1}),
+            "intensity": (features, labels, intensity_settings),
+        },
+        tmp_path / "training_data.joblib",
+    )
+    task = ObjectClassificationBatchTask(segmentations=None, ndim=2, model_type="hvit_t")
+    task.output_folder = tmp_path
+    task.precompute([rgb])
+    viewer.add_image(rgb, rgb=True)
+
+    usable, skipped = annotator._other_training_data()
+    assert not usable and skipped["intensity"]["n_channels"] == 1
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "solidity"])
+    assert sorted(annotator._other_training_data()[0]) == ["morphology"]
 
 
 @both

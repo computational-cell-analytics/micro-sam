@@ -118,10 +118,9 @@ def test_batch_pixel_classifier_navigation(make_napari_viewer_proxy, wait_for_jo
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
-    """With 'Forward Classifier State' on (default), the classifier trained on image 0 is applied to
-    image 1 automatically (no annotations there) and the accumulated training set keeps growing.
-    """
+    """The object classifier carries morphology features from grayscale to RGB by default."""
     images = _images(2)
+    images[1] = np.repeat(images[1][..., None], 3, axis=-1)
     segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(2)]
     ann = np.zeros((256, 256), dtype="uint32")
     object_ids = np.unique(segmentations[0])[1:3]
@@ -129,14 +128,16 @@ def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, w
     ann[segmentations[0] == object_ids[1]] = 2
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        embedding_paths = [os.path.join(tmpdir, f"{i}.zarr") for i in range(len(images))]
         viewer = make_napari_viewer_proxy()
         viewer = batch_object_classifier(
             images, segmentations, os.path.join(tmpdir, "results"),
-            model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+            model_type=MODEL_TYPE, viewer=viewer, return_viewer=True, embedding_paths=embedding_paths,
         )
         state = AnnotatorState()
         assert state.widgets["batch_forward_state"].value is True  # on by default
 
+        state.annotator._set_options(False, None, "interpolation", classical_features_val=["size", "solidity"])
         viewer.layers["annotations"].data = ann
         state.annotator._run_train_and_predict(True)
         wait_for_job()
@@ -144,9 +145,12 @@ def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, w
         # Advance without annotating image 1: the forwarded classifier predicts on it.
         state.widgets["batch_next"]()
         wait_for_job()
+        assert viewer.layers["image"].rgb
+        assert viewer.layers["image"].ndim == 2
         assert viewer.layers["annotations"].data.sum() == 0  # no annotations on image 1
         assert viewer.layers["prediction"].data.sum() > 0  # ...but it is predicted
         assert state.batch_training_data["00000"][1].shape[0] == 2
+        assert state.batch_training_data["00000"][2]["n_channels"] is None
 
         viewer.close()
 

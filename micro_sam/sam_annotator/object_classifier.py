@@ -24,9 +24,9 @@ from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
 from .util import _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
-from ..classical_features import OBJECT_FEATURES
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES
 from ..object_classification import compute_object_features, project_prediction_to_segmentation
 
 # Object features are the object area plus the per-channel mean of the 256-channel SAM/SAM2 image
@@ -96,6 +96,10 @@ class ObjectClassifier(_ClassifierBase):
     tool_key = "object"
     classical_feature_choices = OBJECT_FEATURES
     supports_apply_to_volume = False  # object classification always runs over the full image/volume
+
+    @staticmethod
+    def _classical_features_use_channels(features):
+        return any(feature in INTENSITY_FEATURES for feature in features or ())
 
     def _get_selected_segmentation_layer(self):
         state = AnnotatorState()
