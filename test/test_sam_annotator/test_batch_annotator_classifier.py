@@ -398,8 +398,8 @@ def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, wait_
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("classifier, legacy", [("pixel", False), ("pixel", True), ("object", True)])
-def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job, classifier, legacy):
+@pytest.mark.parametrize("classifier, old_cache", [("pixel", None), ("pixel", "incomplete"), ("object", "widget_path")])
+def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job, classifier, old_cache):
     """A later session with the same output folder trains on the training data of the earlier session."""
     images = _images(3)
     ann = np.zeros((256, 256), dtype="uint32")
@@ -428,8 +428,12 @@ def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job
 
         training_data = load(training_path)
         features, labels, settings = training_data["00000"]
-        if legacy:
-            old_settings = {key: settings[key] for key in ("model_type", "upsampling")}
+        if old_cache is not None:
+            if old_cache == "incomplete":
+                old_settings = {key: settings[key] for key in ("model_type", "upsampling")}
+            else:
+                old_settings = {key: value for key, value in settings.items() if key != "model_weights"}
+                old_settings["custom_weights"] = os.path.join(tmpdir, "another-checkpoint.pt")
             training_data["00000"] = (np.full_like(features, -1), labels, old_settings)
             dump(training_data, training_path)
 

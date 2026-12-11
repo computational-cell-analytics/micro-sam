@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 import numpy as np
+from joblib import dump
+
 from qtpy import QtWidgets
 
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -155,6 +157,41 @@ def test_other_training_data(annotator, monkeypatch):
     monkeypatch.setattr(annotator, "_compute_features", lambda: pytest.fail("The features must not be computed."))
     annotator.store_batch_training_data("c")
     assert sorted(state.batch_training_data) == ["a", "b", "d"]
+
+
+@both
+def test_loaded_classifier_keeps_batch_checkpoint(annotator, tmp_path, monkeypatch):
+    annotator, viewer = annotator
+    state = AnnotatorState()
+    state.batch_item = "current"
+    state.predictor = SimpleNamespace(model_type="hvit_t", _hash="checkpoint-a")
+    widget = state.widgets["embeddings"]
+    widget.custom_weights_param.setText(str(tmp_path / "weights-a.pt"))
+    features, labels = np.zeros((2, 4), dtype="float32"), np.array([1, 2])
+    settings = annotator._feature_settings()
+    state.batch_training_data = {
+        "a": (features, labels, settings),
+        "b": (features, labels, {**settings, "model_weights": "checkpoint-b"}),
+    }
+
+    path = tmp_path / "classifier.joblib"
+    weights_b = str(tmp_path / "weights-b.pt")
+    dump(
+        {"rf": SimpleNamespace(classes_=labels), "model_spec": {"model_type": "hvit_t", "custom_weights": weights_b}},
+        path,
+    )
+    monkeypatch.setattr(annotator, "_run_predict", lambda: None)
+    annotator._load_rf(path)
+    assert widget.custom_weights == weights_b
+    assert annotator._feature_settings()["model_weights"] == "checkpoint-a"
+    assert sorted(annotator._other_training_data()[0]) == ["a"]
+
+    layer = viewer.layers["annotations"]
+    layer.data = np.ones_like(layer.data)
+    monkeypatch.setattr(annotator, "_compute_features", lambda: (features, None))
+    monkeypatch.setattr(annotator, "_compute_training_labels", lambda aux: labels)
+    annotator.store_batch_training_data("current")
+    assert state.batch_training_data["current"][2] == settings
 
 
 @both

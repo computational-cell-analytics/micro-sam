@@ -16,6 +16,7 @@ from . import util as vutil
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
+from ..util import _get_model_weights_id
 from ..upsampling import UPSAMPLING_METHODS
 from ..__version__ import __version__ as micro_sam_version
 
@@ -597,7 +598,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         classical_features = self._get_classical_features()
         return {
             "model_type": getattr(state.predictor, "model_type", None),
-            "custom_weights": getattr(state.widgets.get("embeddings"), "custom_weights", None) or None,
+            "model_weights": _get_model_weights_id(state.predictor),
             "upsampling": self._get_upsampling(),
             "classical_features": classical_features,
             # The classical features are computed per channel, so the number of channels changes the features.

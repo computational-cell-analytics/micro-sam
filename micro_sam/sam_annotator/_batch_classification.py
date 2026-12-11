@@ -155,10 +155,10 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def _recover_legacy_training_data(self, annotator):
         state = AnnotatorState()
-        # Legacy entries lack per-item checkpoint and classical feature information.
+        # Older entries either lack checkpoint information or recorded it from the widget.
         legacy = {
             key for key, (_, _, settings) in state.batch_training_data.items()
-            if settings.keys() == {"model_type", "upsampling"} and key != state.batch_item
+            if "model_weights" not in settings and key != state.batch_item
         }
         if not legacy:
             return
