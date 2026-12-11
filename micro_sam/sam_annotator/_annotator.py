@@ -1453,7 +1453,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 data[self._current_slice()] = 0
                 layer.data = data
             layer.refresh()
-        if whole:
+        if whole or not self._viewer.layers["annotations"].data.any():
             self._set_predict_only(True)
 
     def _load_rf(self, model_path):

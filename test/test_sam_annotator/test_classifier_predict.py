@@ -9,6 +9,8 @@ from joblib import dump
 from skimage.data import binary_blobs
 from sklearn.ensemble import RandomForestClassifier
 
+from napari.utils.key_bindings import coerce_keybinding
+
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier, pixel_classifier
@@ -86,6 +88,41 @@ def test_train_button_follows_predict_flag(make_napari_viewer_proxy, monkeypatch
     assert button.text == PREDICT_TEXT and calls == ["predict"]
 
     annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_clearing_last_annotated_slice_allows_prediction(make_napari_viewer_proxy, monkeypatch):
+    state = AnnotatorState()
+    state.image_shape, state.ndim = (3, 16, 16), 3
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2])))
+    prediction_calls = []
+    monkeypatch.setattr(annotator, "_run_predict", prediction_calls.append)
+
+    annotations = viewer.layers["annotations"]
+    data = np.zeros_like(annotations.data)
+    data[0, :4, :4] = 1
+    data[1, :4, :4] = 2
+    annotations.data = data
+    clear = viewer.keymap[coerce_keybinding("Shift-C")]
+    assert annotator._apply_to_volume.value is False
+
+    viewer.dims.set_current_step(0, 0)
+    clear(viewer)
+    assert not annotations.data[0].any()
+    assert annotations.data[1].any()
+    assert annotator._train_button.text == TRAIN_TEXT
+
+    viewer.dims.set_current_step(0, 1)
+    clear(viewer)
+    assert not annotations.data.any()
+    assert annotator._train_button.text == PREDICT_TEXT
+    annotator._train_button.native.click()
+    assert prediction_calls == [False]
     viewer.close()
 
 
