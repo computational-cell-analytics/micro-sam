@@ -9,8 +9,12 @@ from joblib import dump
 from skimage.data import binary_blobs
 from sklearn.ensemble import RandomForestClassifier
 
+from napari.utils.key_bindings import coerce_keybinding
+
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
+from micro_sam.sam_annotator import _widgets as widgets
+from micro_sam.sam_annotator.object_classifier import ObjectClassifier
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier, pixel_classifier
 
 TRAIN_TEXT = "Train and Predict [Shift + T]"
@@ -86,6 +90,76 @@ def test_train_button_follows_predict_flag(make_napari_viewer_proxy, monkeypatch
     assert button.text == PREDICT_TEXT and calls == ["predict"]
 
     annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_clearing_last_annotated_slice_allows_prediction(make_napari_viewer_proxy, monkeypatch):
+    state = AnnotatorState()
+    state.image_shape, state.ndim = (3, 16, 16), 3
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2])))
+    prediction_calls = []
+    monkeypatch.setattr(annotator, "_run_predict", prediction_calls.append)
+
+    annotations = viewer.layers["annotations"]
+    data = np.zeros_like(annotations.data)
+    data[0, :4, :4] = 1
+    data[1, :4, :4] = 2
+    annotations.data = data
+    clear = viewer.keymap[coerce_keybinding("Shift-C")]
+    assert annotator._apply_to_volume.value is False
+
+    viewer.dims.set_current_step(0, 0)
+    clear(viewer)
+    assert not annotations.data[0].any()
+    assert annotations.data[1].any()
+    assert annotator._train_button.text == TRAIN_TEXT
+
+    viewer.dims.set_current_step(0, 1)
+    clear(viewer)
+    assert not annotations.data.any()
+    assert annotator._train_button.text == PREDICT_TEXT
+    annotator._train_button.native.click()
+    assert prediction_calls == [False]
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("tiny_object", [False, True])
+def test_object_prediction_reports_no_objects(
+    make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch, tiny_object
+):
+    shape = (512, 512)
+    segmentation = np.zeros(shape, dtype="uint32")
+    if tiny_object:
+        segmentation[0, 0] = 1  # This object disappears when the segmentation is resized.
+
+    state = AnnotatorState()
+    state.image_shape, state.ndim = shape, 2
+    state.image_embeddings = {
+        "features": np.zeros((1, 3, 8, 8), dtype="float32"), "input_size": shape, "original_size": shape,
+    }
+    viewer = make_napari_viewer_proxy()
+    viewer.add_labels(segmentation, name="segmentation")
+    annotator = ObjectClassifier(viewer)
+    annotator._update_image()
+
+    model_path = tmp_path / "classifier.joblib"
+    rf = RandomForestClassifier(n_estimators=2, random_state=0).fit(np.zeros((2, 4)), [1, 2])
+    dump({"rf": rf}, model_path)
+    messages = []
+    monkeypatch.setattr(widgets, "_generate_message", lambda kind, message: messages.append((kind, message)))
+    annotator._load_rf(model_path)
+    wait_for_job()
+
+    assert state.object_features.shape == (0, rf.n_features_in_)
+    assert messages == [("error", "There are no objects to classify.")]
+    assert not viewer.layers["prediction"].data.any()
     viewer.close()
 
 

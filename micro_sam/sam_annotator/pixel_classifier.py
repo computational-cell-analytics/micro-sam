@@ -163,6 +163,14 @@ class PixelClassificationBatchTask(ClassificationBatchTask):
     aux_attr = "pixel_grid_shape"
     rf_attr = "pixel_rf"
 
+    def _compute_legacy_samples(self, index, image, annotations, embeddings, upsampler, classical_features):
+        use_image = upsampler is not None or classical_features is not None
+        features, grid_shape = compute_pixel_features(
+            embeddings, annotations.shape, image=image if use_image else None, upsampler=upsampler,
+            classical_features=classical_features, verbose=False,
+        )
+        return features, accumulate_pixel_labels(annotations, grid_shape)
+
 
 def batch_pixel_classifier(
     images: List[np.ndarray],

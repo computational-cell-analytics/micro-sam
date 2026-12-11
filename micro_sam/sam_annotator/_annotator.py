@@ -16,6 +16,7 @@ from . import util as vutil
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
+from ..util import _get_model_weights_id
 from ..upsampling import UPSAMPLING_METHODS
 from ..__version__ import __version__ as micro_sam_version
 
@@ -538,13 +539,25 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if rf is None:
             self._set_predict_only(False)
 
-    def _set_predict_only(self, predict_only):
-        # While the flag is set, the train button only predicts with the classifier. The flag needs a classifier.
+    def _set_predict_only(self, predict_only, training_settings=None):
         self._predict_only = bool(predict_only) and self._get_rf() is not None
+        self._predict_settings = None
+        if self._predict_only and AnnotatorState().batch_item is not None:
+            self._predict_settings = self._training_settings() if training_settings is None else training_settings
+        self._update_train_button()
+
+    def _should_predict_only(self):
+        if not self._predict_only:
+            return False
+        if self._predict_settings is not None and self._predict_settings != self._training_settings():
+            return not self._other_training_data()[0]
+        return True
+
+    def _update_train_button(self, *args):
         button = getattr(self, "_train_button", None)
         if button is None:
             return
-        if self._predict_only:
+        if self._should_predict_only():
             button.text, key = "Predict [Shift + T]", "predict_button"
         else:
             button.text, key = "Train and Predict [Shift + T]", "train_button"
@@ -555,7 +568,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             self._set_predict_only(False)
 
     def _on_train_button(self, apply_to_volume=True):
-        if self._predict_only:
+        if self._should_predict_only():
             return self._run_predict(apply_to_volume)
         return self._run_train_and_predict(apply_to_volume)
 
@@ -586,21 +599,26 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         compute = self._prepare_training_labels()
         return None if compute is None else compute(aux)
 
-    def _image_channels(self):
-        image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data
+    def _image_channels(self, image=None):
+        if image is None:
+            image = self._viewer.layers[AnnotatorState().get_image_name(self._viewer)].data
         return image.shape[-1] if image.ndim > self._ndim else 1
 
-    def _feature_settings(self):
+    @staticmethod
+    def _classical_features_use_channels(features):
+        return bool(features)
+
+    def _feature_settings(self, image=None):
         # The settings that change the feature values. Training data from other settings is not mixed in.
         state = AnnotatorState()
         classical_features = self._get_classical_features()
+        n_channels = self._image_channels(image) if self._classical_features_use_channels(classical_features) else None
         return {
             "model_type": getattr(state.predictor, "model_type", None),
-            "custom_weights": getattr(state.widgets.get("embeddings"), "custom_weights", None) or None,
+            "model_weights": _get_model_weights_id(state.predictor),
             "upsampling": self._get_upsampling(),
             "classical_features": classical_features,
-            # The classical features are computed per channel, so the number of channels changes the features.
-            "n_channels": None if classical_features is None else self._image_channels(),
+            "n_channels": n_channels,
         }
 
     def store_batch_training_data(self, item):
@@ -644,20 +662,24 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         skipped = {item: v[2] for item, v in others.items() if v[2] != settings}
         return usable, skipped
 
+    def _warn_about_skipped_training_data(self, skipped):
+        skipped_items = sorted(skipped)
+        if skipped_items and skipped_items != self._warned_skipped:
+            settings = self._feature_settings()
+            changed = sorted({key for other in skipped.values() for key in settings if other.get(key) != settings[key]})
+            show_warning(
+                f"Skipping the annotations of the images {skipped_items} for training, because their features "
+                f"were computed with other settings. The settings that differ: {changed}."
+            )
+        self._warned_skipped = skipped_items
+
     def batch_training_set(self):
         """Return the concatenated training data of the other batch images.
 
         Returns (None, None) when there is no such data. Warns once about each set of skipped images.
         """
         usable, skipped = self._other_training_data()
-        if skipped and sorted(skipped) != self._warned_skipped:
-            settings = self._feature_settings()
-            changed = sorted({key for other in skipped.values() for key in settings if other.get(key) != settings[key]})
-            show_warning(
-                f"Skipping the annotations of the images {sorted(skipped)} for training, because their features "
-                f"were computed with other settings. The settings that differ: {changed}."
-            )
-        self._warned_skipped = sorted(skipped)
+        self._warn_about_skipped_training_data(skipped)
         if not usable:
             return None, None
         entries = [usable[item] for item in sorted(usable)]
@@ -944,9 +966,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         rf = self._get_rf()
         in_classifier = rf is not None and class_id in rf.classes_
 
-        other_images = [
-            item for item, (_, labels) in self._other_training_data()[0].items() if np.any(labels == class_id)
-        ]
+        other_training_data, _ = self._other_training_data()
+        other_images = [item for item, (_, labels) in other_training_data.items() if np.any(labels == class_id)]
         if other_images:
             return widgets._generate_message(
                 "error", f"Class {class_id} is annotated in the images {other_images}. Remove it there first."
@@ -964,6 +985,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             data = layer.data
             data[annotated] = 0
             layer.data = data
+            if self._predict_only and (other_training_data or data.any()):
+                self._set_predict_only(False)
 
         if in_classifier:
             return show_info(
@@ -1160,6 +1183,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._get_random_state = get_random_state
         self._set_options = set_options
 
+        for signal in (
+            use_top_features.changed, top_features.changed, random_seed.changed, upsampling.changed,
+            use_classical.changed, classical_features.selection_changed,
+        ):
+            signal.connect(self._update_train_button)
+
         # Classifier load and export. Load takes a stored model file. Export chooses a destination
         # folder (the current working directory by default) and saves the model there with an
         # auto-generated name.
@@ -1240,6 +1269,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
+        self._predict_settings = None
         self._warned_skipped = []
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
@@ -1363,6 +1393,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             try:
                 features, aux = compute_features()
                 widgets._check_cancelled()
+                if features.shape[0] == 0:
+                    target = "objects" if self.tool_key == "object" else "pixels"
+                    return features, f"There are no {target} to classify."
                 rf = fit(features, aux) if train else current_rf
                 if isinstance(rf, str):
                     return features, rf
@@ -1383,6 +1416,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             if train:
                 self._set_rf(rf)
                 self._trained_annotations = trained_annotations
+                if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
+                    self._set_predict_only(True, training_settings=trained_annotations[1])
             self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
         if not background:
@@ -1430,7 +1465,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 data[self._current_slice()] = 0
                 layer.data = data
             layer.refresh()
-        if whole:
+        if whole or not self._viewer.layers["annotations"].data.any():
             self._set_predict_only(True)
 
     def _load_rf(self, model_path):
@@ -1446,11 +1481,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         else:
             rf, spec = obj, {}
         self._set_rf(rf)
-        self._set_predict_only(True)
         # A loaded classifier can contain classes that have no annotations in this session.
         self._ensure_classes(rf.classes_)
         if spec:
             self._restore_from_spec(spec)
+        self._set_predict_only(True)
         return self._run_predict()
 
     def _resolve_export_path(self, export_dir, rf):

@@ -244,6 +244,11 @@ def get_vfm_model(
     encoder = VFMEncoder(model, spec, img_size=img_size, device=device)
     encoder.model_type = model_type
     encoder.model_name = model_type
+    if checkpoint_path and spec["backend"] == "sam3":
+        encoder._hash = util._compute_hash(checkpoint_path)
+    elif checkpoint_path and spec["backend"] == "hf":
+        source = str(checkpoint_path)
+        encoder.checkpoint_path = os.path.realpath(source) if os.path.isdir(source) else source
     return encoder
 
 
@@ -481,6 +486,7 @@ def _write_signature(f, encoder, input_, mode):
     f.attrs["data_signature"] = util._compute_data_signature(input_)
     f.attrs["model_type"] = encoder.model_type
     f.attrs["model_name"] = encoder.model_type
+    f.attrs["model_weights"] = util._get_model_weights_id(encoder)
     f.attrs["patch_size"] = encoder.patch_size
     f.attrs["embed_dim"] = encoder.embed_dim
     f.attrs["micro_sam_version"] = util.__version__
@@ -494,6 +500,7 @@ def _load_cached_embeddings(f, encoder, input_):
     matches = (
         f.attrs.get("data_signature") == util._compute_data_signature(input_)
         and f.attrs.get("model_name") == encoder.model_type
+        and f.attrs.get("model_weights") == util._get_model_weights_id(encoder)
     )
     if not matches:
         return None

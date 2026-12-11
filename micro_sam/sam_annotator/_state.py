@@ -111,6 +111,29 @@ class AnnotatorState(metaclass=Singleton):
     is_sam2: Optional[bool] = None  # Whether this is a SAM1 or SAM2 model.
     is_vfm: Optional[bool] = None  # Whether this is a VFM (DINO / UNI) encoder (classification tools only).
 
+    def compute_image_embeddings(
+        self, image, model_type, ndim, save_path, tile_shape, halo, batch_size,
+        pbar_init=None, pbar_update=None, verbose=True,
+    ):
+        """Use the loaded predictor without replacing the active image embeddings."""
+        if isinstance(save_path, dict) and "features" in save_path:
+            return save_path
+
+        compute = util.get_embedding_function(model_type)
+        device_kwargs = {}
+        if "devices" in inspect.signature(compute).parameters:
+            device_kwargs["devices"] = self.inference_devices
+        if self.is_sam2 and ndim == 3 and tile_shape is not None:
+            tile_shape = (image.shape[0], *tile_shape)
+            halo = None if halo is None else (0, *halo)
+
+        return compute(
+            predictor=self.predictor, input_=image, save_path=save_path, ndim=ndim, tile_shape=tile_shape,
+            halo=halo, batch_size=batch_size, verbose=verbose,
+            lazy_loading=self.is_sam2 and (ndim >= 3 or tile_shape is not None),
+            pbar_init=pbar_init, pbar_update=pbar_update, **device_kwargs,
+        )
+
     def initialize_predictor(
         self,
         image_data,
@@ -205,13 +228,6 @@ class AnnotatorState(metaclass=Singleton):
             self.embedding_path = None  # setting this to 'None' as we do not have embeddings cached.
 
         else:  # Otherwise, compute the image embeddings.
-            _comp_embed_fn = util.get_embedding_function(model_type)
-
-            # The SAM1 embedding function has no 'devices' parameter.
-            device_kwargs = {}
-            if "devices" in inspect.signature(_comp_embed_fn).parameters:
-                device_kwargs["devices"] = inference_devices
-
             # When no save path is given for a SAM2 volume or a tiled image, cache the embeddings to
             # an ephemeral on-disk zarr instead of holding the whole volume in RAM. All slices at once
             # cost about 200 MB per slice and run out of memory on large volumes. The disk cache lets
@@ -223,18 +239,6 @@ class AnnotatorState(metaclass=Singleton):
                 save_path = util.make_temp_embedding_path()
                 self.embedding_tmpdir = save_path
 
-            # For SAM2 volumes and tiled images, load the embeddings lazily from the zarr so the
-            # high-resolution features stay on disk and are streamed one slice / tile at a time.
-            # This keeps memory bounded for large volumes (materialising all slices costs
-            # ~200 MB/slice and OOMs); it only applies when the embeddings are cached on disk.
-            lazy_loading = needs_disk_cache
-
-            embedding_tile_shape, embedding_halo = tile_shape, halo
-            if self.is_sam2 and ndim == 3 and tile_shape is not None:
-                # The GUI configures xy tiling, while the SAM2 embedding API uses all spatial axes.
-                embedding_tile_shape = (image_data.shape[0], *tile_shape)
-                embedding_halo = None if halo is None else (0, *halo)
-
             if ndim == 4:
                 # The encoder computes the planes that a track needs when the tracker reads them.
                 from micro_sam.v2.prompt_based_tracking import FlatPlanes, OnDemandEmbeddings
@@ -243,19 +247,9 @@ class AnnotatorState(metaclass=Singleton):
                     group_size=image_data.shape[1], batch_size=batch_size,
                 )
             else:
-                self.image_embeddings = _comp_embed_fn(
-                    predictor=self.predictor,
-                    input_=image_data,
-                    save_path=save_path,
-                    ndim=ndim,
-                    tile_shape=embedding_tile_shape,
-                    halo=embedding_halo,
-                    batch_size=batch_size,
-                    verbose=True,
-                    lazy_loading=lazy_loading,
-                    pbar_init=pbar_init,
-                    pbar_update=pbar_update,
-                    **device_kwargs,
+                self.image_embeddings = self.compute_image_embeddings(
+                    image_data, model_type, ndim, save_path, tile_shape, halo, batch_size,
+                    pbar_init=pbar_init, pbar_update=pbar_update,
                 )
             self.embedding_path = save_path
 

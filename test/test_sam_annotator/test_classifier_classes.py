@@ -3,12 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 import numpy as np
+from joblib import dump
+
 from qtpy import QtWidgets
 
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator import _annotator, _widgets as widgets
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier
-from micro_sam.sam_annotator.object_classifier import ObjectClassifier
+from micro_sam.sam_annotator.object_classifier import ObjectClassifier, ObjectClassificationBatchTask
 
 
 pytestmark = [
@@ -116,6 +118,39 @@ def test_remove_class(annotator, monkeypatch):
 
 
 @both
+@pytest.mark.parametrize("remaining_labels", ["current", "batch", "none"])
+def test_remove_class_updates_prediction_mode(annotator, remaining_labels, tmp_path, monkeypatch):
+    annotator, viewer = annotator
+    layer = viewer.layers["annotations"]
+    data = np.zeros_like(layer.data)
+    data[:4, :4] = 2
+    if remaining_labels == "current":
+        data[4:8, 4:8] = 1
+    layer.data = data
+
+    if remaining_labels == "batch":
+        state = AnnotatorState()
+        state.batch_item = "00001"
+        state.batch_training_data = {"00000": (np.zeros((1, 4)), np.array([1]), annotator._feature_settings())}
+
+    actions = []
+    monkeypatch.setattr(annotator, "_run_predict", lambda *args: actions.append("predict"))
+    monkeypatch.setattr(annotator, "_run_train_and_predict", lambda *args: actions.append("train"))
+    monkeypatch.setattr(widgets, "_generate_message", lambda *args: False)
+    classifier_path = tmp_path / "classifier.joblib"
+    dump({"rf": SimpleNamespace(classes_=np.array([1, 2]))}, classifier_path)
+    annotator._load_rf(classifier_path)
+    assert annotator._train_button.text == "Predict [Shift + T]"
+
+    annotator._class_rows[2][0].findChild(QtWidgets.QToolButton).click()
+    assert not (layer.data == 2).any()
+    can_train = remaining_labels != "none"
+    assert annotator._train_button.text == ("Train and Predict [Shift + T]" if can_train else "Predict [Shift + T]")
+    annotator._train_button.native.click()
+    assert actions == ["predict", "train" if can_train else "predict"]
+
+
+@both
 def test_other_training_data(annotator, monkeypatch):
     """The classifier uses the training data of the other images only for the same feature settings."""
     annotator, viewer = annotator
@@ -155,6 +190,76 @@ def test_other_training_data(annotator, monkeypatch):
     monkeypatch.setattr(annotator, "_compute_features", lambda: pytest.fail("The features must not be computed."))
     annotator.store_batch_training_data("c")
     assert sorted(state.batch_training_data) == ["a", "b", "d"]
+
+
+@pytest.mark.parametrize("annotator", [ObjectClassifier], indirect=True)
+def test_object_training_data_checks_channels_for_intensity_only(annotator, tmp_path):
+    annotator, viewer = annotator
+    gray = np.zeros((16, 16), dtype="uint8")
+    rgb = np.zeros((16, 16, 3), dtype="uint8")
+
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "solidity"])
+    morphology_settings = annotator._feature_settings(gray)
+    assert morphology_settings == annotator._feature_settings(rgb)
+    assert morphology_settings["n_channels"] is None
+
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "intensity_mean"])
+    intensity_settings = annotator._feature_settings(gray)
+    assert intensity_settings["n_channels"] == 1
+    assert annotator._feature_settings(rgb)["n_channels"] == 3
+
+    features, labels = np.zeros((2, 4), dtype="float32"), np.array([1, 2])
+    dump(
+        {
+            "morphology": (features, labels, {**morphology_settings, "n_channels": 1}),
+            "intensity": (features, labels, intensity_settings),
+        },
+        tmp_path / "training_data.joblib",
+    )
+    task = ObjectClassificationBatchTask(segmentations=None, ndim=2, model_type="hvit_t")
+    task.output_folder = tmp_path
+    task.precompute([rgb])
+    viewer.add_image(rgb, rgb=True)
+
+    usable, skipped = annotator._other_training_data()
+    assert not usable and skipped["intensity"]["n_channels"] == 1
+    annotator._set_options(False, None, "interpolation", classical_features_val=["size", "solidity"])
+    assert sorted(annotator._other_training_data()[0]) == ["morphology"]
+
+
+@both
+def test_loaded_classifier_keeps_batch_checkpoint(annotator, tmp_path, monkeypatch):
+    annotator, viewer = annotator
+    state = AnnotatorState()
+    state.batch_item = "current"
+    state.predictor = SimpleNamespace(model_type="hvit_t", _hash="checkpoint-a")
+    widget = state.widgets["embeddings"]
+    widget.custom_weights_param.setText(str(tmp_path / "weights-a.pt"))
+    features, labels = np.zeros((2, 4), dtype="float32"), np.array([1, 2])
+    settings = annotator._feature_settings()
+    state.batch_training_data = {
+        "a": (features, labels, settings),
+        "b": (features, labels, {**settings, "model_weights": "checkpoint-b"}),
+    }
+
+    path = tmp_path / "classifier.joblib"
+    weights_b = str(tmp_path / "weights-b.pt")
+    dump(
+        {"rf": SimpleNamespace(classes_=labels), "model_spec": {"model_type": "hvit_t", "custom_weights": weights_b}},
+        path,
+    )
+    monkeypatch.setattr(annotator, "_run_predict", lambda: None)
+    annotator._load_rf(path)
+    assert widget.custom_weights == weights_b
+    assert annotator._feature_settings()["model_weights"] == "checkpoint-a"
+    assert sorted(annotator._other_training_data()[0]) == ["a"]
+
+    layer = viewer.layers["annotations"]
+    layer.data = np.ones_like(layer.data)
+    monkeypatch.setattr(annotator, "_compute_features", lambda: (features, None))
+    monkeypatch.setattr(annotator, "_compute_training_labels", lambda aux: labels)
+    annotator.store_batch_training_data("current")
+    assert state.batch_training_data["current"][2] == settings
 
 
 @both
