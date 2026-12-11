@@ -534,24 +534,26 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _get_rf(self):
         return getattr(AnnotatorState(), self.rf_attr)
 
-    def _set_rf(self, rf):
+    def _set_rf(self, rf, training_settings=None):
+        """Set the classifier and the training settings that it was trained or loaded with (None if unknown)."""
         setattr(AnnotatorState(), self.rf_attr, rf)
+        self._rf_settings = None if rf is None else training_settings
         if rf is None:
             self._set_predict_only(False)
 
-    def _set_predict_only(self, predict_only, training_settings=None):
+    def _set_predict_only(self, predict_only):
         self._predict_only = bool(predict_only) and self._get_rf() is not None
-        self._predict_settings = None
-        if self._predict_only and AnnotatorState().batch_item is not None:
-            self._predict_settings = self._training_settings() if training_settings is None else training_settings
         self._update_train_button()
 
     def _should_predict_only(self):
         if not self._predict_only:
             return False
-        if self._predict_settings is not None and self._predict_settings != self._training_settings():
-            return not self._other_training_data()[0]
-        return True
+        if self._rf_settings is None or self._rf_settings == self._training_settings():
+            return True
+        # A classifier for other features cannot predict on the current features.
+        if any(self._rf_settings.get(key) != value for key, value in self._feature_settings().items()):
+            return False
+        return not self._other_training_data()[0]
 
     def _update_train_button(self, *args):
         button = getattr(self, "_train_button", None)
@@ -1269,7 +1271,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
-        self._predict_settings = None
+        self._rf_settings = None
         self._warned_skipped = []
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
@@ -1414,10 +1416,10 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 return widgets._generate_message("error", outcome)
             rf, aux, prediction = outcome
             if train:
-                self._set_rf(rf)
+                self._set_rf(rf, trained_annotations[1])
                 self._trained_annotations = trained_annotations
                 if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
-                    self._set_predict_only(True, training_settings=trained_annotations[1])
+                    self._set_predict_only(True)
             self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
         if not background:
@@ -1480,11 +1482,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             rf, spec = obj["rf"], obj.get("model_spec", {})
         else:
             rf, spec = obj, {}
-        self._set_rf(rf)
         # A loaded classifier can contain classes that have no annotations in this session.
         self._ensure_classes(rf.classes_)
         if spec:
             self._restore_from_spec(spec)
+        # The restored widgets hold the settings of the classifier. They are unknown for a bare classifier.
+        self._set_rf(rf, self._training_settings() if spec else None)
         self._set_predict_only(True)
         return self._run_predict()
 

@@ -130,6 +130,37 @@ def test_clearing_last_annotated_slice_allows_prediction(make_napari_viewer_prox
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_train_button_follows_feature_settings(make_napari_viewer_proxy, monkeypatch):
+    """A classifier predicts only on the features that it was trained with. This test needs no model."""
+    state = AnnotatorState()
+    monkeypatch.setattr(state, "image_shape", (64, 64))
+    monkeypatch.setattr(state, "image_scale", None)
+    monkeypatch.setattr(state, "ndim", 2)
+
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2])), annotator._training_settings())
+    annotator._clear_annotations()
+    button = annotator._train_button
+    assert button.text == PREDICT_TEXT
+
+    # The number of top features does not change the features: the classifier still predicts.
+    annotator._set_options(True, 8, "interpolation")
+    assert button.text == PREDICT_TEXT
+
+    # Other upsampling changes the features, so the classifier must be trained again.
+    annotator._set_options(False, None, "anyup")
+    assert button.text == TRAIN_TEXT
+    annotator._set_options(False, None, "interpolation")
+    assert button.text == PREDICT_TEXT
+
+    annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 @pytest.mark.parametrize("tiny_object", [False, True])
 def test_object_prediction_reports_no_objects(
     make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch, tiny_object

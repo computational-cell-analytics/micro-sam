@@ -203,6 +203,44 @@ def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_kept_classifier_follows_settings(make_napari_viewer_proxy, wait_for_job):
+    """A kept classifier predicts on the next image only with its feature settings and with 'Keep Classifier'."""
+    ann = np.zeros((256, 256), dtype="uint32")
+    ann[10:60, 10:60] = 1
+    ann[120:170, 120:170] = 2
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        viewer = make_napari_viewer_proxy()
+        viewer = batch_pixel_classifier(
+            _images(2), os.path.join(tmpdir, "results"), model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+        )
+        state = AnnotatorState()
+        viewer.layers["annotations"].data = ann
+        state.annotator._run_train_and_predict(True)
+        wait_for_job()
+        state.widgets["batch_next"]()
+        wait_for_job()
+        button = state.annotator._train_button
+        assert button.text == "Predict [Shift + T]"
+        assert viewer.layers["prediction"].data.sum() > 0
+
+        # The training data of image 0 has the old upsampling, so the classifier cannot be used or retrained.
+        state.annotator._set_options(False, None, "anyup")
+        assert button.text == "Train and Predict [Shift + T]"
+        state.annotator._set_options(False, None, "interpolation")
+        assert button.text == "Predict [Shift + T]"
+
+        # Without 'Keep Classifier' the classifier of image 0 and its prediction are dropped.
+        state.widgets["batch_forward_state"].value = False
+        assert state.pixel_rf is None
+        assert viewer.layers["prediction"].data.sum() == 0
+        assert button.text == "Train and Predict [Shift + T]"
+
+        viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
     """Auto-predict and retune an unlabeled image using the earlier image's annotations."""
     images = _images(2)
@@ -239,8 +277,10 @@ def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wa
         assert button.text == "Predict [Shift + T]"
         annotator._set_options(True, 8, "interpolation")
 
+        # Without 'Keep Classifier' the classifier of the earlier image is dropped. It is retrained after that.
         state.widgets["batch_forward_state"].value = False
-        assert button.text == "Predict [Shift + T]"
+        assert annotator._get_rf() is None
+        assert button.text == "Train and Predict [Shift + T]"
         state.widgets["batch_forward_state"].value = True
         assert button.text == "Train and Predict [Shift + T]"
 

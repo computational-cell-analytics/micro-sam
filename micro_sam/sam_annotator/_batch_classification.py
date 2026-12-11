@@ -10,6 +10,7 @@ layers (the object classifier adds a segmentation layer).
 import os
 from contextlib import nullcontext
 
+import numpy as np
 import imageio.v3 as imageio
 from joblib import dump, load
 
@@ -228,8 +229,17 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def _set_forward_state(self, value):
         state = AnnotatorState()
+        annotator = state.annotator
+        rf_settings = annotator._rf_settings or {}
+        used_other_images = rf_settings.get("use_other_images") and bool(annotator._other_training_data()[0])
         state.batch_use_other_images = bool(value)
-        state.annotator._update_train_button()
+        # Without 'Keep Classifier' the image is independent, as after 'advance'. Drop a classifier
+        # that used the other images, and its prediction, so neither is saved for this image.
+        if not value and used_other_images:
+            annotator._set_rf(None)
+            prediction = annotator._viewer.layers["prediction"]
+            prediction.data = np.zeros_like(prediction.data)
+        annotator._update_train_button()
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
         tile_shape, halo = prepared
