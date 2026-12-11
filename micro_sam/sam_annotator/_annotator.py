@@ -966,9 +966,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         rf = self._get_rf()
         in_classifier = rf is not None and class_id in rf.classes_
 
-        other_images = [
-            item for item, (_, labels) in self._other_training_data()[0].items() if np.any(labels == class_id)
-        ]
+        other_training_data, _ = self._other_training_data()
+        other_images = [item for item, (_, labels) in other_training_data.items() if np.any(labels == class_id)]
         if other_images:
             return widgets._generate_message(
                 "error", f"Class {class_id} is annotated in the images {other_images}. Remove it there first."
@@ -986,6 +985,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             data = layer.data
             data[annotated] = 0
             layer.data = data
+            if self._predict_only and (other_training_data or data.any()):
+                self._set_predict_only(False)
 
         if in_classifier:
             return show_info(

@@ -118,6 +118,39 @@ def test_remove_class(annotator, monkeypatch):
 
 
 @both
+@pytest.mark.parametrize("remaining_labels", ["current", "batch", "none"])
+def test_remove_class_updates_prediction_mode(annotator, remaining_labels, tmp_path, monkeypatch):
+    annotator, viewer = annotator
+    layer = viewer.layers["annotations"]
+    data = np.zeros_like(layer.data)
+    data[:4, :4] = 2
+    if remaining_labels == "current":
+        data[4:8, 4:8] = 1
+    layer.data = data
+
+    if remaining_labels == "batch":
+        state = AnnotatorState()
+        state.batch_item = "00001"
+        state.batch_training_data = {"00000": (np.zeros((1, 4)), np.array([1]), annotator._feature_settings())}
+
+    actions = []
+    monkeypatch.setattr(annotator, "_run_predict", lambda *args: actions.append("predict"))
+    monkeypatch.setattr(annotator, "_run_train_and_predict", lambda *args: actions.append("train"))
+    monkeypatch.setattr(widgets, "_generate_message", lambda *args: False)
+    classifier_path = tmp_path / "classifier.joblib"
+    dump({"rf": SimpleNamespace(classes_=np.array([1, 2]))}, classifier_path)
+    annotator._load_rf(classifier_path)
+    assert annotator._train_button.text == "Predict [Shift + T]"
+
+    annotator._class_rows[2][0].findChild(QtWidgets.QToolButton).click()
+    assert not (layer.data == 2).any()
+    can_train = remaining_labels != "none"
+    assert annotator._train_button.text == ("Train and Predict [Shift + T]" if can_train else "Predict [Shift + T]")
+    annotator._train_button.native.click()
+    assert actions == ["predict", "train" if can_train else "predict"]
+
+
+@both
 def test_other_training_data(annotator, monkeypatch):
     """The classifier uses the training data of the other images only for the same feature settings."""
     annotator, viewer = annotator
