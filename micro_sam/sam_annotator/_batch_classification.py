@@ -252,8 +252,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image()
         # Drop the cached features/aux of the previous image.
-        setattr(state, self.features_attr, None)
-        setattr(state, self.aux_attr, None)
+        annotator._invalidate_features()
         if not state.batch_use_other_images:
             # Independent per image: drop the classifier of the other images. Their training data is kept,
             # but the classifier does not use it.

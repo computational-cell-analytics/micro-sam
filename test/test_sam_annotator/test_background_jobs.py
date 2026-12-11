@@ -1,6 +1,7 @@
 """The long computations of the annotators run as background jobs, one at a time."""
 
 import platform
+import importlib
 import threading
 from types import SimpleNamespace
 
@@ -153,6 +154,36 @@ def test_a_second_compute_click_is_ignored(make_napari_viewer_proxy, monkeypatch
     assert len(calls) == 1
     assert embeddings.run_button.isEnabled()
     assert AnnotatorState().image_embeddings is not None
+    viewer.close()
+
+
+def test_an_image_change_waits_for_the_job(make_napari_viewer_proxy, monkeypatch, wait_for_job):
+    # The package exports a function with the name of the module.
+    annotator_module = importlib.import_module("micro_sam.sam_annotator.annotator")
+    messages = []
+    monkeypatch.setattr(annotator_module, "show_info", messages.append)
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((64, 64), dtype="uint8"), name="image")
+    annotator = Annotator(viewer)
+    state = AnnotatorState()
+    embeddings = {"features": None}
+    state.image_embeddings = embeddings
+    release = threading.Event()
+    _widgets._start_job(annotator, lambda: release.wait(10))
+
+    # The new image and the new dimensions wait for the job, because they reset the state.
+    other = viewer.add_image(np.zeros((32, 32), dtype="uint8"), name="other")
+    annotator._embedding_widget.image_selection.value = other
+    annotator._embedding_widget.image_ndim_dropdown.setCurrentText("2d")
+    assert state.image_embeddings is embeddings
+    assert annotator._last_image_layer.name == "image"
+    assert len(messages) == 1
+
+    release.set()
+    wait_for_job()
+    assert state.image_embeddings is None
+    assert annotator._last_image_layer.name == "other"
+    assert len(messages) == 1
     viewer.close()
 
 

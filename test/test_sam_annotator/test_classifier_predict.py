@@ -1,6 +1,7 @@
 import os
 import platform
 import tempfile
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -155,6 +156,46 @@ def test_train_button_follows_feature_settings(make_napari_viewer_proxy, monkeyp
     annotator._set_options(False, None, "interpolation")
     assert button.text == PREDICT_TEXT
 
+    annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("change_settings", [False, True])
+def test_job_does_not_cache_outdated_features(make_napari_viewer_proxy, wait_for_job, monkeypatch, change_settings):
+    """A job stores its features only if the feature settings did not change while it ran."""
+    state = AnnotatorState()
+    monkeypatch.setattr(state, "image_shape", (64, 64))
+    monkeypatch.setattr(state, "image_scale", None)
+    monkeypatch.setattr(state, "ndim", 2)
+    monkeypatch.setattr(widgets, "_generate_message", lambda kind, message: None)
+
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2])))
+    started, release = threading.Event(), threading.Event()
+    # A job without pixels stops before the prediction, but it still stores the features.
+    features = np.zeros((0, 4), dtype="float32")
+
+    def compute():
+        started.set()
+        release.wait(10)
+        return features, (8, 8)
+
+    monkeypatch.setattr(annotator, "_prepare_features", lambda: compute)
+    annotator._run_predict()
+    started.wait(10)
+    if change_settings:
+        annotator._set_options(False, None, "anyup")
+    release.set()
+    wait_for_job()
+
+    if change_settings:
+        assert state.pixel_features is None
+    else:
+        assert state.pixel_features is features
     annotator._set_rf(None)
     viewer.close()
 

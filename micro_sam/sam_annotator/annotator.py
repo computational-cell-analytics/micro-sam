@@ -158,6 +158,9 @@ class Annotator(_AnnotatorBase):
 
         state.annotator = self
 
+        # The names of the image handlers that wait for the running background job.
+        self._deferred_image_handlers = set()
+
         # Rebuild the annotator if an image with a different dimensionality is selected as input.
         # This handles loading e.g. a 3D image after the widget was opened from the Plugins menu.
         self._embedding_widget.image_selection.changed.connect(self._on_image_selection_changed)
@@ -170,10 +173,44 @@ class Annotator(_AnnotatorBase):
         # Plugins menu after an image was loaded, so no selection-changed event will fire).
         self._on_image_selection_changed()
 
+    def _defer_during_job(self, handler):
+        """Run an image handler after the running background job.
+
+        The image handlers reset the state and rebuild the layers, which the job still uses.
+
+        Args:
+            handler: The image handler, a method of this class without arguments.
+
+        Returns:
+            Whether a job runs. If no job runs, the function does not call the handler.
+        """
+        name = handler.__name__
+
+        def run():
+            self._deferred_image_handlers.discard(name)
+            # Qt raises a RuntimeError if the user closed the annotator while the job ran.
+            try:
+                self.isVisible()
+            except RuntimeError:
+                return
+            handler()
+
+        if name in self._deferred_image_handlers:
+            return True
+        if not widgets._run_after_job(run):
+            return False
+        # The user sees one message, also if both image handlers wait.
+        if not self._deferred_image_handlers:
+            show_info("The annotator changes the image when the running computation finishes.")
+        self._deferred_image_handlers.add(name)
+        return True
+
     def _on_image_selection_changed(self, *args):
         """Normalize the selected image and rebuild the annotator if its dimensionality changed."""
         # Skip while we replace the image layer ourselves during normalization.
         if self._suppress_selection_rebuild:
+            return
+        if self._defer_during_job(self._on_image_selection_changed):
             return
         image_layer = self._embedding_widget.image_selection.get_value()
         if image_layer is None:
@@ -223,6 +260,8 @@ class Annotator(_AnnotatorBase):
         rebuilds the layers for the resulting dimensionality.
         """
         if self._suppress_selection_rebuild:
+            return
+        if self._defer_during_job(self._on_ndim_mode_changed):
             return
         image_layer = self._embedding_widget.image_selection.get_value()
         if image_layer is None:

@@ -130,7 +130,6 @@ class ObjectClassifier(_ClassifierBase):
                 state.image_embeddings, segmentation, image=image, upsampler=upsampler,
                 classical_features=classical_features,
             )
-            state.seg_ids, state.object_features = seg_ids, features
             return features, seg_ids
         return compute
 
