@@ -539,13 +539,25 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if rf is None:
             self._set_predict_only(False)
 
-    def _set_predict_only(self, predict_only):
-        # While the flag is set, the train button only predicts with the classifier. The flag needs a classifier.
+    def _set_predict_only(self, predict_only, training_settings=None):
         self._predict_only = bool(predict_only) and self._get_rf() is not None
+        self._predict_settings = None
+        if self._predict_only and AnnotatorState().batch_item is not None:
+            self._predict_settings = self._training_settings() if training_settings is None else training_settings
+        self._update_train_button()
+
+    def _should_predict_only(self):
+        if not self._predict_only:
+            return False
+        if self._predict_settings is not None and self._predict_settings != self._training_settings():
+            return not self._other_training_data()[0]
+        return True
+
+    def _update_train_button(self, *args):
         button = getattr(self, "_train_button", None)
         if button is None:
             return
-        if self._predict_only:
+        if self._should_predict_only():
             button.text, key = "Predict [Shift + T]", "predict_button"
         else:
             button.text, key = "Train and Predict [Shift + T]", "train_button"
@@ -556,7 +568,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             self._set_predict_only(False)
 
     def _on_train_button(self, apply_to_volume=True):
-        if self._predict_only:
+        if self._should_predict_only():
             return self._run_predict(apply_to_volume)
         return self._run_train_and_predict(apply_to_volume)
 
@@ -1162,6 +1174,12 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._get_random_state = get_random_state
         self._set_options = set_options
 
+        for signal in (
+            use_top_features.changed, top_features.changed, random_seed.changed, upsampling.changed,
+            use_classical.changed, classical_features.selection_changed,
+        ):
+            signal.connect(self._update_train_button)
+
         # Classifier load and export. Load takes a stored model file. Export chooses a destination
         # folder (the current working directory by default) and saves the model there with an
         # auto-generated name.
@@ -1242,6 +1260,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
+        self._predict_settings = None
         self._warned_skipped = []
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
@@ -1385,6 +1404,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             if train:
                 self._set_rf(rf)
                 self._trained_annotations = trained_annotations
+                if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
+                    self._set_predict_only(True, training_settings=trained_annotations[1])
             self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
 
         if not background:
@@ -1448,11 +1469,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         else:
             rf, spec = obj, {}
         self._set_rf(rf)
-        self._set_predict_only(True)
         # A loaded classifier can contain classes that have no annotations in this session.
         self._ensure_classes(rf.classes_)
         if spec:
             self._restore_from_spec(spec)
+        self._set_predict_only(True)
         return self._run_predict()
 
     def _resolve_export_path(self, export_dir, rf):

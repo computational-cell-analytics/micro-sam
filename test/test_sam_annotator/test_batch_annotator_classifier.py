@@ -199,16 +199,18 @@ def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
-    """The forwarding also works for the pixel classifier: image 1 is auto-predicted from image 0."""
+    """Auto-predict and retune an unlabeled image using the earlier image's annotations."""
     images = _images(2)
     ann = np.zeros((256, 256), dtype="uint32")
     ann[10:60, 10:60] = 1
     ann[120:170, 120:170] = 2
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        embedding_paths = [os.path.join(tmpdir, f"{i}.zarr") for i in range(len(images))]
         viewer = make_napari_viewer_proxy()
         viewer = batch_pixel_classifier(
             images, os.path.join(tmpdir, "results"), model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+            embedding_paths=embedding_paths,
         )
         state = AnnotatorState()
         assert state.widgets["batch_forward_state"].value is True
@@ -221,6 +223,28 @@ def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wa
         wait_for_job()
         assert viewer.layers["annotations"].data.sum() == 0
         assert viewer.layers["prediction"].data.sum() > 0
+
+        annotator = state.annotator
+        button = annotator._train_button
+        assert button.text == "Predict [Shift + T]"
+
+        annotator._set_options(True, 8, "interpolation")
+        assert button.text == "Train and Predict [Shift + T]"
+        annotator._set_options(False, None, "interpolation")
+        assert button.text == "Predict [Shift + T]"
+        annotator._set_options(True, 8, "interpolation")
+
+        state.widgets["batch_forward_state"].value = False
+        assert button.text == "Predict [Shift + T]"
+        state.widgets["batch_forward_state"].value = True
+        assert button.text == "Train and Predict [Shift + T]"
+
+        button.clicked.emit()
+        wait_for_job()
+        assert annotator._get_rf().named_steps["pca"].n_components == 8
+        assert not viewer.layers["annotations"].data.any()
+        assert not annotator.is_prediction_stale()
+        assert button.text == "Predict [Shift + T]"
 
         viewer.close()
 

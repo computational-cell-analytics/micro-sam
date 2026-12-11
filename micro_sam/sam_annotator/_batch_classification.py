@@ -221,7 +221,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         return [forward_state]
 
     def _set_forward_state(self, value):
-        AnnotatorState().batch_use_other_images = bool(value)
+        state = AnnotatorState()
+        state.batch_use_other_images = bool(value)
+        state.annotator._update_train_button()
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
         tile_shape, halo = prepared
