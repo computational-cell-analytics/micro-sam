@@ -3,8 +3,8 @@ import numpy as np
 
 import torch.nn.functional as F
 
-from micro_sam.pixel_classification import _resize_to_grid
 from micro_sam.upsampling import Upsampler, get_upsampler
+from micro_sam.pixel_classification import _resize_to_grid
 
 
 class RecordingUpsampler(Upsampler):

@@ -279,9 +279,7 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
             self.assertEqual(identifier[:, 2].tolist(), [t] * n_objects)
 
         h, w = (x.shape[-2], x.shape[-1])
-        self.assertTrue(torch.equal(
-            out["metadata"]["frame_orig_size"], torch.tensor([h, w]).expand(T, n_objects, 2)
-        ))
+        self.assertTrue(torch.equal(out["metadata"]["frame_orig_size"], torch.tensor([h, w]).expand(T, n_objects, 2)))
 
     def test_matches_reference_2d(self):
         torch.manual_seed(0)
@@ -453,10 +451,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
 
             def __getitem__(self, index):
                 # With num_workers=0 all three draws happen in the trainer process.
-                sample = torch.tensor(
-                    [random.random(), np.random.random(), torch.rand(()).item()],
-                    dtype=torch.float32,
-                )
+                sample = torch.tensor([random.random(), np.random.random(), torch.rand(()).item()], dtype=torch.float32)
                 return sample, torch.zeros_like(sample)
 
         trainer = types.SimpleNamespace(
@@ -536,12 +531,7 @@ class TestJointDdpGradientSync(unittest.TestCase):
     def test_encoder_and_decoder_grads_are_averaged_across_ranks(self):
         world_size = 2
         with tempfile.TemporaryDirectory() as result_dir:
-            mp.spawn(
-                _sync_grads_worker,
-                args=(world_size, _free_port(), result_dir),
-                nprocs=world_size,
-                join=True,
-            )
+            mp.spawn(_sync_grads_worker, args=(world_size, _free_port(), result_dir), nprocs=world_size, join=True)
             for rank in range(world_size):
                 grads = torch.load(os.path.join(result_dir, f"rank{rank}.pt"), weights_only=False)
                 with self.subTest(rank=rank, param="encoder"):

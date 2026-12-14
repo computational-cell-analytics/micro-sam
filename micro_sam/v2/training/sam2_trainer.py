@@ -329,9 +329,7 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
             val_loss, val_dice_loss = stats[0].item(), stats[1].item()
 
         if self.logger is not None:
-            self.logger.log_validation(
-                self._iteration, val_loss, val_dice_loss, log_x, log_y, log_batch, log_outputs,
-            )
+            self.logger.log_validation(self._iteration, val_loss, val_dice_loss, log_x, log_y, log_batch, log_outputs)
 
         # Return the v1-style best-mask Dice loss (lower is better) so checkpoint and
         # early-stopping selection track segmentation quality rather than the raw loss.

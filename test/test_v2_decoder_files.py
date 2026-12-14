@@ -66,17 +66,17 @@ def image(tmp_path_factory):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("source", ["pair", "joint"])
-def test_automatic_segmentation_with_decoder_files(checkpoints, image, source):
+def test_automatic_segmentation_with_decoder_files(checkpoints, image):
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
     predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, device="cpu")
     expected = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
-
-    predictor, segmenter = get_predictor_and_segmenter("hvit_t", checkpoint=checkpoints[source], device="cpu")
-    segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
     assert len(np.unique(expected)) > 2
-    assert np.array_equal(segmentation, expected)
+
+    for source in ("pair", "joint"):
+        predictor, segmenter = get_predictor_and_segmenter("hvit_t", checkpoint=checkpoints[source], device="cpu")
+        segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
+        assert np.array_equal(segmentation, expected), source
 
 
 @pytest.mark.slow

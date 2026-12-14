@@ -78,17 +78,11 @@ def default_grid_search_values_instance_segmentation_with_decoder(
         The values for grid search.
     """
     if center_distance_threshold_values is None:
-        center_distance_threshold_values = _get_range_of_search_values(
-            [0.3, 0.7], step=0.1
-        )
+        center_distance_threshold_values = _get_range_of_search_values([0.3, 0.7], step=0.1)
     if boundary_distance_threshold_values is None:
-        boundary_distance_threshold_values = _get_range_of_search_values(
-            [0.3, 0.7], step=0.1
-        )
+        boundary_distance_threshold_values = _get_range_of_search_values([0.3, 0.7], step=0.1)
     if distance_smoothing_values is None:
-        distance_smoothing_values = _get_range_of_search_values(
-            [1.0, 2.0], step=0.2
-        )
+        distance_smoothing_values = _get_range_of_search_values([1.0, 2.0], step=0.2)
     if min_size_values is None:
         min_size_values = [50, 100, 200]
 

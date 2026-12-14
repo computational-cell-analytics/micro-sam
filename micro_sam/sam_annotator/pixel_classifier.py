@@ -2,9 +2,9 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
-import torch
-
 import napari
+
+import torch
 
 from .. import util
 from . import _widgets as widgets

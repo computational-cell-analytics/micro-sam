@@ -222,9 +222,7 @@ def _measure_batch_throughput(
     was_training = model.training
     model.eval()
     try:
-        inputs = torch.empty(
-            (batch_size, in_channels, *patch_shape), dtype=torch.float32, device=device,
-        ).normal_()
+        inputs = torch.empty((batch_size, in_channels, *patch_shape), dtype=torch.float32, device=device).normal_()
         timings = []
         for repeat in range(n_repeats + 1):
             if device.type == "cuda":
@@ -1094,14 +1092,10 @@ def _compute_tiled_3d(
                 feature_dataset.attrs["input_size"] = image_size
                 feature_dataset.attrs["original_size"] = list(result["original_size"])
                 # One entry per tile rather than one per slice, see `write_slice` in `_compute_3d`.
-                pos_datasets = _create_feature_levels(
-                    pos_enc_group.require_group(name), 1, result["pos_enc"],
-                )
+                pos_datasets = _create_feature_levels(pos_enc_group.require_group(name), 1, result["pos_enc"])
                 for dataset, value in zip(pos_datasets, result["pos_enc"]):
                     dataset[0] = value
-                fpn_datasets = _create_feature_levels(
-                    fpn_group.require_group(name), n_slices, result["fpn"],
-                )
+                fpn_datasets = _create_feature_levels(fpn_group.require_group(name), n_slices, result["fpn"])
                 tile_datasets[tile_id] = feature_dataset, pos_datasets, fpn_datasets
 
         feature_dataset, pos_datasets, fpn_datasets = tile_datasets[tile_id]
@@ -1234,10 +1228,7 @@ def _prepare_decoder_pipeline(
                 raise ValueError(f"batch_size must be positive or None, got {batch_size}.")
             return model_devices, [int(batch_size)] * len(model_devices)
 
-        representative = max(
-            jobs,
-            key=lambda job: np.prod(_feature_shape(job)) * np.prod(job["original_size"]),
-        )
+        representative = max(jobs, key=lambda job: np.prod(_feature_shape(job)) * np.prod(job["original_size"]))
         z, channels, height, width = _feature_shape(representative)
         original_size = representative["original_size"]
 
@@ -1245,9 +1236,7 @@ def _prepare_decoder_pipeline(
             from micro_sam.v2.instance_segmentation import _decode_3d_feature_batch
 
             features = inputs.permute(0, 2, 1, 3, 4)
-            return _decode_3d_feature_batch(
-                this_model, features, original_size, inputs.device,
-            )
+            return _decode_3d_feature_batch(this_model, features, original_size, inputs.device)
 
         batch_sizes = _compute_auto_batch_sizes(
             model_devices=model_devices,
@@ -1440,12 +1429,7 @@ def _decode_tiled_2d_embeddings(
     for tile_id in range(tiling.number_of_blocks):
         tile_features = features[str(tile_id)]
         original_size = tuple(int(value) for value in np.asarray(tile_features.attrs["original_size"]).reshape(-1)[:2])
-        jobs.append({
-            "source": tile_features,
-            "selection": None,
-            "original_size": original_size,
-            "tile_id": tile_id,
-        })
+        jobs.append({"source": tile_features, "selection": None, "original_size": original_size, "tile_id": tile_id})
 
     if pbar_init is not None:
         pbar_init(len(jobs), "Automatic segmentation (tiles)")
@@ -1455,9 +1439,7 @@ def _decode_tiled_2d_embeddings(
         local = tuple(slice(begin, end) for begin, end in zip(
             block.inner_block_local.begin, block.inner_block_local.end,
         ))
-        inner = tuple(slice(begin, end) for begin, end in zip(
-            block.inner_block.begin, block.inner_block.end,
-        ))
+        inner = tuple(slice(begin, end) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
         output[(slice(None),) + inner] = prediction[(slice(None), slice(0, 1)) + local][:, 0]
 
     _run_decoder_jobs(
@@ -1535,9 +1517,7 @@ def _decode_tiled_3d_embeddings(
         local = tuple(slice(begin, end) for begin, end in zip(
             block.inner_block_local.begin, block.inner_block_local.end,
         ))
-        inner = tuple(slice(begin, end) for begin, end in zip(
-            block.inner_block.begin, block.inner_block.end,
-        ))
+        inner = tuple(slice(begin, end) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
         z_count = job["z1"] - job["z0"]
         local_z = job["z0"] - job["c0"]
         prediction = prediction[:, local_z:local_z + z_count]
@@ -1612,9 +1592,7 @@ def _decode_tiled_3d_slice(
         local = tuple(slice(begin, end) for begin, end in zip(
             block.inner_block_local.begin, block.inner_block_local.end,
         ))
-        inner = tuple(slice(begin, end) for begin, end in zip(
-            block.inner_block.begin, block.inner_block.end,
-        ))
+        inner = tuple(slice(begin, end) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
         output[(slice(None),) + inner] = prediction[(slice(None), 0) + local]
 
     _run_decoder_jobs(

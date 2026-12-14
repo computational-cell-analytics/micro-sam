@@ -9,10 +9,10 @@ import numpy as np
 from skimage.feature import peak_local_max
 from skimage.segmentation import find_boundaries
 
+import torch
+
 from segment_anything.predictor import SamPredictor
 from segment_anything.utils.transforms import ResizeLongestSide
-
-import torch
 
 from bioimage_cpp.utils import Blocking
 from bioimage_cpp.filters import gaussian_smoothing
@@ -173,9 +173,7 @@ def _points_to_tile(prompts, shape, tile_shape, halo):
     if not valid_point_mask.all():
         points_in_tile = points_in_tile[valid_point_mask]
         labels_in_tile = labels_in_tile[valid_point_mask]
-        warnings.warn(
-            f"{(~valid_point_mask).sum()} points were not in the tile and are dropped"
-        )
+        warnings.warn(f"{(~valid_point_mask).sum()} points were not in the tile and are dropped")
 
     return tile_id, tile, (points_in_tile, labels_in_tile)
 
@@ -435,9 +433,7 @@ def segment_from_box(
     Returns:
         The binary segmentation mask.
     """
-    predictor, tile, box, shape = _initialize_predictor(
-        predictor, image_embeddings, i, box, _box_to_tile
-    )
+    predictor, tile, box, shape = _initialize_predictor(predictor, image_embeddings, i, box, _box_to_tile)
     mask, scores, logits = predictor.predict(
         box=_process_box(box, shape, box_extension=box_extension), multimask_output=multimask_output
     )

@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
-from segment_anything.predictor import SamPredictor
 
 import torch
+
+from segment_anything.predictor import SamPredictor
 
 from . import util
 from .util import AutoSegBase
@@ -616,9 +617,7 @@ def _cache_ais_state_v2(
     if is_tiled is None:
         is_tiled = image_embeddings is not None and image_embeddings.get("input_size") is None
 
-    segmenter = get_unisam2_segmentation_generator(
-        decoder, is_tiled=is_tiled, device=device, inference_device=devices
-    )
+    segmenter = get_unisam2_segmentation_generator(decoder, is_tiled=is_tiled, device=device, inference_device=devices)
 
     key_index = i if state_index is None else state_index
     key, signature = None, None

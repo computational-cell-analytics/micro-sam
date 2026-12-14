@@ -94,9 +94,7 @@ class JointSam2Trainer(Sam2Trainer):
         clip_grad_norm: Optional[float] = None,
         **kwargs,
     ):
-        super().__init__(
-            convert_inputs=convert_inputs, loss=interactive_loss, clip_grad_norm=clip_grad_norm, **kwargs,
-        )
+        super().__init__(convert_inputs=convert_inputs, loss=interactive_loss, clip_grad_norm=clip_grad_norm, **kwargs)
         self.unetr = unetr
         self.automatic_loss = automatic_loss
         # Automatic metric mirrors train_automatic's metric=loss convention when not given.
@@ -329,9 +327,7 @@ class JointSam2Logger(TorchEmLogger):
         self.tb.add_image(f"{prefix}/interactive/gt_all", _colorize_instance_map(gt_lbl), step)
 
         gt_chosen = self._masks_for_batch_item(batch, b=0, t=0)
-        self.tb.add_image(
-            f"{prefix}/interactive/gt_chosen", _overlay_binary_masks(gt_chosen, target_hw=(H, W)), step
-        )
+        self.tb.add_image(f"{prefix}/interactive/gt_chosen", _overlay_binary_masks(gt_chosen, target_hw=(H, W)), step)
 
         b_indices = batch.obj_to_frame_idx[0, :, 1]
         pred_step0 = outputs[0]["multistep_pred_masks_high_res"][b_indices == 0, 0].detach()

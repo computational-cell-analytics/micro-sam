@@ -10,11 +10,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
 
-import torch
-
 import napari
 from qtpy import QtWidgets
 from magicgui.widgets import ComboBox
+
+import torch
 
 from .. import util
 from . import _widgets as widgets

@@ -4,9 +4,10 @@ from functools import partial
 from typing import Dict, List, Optional, Union, Tuple, Callable
 
 import numpy as np
-from segment_anything.utils.transforms import ResizeLongestSide
 
 import torch
+
+from segment_anything.utils.transforms import ResizeLongestSide
 
 from torch_em.transform.label import PerObjectDistanceTransform
 from torch_em.transform.raw import normalize_percentile, normalize

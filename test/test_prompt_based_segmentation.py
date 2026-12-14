@@ -3,10 +3,10 @@ import unittest
 
 import pytest
 import numpy as np
+from skimage.draw import disk
+
 import micro_sam.util as util
 from micro_sam.v1.util import get_sam_model, precompute_image_embeddings, set_precomputed
-
-from skimage.draw import disk
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
@@ -47,9 +47,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         cls.mask, cls.image = cls._get_input()
         cls.predictor, _ = cls._get_model(cls.image, cls.model_type)
 
-        cls.mask_non_square, cls.image_non_square = cls._get_input(
-            shape=(1040, 1408), mask_offset=(256, 256)
-        )
+        cls.mask_non_square, cls.image_non_square = cls._get_input(shape=(1040, 1408), mask_offset=(256, 256))
         cls.predictor_non_square, _ = cls._get_model(cls.image_non_square, cls.model_type)
 
         cls.mask_tiled, cls.image_tiled = cls._get_input(shape=(1024, 1024), radius=64)
@@ -109,9 +107,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         points = np.array([[510, 510], [400, 200], [200, 400]])
         labels = np.array([1, 0, 0])
 
-        predicted = segment_from_points(
-            self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings
-        )
+        predicted = segment_from_points(self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings)
 
         self.assertGreater(util.compute_iou(self.mask_tiled, predicted), 0.9)
 
@@ -119,9 +115,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         points = np.array([[512, 512]])
         labels = np.array([1])
 
-        predicted = segment_from_points(
-            self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings
-        )
+        predicted = segment_from_points(self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings)
         self.assertGreater(util.compute_iou(self.mask_tiled, predicted), 0.9)
 
         # segment with multimasking

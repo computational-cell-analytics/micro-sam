@@ -126,9 +126,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
                 # Allow replacing if we can't sample enough coordinates otherwise
                 replace=True if n_positive_remaining > n_coordinates else False,
             )
-            coord_list.extend([
-                [object_coordinates[0][idx], object_coordinates[1][idx]] for idx in indices
-            ])
+            coord_list.extend([[object_coordinates[0][idx], object_coordinates[1][idx]] for idx in indices])
 
         label_list.extend([1] * self.n_positive_points)
         assert len(coord_list) == len(label_list) == self.n_positive_points
@@ -163,9 +161,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
             n_coordinates, replace=False,
             size=min(self.n_negative_points, n_coordinates)  # handles the cases with insufficient bg pixels
         )
-        coord_list.extend([
-            [background_coordinates[0][idx], background_coordinates[1][idx]] for idx in indices
-        ])
+        coord_list.extend([[background_coordinates[0][idx], background_coordinates[1][idx]] for idx in indices])
         label_list.extend([0] * len(indices))
 
         return coord_list, label_list
@@ -181,9 +177,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
             more_neg_points = torch.where(object_mask == 0)
             indices = np.random.choice(len(more_neg_points[0]), size=needed_points, replace=False)
 
-            coord_list.extend([
-                (more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices
-            ])
+            coord_list.extend([(more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices])
             label_list.extend([0] * needed_points)
 
         assert len(coord_list) == len(label_list) == num_points

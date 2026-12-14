@@ -70,9 +70,7 @@ class TestDataset(unittest.TestCase):
         images = [imageio.imread(im) for im in images]
         labels = sorted(glob(os.path.join(self.label_dir, "*.tif")))
         labels = [imageio.imread(lab) for lab in labels]
-        ds = default_sam_dataset(
-            images, None, labels, None, patch_shape, with_segmentation_decoder=True
-        )
+        ds = default_sam_dataset(images, None, labels, None, patch_shape, with_segmentation_decoder=True)
         self._check_dataset(ds, patch_shape, TensorDataset)
 
 
@@ -169,11 +167,7 @@ class TestTraining(unittest.TestCase):
     def _export_model(self, checkpoint_path, export_path, model_type):
         from micro_sam.v1.util import export_custom_sam_model
 
-        export_custom_sam_model(
-            checkpoint_path=checkpoint_path,
-            model_type=model_type,
-            save_path=export_path,
-        )
+        export_custom_sam_model(checkpoint_path=checkpoint_path, model_type=model_type, save_path=export_path)
 
     def _run_inference_and_check_results(
         self, model_path, model_type, inference_function, prediction_dir, expected_sa

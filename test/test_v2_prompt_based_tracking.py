@@ -1,7 +1,7 @@
 """Tests for the embeddings of `micro_sam.v2.prompt_based_tracking`, with a small encoder in place of SAM2."""
 
-import numpy as np
 import pytest
+import numpy as np
 
 import torch
 

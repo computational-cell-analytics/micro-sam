@@ -11,10 +11,10 @@ inside your default cache directory, eg:
 """
 
 import os
-import pooch
 from pathlib import Path
 from typing import Union
 
+import pooch
 import numpy as np
 import imageio.v3 as imageio
 

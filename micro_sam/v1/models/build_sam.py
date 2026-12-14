@@ -15,9 +15,9 @@
 from functools import partial
 from typing import OrderedDict
 
-from segment_anything.modeling import Sam, ImageEncoderViT, PromptEncoder, MaskDecoder, TwoWayTransformer
-
 import torch
+
+from segment_anything.modeling import Sam, ImageEncoderViT, PromptEncoder, MaskDecoder, TwoWayTransformer
 
 
 def _validate_model_type(state: OrderedDict) -> str:

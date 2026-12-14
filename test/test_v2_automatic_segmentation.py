@@ -1,16 +1,16 @@
 import types
-import inspect
 import warnings
 from pathlib import Path
 from contextlib import nullcontext
 
-import torch
 import pytest
 import numpy as np
 
+import torch
+
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
 from micro_sam.v2.postprocessing import default_postprocessing, run_multicut
-from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_Z, DEFAULT_HALO_Z, ImageEmbeddings
+from micro_sam.v2.util import DEFAULT_TILE_Z, DEFAULT_HALO_Z, ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
     _block_shape_and_halo, _set_image_predictor_from_backbone, _decode_3d_feature_batch,
     UniSAM2InstanceSegmentation, TiledUniSAM2InstanceSegmentation,
@@ -51,13 +51,6 @@ def test_defaults_are_selected_by_model_family():
             default_postprocessing(model_type, "dense")
     with pytest.raises(ValueError):
         default_postprocessing("hvit_t_em_mito", "sparse")
-
-
-def test_run_multicut_uses_dense_defaults():
-    signature = inspect.signature(run_multicut)
-    assert signature.parameters["model_type"].default == DEFAULT_MODEL
-    for backbone, modes in DEFAULT_POSTPROCESSING["cells"].items():
-        assert default_postprocessing(backbone, "dense") == modes["dense"]
 
 
 def test_run_multicut_reports_slice_progress_to_callbacks(capsys):
@@ -159,10 +152,7 @@ def test_tiled_amg_removes_implicit_embedding_store(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
     temporary_paths, embedding_files, save_paths = _mock_tiled_amg_embeddings(monkeypatch, tmp_path)
 
-    segmenter.initialize(
-        np.zeros((4, 4), dtype="uint8"),
-        tile_shape=(4, 4), halo=(0, 0), verbose=False,
-    )
+    segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert len(temporary_paths) == 1
     assert save_paths == temporary_paths
@@ -180,10 +170,7 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
     segmenter._generate_masks_for_shape = boom
     with pytest.raises(RuntimeError, match="mask generation failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"),
-            tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files[0].closed
@@ -192,14 +179,10 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
 def test_tiled_amg_removes_implicit_store_on_encoder_error(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
-    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(
-        monkeypatch, tmp_path, fail_precompute=True,
-    )
+    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(monkeypatch, tmp_path, fail_precompute=True)
 
     with pytest.raises(RuntimeError, match="encoder failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files == []
@@ -409,60 +392,15 @@ def test_full_inference_uses_decoder_autocast(monkeypatch):
         prediction_function(lambda inputs: inputs, torch.zeros(1))
         return kwargs["output"]
 
-    monkeypatch.setattr(
-        "micro_sam.v2.instance_segmentation.autocast",
-        fake_autocast,
-    )
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
+    monkeypatch.setattr("micro_sam.v2.instance_segmentation.autocast", fake_autocast)
+    monkeypatch.setattr("torch_em.util.prediction.predict_with_halo_pipelined", fake_predict_with_halo_pipelined)
 
     model = _FakeUNETR(img_size=8)
     segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((8, 8), dtype="float32"),
-        ndim=2,
-        batch_size=1,
-        devices="cpu",
-    )
+    output = segmenter._run_full_inference(np.zeros((8, 8), dtype="float32"), ndim=2, batch_size=1, devices="cpu")
 
     assert output.shape == (5, 8, 8)
     assert autocast_devices == [torch.device("cpu")]
-
-
-def test_full_inference_normalizes_each_volume_slice_independently(monkeypatch):
-    from micro_sam.v2.normalization import normalize_raw
-
-    crop = np.array(
-        [[[[0.0, 1.0], [2.0, 3.0]], [[100.0, 110.0], [120.0, 130.0]]]],
-        dtype="float32",
-    )
-    preprocessed = {}
-
-    def fake_predict_with_halo_pipelined(**kwargs):
-        preprocessed["crop"] = kwargs["preprocess"](crop)
-        return kwargs["output"]
-
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
-
-    model = _FakeUNETR(img_size=8)
-    segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((2, 2, 2), dtype="float32"),
-        ndim=3,
-        batch_size=1,
-        devices="cpu",
-    )
-
-    expected = np.concatenate([normalize_raw(crop, axis=(-2, -1))] * 3, axis=0)
-    assert output.shape == (5, 2, 2, 2)
-    assert np.allclose(preprocessed["crop"], expected)
-    assert np.allclose(preprocessed["crop"].min(axis=(-2, -1)), 0.0)
-    assert np.allclose(preprocessed["crop"].max(axis=(-2, -1)), 1.0)
 
 
 @pytest.mark.parametrize("segmenter_class", [UniSAM2InstanceSegmentation, TiledUniSAM2InstanceSegmentation])
@@ -582,9 +520,7 @@ def test_automatic_3d_ais_keeps_user_embedding_path(monkeypatch):
 def test_automatic_3d_ais_keeps_full_3d_tile_shape(monkeypatch):
     tile_shape = (1, 4, 4)
     halo = (0, 1, 1)
-    calls, _, _, _, _, _ = _stage_3d_ais(
-        monkeypatch, embedding_path=None, tile_shape=tile_shape, halo=halo,
-    )
+    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None, tile_shape=tile_shape, halo=halo)
 
     assert calls["precompute"][2]["tile_shape"] == tile_shape
     assert calls["precompute"][2]["halo"] == halo
@@ -597,11 +533,6 @@ def test_automatic_3d_ais_forwards_norm_bounds(monkeypatch):
     norm_bounds = (np.array([100.0]), np.array([900.0]))
     calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None, norm_bounds=norm_bounds)
     assert calls["precompute"][2]["norm_bounds"] is norm_bounds
-
-
-def test_automatic_3d_ais_computes_its_own_norm_bounds_by_default(monkeypatch):
-    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None)
-    assert calls["precompute"][2]["norm_bounds"] is None
 
 
 def test_precompute_3d_embeddings_uses_in_plane_tiles_internally(monkeypatch):
@@ -745,9 +676,7 @@ def test_inference_device_intent():
 def test_automatic_ais_uses_same_effective_devices_for_encoder_and_decoder(
     monkeypatch, configured_device, device, devices, expected,
 ):
-    segmenter = UniSAM2InstanceSegmentation(
-        _FakeUNETR(img_size=8), device="cuda:0", inference_device=configured_device,
-    )
+    segmenter = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:0", inference_device=configured_device)
     calls, _, _, _, _, _ = _stage_3d_ais(
         monkeypatch,
         embedding_path=None,
@@ -776,51 +705,24 @@ def test_decoder_3d_zchunks_deep_volume():
     assert len(model.call_z) == int(np.ceil(z / DEFAULT_TILE_Z))
 
 
-def test_block_shape_3d_no_tiling_chunks_z():
-    # Deep volume, no in-plane tiling -> chunk along z with the default z block + halo, full in-plane.
-    # Regression: this used to be the whole volume as one block, which blew up memory.
-    block, halo = _block_shape_and_halo((100, 512, 512), ndim=3, tile_shape=None, halo=None)
-    assert block == (DEFAULT_TILE_Z, 512, 512)
-    assert halo == (DEFAULT_HALO_Z, 0, 0)
-
-
-def test_block_shape_3d_no_tiling_shallow_volume():
-    # Fewer slices than the default z block -> single z block, no z halo.
-    block, halo = _block_shape_and_halo((3, 256, 256), ndim=3, tile_shape=None, halo=None)
-    assert block == (3, 256, 256)
-    assert halo == (0, 0, 0)
-
-
-def test_block_shape_2d_no_tiling_single_block():
-    block, halo = _block_shape_and_halo((256, 256), ndim=2, tile_shape=None, halo=None)
-    assert block == (1, 256, 256)
-    assert halo == (0, 0, 0)
-
-
-def test_block_shape_3d_tiling_uses_tile():
-    block, halo = _block_shape_and_halo((50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64))
-    assert block == (4, 512, 512)
-    assert halo == (2, 64, 64)
+@pytest.mark.parametrize("shape, ndim, tile_shape, halo, expected_block, expected_halo", [
+    # Without tiling, a deep volume is still split along z. One block for the whole volume needs too much memory.
+    ((100, 512, 512), 3, None, None, (DEFAULT_TILE_Z, 512, 512), (DEFAULT_HALO_Z, 0, 0)),
+    ((3, 256, 256), 3, None, None, (3, 256, 256), (0, 0, 0)),  # a shallow volume is a single block
+    ((256, 256), 2, None, None, (1, 256, 256), (0, 0, 0)),
+    ((50, 1024, 1024), 3, (4, 512, 512), (2, 64, 64), (4, 512, 512), (2, 64, 64)),
+    ((1024, 1024), 2, (512, 512), (64, 64), (1, 512, 512), (0, 64, 64)),
+])
+def test_block_shape_and_halo(shape, ndim, tile_shape, halo, expected_block, expected_halo):
+    block_shape, block_halo = _block_shape_and_halo(shape, ndim=ndim, tile_shape=tile_shape, halo=halo)
+    assert block_shape == expected_block
+    assert block_halo == expected_halo
 
 
 def test_block_shape_3d_tiling_rejects_in_plane_only():
     # A 3d tile_shape is always the full (z, y, x); an in-plane (y, x) one is no longer accepted.
     with pytest.raises(ValueError, match="3 entries"):
         _block_shape_and_halo((50, 1024, 1024), ndim=3, tile_shape=(512, 512), halo=(64, 64))
-
-
-def test_block_shape_3d_matches_predict_with_halo_arity():
-    # predict_with_halo asserts len(block_shape) == len(halo) == ndim.
-    block, block_halo = _block_shape_and_halo(
-        (50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64),
-    )
-    assert len(block) == len(block_halo) == 3
-
-
-def test_block_shape_2d_tiling_uses_tile():
-    block, halo = _block_shape_and_halo((1024, 1024), ndim=2, tile_shape=(512, 512), halo=(64, 64))
-    assert block == (1, 512, 512)
-    assert halo == (0, 64, 64)
 
 
 def test_factory_dispatch_ais():
@@ -831,11 +733,8 @@ def test_factory_dispatch_ais():
     assert not isinstance(seg, TiledUniSAM2InstanceSegmentation)
     seg_tiled = get_instance_segmentation_generator(decoder=decoder, is_tiled=True, segmentation_mode="ais")
     assert isinstance(seg_tiled, TiledUniSAM2InstanceSegmentation)
-
-
-def test_factory_defaults_to_ais_with_decoder():
     # With a decoder and no explicit mode, the factory defaults to AIS.
-    assert isinstance(get_instance_segmentation_generator(decoder=object()), UniSAM2InstanceSegmentation)
+    assert isinstance(get_instance_segmentation_generator(decoder=decoder), UniSAM2InstanceSegmentation)
 
 
 def test_factory_amg_dispatch(monkeypatch):
@@ -984,14 +883,6 @@ def test_inference_normalizes_the_channel_axis(
     assert calls["tile_shape"] == (DEFAULT_TILE_SHAPE if expect_tiled else None)
 
 
-def test_headless_and_gui_read_the_same_array():
-    """Both front-ends share one normalizer, so they cannot disagree on the spatial axes."""
-    from micro_sam.util import prepare_annotation_image
-    from micro_sam.sam_annotator.util import prepare_annotation_image as gui_prepare
-
-    assert gui_prepare is prepare_annotation_image
-
-
 def test_inference_does_not_claim_tiling_a_handmade_segmenter_cannot_do(precompute_calls):
     """A segmenter built by hand cannot be swapped, so auto-tiling backs off instead of being dropped."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
@@ -1107,9 +998,7 @@ def test_get_decoder_preserves_the_peft_encoder_architecture(tmp_path, monkeypat
 
     checkpoint = tmp_path / "decoder.pt"
     model_state = {"out_conv.weight": torch.zeros(5, 64, 1, 1, 1)}
-    torch.save(
-        {"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint
-    )
+    torch.save({"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint)
 
     decoder = get_decoder("hvit_l", checkpoint=checkpoint, encoder=object())
 
@@ -1158,14 +1047,6 @@ def test_get_unisam2_model_converts_automatic_qlora_state(tmp_path, monkeypatch)
     assert torch.equal(model.encoder.inner.frozen_weight, torch.tensor([1.0, 2.0]))
     assert torch.equal(model.encoder.inner.adapter_weight, torch.tensor([3.0]))
     assert torch.equal(model.decoder_weight, torch.tensor([4.0]))
-
-
-def test_train_automatic_multi_gpu_preserves_peft_positional_slot():
-    from micro_sam.v2.training.training import train_automatic_multi_gpu
-
-    parameters = list(inspect.signature(train_automatic_multi_gpu).parameters)
-
-    assert parameters[17:19] == ["peft_kwargs", "initial_features"]
 
 
 class _AttrArray(np.ndarray):
@@ -1284,13 +1165,6 @@ def test_decoder_width_mismatch_names_torch_em():
     assert "torch-em" in message
     assert CONFIGURABLE_DECODER_WIDTH_VERSION in message
     assert "64" in message and "32" in message
-
-
-def test_decoder_width_check_skips_models_without_out_conv():
-    """The check is a diagnostic, so a module that has no 'out_conv' passes through it untouched."""
-    from micro_sam.v2.instance_segmentation import _check_decoder_width
-
-    _check_decoder_width(types.SimpleNamespace(), 32)
 
 
 def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):

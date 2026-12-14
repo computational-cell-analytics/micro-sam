@@ -5,10 +5,10 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import imageio.v3 as imageio
 
-import torch
-
 import napari
 from magicgui.widgets import ComboBox, Container
+
+import torch
 
 from . import util as vutil
 from . import _widgets as widgets
@@ -44,11 +44,7 @@ def create_tracking_menu(
     if tracking_widget is None:
         # The prompt label menu (positive / negative point prompts) shares this container with the
         # track id / track state menus so that all three dropdowns align in a single label column.
-        label_menu = ComboBox(
-            label="prompt",
-            choices=point_labels,
-            tooltip=get_tooltip("prompt_menu", "labels"),
-        )
+        label_menu = ComboBox(label="prompt", choices=point_labels, tooltip=get_tooltip("prompt_menu", "labels"))
         state_menu = ComboBox(
             label="track_state",
             choices=states,
@@ -75,9 +71,7 @@ def create_tracking_menu(
         # Keep both prompt layers on the selected label so the next scribble also uses it. Only the
         # layer in use relabels its selected scribbles, see 'relabels_selection'.
         for layer in (points_layer, box_layer):
-            vutil.set_prompt_label(
-                layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer)
-            )
+            vutil.set_prompt_label(layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer))
 
     points_layer.events.current_properties.connect(update_label_menu)
     label_menu.changed.connect(label_changed)
@@ -188,9 +182,7 @@ class AnnotatorTracking(_AnnotatorBase):
             if (
                 layer_choices and "auto_segmentation" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "auto_segmentation"
-                )
+                widgets._validation_window_for_missing_layer("auto_segmentation")
             self._viewer.add_labels(data=dummy_data, name="auto_segmentation")
             if image_scale is not None:
                 self._viewer.layers["auto_segmentation"].scale = image_scale
@@ -199,9 +191,7 @@ class AnnotatorTracking(_AnnotatorBase):
             if (
                 layer_choices and "committed_objects" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "committed_objects"
-                )
+                widgets._validation_window_for_missing_layer("committed_objects")
             self._viewer.add_labels(data=dummy_data, name="committed_objects")
             # Randomize colors so it is easy to see when object committed.
             self._viewer.layers["committed_objects"].new_colormap()
@@ -333,12 +323,8 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # The prompt menu, the track id / track state menus and the segment / clear controls all
         # live in a single merged container, mirroring the segmentation annotator.
-        interactive = widgets.InteractiveTrackingWidget(
-            self._viewer, tracking_widget=self._tracking_widget,
-        )
-        autotrack = widgets.AutoTrackWidget(
-            self._viewer, with_decoder=self._with_decoder, volumetric=True
-        )
+        interactive = widgets.InteractiveTrackingWidget(self._viewer, tracking_widget=self._tracking_widget)
+        autotrack = widgets.AutoTrackWidget(self._viewer, with_decoder=self._with_decoder, volumetric=True)
         return {
             "interactive": interactive,
             "autosegment": autotrack,

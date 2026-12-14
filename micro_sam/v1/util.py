@@ -2,13 +2,13 @@
 """
 
 import os
-import pooch
 import warnings
 import multiprocessing as mp
 from concurrent import futures
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, Callable  # noqa
 
+import pooch
 import numpy as np
 
 import torch
@@ -396,9 +396,7 @@ def export_custom_qlora_model(
         save_path: Where to save the exported model.
     """
     # Step 1: Get the base SAM model: used to start finetuning from.
-    _, sam = get_sam_model(
-        model_type=model_type, checkpoint_path=checkpoint_path, return_sam=True,
-    )
+    _, sam = get_sam_model(model_type=model_type, checkpoint_path=checkpoint_path, return_sam=True)
 
     # Step 2: Load the QLoRA-style finetuned model.
     ft_state, ft_model_state = _load_checkpoint(finetuned_path)

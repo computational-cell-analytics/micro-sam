@@ -33,8 +33,8 @@ import torch
 from bioimage_cpp.utils import Blocking
 
 from micro_sam.v1.inference import _merge_segmentations
-from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_boundary_map, run_multicut
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_boundary_map, run_multicut
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.util import (
     autocast, precompute_image_embeddings, set_precomputed, to_float32, _load_list_datasets,
@@ -401,9 +401,7 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
                     verbose=verbose, lazy_loading=True,
                 )
 
-            self._initialize_from_tiled_embeddings(
-                predictor, image_embeddings, verbose, pbar_init, pbar_update,
-            )
+            self._initialize_from_tiled_embeddings(predictor, image_embeddings, verbose, pbar_init, pbar_update)
         finally:
             if temporary_embedding_path is not None:
                 try:
@@ -467,9 +465,7 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
             fpn_tile = _load_list_datasets(image_embeddings["fpn"], str(tile_id), lazy_loading=True)
             pos_tile = _load_list_datasets(image_embeddings["pos_enc"], str(tile_id), lazy_loading=True)
             original_size = feats[str(tile_id)].attrs["original_size"]
-            _set_image_predictor_from_backbone(
-                predictor, fpn_tile, pos_tile, feats[str(tile_id)], original_size, i
-            )
+            _set_image_predictor_from_backbone(predictor, fpn_tile, pos_tile, feats[str(tile_id)], original_size, i)
             tile_size = tuple(end - begin for begin, end in zip(block.begin, block.end))
             self._masks.append(self._generate_masks_for_shape(tile_size))
 
@@ -1521,9 +1517,7 @@ class TiledUniSAM2InstanceSegmentation(UniSAM2InstanceSegmentation):
             "num_write_workers": num_write_workers,
         }
         if image_embeddings is not None and ndim == 2 and "fpn" in image_embeddings and i is not None:
-            self._prediction = self._run_decoder_tiled_3d_slice(
-                image_embeddings, i, **decoder_kwargs,
-            )
+            self._prediction = self._run_decoder_tiled_3d_slice(image_embeddings, i, **decoder_kwargs)
         elif image_embeddings is not None and ndim == 3:
             n_slices = int(np.asarray(image_embeddings["features"].attrs["shape"])[0])
             z_block, z_halo = _resolve_z_chunk(tile_shape, halo, n_slices)
@@ -1681,9 +1675,7 @@ def _build_instance_segmentation_generator(
             cls = TiledAutomaticPromptGenerator if is_tiled else AutomaticPromptGenerator
             return cls(decoder, model, device=device, inference_device=inference_device, **kwargs)
         cls = TiledAutomaticPromptGenerator if is_tiled else AutomaticPromptGenerator
-        return cls(
-            decoder, get_sam2_image_predictor(model), device=device, inference_device=inference_device, **kwargs,
-        )
+        return cls(decoder, get_sam2_image_predictor(model), device=device, inference_device=inference_device, **kwargs)
     else:
         raise ValueError(
             f"Invalid segmentation_mode: {segmentation_mode}. Choose 'amg', 'ais' or 'apg'."

@@ -419,10 +419,7 @@ def main():
         help="The JSON cache of the counts per label source. Pass '' to disable it."
     )
     args = parser.parse_args()
-    run(
-        args.input_path, args.domains, args.n_workers, args.output_prefix, args.per_dataset,
-        args.cache_path or None,
-    )
+    run(args.input_path, args.domains, args.n_workers, args.output_prefix, args.per_dataset, args.cache_path or None)
 
 
 if __name__ == "__main__":

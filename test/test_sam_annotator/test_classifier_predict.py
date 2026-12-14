@@ -13,8 +13,8 @@ from sklearn.ensemble import RandomForestClassifier
 from napari.utils.key_bindings import coerce_keybinding
 
 from micro_sam.v2.util import DEFAULT_MODEL
-from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator import _widgets as widgets
+from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.object_classifier import ObjectClassifier
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier, pixel_classifier
 

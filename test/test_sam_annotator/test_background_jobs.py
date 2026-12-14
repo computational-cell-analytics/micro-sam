@@ -13,8 +13,8 @@ from qtpy import QtCore, QtWidgets
 
 from micro_sam import util
 from micro_sam.sam_annotator import _widgets
-from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.annotator import Annotator
+from micro_sam.sam_annotator._state import AnnotatorState
 
 pytestmark = [
     pytest.mark.gui,

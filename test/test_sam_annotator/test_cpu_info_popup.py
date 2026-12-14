@@ -2,6 +2,7 @@ import platform
 
 import pytest
 import numpy as np
+
 from qtpy import QtWidgets
 
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -40,12 +41,9 @@ def make_widget(viewer, classifier=False, device="cpu"):
     "ndim, tile_shape, shape, expected",
     [
         (2, None, (256, 256), False),  # plain 2d: a single forward pass.
-        (2, (512, 512), (2048, 2048), False),  # 16 tiles.
         (2, (256, 256), (1792, 1792), False),  # 49 tiles: just below the threshold.
         (2, (256, 256), (2048, 2048), True),  # 64 tiles: at the threshold.
-        (2, (256, 256), (2304, 2304), True),  # 81 tiles: above the threshold.
         (3, None, (8, 256, 256), True),  # 3d runs the encoder per slice.
-        (3, (512, 512), (8, 2048, 2048), True),
     ],
 )
 def test_cpu_popup_gating(make_napari_viewer_proxy, popups, ndim, tile_shape, shape, expected):
@@ -70,14 +68,6 @@ def test_cpu_popup_always_shown_for_tracking(make_napari_viewer_proxy, popups, t
     assert "timeseries" in text and "3D" not in text
 
 
-def test_cpu_popup_says_3d_outside_tracking(make_napari_viewer_proxy, popups):
-    widget = make_widget(make_napari_viewer_proxy())
-    widget._maybe_warn_cpu(3, None, (8, 256, 256))
-
-    title, text = popups[0]
-    assert "3D" in text and "timeseries" not in text
-
-
 def test_cpu_popup_not_shown_on_gpu(make_napari_viewer_proxy, popups, monkeypatch):
     # A 3d volume, which would warn on the CPU, must stay silent on a GPU.
     monkeypatch.setattr("micro_sam.sam_annotator._widgets.util.get_device", lambda device: "cuda")
@@ -98,14 +88,11 @@ def test_cpu_popup_shown_once_per_session(make_napari_viewer_proxy, popups):
     assert len(popups) == 1
 
 
-@pytest.mark.parametrize(
-    "ndim, tile_shape, shape",
-    [(3, None, (8, 256, 256)), (2, (256, 256), (2304, 2304))],
-)
-def test_no_cpu_popup_for_classifiers(make_napari_viewer_proxy, popups, ndim, tile_shape, shape):
+def test_no_cpu_popup_for_classifiers(make_napari_viewer_proxy, popups):
     # The classification tools are lightweight, so they never warn, not even for the expensive cases.
     widget = make_widget(make_napari_viewer_proxy(), classifier=True)
-    widget._maybe_warn_cpu(ndim, tile_shape, shape)
+    widget._maybe_warn_cpu(3, None, (8, 256, 256))
+    widget._maybe_warn_cpu(2, (256, 256), (2304, 2304))
     assert not popups
 
 

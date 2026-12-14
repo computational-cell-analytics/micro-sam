@@ -1,9 +1,9 @@
 import os
-from joblib import dump, load
 from multiprocessing import cpu_count
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from joblib import dump, load
 from skimage.transform import resize
 
 from sklearn.decomposition import PCA

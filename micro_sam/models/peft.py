@@ -94,14 +94,7 @@ class AttentionLoRA(nn.Module):
         new_q = self.alpha * self.w_b_linear_q(self.w_a_linear_q(x)) if hasattr(self, "w_a_linear_q") else 0
         new_v = self.alpha * self.w_b_linear_v(self.w_a_linear_v(x)) if hasattr(self, "w_a_linear_v") else 0
         new_k = self.alpha * self.w_b_linear_k(self.w_a_linear_k(x)) if hasattr(self, "w_a_linear_k") else 0
-        qkv = torch.cat(
-            [
-                qkv[..., :d] + new_q,
-                qkv[..., d:2 * d] + new_k,
-                qkv[..., 2 * d:] + new_v,
-            ],
-            dim=-1,
-        )
+        qkv = torch.cat([qkv[..., :d] + new_q, qkv[..., d:2 * d] + new_k, qkv[..., 2 * d:] + new_v], dim=-1)
 
         return qkv
 
@@ -282,14 +275,7 @@ class FacTSurgery(nn.Module):
         new_v = self.FacTv(new_v)
 
         # The learning rate controls the scale, so the scaling factor is 1.
-        qkv = torch.cat(
-            [
-                qkv[..., :d] + new_q,
-                qkv[..., d:2 * d],
-                qkv[..., 2 * d:] + new_v,
-            ],
-            dim=-1,
-        )
+        qkv = torch.cat([qkv[..., :d] + new_q, qkv[..., d:2 * d], qkv[..., 2 * d:] + new_v], dim=-1)
 
         return qkv
 

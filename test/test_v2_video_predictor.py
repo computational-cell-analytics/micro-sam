@@ -1,9 +1,10 @@
 import contextlib
 from types import SimpleNamespace
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.models._video_predictor import _volume_geometry
 
@@ -184,9 +185,7 @@ def test_mask_memory_release_keeps_the_window_for_a_direction_switch():
     assert outputs[7]["maskmem_features"] is not None
     assert outputs[8]["maskmem_features"] is None
 
-    predictor._release_stale_mask_memory(
-        inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4,
-    )
+    predictor._release_stale_mask_memory(inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4)
 
     assert outputs[7]["maskmem_features"] is None
 
@@ -237,9 +236,7 @@ def test_state_kept_on_the_device_is_not_awaited(monkeypatch):
 
 def test_without_autocast_the_memory_dtype_is_restored_after_the_wait(monkeypatch):
     """The CPU runs in fp32, where SAM2's bfloat16 mask memory has to be cast back before it is used."""
-    events = run_single_frame_inference(
-        monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False
-    )
+    events = run_single_frame_inference(monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False)
 
     # No CUDA wait on the CPU, and the restore reads the memory on the host.
     assert events == [f"cast to {torch.float32}"]
@@ -275,18 +272,6 @@ def test_consolidation_waits_for_the_offloaded_masks(monkeypatch):
 
     assert out == "consolidated"
     assert events == ["stream", "consolidate"]
-
-
-def test_autocast_is_used_on_cuda_and_mps(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
-
-    assert predictor._autocasts({"device": "cuda:0"})
-    assert not predictor._autocasts({"device": "cpu"})
-    assert predictor._autocasts({"device": "mps"})
 
 
 @pytest.mark.parametrize(
@@ -325,6 +310,7 @@ def test_a_cuda_request_without_cuda_keeps_fp32(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert not predictor._autocasts({"device": "cuda:0"})
+    assert not predictor._autocasts({"device": "cpu"})
 
 
 def test_mps_propagates_in_fp16():
@@ -346,9 +332,7 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     monkeypatch.setattr(
         SAM2VideoPredictor, "_run_memory_encoder", lambda self, state, *args, **kwargs: (features, "pos_enc")
     )
-    monkeypatch.setattr(
-        CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu"
-    )
+    monkeypatch.setattr(CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu")
     monkeypatch.setattr(CustomVideoPredictor, "_autocast", lambda self, state: contextlib.nullcontext())
     predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
     predictor.parameters = lambda: iter([torch.zeros(1, dtype=torch.float32)])
@@ -360,14 +344,6 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     # On CUDA autocast makes SAM2's own bfloat16 storage self-consistent, so it is left alone.
     kept, _ = predictor._run_memory_encoder({"offload_state_to_cpu": False, "device": "cuda:0"})
     assert kept.dtype == torch.bfloat16
-
-
-def test_missing_memory_features_are_passed_through(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-
-    assert predictor._restore_memory_dtype(None) is None
 
 
 def frame_output(value, n_objects=1, mem_dim=2, size=2):

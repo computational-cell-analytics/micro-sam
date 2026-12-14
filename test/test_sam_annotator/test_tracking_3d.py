@@ -74,9 +74,7 @@ def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
     monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, signals))
     # Run the background job in the calling thread.
-    monkeypatch.setattr(
-        _widgets, "_start_job", lambda widget, work, on_done=None, viewer=None: on_done(work()),
-    )
+    monkeypatch.setattr(_widgets, "_start_job", lambda widget, work, on_done=None, viewer=None: on_done(work()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
     monkeypatch.setattr(_widgets, "_update_lineage", lambda viewer, mother: mothers.append(mother))
     monkeypatch.setattr(_widgets.vutil, "current_slice", lambda viewer, layer: current_t)
@@ -118,9 +116,7 @@ def test_prompt_readers_select_a_plane():
     shapes = box_layer([(1, 2, 4, 5, 14, 15), (3, 0, 1, 2, 3, 4)])
 
     assert vutil.prompted_planes(points, shapes) == [(1, 2), (1, 3), (2, 2), (3, 0)]
-    prompts = vutil.collect_frame_prompts(
-        points, shapes, SHAPE[2:], i=(1, 2), track_id=1, with_stop_annotation=False,
-    )
+    prompts = vutil.collect_frame_prompts(points, shapes, SHAPE[2:], i=(1, 2), track_id=1, with_stop_annotation=False)
     assert prompts.points.tolist() == [[10, 12]]
     assert prompts.labels.tolist() == [1]
     assert [box.tolist() for box in prompts.boxes] == [[4, 5, 14, 15]]
@@ -188,9 +184,7 @@ def test_division_of_a_segmented_mother_only_truncates_it(monkeypatch):
 
 
 def test_daughter_starts_after_the_division_of_its_mother(monkeypatch):
-    points = point_layer(
-        [[2, 1, 10, 12], [1, 1, 10, 12]], states=["division", "track"], track_ids=["1", "2"],
-    )
+    points = point_layer([[2, 1, 10, 12], [1, 1, 10, 12]], states=["division", "track"], track_ids=["1", "2"])
     widget, _, current_object, _, _ = make_widget(
         monkeypatch, points, box_layer(), track_id=2, lineage={1: [2, 3], 2: [], 3: []},
     )
@@ -227,9 +221,7 @@ def test_tracking_without_an_object_keeps_the_old_track(monkeypatch):
 
 def test_timepoint_segmentation_without_an_object_keeps_the_old_mask(monkeypatch):
     points = point_layer([[3, 2, 10, 12]])
-    widget, _, current_object, _, messages = make_widget(
-        monkeypatch, points, box_layer(), current_t=3, found=False,
-    )
+    widget, _, current_object, _, messages = make_widget(monkeypatch, points, box_layer(), current_t=3, found=False)
     current_object.data[3] = 1
 
     widget._run_timepoint_segmentation()

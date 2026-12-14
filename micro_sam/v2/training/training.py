@@ -109,9 +109,7 @@ def _build_scheduler(optimizer, patience=5, factor=0.9, mode="min"):
     validation, so the LR is multiplied by `factor` after `patience` epochs without
     improvement in the validation metric (lower is better).
     """
-    return torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode=mode, factor=factor, patience=patience,
-    )
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode=mode, factor=factor, patience=patience)
 
 
 def train_sam2(
@@ -491,7 +489,7 @@ def train_sam2_multi_gpu(
 
     Must be launched via ``torchrun`` - one process per GPU, on one or more nodes.
     Example (single node): ``torchrun --nproc_per_node=4 train_sam2.py``
-    Example (multi-node):  ``srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=4 train_sam2.py``
+    Example (multi-node): ``srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=4 train_sam2.py``
 
     Each rank reads its identity from the ``RANK``, ``LOCAL_RANK``, and
     ``WORLD_SIZE`` environment variables set by torchrun and builds its own
@@ -1469,9 +1467,7 @@ def train_joint_sam2(
     sam2_params = list(sam2_model.parameters())
     unetr_decoder_params = [p for n, p in unetr.named_parameters() if not n.startswith("encoder")]
     # The fused AdamW kernel exists for CUDA only.
-    optimizer = torch.optim.AdamW(
-        sam2_params + unetr_decoder_params, lr=lr, fused=torch.device(device).type == "cuda"
-    )
+    optimizer = torch.optim.AdamW(sam2_params + unetr_decoder_params, lr=lr, fused=torch.device(device).type == "cuda")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer=optimizer, **scheduler_kwargs)
 
     trainer = JointSam2Trainer(
@@ -1643,9 +1639,7 @@ def _train_joint_rank(
     if scheduler_kwargs is None:
         scheduler_kwargs = {"mode": "min", "factor": 0.9, "patience": 10}
     # The fused AdamW kernel exists for CUDA only.
-    optimizer = torch.optim.AdamW(
-        sam2_params + unetr_decoder_params, lr=lr, fused=torch.device(device).type == "cuda"
-    )
+    optimizer = torch.optim.AdamW(sam2_params + unetr_decoder_params, lr=lr, fused=torch.device(device).type == "cuda")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer=optimizer, **scheduler_kwargs)
 
     trainer = JointSam2Trainer(
@@ -1728,7 +1722,7 @@ def train_joint_sam2_multi_gpu(
 
     Must be launched via ``torchrun`` - one process per GPU, on one or more nodes.
     Example (single node): ``torchrun --nproc_per_node=4 train_joint.py``
-    Example (multi-node):  ``srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=4 train_joint.py``
+    Example (multi-node): ``srun torchrun --nnodes=$SLURM_NNODES --nproc_per_node=4 train_joint.py``
 
     Both the interactive and automatic datasets are constructed independently in
     each rank. Only the SAM2 model is DDP-wrapped; UniSAM2 decoder gradients are

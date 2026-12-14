@@ -12,8 +12,8 @@ import numpy as np
 
 from bioimage_cpp.utils import Blocking
 
-from micro_sam.pixel_classification import compute_pixel_features, project_prediction_to_image
 from micro_sam.object_classification import compute_object_features
+from micro_sam.pixel_classification import compute_pixel_features, project_prediction_to_image
 
 IMAGE_SHAPE = (48, 64)  # Non-square, so a quarter of the square embedding is padding.
 EMBEDDING_SIZE = 16

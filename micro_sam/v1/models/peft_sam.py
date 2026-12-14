@@ -1,8 +1,8 @@
 from typing import List, Union, Optional
 
-from segment_anything.modeling import Sam
-
 import torch.nn as nn
+
+from segment_anything.modeling import Sam
 
 from micro_sam.models.peft import (  # noqa
     MLPLoRA, AdaptFormer, FacTSurgery, AttentionLoRA, BiasSurgery, ScaleShiftLayer, ClassicalSurgery,

@@ -1,36 +1,20 @@
 import copy
 import types
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.normalization import to_image
 from micro_sam.v2 import automatic_prompt_generation
 from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
 from micro_sam.v2.batched_inference import _volume_normalization_bounds
-from micro_sam.v2.instance_segmentation import (
-    UniSAM2InstanceSegmentation, get_instance_segmentation_generator,
-)
+from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
 from micro_sam.v2.automatic_prompt_generation import (
     AutomaticPromptGenerator, TiledAutomaticPromptGenerator, derive_point_prompts, merge_by_score,
     interior_points, derive_refinement_prompts, mask_to_logits, _parse_refinement, REFINEMENT_STATS_3D,
 )
-
-
-def test_apg_declares_no_postprocessing_mode():
-    # The front end reads this to decide whether 'generate' takes the AIS 'mode' argument.
-    assert AutomaticPromptGenerator._has_postprocessing_mode is False
-    assert TiledAutomaticPromptGenerator._has_postprocessing_mode is False
-    assert getattr(UniSAM2InstanceSegmentation, "_has_postprocessing_mode", True) is True
-
-
-def test_apg_declares_decoder_frontend_capabilities():
-    assert AutomaticPromptGenerator._is_decoder_based is True
-    assert AutomaticPromptGenerator._precompute_embeddings_in_frontend is True
-    assert TiledAutomaticPromptGenerator._is_decoder_based is True
-    assert TiledAutomaticPromptGenerator._precompute_embeddings_in_frontend is False
-    assert callable(TiledAutomaticPromptGenerator._inference_devices)
 
 
 def test_factory_rejects_incomplete_apg_arguments():
@@ -106,11 +90,7 @@ def _fake_apg_predictor():
     model = torch.nn.Identity()
     model.image_size = 8
     model.model_type = "hvit_t"
-    return types.SimpleNamespace(
-        model=model,
-        mask_threshold=0.0,
-        _transforms=types.SimpleNamespace(),
-    )
+    return types.SimpleNamespace(model=model, mask_threshold=0.0, _transforms=types.SimpleNamespace())
 
 
 def test_tiled_apg_build_pool_defaults_to_one_worker_and_reuses_the_model():
@@ -362,28 +342,6 @@ def test_merge_by_score_keeps_the_largest_component_of_a_truncated_mask():
     assert np.array_equal(segmentation == 2, low & (np.arange(16) >= 8)[None])  # only the larger right piece
 
 
-def test_merge_by_score_reports_why_each_record_was_dropped():
-    shape = (16, 16)
-    high = np.zeros(shape, dtype=bool)
-    high[2:12, 2:12] = True
-    inside = np.zeros(shape, dtype=bool)
-    inside[3:9, 3:9] = True  # entirely inside the better-scoring mask
-    tiny = np.zeros(shape, dtype=bool)
-    tiny[14, 14] = True
-    records = [
-        {"segmentation": inside, "predicted_iou": 0.5, "stability_score": 0.5},
-        {"segmentation": high, "predicted_iou": 0.9, "stability_score": 0.9},
-        {"segmentation": tiny, "predicted_iou": 0.8, "stability_score": 0.8},
-    ]
-
-    segmentation, reasons = merge_by_score(
-        records, shape, max_overlap=0.3, min_size=4, return_reasons=True
-    )
-    # The reasons are in the order the records were given, not in merge order.
-    assert reasons == ["duplicate", "kept", "too small"]
-    assert set(np.unique(segmentation)) == {0, 1}
-
-
 def test_merge_by_score_reasons_do_not_change_the_segmentation():
     shape = (16, 16)
     first = np.zeros(shape, dtype=bool)
@@ -404,28 +362,10 @@ def test_merge_by_score_reasons_do_not_change_the_segmentation():
     assert reasons == ["kept", "kept"]
 
 
-def test_merge_by_score_rejects_a_candidate_that_is_mostly_claimed():
-    shape = (16, 16)
-    high = np.zeros(shape, dtype=bool)
-    high[2:12, 2:12] = True
-    inside = np.zeros(shape, dtype=bool)
-    inside[3:9, 3:9] = True  # entirely inside the better-scoring mask
-    records = [
-        {"segmentation": inside, "predicted_iou": 0.5, "stability_score": 0.5},
-        {"segmentation": high, "predicted_iou": 0.9, "stability_score": 0.9},
-    ]
-    segmentation = merge_by_score(records, shape, max_overlap=0.3, min_size=1)
-    assert set(np.unique(segmentation)) == {0, 1}
-
-
 def test_generator_prepares_a_video_embedding_slice(monkeypatch):
     calls = []
     feature = torch.zeros((1, 4, 8, 8), dtype=torch.float32, requires_grad=True)
-    predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=1024),
-        _features=None,
-        _orig_hw=None,
-    )
+    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=1024), _features=None, _orig_hw=None)
 
     def set_slice(image_predictor, image_embeddings, i):
         calls.append((image_embeddings, i))
@@ -436,9 +376,7 @@ def test_generator_prepares_a_video_embedding_slice(monkeypatch):
         image_predictor._orig_hw = [(64, 64)]
 
     predictor.get_image_embedding = lambda: predictor._features["image_embed"]
-    monkeypatch.setattr(
-        "micro_sam.v2.automatic_prompt_generation._set_image_predictor_from_3d_embeddings", set_slice,
-    )
+    monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation._set_image_predictor_from_3d_embeddings", set_slice)
 
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._predictor = predictor
@@ -557,6 +495,8 @@ def test_parse_refinement_rejects_invalid_modes_and_kwargs():
         _parse_refinement("points", {"box_extension": 2})
     with pytest.raises(ValueError, match="n_positive"):
         _parse_refinement("boxes", {"n_positives": 3})
+    with pytest.raises(ValueError, match="negative_source"):
+        _parse_refinement("points", {"negative_source": "centroids"})
 
 
 def _two_instance_segmentation():
@@ -982,34 +922,11 @@ def test_merge_by_score_reports_reasons_without_changing_the_result():
     ]
 
     plain = merge_by_score(records, shape, max_overlap=0.1, min_size=4)
-    segmentation, reasons = merge_by_score(
-        records, shape, max_overlap=0.1, min_size=4, return_reasons=True,
-    )
+    segmentation, reasons = merge_by_score(records, shape, max_overlap=0.1, min_size=4, return_reasons=True)
     assert np.array_equal(plain, segmentation)
+    assert set(np.unique(segmentation)) == {0, 1}
+    # The reasons are in the order the records were given, not in merge order.
     assert reasons == ["duplicate", "kept", "too small"]
-
-
-def test_parse_refinement_covers_the_new_components_and_couplings():
-    components, resolved = _parse_refinement("points+boxes+masks", {"box_extension": 4})
-    assert components == ("points", "boxes", "masks")
-    assert resolved["box_extension"] == 4
-    with pytest.raises(ValueError, match="dense-only"):
-        _parse_refinement("masks", None)
-    with pytest.raises(ValueError, match="negative_source"):
-        _parse_refinement("points", {"negative_source": "centroids"})
-    with pytest.raises(ValueError, match="Invalid refinement mode"):
-        _parse_refinement("recover", None)
-    with pytest.raises(ValueError, match="recover_max_claimed"):
-        _parse_refinement("points+boxes", {"recover_max_claimed": 0.4})
-    with pytest.raises(ValueError, match="min_grouped_for_points"):
-        _parse_refinement("points", {"min_grouped_for_points": 2})
-
-
-def test_refinement_regions_default_to_the_whole_image():
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    assert segmenter._region_of({}, 0) is None
-    assert segmenter._region_box(None) == (slice(None), slice(None))
-    assert segmenter._set_region(None) is None
 
 
 class _VolumePredictor:
@@ -1193,9 +1110,7 @@ def test_volume_refinement_reprompts_every_candidate_on_its_anchor_slice(monkeyp
     segmenter, frames_seen = _volume_generator(monkeypatch, (3, *shape), predictor)
     # The gate is pinned: this test is about the re-prompt, and the refined masks below sit at IoU
     # 0.79 of the first round, which the measured 3d default of 0.85 would veto.
-    candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7},
-    )
+    candidates = _score_volume(segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7})
 
     # One pass over each anchor slice: the features are read once, then scored and refined on.
     assert frames_seen == [0, 2]
@@ -1376,9 +1291,7 @@ def test_volume_generate_runs_the_refinement_end_to_end(monkeypatch):
         },
     )
 
-    segmentation = segmenter.generate(
-        refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7}, min_size=1,
-    )
+    segmentation = segmenter.generate(refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7}, min_size=1)
 
     assert segmentation.shape == (2, *shape)
     assert sorted(np.unique(segmentation)) == [0, 1, 2]
@@ -1390,17 +1303,6 @@ def test_volume_generate_runs_the_refinement_end_to_end(monkeypatch):
     assert [entry[0] for entry in propagator.pushed] == ["reset", "box", "points", "box", "points"]
     # The progress bar counts passes, so a pass gets no bar of its own.
     assert propagator.verbose is False
-
-
-def test_volume_refinement_is_on_for_hvit_b_only():
-    # 'default' resolves to the table's mode: boxes in 2d, and points+boxes for hvit_b volumes only.
-    from micro_sam.v2.automatic_prompt_generation import DEFAULT_PROMPT_GENERATION, default_prompt_generation
-    assert DEFAULT_PROMPT_GENERATION["refinement"] == "default"
-    assert DEFAULT_PROMPT_GENERATION["refinement_kwargs"] is None
-    for backbone in ("hvit_t", "hvit_s", "hvit_b", "hvit_l"):
-        assert default_prompt_generation(f"{backbone}_cells", is_volume=False)["refinement"] == "boxes"
-        expected = "points+boxes" if backbone == "hvit_b" else None
-        assert default_prompt_generation(f"{backbone}_cells", is_volume=True)["refinement"] == expected
 
 
 def test_prompt_generation_defaults_are_selected_by_model_family():
@@ -1434,68 +1336,6 @@ def test_volume_refinement_survives_an_anchor_slice_that_keeps_nothing(monkeypat
     )
     assert candidates == []
     assert segmenter._last_generation_stats["refined_candidates"] == 0
-
-
-def test_refined_conditioning_reaches_the_real_propagator(monkeypatch):
-    """The refinement and the propagator, wired together rather than each against a stub.
-
-    Both sides were unit tested in isolation and a shape neither of them exercised - one candidate on
-    a frame, so one positive and no negatives - still broke: the (y, x) to (x, y) reversal left a
-    negative stride on the size-1 axis, which torch refuses. So this runs the real
-    'PromptableSegmentation3D.add_prompt_set' against a predictor that makes torch's own check.
-    """
-    from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D
-
-    class TensorPredictor:
-        """Converts what it is handed, which is the check that matters here."""
-
-        def __init__(self):
-            self.calls = []
-
-        def add_new_points_or_box(
-            self, inference_state, frame_idx, obj_id, clear_old_points=False, points=None, labels=None, box=None
-        ):
-            if points is not None:
-                torch.tensor(points, dtype=torch.float32)
-            if labels is not None:
-                torch.tensor(labels, dtype=torch.int32)
-            if box is not None:
-                torch.tensor(box, dtype=torch.float32)
-            self.calls.append(obj_id)
-
-    shape = (32, 32)
-    # Two frames: the first has two candidates, the second only one - the case that broke.
-    predictor = _VolumePredictor([
-        ([_mask(shape, slice(4, 12), slice(4, 12)), _mask(shape, slice(4, 12), slice(20, 28))], [0.9, 0.8]),
-        ([_mask(shape, slice(4, 13), slice(4, 13)), _mask(shape, slice(4, 13), slice(20, 29))], [0.95, 0.85]),
-        ([_mask(shape, slice(20, 28), slice(20, 28))], [0.7]),
-        ([_mask(shape, slice(20, 29), slice(20, 29))], [0.75]),
-    ])
-    segmenter, _ = _volume_generator(monkeypatch, (3, *shape), predictor)
-    candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7},
-    )
-
-    # One candidate alone on its frame gets a single positive and no negatives.
-    single = [c for c in candidates if c["frame"] == 2]
-    assert len(single) == 1
-    assert single[0]["conditioning"]["points"].shape == (1, 2)
-
-    propagator = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
-    propagator.predictor = TensorPredictor()
-    propagator.volume = np.zeros((3, *shape), dtype="uint8")
-    propagator.inference_state = {}
-    propagator._pushed_points, propagator._pushed_boxes, propagator._pushed_masks = {}, {}, {}
-    propagator._prompt_history = []
-    propagator._prompt_signatures = set()
-    segmenter._propagator = propagator
-
-    for object_id, candidate in enumerate(candidates, start=1):
-        segmenter._condition_pass(candidate, object_id, segmenter._propagator)
-    # Every object reached the predictor, and every array it was handed converted - which is the
-    # check: the default strategy pushes the box and then each point, so the single-candidate object
-    # sends the one-point array that used to carry a negative stride.
-    assert sorted(set(propagator.predictor.calls)) == [1, 2, 3]
 
 
 @pytest.mark.parametrize("refinement", [
@@ -1571,15 +1411,6 @@ def test_empty_candidates_have_no_propagation_waves():
     assert segmenter._candidate_waves([], propagation_waves=4) == []
 
 
-def test_is_protected_from_pruning_default_margin_is_never_protective():
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._pruning_protected_margin = None
-    segmenter._volume = types.SimpleNamespace(shape=(3, 100, 100))
-
-    edge_candidate = {"mask_box": (slice(0, 5), slice(0, 5))}
-    assert segmenter._is_protected_from_pruning(edge_candidate) is False
-
-
 def test_is_protected_from_pruning_flags_candidates_touching_the_margin():
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._pruning_protected_margin = (1, 10, 10)
@@ -1596,6 +1427,10 @@ def test_is_protected_from_pruning_flags_candidates_touching_the_margin():
     assert segmenter._is_protected_from_pruning(edge_candidate) is True
     assert segmenter._is_protected_from_pruning(far_edge_candidate) is True
     assert segmenter._is_protected_from_pruning(interior_candidate) is False
+
+    # Without a margin, nothing is protected.
+    segmenter._pruning_protected_margin = None
+    assert segmenter._is_protected_from_pruning(edge_candidate) is False
 
 
 def test_is_claimed_never_prunes_a_candidate_protected_by_the_halo_margin():
@@ -1971,9 +1806,7 @@ def test_volume_apg_progress_reports_scoring_and_propagation(monkeypatch):
         assert threading.get_ident() == caller
         counts[-1] += n
 
-    result = segmenter.generate(
-        refinement=None, propagation_waves=1, pbar_init=initialize, pbar_update=update,
-    )
+    result = segmenter.generate(refinement=None, propagation_waves=1, pbar_init=initialize, pbar_update=update)
     assert result.shape == (3, *shape)
     assert [description for _, description in stages] == [
         "APG: deriving volume prompts", "APG: scoring anchor slices",

@@ -868,9 +868,7 @@ def _volume_records(
                 continue
             y0, y1 = int(rows_any.argmax()), len(rows_any) - int(rows_any[::-1].argmax())
             x0, x1 = int(columns_any.argmax()), len(columns_any) - int(columns_any[::-1].argmax())
-            per_object.setdefault(object_id, []).append(
-                (int(frame), y0, y1, x0, x1, mask[y0:y1, x0:x1].copy())
-            )
+            per_object.setdefault(object_id, []).append((int(frame), y0, y1, x0, x1, mask[y0:y1, x0:x1].copy()))
 
     records = []
     for object_id, entries in per_object.items():
@@ -1406,9 +1404,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
             return []
         if pbar_init is not None:
             pbar_init((len(prompts["points"]) + batch_size - 1) // batch_size, "APG: prompting batches")
-        return self._apply(
-            prompts, multimasking=multimasking, batch_size=batch_size, pbar_update=pbar_update,
-        )
+        return self._apply(prompts, multimasking=multimasking, batch_size=batch_size, pbar_update=pbar_update)
 
     def select(
         self,
@@ -1521,9 +1517,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
     ) -> np.ndarray:
         """Re-prompt the accepted instances with the requested refinement components."""
         with autocast(self._predictor.device):
-            return self._reprompt_instances(
-                segmentation, context, components, refinement_kwargs, batch_size,
-            )
+            return self._reprompt_instances(segmentation, context, components, refinement_kwargs, batch_size)
 
     def _reprompt_instances(
         self, segmentation: np.ndarray, context: dict, components: tuple, refinement_kwargs: dict,
@@ -1653,9 +1647,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
             ]
             for start in range(0, len(region_instances), batch_size):
                 batch = region_instances[start:start + batch_size]
-                predictions = self._predict_refinement_batch(
-                    crop, batch, components, region_prompts, refinement_kwargs,
-                )
+                predictions = self._predict_refinement_batch(crop, batch, components, region_prompts, refinement_kwargs)
                 for (instance_id, bounding_box), (mask, score) in zip(batch, predictions):
                     accept(instance_id, bounding_box, mask, score)
 
@@ -1692,9 +1684,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
         if "masks" in components:
             mask_logits = np.stack([mask_to_logits(segmentation == instance_id) for instance_id, _ in batch])
 
-        return self._predict_prompt_batch(
-            points, labels, boxes, mask_logits, refinement_kwargs["multimasking"],
-        )
+        return self._predict_prompt_batch(points, labels, boxes, mask_logits, refinement_kwargs["multimasking"])
 
     def _predict_prompt_batch(
         self,
@@ -1828,9 +1818,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
             # Reads the slice's features out of the volume's embeddings, so nothing is re-encoded.
             _set_image_predictor_from_3d_embeddings(predictor, self._image_embeddings, int(frame))
             frame_prompts = {"points": points[indices], "point_labels": point_labels[indices]}
-            records = self._apply_prompts(
-                predictor, frame_prompts, multimasking=multimasking, batch_size=batch_size,
-            )
+            records = self._apply_prompts(predictor, frame_prompts, multimasking=multimasking, batch_size=batch_size)
             records = [record for record in records if record["predicted_iou"] >= score_threshold]
             if not records:
                 return []
@@ -2202,9 +2190,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
         mask = conditioning.get("mask")
         if mask is not None:
             # Already refined against this slice, so the propagator must not refine it a second time.
-            propagator.add_mask_prompts(
-                frame_ids=frame, masks=[mask], object_id=object_id, refine=False,
-            )
+            propagator.add_mask_prompts(frame_ids=frame, masks=[mask], object_id=object_id, refine=False)
             return
 
         # Every producer of a conditioning dict sets this; a missing one is a bug in the producer,
@@ -2226,9 +2212,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
 
         # A box has to come first, and it clears whatever the object carried on the frame.
         if box_yx is not None:
-            propagator.add_box_prompts(
-                frame_ids=frame, boxes=[box_yx], object_id=object_id,
-            )
+            propagator.add_box_prompts(frame_ids=frame, boxes=[box_yx], object_id=object_id)
         if points_yx is None or not len(points_yx):
             return
         if mode == "prompts-grouped":

@@ -1,12 +1,13 @@
 import os
 
 import h5py
-import numpy as np
 import pytest
+import numpy as np
 import imageio.v3 as imageio
-from bioimage_cpp.segmentation import label
 from click.testing import CliRunner
 from skimage.data import binary_blobs
+
+from bioimage_cpp.segmentation import label
 
 from micro_sam.v2.training.loaders import (
     default_sam2_dataset, default_sam2_loader, resolve_data_paths, split_train_val_files,

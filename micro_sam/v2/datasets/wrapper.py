@@ -1,8 +1,9 @@
 """Wrapper for ensuring all inputs are in a 3d pyramid structure for training UniSAM2.
 """
 
-import torch
 import numpy as np
+
+import torch
 
 
 def _leaves(ds):

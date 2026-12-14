@@ -135,10 +135,7 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         self.mean = [0.485, 0.456, 0.406]
         self.std = [0.229, 0.224, 0.225]
         self.to_tensor = ToTensor()
-        self.transforms = torch.nn.Sequential(
-            ResizeLongestSideAndPad(resolution),
-            Normalize(self.mean, self.std),
-        )
+        self.transforms = torch.nn.Sequential(ResizeLongestSideAndPad(resolution), Normalize(self.mean, self.std))
 
     def _transform_image(self, image):
         return self.transforms(self.to_tensor(image))
@@ -184,8 +181,6 @@ class ResizeLongestSideTransforms(torch.nn.Module):
             )
 
         new_h, new_w = get_preprocess_shape(orig_hw[0], orig_hw[1], self.resolution)
-        masks = F.interpolate(
-            masks.float(), (self.resolution, self.resolution), mode="bilinear", align_corners=False,
-        )
+        masks = F.interpolate(masks.float(), (self.resolution, self.resolution), mode="bilinear", align_corners=False)
         masks = masks[..., :new_h, :new_w]
         return F.interpolate(masks, orig_hw, mode="bilinear", align_corners=False)

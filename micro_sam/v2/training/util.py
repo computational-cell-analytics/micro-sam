@@ -117,9 +117,7 @@ def sam2_train_class():
                     cvf = [x[:, img_ids] for x in vision_feats]
                     cvpe = [x[:, img_ids] for x in vision_pos_embeds]
                 else:
-                    _, cvf, cvpe, feat_sizes = self._prepare_backbone_features_per_frame(
-                        input.flat_img_batch, img_ids
-                    )
+                    _, cvf, cvpe, feat_sizes = self._prepare_backbone_features_per_frame(input.flat_img_batch, img_ids)
                 current_out = self.track_step(
                     frame_idx=stage_id,
                     is_init_cond_frame=stage_id in init_cond_frames,
@@ -148,9 +146,7 @@ def sam2_train_class():
                     cvf = [x[:, img_ids] for x in vision_feats]
                     cvpe = [x[:, img_ids] for x in vision_pos_embeds]
                 else:
-                    _, cvf, cvpe, feat_sizes = self._prepare_backbone_features_per_frame(
-                        input.flat_img_batch, img_ids
-                    )
+                    _, cvf, cvpe, feat_sizes = self._prepare_backbone_features_per_frame(input.flat_img_batch, img_ids)
                 current_out = self.track_step(
                     frame_idx=stage_id,
                     is_init_cond_frame=False,

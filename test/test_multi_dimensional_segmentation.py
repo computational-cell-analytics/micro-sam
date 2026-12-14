@@ -2,8 +2,9 @@ import unittest
 
 import pytest
 import numpy as np
-from bioimage_cpp.segmentation import label
 from skimage.data import binary_blobs
+
+from bioimage_cpp.segmentation import label
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
@@ -104,9 +105,7 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         from micro_sam.v1.multi_dimensional_segmentation import _extract_tracks_and_lineages
 
         # track_data columns: track_id, timepoint, y, x.
-        track_data = np.array([
-            [1, 0, 2, 2], [1, 1, 2, 2], [2, 2, 1, 4], [3, 2, 4, 4],
-        ], dtype="float64")
+        track_data = np.array([[1, 0, 2, 2], [1, 1, 2, 2], [2, 2, 1, 4], [3, 2, 4, 4]], dtype="float64")
 
         seg = np.zeros((3, 8, 8), dtype="uint16")
         seg[0, 2, 2] = 1
