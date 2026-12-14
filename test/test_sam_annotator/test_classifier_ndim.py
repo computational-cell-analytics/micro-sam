@@ -2,8 +2,9 @@ import platform
 
 import pytest
 import numpy as np
-from qtpy import QtWidgets
 from skimage.data import binary_blobs
+
+from qtpy import QtWidgets
 from napari.utils.key_bindings import coerce_keybinding
 
 from micro_sam.sam_annotator._state import AnnotatorState

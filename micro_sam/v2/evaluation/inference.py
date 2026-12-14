@@ -7,9 +7,10 @@ from typing import Union, Optional, List, Tuple
 import numpy as np
 from tqdm import tqdm
 import imageio.v3 as imageio
-from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
 import torch
+
+from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
 from elf.io import open_file
 
@@ -772,9 +773,7 @@ def _get_iteratively_prompted_segmentation_per_image_dir(
                         (obj_z_slices >= obj_z_slices.min() + margin) & (obj_z_slices <= obj_z_slices.max() - margin)
                     ]
                     obj_z_slices = inner if len(inner) else obj_z_slices
-                errors_per_slice = np.array([
-                    np.sum(gt_3d[z] != (segmentation[z] > 0)) for z in obj_z_slices
-                ])
+                errors_per_slice = np.array([np.sum(gt_3d[z] != (segmentation[z] > 0)) for z in obj_z_slices])
                 z_worst = int(obj_z_slices[np.argmax(errors_per_slice)])
 
                 gt_slice = gt_3d[z_worst].astype("int64")

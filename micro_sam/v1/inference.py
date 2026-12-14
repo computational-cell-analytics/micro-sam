@@ -4,12 +4,12 @@ from typing import Any, Dict, List, Optional, Union, Tuple
 
 import numpy as np
 
+import torch
+import torch.nn.functional as F
+
 from segment_anything import SamPredictor
 import segment_anything.utils.amg as amg_utils
 from segment_anything.utils.transforms import ResizeLongestSide
-
-import torch
-import torch.nn.functional as F
 
 try:
     from napari.utils import progress as tqdm

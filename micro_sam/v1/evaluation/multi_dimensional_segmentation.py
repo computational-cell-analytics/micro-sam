@@ -10,9 +10,9 @@ import imageio.v3 as imageio
 
 import torch
 
-from bioimage_cpp.distance import distance_transform
-
 from elf.evaluation import mean_segmentation_accuracy, dice_score
+
+from bioimage_cpp.distance import distance_transform
 
 from ... import util
 from ..inference import batched_inference

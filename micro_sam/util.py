@@ -7,12 +7,10 @@ from . import _triton_guard  # noqa
 import os
 import json
 import uuid
-import pooch
 import types
 import atexit
 import pickle
 import shutil
-import xxhash
 import hashlib
 import warnings
 from pathlib import Path
@@ -22,14 +20,17 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import z5py
 import zarr
+import pooch
+import xxhash
 import numpy as np
-import segment_anything.utils.amg as amg_utils
 
 from skimage.measure import regionprops
 from skimage.segmentation import find_boundaries
 
 import torch
 from torchvision.ops.boxes import batched_nms
+
+import segment_anything.utils.amg as amg_utils
 
 from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
@@ -623,9 +624,7 @@ def _create_dataset_with_data(group, name, data, chunks=None):
 
 def _create_dataset_without_data(group, name, shape, dtype, chunks):
     if isinstance(group, z5py.Group):
-        return group.create_dataset(
-            name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION
-        )
+        return group.create_dataset(name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION)
     # In-memory zarr group (only used when no save_path is given).
     zarr_major_version = int(zarr.__version__.split(".")[0])
     if zarr_major_version == 2:
@@ -1118,9 +1117,7 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
     os.makedirs(cache_dir, exist_ok=True)
 
     # The cache directory panel.
-    console.print(
-        Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory")
-    )
+    console.print(Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory"))
 
     # SAM1 models. 'sam1_display' holds the labeled names shown in the panel (the '(v2/v3/v4)' suffixes
     # refer to the BioImageIO ModelZoo upload version, not the SAM version); 'sam1_names' holds the bare
@@ -1156,12 +1153,8 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
     # The available models panels (SAM1 and SAM2 shown separately to avoid confusing the BioImageIO
     # version suffixes above with the SAM version).
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models")
-    )
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models")
-    )
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models"))
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models"))
 
     # The system information table.
     total_memory = psutil.virtual_memory().total / (1024 ** 3)
@@ -1334,15 +1327,9 @@ def _calculate_iomin_between_pred_masks(masks, boxes, eps=1e-6):
 
 
 def _batched_mask_nms(masks, boxes, scores, nms_thresh, intersection_over_min):
-    boxes = (
-        boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)
-    ).cpu()
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
-    masks = (
-        masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)
-    ).cpu()
+    boxes = (boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
+    masks = (masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)).cpu()
 
     if intersection_over_min:
         iou_matrix = _calculate_iomin_between_pred_masks(masks, boxes)
@@ -1437,9 +1424,7 @@ def _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersectio
 
 
 def _batched_tiled_mask_nms(masks, boxes, global_boxes, scores, nms_thresh, intersection_over_min):
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
 
     iou_matrix = _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersection_over_min)
     sorted_indices = torch.argsort(scores, descending=True)
@@ -1608,9 +1593,7 @@ def apply_nms(
         data["global_boxes"] = torch.tensor(np.array([pred["global_bbox"] for pred in predictions]))
 
     if min_size > 0:
-        keep_by_size = torch.tensor(
-            [i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long,
-        )
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]

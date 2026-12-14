@@ -1,14 +1,15 @@
 import platform
 
-import torch
 import pytest
 import numpy as np
 from skimage.data import binary_blobs
 
+import torch
+
+from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
 from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
 from micro_sam.sam_annotator.annotator import annotator, detect_ndim_from_viewer, Annotator
-from micro_sam.sam_annotator._tooltips import get_tooltip
 
 
 @pytest.mark.gui
@@ -43,14 +44,10 @@ def test_cli_annotator_default_tiling(
     monkeypatch.setattr(util, "load_image_data", lambda *args, **kwargs: image)
     monkeypatch.setattr(napari, "Viewer", lambda: viewer)
     monkeypatch.setattr(napari, "run", lambda: None)
-    monkeypatch.setattr(
-        AnnotatorState, "initialize_predictor", lambda self, image, **kwargs: captured.update(kwargs),
-    )
+    monkeypatch.setattr(AnnotatorState, "initialize_predictor", lambda self, image, **kwargs: captured.update(kwargs))
     monkeypatch.setattr(Annotator, "_update_image", lambda *args, **kwargs: None)
 
-    result = CliRunner().invoke(
-        cli, ["annotator", "segmentation", "-i", "image.tif", "--ndim", str(ndim), *options],
-    )
+    result = CliRunner().invoke(cli, ["annotator", "segmentation", "-i", "image.tif", "--ndim", str(ndim), *options])
     assert result.exit_code == 0, result.output or repr(result.exception)
     assert captured["tile_shape"] == expected_tile
     assert captured["halo"] == expected_halo
@@ -82,9 +79,7 @@ def _run_annotator_cli(make_napari_viewer_proxy, monkeypatch, tool, image, optio
     monkeypatch.setattr(util, "load_image_data", lambda *args, **kwargs: image)
     monkeypatch.setattr(napari, "Viewer", lambda: viewer)
     monkeypatch.setattr(napari, "run", lambda: None)
-    monkeypatch.setattr(
-        AnnotatorState, "initialize_predictor", lambda self, image, **kwargs: captured.update(kwargs),
-    )
+    monkeypatch.setattr(AnnotatorState, "initialize_predictor", lambda self, image, **kwargs: captured.update(kwargs))
     for annotator_class in (Annotator, AnnotatorTracking, ObjectClassifier, PixelClassifier):
         monkeypatch.setattr(annotator_class, "_update_image", lambda *args, **kwargs: None)
 
@@ -265,12 +260,7 @@ class TestAnnotatorClass:
 
         viewer = make_napari_viewer_proxy()
         # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = annotator(
-            image,
-            model_type=model_type,
-            viewer=viewer,
-            return_viewer=True,
-        )
+        viewer = annotator(image, model_type=model_type, viewer=viewer, return_viewer=True)
 
         check_layer_initialization(viewer, image.shape)
         viewer.close()  # must close the viewer at the end of tests
@@ -284,9 +274,7 @@ class TestAnnotatorClass:
         assert viewer.layers["prompts"].ndim == 2
         assert viewer.layers["prompts"].current_properties["label"][0] == "positive"
         viewer.layers["prompts"].mode = "add_polyline"
-        toggle_binding = next(
-            callback for key, callback in viewer.layers["prompts"].keymap.items() if str(key) == "T"
-        )
+        toggle_binding = next(callback for key, callback in viewer.layers["prompts"].keymap.items() if str(key) == "T")
         toggle_binding(viewer.layers["prompts"])
         assert widget._prompt_widget[0].value == "negative"
         assert viewer.layers["point_prompts"].current_properties["label"][0] == "negative"
@@ -364,12 +352,7 @@ class TestAnnotatorClass:
 
         viewer = make_napari_viewer_proxy()
         # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = annotator(
-            image,
-            model_type=model_type,
-            viewer=viewer,
-            return_viewer=True
-        )
+        viewer = annotator(image, model_type=model_type, viewer=viewer, return_viewer=True)
 
         check_layer_initialization(viewer, image.shape)
         viewer.close()  # must close the viewer at the end of tests
@@ -863,9 +846,7 @@ class TestApgModeIsHiddenOnCpu:
         from micro_sam.sam_annotator._state import AnnotatorState
 
         state = AnnotatorState()
-        state.decoder = SimpleNamespace(
-            parameters=lambda: iter([SimpleNamespace(device=torch.device(device))])
-        )
+        state.decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
         return state
 
     def _choices(self, widget):

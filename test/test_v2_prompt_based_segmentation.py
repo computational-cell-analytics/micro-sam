@@ -1,11 +1,13 @@
 import threading
 from types import SimpleNamespace
 
-import torch
 import pytest
 import numpy as np
-from bioimage_cpp.utils import Blocking
 from scipy.ndimage import gaussian_filter
+
+import torch
+
+from bioimage_cpp.utils import Blocking
 
 from micro_sam.v2.prompt_based_segmentation import (
     PromptableSegmentation3D,
@@ -50,9 +52,7 @@ def test_promptable_segmentation_2d_normalizes_raw(monkeypatch):
     predictor = RecordingImagePredictor()
     raw = np.arange(24, dtype="uint16").reshape(3, 8) * 1000
 
-    promptable_segmentation_2d(
-        predictor, image=raw, points=np.array([[2, 2]]), labels=np.array([1]),
-    )
+    promptable_segmentation_2d(predictor, image=raw, points=np.array([[2, 2]]), labels=np.array([1]))
 
     assert np.array_equal(predictor.image, to_image(raw))
     assert predictor.image.dtype == np.uint8
@@ -552,9 +552,7 @@ def test_sync_prompt_state_keeps_additive_refinement_incremental():
     segmenter.sync_prompt_state(first)
     segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
     segmenter.sync_prompt_state(first | {("point", 3, 20, 22, 1)})
-    segmenter.add_point_prompts(
-        frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1])
-    )
+    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1]))
 
     assert len(segmenter.predictor.calls) == 2  # only the added point was pushed
 
@@ -564,9 +562,7 @@ def test_sync_prompt_state_replays_after_a_prompt_is_deleted():
     kept, deleted = ("point", 3, 10, 12, 1), ("point", 3, 20, 22, 1)
 
     segmenter.sync_prompt_state({kept, deleted})
-    segmenter.add_point_prompts(
-        frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1])
-    )
+    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1]))
     assert len(segmenter.predictor.calls) == 2
 
     # One point is gone, so the state is stale: it is rebuilt and the remaining point replayed.
@@ -614,9 +610,7 @@ def test_grouped_propagation_restores_all_prompts_before_a_deletion(monkeypatch)
     assert segmenter._prompt_signatures == {kept, deleted}
 
     segmenter.sync_prompt_state({kept})
-    segmenter.add_point_prompts(
-        frame_ids=1, points=np.array([[10, 12]]), point_labels=np.array([1]), object_id=1
-    )
+    segmenter.add_point_prompts(frame_ids=1, points=np.array([[10, 12]]), point_labels=np.array([1]), object_id=1)
 
     assert segmenter.predictor.active_objects == {1}
 
@@ -974,10 +968,7 @@ def test_replay_preserves_joint_prompt_batch_and_order():
     segmenter = make_recording_segmenter()
     points = np.array([[4, 6], [8, 10], [12, 14]])
     labels = np.array([1, 0, 0])
-    segmenter.add_prompt_set(
-        frame_id=3, points=points, point_labels=labels,
-        box=np.array([1, 2, 20, 21]), object_id=2,
-    )
+    segmenter.add_prompt_set(frame_id=3, points=points, point_labels=labels, box=np.array([1, 2, 20, 21]), object_id=2)
     snapshot = tuple(operation.copied() for operation in segmenter._prompt_history)
     original_call = dict(segmenter.predictor.calls[-1])
     segmenter.predictor.calls.clear()
@@ -1022,9 +1013,7 @@ def test_mixed_replay_preserves_mask_exclusivity_and_final_active_state():
     assert key not in segmenter._pushed_points and key not in segmenter._pushed_boxes
     assert key in segmenter._pushed_masks
 
-    segmenter.add_point_prompts(
-        frame_ids=3, points=np.array([[14, 16]]), point_labels=np.array([0]), object_id=2,
-    )
+    segmenter.add_point_prompts(frame_ids=3, points=np.array([[14, 16]]), point_labels=np.array([0]), object_id=2)
     assert key not in segmenter._pushed_masks
     assert segmenter._pushed_points[key] == {(14, 16, 0)}
 
@@ -1042,9 +1031,7 @@ def test_mixed_replay_preserves_mask_exclusivity_and_final_active_state():
 
 def test_reset_clears_prompt_operation_history():
     segmenter = make_recording_segmenter()
-    segmenter.add_prompt_set(
-        frame_id=3, points=np.array([[4, 6]]), point_labels=np.array([1]), object_id=2,
-    )
+    segmenter.add_prompt_set(frame_id=3, points=np.array([[4, 6]]), point_labels=np.array([1]), object_id=2)
     assert segmenter._prompt_history
 
     segmenter.reset_tracking()

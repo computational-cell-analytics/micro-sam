@@ -19,10 +19,10 @@ import torch
 
 from micro_sam.v2.normalization import VIDEO_PREPROCESSING
 from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size
+from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
 from micro_sam.util import (
     _open_embeddings, _compute_data_signature, _create_dataset_with_data, make_temp_embedding_path,
 )
-from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
 from micro_sam.v2.batched_inference import (
     _create_feature_dataset, _create_feature_levels, _forward_video_batch, _load_feature_levels,
     _prepare_video_frame, _volume_normalization_bounds,

@@ -22,8 +22,8 @@ from napari.utils import progress
 from napari.utils.notifications import show_info
 
 from qtpy import QtWidgets
-from qtpy.QtCore import QEvent, QObject, QTimer, Signal, Qt
 from qtpy.QtGui import QStandardItem, QStandardItemModel
+from qtpy.QtCore import QEvent, QObject, QTimer, Signal, Qt
 
 from magicgui import magic_factory
 from magicgui.widgets import ComboBox, Container, create_widget
@@ -60,7 +60,7 @@ def _select_layer(viewer, layer_name):
 
 
 # Display names for parameters whose attribute name does not read well as a label.
-_LABEL_NAMES = {
+LABEL_NAMES = {
     "n_iter": "Iterations",
     "dt": "Step Size",
     "n_threads": "Threads",
@@ -72,10 +72,10 @@ MINOR_LABEL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on"
 UPPER_LABEL_WORDS = {"id", "xy"}
 
 # Margins of the bordered section boxes. All layouts inside a section have no margins.
-_GROUP_MARGINS = (8, 8, 8, 8)
+GROUP_MARGINS = (8, 8, 8, 8)
 
 # Texts of the browse buttons from QFileDialog helpers and magicgui's FileEdit.
-_PATH_BUTTON_TEXTS = {
+PATH_BUTTON_TEXTS = {
     "select directory": True,
     "choose directory": True,
     "select file": False,
@@ -105,7 +105,7 @@ def _title_case(text):
 def _label_text(name, title=None):
     """Return the row label for a parameter, from its title or its attribute name."""
     if title is None:
-        title = _LABEL_NAMES.get(name, name.replace("_", " "))
+        title = LABEL_NAMES.get(name, name.replace("_", " "))
     return _title_case(title)
 
 
@@ -175,7 +175,7 @@ def _polish_panel(root):
         if widget.property("micro_sam_keep_margins"):
             pass
         elif isinstance(widget, QtWidgets.QGroupBox):
-            layout.setContentsMargins(*_GROUP_MARGINS)
+            layout.setContentsMargins(*GROUP_MARGINS)
         elif widget is root:
             layout.setContentsMargins(4, 4, 4, 4)
         else:
@@ -205,7 +205,7 @@ def _polish_panel(root):
                 layout.setStretch(i, 1 if i == 1 else 0)
 
     for button in root.findChildren(QtWidgets.QPushButton):
-        directory = _PATH_BUTTON_TEXTS.get(button.text().strip().lower())
+        directory = PATH_BUTTON_TEXTS.get(button.text().strip().lower())
         if directory is not None:
             _make_icon_button(button, directory)
         if button.property("micro_sam_icon_button"):
@@ -567,9 +567,7 @@ class _WidgetBase(QtWidgets.QWidget):
         # An empty path means that no optional path was selected. Keep this as ``None`` in the
         # widget state instead of an empty (or whitespace-only) string: downstream model loading
         # distinguishes ``None`` (use the registered model) from a custom checkpoint path.
-        path_textbox.textChanged.connect(
-            lambda val: setattr(self, name, val if val.strip() else None)
-        )
+        path_textbox.textChanged.connect(lambda val: setattr(self, name, val if val.strip() else None))
         if tooltip:
             path_textbox.setToolTip(tooltip)
 
@@ -580,11 +578,7 @@ class _WidgetBase(QtWidgets.QWidget):
             _make_icon_button(path_button, directory=select_type == "directory")
 
             # Call appropriate function based on select_type.
-            path_button.clicked.connect(
-                lambda: getattr(self, f"_get_{select_type}_path")(
-                    name, path_textbox
-                )
-            )
+            path_button.clicked.connect(lambda: getattr(self, f"_get_{select_type}_path")(name, path_textbox))
             if tooltip:
                 path_button.setToolTip(tooltip)
             layout.addWidget(path_button)
@@ -611,9 +605,7 @@ class _WidgetBase(QtWidgets.QWidget):
             print("Invalid directory selected. Please try again.")
 
     def _get_file_path(self, name, textbox, tooltip=None):
-        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Select File", "", "All Files (*)"
-        )
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select File", "", "All Files (*)")
         if tooltip:
             file_path.setToolTip(tooltip)
         if file_path and Path(file_path).is_file():
@@ -631,9 +623,7 @@ class _WidgetBase(QtWidgets.QWidget):
         self.model_size_mapping = {self._model_size_map[k]: f"hvit_{k}" for k in sizes}
 
         # We ensure an assorted order of model sizes ('tiny' to 'large').
-        self.model_size_options.sort(
-            key=lambda x: ["tiny", "small", "base", "large"].index(x)
-        )
+        self.model_size_options.sort(key=lambda x: ["tiny", "small", "base", "large"].index(x))
 
     def _update_model_type(self):
         # Sync the selected family. Both the available sizes and the model-type suffix depend on it.
@@ -660,14 +650,7 @@ class _WidgetBase(QtWidgets.QWidget):
                 self.model_size = self.model_size_options[0]
 
         # Let's map the selection to the correct model type (eg. "tiny" -> "hvit_t").
-        size_key = next(
-            (
-                k
-                for k, v in self._model_size_map.items()
-                if v == self.model_size
-            ),
-            "t",
-        )
+        size_key = next((k for k, v in self._model_size_map.items() if v == self.model_size), "t")
         # Append the family suffix (e.g. 'tiny' + 'Microscopy' -> 'hvit_t_cells'; base -> 'hvit_t').
         suffix = self.model_family_config[self.model_family]["suffix"]
         self.model_type = f"hvit_{size_key}{suffix}"
@@ -746,9 +729,7 @@ class _WidgetBase(QtWidgets.QWidget):
             tooltip=get_tooltip("embedding", "model_family"),
             **kwargs,
         )
-        self.model_family_dropdown.currentTextChanged.connect(
-            self._update_model_type
-        )
+        self.model_family_dropdown.currentTextChanged.connect(self._update_model_type)
         return layout
 
     def _create_model_size_section(self):
@@ -771,9 +752,7 @@ class _WidgetBase(QtWidgets.QWidget):
             title="Model Size",
             tooltip=get_tooltip("embedding", "model_size"),
         )
-        self.model_size_dropdown.currentTextChanged.connect(
-            self._update_model_type
-        )
+        self.model_size_dropdown.currentTextChanged.connect(self._update_model_type)
         return layout
 
     def _family_for_sam2_model(self, model_type):
@@ -916,13 +895,9 @@ def _create_pbar_for_threadworker(initial_description=None, total=1):
     """
     pbar = progress(desc=initial_description, total=max(total, 1))
     pbar_signals = PBarSignals()
-    pbar_signals.pbar_total.connect(
-        lambda total: setattr(pbar, "total", max(total, 1))
-    )
+    pbar_signals.pbar_total.connect(lambda total: setattr(pbar, "total", max(total, 1)))
     pbar_signals.pbar_update.connect(lambda update: pbar.update(update))
-    pbar_signals.pbar_description.connect(
-        lambda description: pbar.set_description(description)
-    )
+    pbar_signals.pbar_description.connect(lambda description: pbar.set_description(description))
     pbar_signals.pbar_stop.connect(lambda: pbar.close())
     pbar_signals.pbar_reset.connect(lambda: pbar.reset())
     return pbar, pbar_signals
@@ -1338,9 +1313,7 @@ def _mask_matched_objects(seg, prev_seg, preservation_threshold):
             mask_ids.append(seg_ids[0])
             prev_mask_ids.append(prev_id)
 
-    preserve_mask = np.logical_or(
-        np.isin(seg, mask_ids), np.isin(prev_seg, prev_mask_ids)
-    )
+    preserve_mask = np.logical_or(np.isin(seg, mask_ids), np.isin(prev_seg, prev_mask_ids))
     return preserve_mask
 
 
@@ -1378,9 +1351,7 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
     # Compute the mask for the current object.
     # mask = seg != 0
     mask = np.zeros(seg.shape, dtype="bool")
-    mask = elf.parallel.apply_operation(
-        seg, 0, np.not_equal, out=mask, block_shape=util.get_block_shape(shape)
-    )
+    mask = elf.parallel.apply_operation(seg, 0, np.not_equal, out=mask, block_shape=util.get_block_shape(shape))
     if preserve_mode != "none":
         prev_seg = viewer.layers["committed_objects"].data[bb]
         # The mode 'pixels' corresponds to a naive implementation where only committed pixels are preserved.
@@ -1390,9 +1361,7 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
             # In the mode 'objects' we preserve committed objects instead, by comparing the overlaps
             # of already committed and newly committed objects.
             if preserve_mode == "objects":
-                preserve_mask = _mask_matched_objects(
-                    seg, prev_seg, preservation_threshold
-                )
+                preserve_mask = _mask_matched_objects(seg, prev_seg, preservation_threshold)
             mask[preserve_mask] = 0
 
     # Write the current object to committed objects.
@@ -1442,9 +1411,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
 
     def _save_signature(f, data_signature):
         embeds = state.widgets["embeddings"]
-        tile_shape, halo = _process_tiling_inputs(
-            embeds.tile_x, embeds.tile_y, embeds.halo_x, embeds.halo_y
-        )
+        tile_shape, halo = _process_tiling_inputs(embeds.tile_x, embeds.tile_y, embeds.halo_x, embeds.halo_y)
         signature = util._get_embedding_signature(
             input_=None,  # We don't need this because we pass the data signature.
             predictor=state.predictor,
@@ -1502,9 +1469,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
     # We committed an automatic segmentation.
     if layer == "auto_segmentation":
         # Save the settings of the segmentation widget.
-        segmentation_options = _get_auto_segmentation_options(
-            state, object_ids
-        )
+        segmentation_options = _get_auto_segmentation_options(state, object_ids)
         commit_history.append({"auto_segmentation": segmentation_options})
 
         # Write the commit history.
@@ -1514,9 +1479,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
         # any prompts and so don't need to commit anything else.
         return
 
-    segmentation_options, is_tracking = _get_promptable_segmentation_options(
-        state, object_ids
-    )
+    segmentation_options, is_tracking = _get_promptable_segmentation_options(state, object_ids)
     commit_history.append({"current_object": segmentation_options})
 
     def write_prompts(
@@ -1525,22 +1488,10 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
         g = f.create_group(f"prompts/{object_id}")
         if prompts is not None and len(prompts) > 0:
             data = np.array(prompts)
-            g.create_dataset(
-                "prompts", data=data, shape=data.shape, chunks=data.shape
-            )
+            g.create_dataset("prompts", data=data, shape=data.shape, chunks=data.shape)
         if point_prompts is not None and len(point_prompts) > 0:
-            g.create_dataset(
-                "point_prompts",
-                data=point_prompts,
-                shape=data.shape,
-                chunks=point_prompts.shape,
-            )
-            ds = g.create_dataset(
-                "point_labels",
-                data=point_labels,
-                shape=data.shape,
-                chunks=point_labels.shape,
-            )
+            g.create_dataset("point_prompts", data=point_prompts, shape=data.shape, chunks=point_prompts.shape)
+            ds = g.create_dataset("point_labels", data=point_labels, shape=data.shape, chunks=point_labels.shape)
             if track_state is not None:
                 ds.attrs["track_state"] = track_state.tolist()
 
@@ -1550,9 +1501,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
     point_prompts = point_layer.data
     point_labels = point_layer.properties["label"]
     if len(point_prompts) > 0:
-        point_labels = np.array(
-            [1 if label == "positive" else 0 for label in point_labels]
-        )
+        point_labels = np.array([1 if label == "positive" else 0 for label in point_labels])
         assert len(point_prompts) == len(
             point_labels
         ), f"Number of point prompts and labels disagree: {len(point_prompts)} != {len(point_labels)}"
@@ -1565,9 +1514,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
         is_tracking
     ):  # We have multiple objects from tracking a lineage with divisions.
         track_ids_points = np.array(point_layer.properties["track_id"])
-        track_ids_prompts = np.array(
-            viewer.layers["prompts"].properties["track_id"]
-        )
+        track_ids_prompts = np.array(viewer.layers["prompts"].properties["track_id"])
 
         unique_track_ids = np.unique(track_ids_points)
         assert len(unique_track_ids) == len(object_ids)
@@ -1584,13 +1531,7 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
                 point_labels[point_mask],
                 track_state[point_mask],
             )
-            write_prompts(
-                object_id,
-                this_prompts,
-                this_points,
-                this_labels,
-                track_state=this_track_state,
-            )
+            write_prompts(object_id, this_prompts, this_points, this_labels, track_state=this_track_state)
 
     else:  # We have multiple objects, which are the result from batched interactive segmentation.
         # Note: we can't match exact object ids to their prompts, for batched segmentation.
@@ -1727,9 +1668,7 @@ def commit_track(
             This feature is still experimental.
     """
     # Commit the segmentation layer.
-    id_offset, seg, mask, bb = _commit_impl(
-        viewer, layer, preserve_mode, preservation_threshold
-    )
+    id_offset, seg, mask, bb = _commit_impl(viewer, layer, preserve_mode, preservation_threshold)
 
     # Update the lineages: the ones of the automatic tracking, or the single one of the interactive tracking.
     state = AnnotatorState()
@@ -1841,11 +1780,7 @@ def create_prompt_menu(
 ):
     """Create a menu that keeps point and optional shape prompt labels synchronized."""
     prompt_layers = [points_layer] + ([] if linked_layers is None else list(linked_layers))
-    label_menu = ComboBox(
-        label=menu_name,
-        choices=labels,
-        tooltip=get_tooltip("prompt_menu", "labels"),
-    )
+    label_menu = ComboBox(label=menu_name, choices=labels, tooltip=get_tooltip("prompt_menu", "labels"))
     label_widget = Container(widgets=[label_menu])
 
     def update_label_menu(event):
@@ -1860,9 +1795,7 @@ def create_prompt_menu(
         for layer in prompt_layers:
             if label_name == "label":
                 # Only the layer in use relabels its selected scribbles, see 'relabels_selection'.
-                vutil.set_prompt_label(
-                    layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer)
-                )
+                vutil.set_prompt_label(layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer))
             else:
                 current_properties = layer.current_properties
                 current_properties[label_name] = np.array([new_label])
@@ -1912,9 +1845,7 @@ def _generate_message(message_type: str, message: str) -> bool:
     """
     # Set button text and behavior based on message type
     if message_type == "error":
-        QtWidgets.QMessageBox.critical(
-            None, "Error", message, QtWidgets.QMessageBox.Ok
-        )
+        QtWidgets.QMessageBox.critical(None, "Error", message, QtWidgets.QMessageBox.Ok)
         abort = True
         return abort
     elif message_type == "info":
@@ -2139,9 +2070,7 @@ def _volume_prompt_signatures(plan):
         ids = [1] * len(payload) if object_ids is None else object_ids
         for shape, obj_id in zip(payload, ids):
             if kind == "box":
-                signatures.add(
-                    ("box", obj_id, frame_id) + tuple(np.round(np.asarray(shape)).astype(int).tolist())
-                )
+                signatures.add(("box", obj_id, frame_id) + tuple(np.round(np.asarray(shape)).astype(int).tolist()))
             else:
                 digest = hashlib.sha1(np.ascontiguousarray(shape).tobytes()).hexdigest()
                 signatures.add(("mask", obj_id, frame_id, digest))
@@ -2153,9 +2082,7 @@ def _push_volume_prompts(segmenter, plan):
     for kind, frame_id, object_ids, payload in plan:
         if kind == "point":
             points, labels = payload
-            segmenter.add_point_prompts(
-                frame_ids=frame_id, points=points, point_labels=labels, object_id=object_ids,
-            )
+            segmenter.add_point_prompts(frame_ids=frame_id, points=points, point_labels=labels, object_id=object_ids)
         elif kind == "box":
             segmenter.add_box_prompts(frame_ids=frame_id, boxes=payload, object_id=object_ids)
         else:
@@ -2224,9 +2151,7 @@ def _segment_object_2d(viewer, batched=False):
 
     # no prompts were given or prompts were invalid, skip segmentation
     if seg is None:
-        print(
-            "You either haven't provided any prompts or invalid prompts. The segmentation will be skipped."
-        )
+        print("You either haven't provided any prompts or invalid prompts. The segmentation will be skipped.")
         return
 
     viewer.layers["current_object"].data = seg
@@ -2370,9 +2295,7 @@ class EmbeddingWidget(_WidgetBase):
         # Setting a napari layer in QT, see:
         # https://github.com/pyapp-kit/magicgui/blob/main/docs/examples/napari/napari_combine_qt.py
         self.image_selection = create_widget(annotation=napari.layers.Image)
-        self.image_selection.native.setToolTip(
-            get_tooltip("embedding", "image")
-        )
+        self.image_selection.native.setToolTip(get_tooltip("embedding", "image"))
         image_section.addWidget(self.image_selection.native)
 
         return image_section
@@ -2895,9 +2818,7 @@ class EmbeddingWidget(_WidgetBase):
                     "message_type": "error",
                     "message": f"Failed to load image embeddings: {e}",
                 }
-                return _generate_message(
-                    val_results["message_type"], val_results["message"]
-                )
+                return _generate_message(val_results["message_type"], val_results["message"])
 
         # Otherwise we either don't have an embedding path or it is empty. We can proceed in both cases.
         return False
@@ -2999,9 +2920,7 @@ class EmbeddingWidget(_WidgetBase):
 
         # Process tile_shape and halo, set other data. Tiling is only applied when enabled.
         if self.tiling == "yes":
-            tile_shape, halo = _process_tiling_inputs(
-                self.tile_x, self.tile_y, self.halo_x, self.halo_y
-            )
+            tile_shape, halo = _process_tiling_inputs(self.tile_x, self.tile_y, self.halo_x, self.halo_y)
             # Reflect the values actually used (after normalization) back in the UI so they are retained.
             if tile_shape is not None:
                 self.tile_x, self.tile_y = tile_shape
@@ -3585,9 +3504,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         z = vutil.current_slice(self._viewer, self._viewer.layers["point_prompts"])
 
         prompt_layer = self._viewer.layers["prompts"]
-        prompts = vutil.collect_frame_prompts(
-            self._viewer.layers["point_prompts"], prompt_layer, shape, i=z,
-        )
+        prompts = vutil.collect_frame_prompts(self._viewer.layers["point_prompts"], prompt_layer, shape, i=z)
         # this is a stop prompt, we do nothing
         if prompts.is_stop:
             return
@@ -3623,9 +3540,7 @@ class UnifiedSegmentWidget(_WidgetBase):
 
         # No prompts were given or prompts were invalid, skip segmentation.
         if seg is None:
-            print(
-                "You either haven't provided any prompts or invalid prompts. The segmentation will be skipped."
-            )
+            print("You either haven't provided any prompts or invalid prompts. The segmentation will be skipped.")
             return
 
         self._viewer.layers["current_object"].data[z] = seg
@@ -3716,9 +3631,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         track_id = state.current_track_id
         new_mask = self._segment_track_on_frame(state, t, track_id, shape)
         if new_mask is None:
-            print(
-                "You either haven't provided any prompts or invalid prompts. The segmentation will be skipped."
-            )
+            print("You either haven't provided any prompts or invalid prompts. The segmentation will be skipped.")
             return
 
         # Clear the old segmentation for this track id, then set the new one.
@@ -3789,10 +3702,7 @@ class UnifiedSegmentWidget(_WidgetBase):
             return None
         if is_batched and not have_positive_points and not have_shape_cue:
             # A batched object needs a positive cue; a negative point only corrects one.
-            _generate_message(
-                "error",
-                "Batched segmentation needs a positive point, box or mask prompt.",
-            )
+            _generate_message("error", "Batched segmentation needs a positive point, box or mask prompt.")
             return None
 
         # Plan the whole round before touching the state: the object each prompt is routed to
@@ -4337,9 +4247,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
     def _update_batched_visibility(self, event=None):
         """Disable batched segmentation while one or more scribble prompts are present."""
         prompt_layer = self._viewer.layers["prompts"]
-        have_scribbles = any(
-            shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in prompt_layer.shape_type
-        )
+        have_scribbles = any(shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in prompt_layer.shape_type)
         if have_scribbles and self.batched_checkbox.isChecked():
             self.batched_checkbox.setChecked(False)
 
@@ -4988,9 +4896,7 @@ class AutoSegmentWidget(_WidgetBase):
     def _update_run_button(self):
         # Without a decoder none of the modes can run, so the button is disabled and says why.
         self.run_button.setEnabled(self.with_decoder)
-        self.run_button.setToolTip(
-            get_tooltip(*self._RUN_TOOLTIP) if self.with_decoder else NO_DECODER_MESSAGE
-        )
+        self.run_button.setToolTip(get_tooltip(*self._RUN_TOOLTIP) if self.with_decoder else NO_DECODER_MESSAGE)
 
     def _reset_segmentation_mode(self, with_decoder, model_type=None):
         # If neither the decoder availability, the offered modes nor the model changed there is nothing
@@ -5046,9 +4952,7 @@ class AutoSegmentWidget(_WidgetBase):
         settings.setLayout(QtWidgets.QVBoxLayout())
         settings.layout().setContentsMargins(0, 0, 0, 0)
         advanced_tooltip = get_tooltip("autosegment", "advanced_settings")
-        settings.layout().addWidget(
-            _make_collapsible(advanced, title="Advanced Settings", tooltip=advanced_tooltip)
-        )
+        settings.layout().addWidget(_make_collapsible(advanced, title="Advanced Settings", tooltip=advanced_tooltip))
         return settings
 
     def _add_density_threshold(self, settings):
@@ -5621,9 +5525,7 @@ class AutoSegmentWidget(_WidgetBase):
         propose_kwargs = settings["apg_propose"]
         proposals_key = (cache_key, tuple(sorted(propose_kwargs.items())))
         if self._proposals is None or self._proposals_key != proposals_key:
-            self._proposals = self._segmenter.propose(
-                **propose_kwargs, pbar_init=pbar_init, pbar_update=pbar_update,
-            )
+            self._proposals = self._segmenter.propose(**propose_kwargs, pbar_init=pbar_init, pbar_update=pbar_update)
             self._proposals_key = proposals_key
         if pbar_init is not None:
             pbar_init(1, "APG: merging masks")
@@ -5723,9 +5625,7 @@ class AutoTrackWidget(AutoSegmentWidget):
             "all_frames", self.all_frames, title="All Frames", tooltip=get_tooltip("autotrack", "all_frames"),
         )
         # Tracking always segments all frames, so 'All Frames' only applies without it.
-        self.apply_to_volume_checkbox.stateChanged.connect(
-            lambda state: self.all_frames_checkbox.setEnabled(not state)
-        )
+        self.apply_to_volume_checkbox.stateChanged.connect(lambda state: self.all_frames_checkbox.setEnabled(not state))
         checkbox_row = QtWidgets.QHBoxLayout()
         checkbox_row.addWidget(self.apply_to_volume_checkbox)
         checkbox_row.addWidget(self.all_frames_checkbox)

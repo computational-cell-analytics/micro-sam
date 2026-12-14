@@ -1,9 +1,9 @@
 import os
-from joblib import load
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from joblib import load
 
 from skimage.transform import resize
 from skimage.measure import regionprops_table

@@ -18,11 +18,11 @@ import numpy as np
 from skimage.measure import regionprops
 from skimage.segmentation import find_boundaries
 
-import segment_anything.utils.amg as amg_utils
-from segment_anything.predictor import SamPredictor
-
 import torch
 from torchvision.ops.boxes import batched_nms, box_area
+
+import segment_anything.utils.amg as amg_utils
+from segment_anything.predictor import SamPredictor
 
 import elf.parallel as parallel_impl
 from elf.parallel.filters import apply_filter

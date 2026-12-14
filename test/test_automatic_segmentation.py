@@ -1,10 +1,12 @@
 import unittest
 
-import torch
 import pytest
 import numpy as np
 from skimage.draw import disk
 from scipy.ndimage import shift
+
+import torch
+
 from bioimage_cpp.segmentation import label as connected_components
 
 import micro_sam.util as util
@@ -91,9 +93,7 @@ class TestAutomaticSegmentation(unittest.TestCase):
         predictor, segmenter = get_predictor_and_segmenter(
             model_type=self.model_type, segmentation_mode="amg", is_tiled=False, points_per_side=4
         )
-        instances = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=image, ndim=2,
-        )
+        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=image, ndim=2)
         self.assertEqual(mask.shape, instances.shape)
 
     def test_tiled_automatic_mask_generator_2d(self):
@@ -116,9 +116,7 @@ class TestAutomaticSegmentation(unittest.TestCase):
         predictor, segmenter = get_predictor_and_segmenter(
             model_type=self.model_type_ais, segmentation_mode="ais", is_tiled=False
         )
-        instances = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=image, ndim=2,
-        )
+        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=image, ndim=2)
         self.assertEqual(mask.shape, instances.shape)
         self.assertGreater(instances.max(), 0)
 
@@ -145,9 +143,7 @@ class TestAutomaticSegmentation(unittest.TestCase):
         predictor, segmenter = get_predictor_and_segmenter(
             model_type=self.model_type, segmentation_mode="amg", is_tiled=False, points_per_side=4
         )
-        instances = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=volume, ndim=3,
-        )
+        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=volume, ndim=3)
         self.assertEqual(labels.shape, instances.shape)
         self.assertGreater(instances.max(), 0)
 
@@ -173,9 +169,7 @@ class TestAutomaticSegmentation(unittest.TestCase):
         predictor, segmenter = get_predictor_and_segmenter(
             model_type=self.model_type_ais, segmentation_mode="ais", is_tiled=False
         )
-        instances = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=volume, ndim=3,
-        )
+        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=volume, ndim=3)
         self.assertEqual(labels.shape, instances.shape)
         self.assertGreater(instances.max(), 0)
 

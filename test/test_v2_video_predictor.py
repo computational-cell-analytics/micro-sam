@@ -1,9 +1,10 @@
 import contextlib
 from types import SimpleNamespace
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.models._video_predictor import _volume_geometry
 
@@ -184,9 +185,7 @@ def test_mask_memory_release_keeps_the_window_for_a_direction_switch():
     assert outputs[7]["maskmem_features"] is not None
     assert outputs[8]["maskmem_features"] is None
 
-    predictor._release_stale_mask_memory(
-        inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4,
-    )
+    predictor._release_stale_mask_memory(inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4)
 
     assert outputs[7]["maskmem_features"] is None
 
@@ -237,9 +236,7 @@ def test_state_kept_on_the_device_is_not_awaited(monkeypatch):
 
 def test_without_autocast_the_memory_dtype_is_restored_after_the_wait(monkeypatch):
     """The CPU runs in fp32, where SAM2's bfloat16 mask memory has to be cast back before it is used."""
-    events = run_single_frame_inference(
-        monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False
-    )
+    events = run_single_frame_inference(monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False)
 
     # No CUDA wait on the CPU, and the restore reads the memory on the host.
     assert events == [f"cast to {torch.float32}"]
@@ -346,9 +343,7 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     monkeypatch.setattr(
         SAM2VideoPredictor, "_run_memory_encoder", lambda self, state, *args, **kwargs: (features, "pos_enc")
     )
-    monkeypatch.setattr(
-        CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu"
-    )
+    monkeypatch.setattr(CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu")
     monkeypatch.setattr(CustomVideoPredictor, "_autocast", lambda self, state: contextlib.nullcontext())
     predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
     predictor.parameters = lambda: iter([torch.zeros(1, dtype=torch.float32)])

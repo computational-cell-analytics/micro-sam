@@ -2,6 +2,7 @@ import platform
 
 import pytest
 import numpy as np
+
 from qtpy import QtWidgets
 
 from micro_sam.sam_annotator._state import AnnotatorState

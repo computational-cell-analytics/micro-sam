@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from segment_anything import SamPredictor
+
+from napari.layers import Image
+from qtpy.QtWidgets import QWidget
 
 import torch.nn as nn
 
-from napari.layers import Image
-
-from qtpy.QtWidgets import QWidget
+from segment_anything import SamPredictor
 
 import micro_sam
 import micro_sam.util as util
@@ -176,9 +176,7 @@ class AnnotatorState(metaclass=Singleton):
 
         # Initialize the model if necessary.
         if predictor is None:
-            self.predictor, _ = _get_sam_model(
-                model_type, min(ndim, 3), device, checkpoint_path, decoder_path, use_cli
-            )
+            self.predictor, _ = _get_sam_model(model_type, min(ndim, 3), device, checkpoint_path, decoder_path, use_cli)
 
         else:
             self.predictor = predictor

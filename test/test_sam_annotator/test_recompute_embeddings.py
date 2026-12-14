@@ -9,10 +9,10 @@ import numpy as np
 
 from micro_sam import util
 from micro_sam.sam_annotator import _widgets
-from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.annotator import Annotator
-from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
+from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier
+from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
 
 pytestmark = [
     pytest.mark.gui,

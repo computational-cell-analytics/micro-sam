@@ -66,9 +66,7 @@ class Segmenter:
 
 
 def make_signals():
-    return SimpleNamespace(
-        pbar_total=Signal(), pbar_description=Signal(), pbar_update=Signal(), pbar_stop=Signal(),
-    )
+    return SimpleNamespace(pbar_total=Signal(), pbar_description=Signal(), pbar_update=Signal(), pbar_stop=Signal())
 
 
 def prompt_objects(segmenter):
@@ -131,9 +129,7 @@ def test_batched_volume_rejects_a_negative_only_prompt_set(monkeypatch):
         properties={"label": np.array(["negative", "negative"])},
     )
 
-    segmenter, messages = run_volume_segmentation(
-        monkeypatch, point_layer, empty_shape_layer(), batched=True
-    )
+    segmenter, messages = run_volume_segmentation(monkeypatch, point_layer, empty_shape_layer(), batched=True)
 
     assert segmenter.point_calls == [] and segmenter.predict_calls == []
     assert any("positive point, box or mask prompt" in msg for msg in messages)
@@ -173,9 +169,7 @@ def test_batched_volume_shares_a_single_negative_with_a_box_object(monkeypatch):
 
 
 def test_batched_volume_shares_a_single_negative_with_a_mask_object(monkeypatch):
-    segmenter, _ = run_volume_segmentation(
-        monkeypatch, single_negative_layer(), polygon_layer(), batched=True
-    )
+    segmenter, _ = run_volume_segmentation(monkeypatch, single_negative_layer(), polygon_layer(), batched=True)
 
     assert segmenter.mask_calls[0]["object_id"] == [1]
     assert prompt_objects(segmenter) == [([1], [0])]
@@ -242,9 +236,7 @@ def test_batched_slice_shares_a_single_negative_with_the_box_object(monkeypatch)
 
 
 def test_batched_slice_ignores_a_lone_negative_without_a_shape(monkeypatch):
-    segmenter, _ = run_slice_segmentation(
-        monkeypatch, single_negative_layer(), empty_shape_layer(), batched=True
-    )
+    segmenter, _ = run_slice_segmentation(monkeypatch, single_negative_layer(), empty_shape_layer(), batched=True)
 
     assert segmenter.calls == []
 
@@ -382,9 +374,7 @@ def test_adding_a_point_behind_a_box_keeps_the_state(monkeypatch):
     segmenter = make_stateful_segmenter()
     boxes = rectangle_layer()
 
-    run_volume_segmentation(
-        monkeypatch, make_point_layer([], []), boxes, batched=True, segmenter=segmenter
-    )
+    run_volume_segmentation(monkeypatch, make_point_layer([], []), boxes, batched=True, segmenter=segmenter)
     run_volume_segmentation(
         monkeypatch, make_point_layer([[1.0, 10.0, 12.0]], ["positive"]), boxes, batched=True, segmenter=segmenter
     )
@@ -479,9 +469,7 @@ def test_tracking_negative_point_beside_a_scribble_is_a_correction_not_a_stop(mo
     """A negative point on a scribbled frame corrects the scribble; it must not stop propagation."""
     properties = track_points(2)
     properties["label"] = np.array(["positive", "negative"])
-    point_layer = Points(
-        data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties,
-    )
+    point_layer = Points(data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties)
     prompt_layer = Shapes(
         data=[np.array([[3.0, 8.0, 8.0], [3.0, 16.0, 16.0]])],
         shape_type=["path"],
@@ -502,9 +490,7 @@ def test_tracking_negative_point_beside_a_scribble_is_a_correction_not_a_stop(mo
 def test_tracking_lone_negative_point_still_stops_propagation(monkeypatch):
     properties = track_points(2)
     properties["label"] = np.array(["positive", "negative"])
-    point_layer = Points(
-        data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties,
-    )
+    point_layer = Points(data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties)
 
     segmenter, _ = run_tracking(monkeypatch, point_layer, empty_shape_layer(with_track_id=True))
 
@@ -622,9 +608,7 @@ def run_volume_segmentation_twice(monkeypatch, first_points, second_points, seco
 
 
 def test_repressing_without_changes_reuses_the_last_volume_result(monkeypatch):
-    segmenter, current_object = run_volume_segmentation_twice(
-        monkeypatch, [[3.0, 10.0, 12.0]], [[3.0, 10.0, 12.0]]
-    )
+    segmenter, current_object = run_volume_segmentation_twice(monkeypatch, [[3.0, 10.0, 12.0]], [[3.0, 10.0, 12.0]])
 
     assert len(segmenter.predict_calls) == 1
     assert current_object.data.all()

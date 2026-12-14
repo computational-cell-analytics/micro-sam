@@ -4,10 +4,11 @@ import tempfile
 
 import pytest
 import numpy as np
-from joblib import dump, load
 import imageio.v3 as imageio
-from bioimage_cpp.segmentation import label
+from joblib import dump, load
 from skimage.data import binary_blobs
+
+from bioimage_cpp.segmentation import label
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator import _annotator
@@ -87,9 +88,7 @@ def test_batch_pixel_classifier_navigation(make_napari_viewer_proxy, wait_for_jo
     with tempfile.TemporaryDirectory() as tmpdir:
         output_folder = os.path.join(tmpdir, "results")
         viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
-        )
+        viewer = batch_pixel_classifier(images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True)
 
         state = AnnotatorState()
         assert "segmentation" not in viewer.layers  # pixel classification needs no segmentation layer

@@ -1,9 +1,9 @@
 import os
 from datetime import datetime
 from typing import List, Optional
-from joblib import dump, hash as joblib_hash, load
 
 import numpy as np
+from joblib import dump, hash as joblib_hash, load
 
 import napari
 from napari.utils.notifications import show_info, show_warning
@@ -76,9 +76,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             if (
                 layer_choices and "auto_segmentation" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "auto_segmentation"
-                )
+                widgets._validation_window_for_missing_layer("auto_segmentation")
             self._viewer.add_labels(data=dummy_data, name="auto_segmentation")
             if image_scale is not None:
                 self._viewer.layers["auto_segmentation"].scale = image_scale
@@ -87,9 +85,7 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             if (
                 layer_choices and "committed_objects" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "committed_objects"
-                )
+                widgets._validation_window_for_missing_layer("committed_objects")
             self._viewer.add_labels(data=dummy_data, name="committed_objects")
             # Randomize colors so it is easy to see when object committed.
             self._viewer.layers["committed_objects"].new_colormap()
@@ -162,12 +158,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Create the embedding widget and connect all events related to it.
         self._embedding_widget = self._create_embedding_widget()
         # Connect events for the image selection box.
-        self._viewer.layers.events.inserted.connect(
-            self._embedding_widget.image_selection.reset_choices
-        )
-        self._viewer.layers.events.removed.connect(
-            self._embedding_widget.image_selection.reset_choices
-        )
+        self._viewer.layers.events.inserted.connect(self._embedding_widget.image_selection.reset_choices)
+        self._viewer.layers.events.removed.connect(self._embedding_widget.image_selection.reset_choices)
         # Update the layers once new embeddings are available.
         self._embedding_widget.embeddings_computed.connect(self._on_embeddings_computed)
 
@@ -391,12 +383,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # 'current_object' and automatic segmentation selects 'auto_segmentation'.
         if not all(name in self._widgets for name in ("interactive", "autosegment", "commit")):
             return
-        self._widgets["interactive"].segment_requested.connect(
-            lambda: self._set_commit_layer("current_object")
-        )
-        self._widgets["autosegment"].segmentation_finished.connect(
-            lambda: self._set_commit_layer("auto_segmentation")
-        )
+        self._widgets["interactive"].segment_requested.connect(lambda: self._set_commit_layer("current_object"))
+        self._widgets["autosegment"].segmentation_finished.connect(lambda: self._set_commit_layer("auto_segmentation"))
 
     def _update_image(self, segmentation_result=None):
         state = AnnotatorState()
@@ -423,19 +411,13 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         scale = state.image_scale
 
         # Reset all layers.
-        self._viewer.layers["current_object"].data = np.zeros(
-            self._shape, dtype="uint32"
-        )
+        self._viewer.layers["current_object"].data = np.zeros(self._shape, dtype="uint32")
         self._viewer.layers["current_object"].scale = scale
-        self._viewer.layers["auto_segmentation"].data = np.zeros(
-            self._shape, dtype="uint32"
-        )
+        self._viewer.layers["auto_segmentation"].data = np.zeros(self._shape, dtype="uint32")
         self._viewer.layers["auto_segmentation"].scale = scale
 
         if segmentation_result is None or segmentation_result is False:
-            self._viewer.layers["committed_objects"].data = np.zeros(
-                self._shape, dtype="uint32"
-            )
+            self._viewer.layers["committed_objects"].data = np.zeros(self._shape, dtype="uint32")
         else:
             assert segmentation_result.shape == self._shape
             self._viewer.layers["committed_objects"].data = segmentation_result
@@ -1140,9 +1122,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._top_features_spinbox = top_features
         top_features_label = Label(value="Top Feature Channels")
         top_features_label.native.setToolTip(top_features_tooltip)
-        top_features_row = Container(
-            layout="horizontal", widgets=[top_features_label, top_features], labels=False,
-        )
+        top_features_row = Container(layout="horizontal", widgets=[top_features_label, top_features], labels=False)
         top_features_row.native.layout().setContentsMargins(0, 0, 0, 0)
         top_features_row.native.layout().addStretch(1)
         top_features_row.visible = False
@@ -1171,9 +1151,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         random_seed.native.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         random_seed_label = Label(value="Random Seed")
         random_seed_label.native.setToolTip(random_seed_tooltip)
-        random_seed_row = Container(
-            layout="horizontal", widgets=[random_seed_label, random_seed], labels=False,
-        )
+        random_seed_row = Container(layout="horizontal", widgets=[random_seed_label, random_seed], labels=False)
         random_seed_row.native.layout().setContentsMargins(0, 0, 0, 0)
 
         def get_n_components():

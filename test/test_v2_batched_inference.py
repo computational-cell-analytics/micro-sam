@@ -5,9 +5,11 @@ import unittest
 import threading
 from unittest import mock
 
-import torch
 import numpy as np
+
+import torch
 import torch.nn.functional as F
+
 from bioimage_cpp.utils import Blocking
 
 import micro_sam.v2.batched_inference as batched_inference
@@ -57,17 +59,9 @@ class FakeUNETR(torch.nn.Module):
 
     def forward(self, x):
         self.batch_sizes.append(int(x.shape[0]))
-        features = torch.stack(
-            [self.encoder(x[:, :, index])[0] for index in range(x.shape[2])],
-            dim=2,
-        )
+        features = torch.stack([self.encoder(x[:, :, index])[0] for index in range(x.shape[2])], dim=2)
         prediction = features.mean(dim=1, keepdim=True)
-        prediction = F.interpolate(
-            prediction,
-            size=(x.shape[2], *x.shape[-2:]),
-            mode="trilinear",
-            align_corners=False,
-        )
+        prediction = F.interpolate(prediction, size=(x.shape[2], *x.shape[-2:]), mode="trilinear", align_corners=False)
         return prediction.repeat(1, 5, 1, 1, 1) * self.scale
 
 
@@ -359,14 +353,8 @@ class TestBatchedPipeline(unittest.TestCase):
 
 class TestAutomaticBatchSizing(unittest.TestCase):
     def test_requires_material_throughput_improvement(self):
-        self.assertEqual(
-            _select_throughput_batch_size([(1, 10.0), (2, 10.5)]),
-            1,
-        )
-        self.assertEqual(
-            _select_throughput_batch_size([(1, 10.0), (2, 11.5)]),
-            2,
-        )
+        self.assertEqual(_select_throughput_batch_size([(1, 10.0), (2, 10.5)]), 1)
+        self.assertEqual(_select_throughput_batch_size([(1, 10.0), (2, 11.5)]), 2)
 
     @mock.patch(
         "micro_sam.v2.batched_inference._measure_batch_throughput",
@@ -384,10 +372,7 @@ class TestAutomaticBatchSizing(unittest.TestCase):
         )
 
         self.assertEqual(batch_sizes, [1])
-        self.assertEqual(
-            [call.kwargs["batch_size"] for call in measure.call_args_list],
-            [1, 2, 4],
-        )
+        self.assertEqual([call.kwargs["batch_size"] for call in measure.call_args_list], [1, 2, 4])
 
 
 class TestEncoderBatchSizes(unittest.TestCase):

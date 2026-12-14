@@ -132,9 +132,7 @@ def _resolve_tiling(spatial_shape, tile_shape, halo, with_z_axis, embedding_path
     # Decide on the in-plane axes alone, then put the z entry back for the volumetric decoder.
     in_plane_tile = None if tile_shape is None else tuple(tile_shape[-2:])
     in_plane_halo = None if halo is None else tuple(halo[-2:])
-    in_plane_tile, in_plane_halo = resolve_default_tiling(
-        spatial_shape, in_plane_tile, in_plane_halo, embedding_path,
-    )
+    in_plane_tile, in_plane_halo = resolve_default_tiling(spatial_shape, in_plane_tile, in_plane_halo, embedding_path)
     is_tiled = in_plane_tile is not None
 
     if not with_z_axis:

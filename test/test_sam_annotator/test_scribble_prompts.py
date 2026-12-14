@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+
 from napari.layers import Points, Shapes
 
 from micro_sam.sam_annotator import util as annotator_util
@@ -23,9 +24,7 @@ def test_positive_and_negative_scribbles_are_resampled():
         labels=["positive", "negative"],
     )
 
-    points, labels = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(256, 256), spacing=64.0
-    )
+    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(256, 256), spacing=64.0)
 
     np.testing.assert_allclose(points[:5], [[0, 0], [0, 16], [0, 32], [0, 48], [0, 64]])
     np.testing.assert_allclose(points[5:], [[0, 0], [16, 0], [32, 0]])
@@ -33,11 +32,7 @@ def test_positive_and_negative_scribbles_are_resampled():
 
 
 def test_scribble_sampling_is_resolution_independent_and_capped():
-    low_res = _PromptShapesLayer(
-        data=[np.array([[0.0, 0.0], [0.0, 256.0]])],
-        shape_type=["path"],
-        labels=["positive"],
-    )
+    low_res = _PromptShapesLayer(data=[np.array([[0.0, 0.0], [0.0, 256.0]])], shape_type=["path"], labels=["positive"])
     high_res = _PromptShapesLayer(
         data=[np.array([[0.0, 0.0], [0.0, 2048.0]])],
         shape_type=["path"],
@@ -66,9 +61,7 @@ def test_scribble_sampling_shares_a_global_budget_by_demand():
         labels=["positive", "negative", "positive"],
     )
 
-    points, _ = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(1024, 1024), spacing=32.0, max_points=12
-    )
+    points, _ = annotator_util.scribble_layer_to_prompts(layer, image_shape=(1024, 1024), spacing=32.0, max_points=12)
 
     counts = [np.count_nonzero(points[:, 0] == row) for row in (0.0, 128.0, 256.0)]
     assert counts == [2, 4, 6]
@@ -85,9 +78,7 @@ def test_curved_scribble_gets_more_samples_and_preserves_bends():
         labels=["positive", "negative"],
     )
 
-    points, labels = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(1024, 1024), spacing=32.0
-    )
+    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(1024, 1024), spacing=32.0)
 
     assert np.count_nonzero(labels == 0) > np.count_nonzero(labels == 1)
     negative_points = points[labels == 0]
@@ -123,15 +114,9 @@ def test_nearby_same_label_strokes_are_deduplicated_but_conflicts_remain():
 
 
 def test_short_scribble_preserves_both_endpoints():
-    layer = _PromptShapesLayer(
-        data=[np.array([[10.0, 10.0], [10.0, 12.0]])],
-        shape_type=["line"],
-        labels=["positive"],
-    )
+    layer = _PromptShapesLayer(data=[np.array([[10.0, 10.0], [10.0, 12.0]])], shape_type=["line"], labels=["positive"])
 
-    points, labels = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(1024, 1024), spacing=32.0
-    )
+    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(1024, 1024), spacing=32.0)
 
     np.testing.assert_allclose(points, [[10.0, 10.0], [10.0, 12.0]])
     np.testing.assert_array_equal(labels, [1, 1])
@@ -147,9 +132,7 @@ def test_scribbles_are_selected_per_volume_slice():
         labels=["positive", "negative"],
     )
 
-    points, labels = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(256, 256), i=3, spacing=64.0
-    )
+    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(256, 256), i=3, spacing=64.0)
 
     np.testing.assert_allclose(points, [[0, 0], [16, 0], [32, 0], [48, 0], [64, 0]])
     np.testing.assert_array_equal(labels, np.zeros(5, dtype="int64"))
@@ -218,9 +201,7 @@ def test_shared_layer_routes_closed_and_open_shapes_separately():
     )
 
     boxes, masks = annotator_util.shape_layer_to_prompts(layer, shape=(16, 16))
-    points, labels = annotator_util.scribble_layer_to_prompts(
-        layer, image_shape=(16, 16), spacing=128.0
-    )
+    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(16, 16), spacing=128.0)
 
     assert len(boxes) == len(masks) == 1
     np.testing.assert_array_equal(boxes[0], [1, 1, 8, 8])
@@ -234,16 +215,11 @@ def test_existing_point_and_box_prompt_conversion_in_2d_and_3d():
         data=np.array([[2.0, 3.0], [4.0, 5.0]]),
         properties={"label": np.array(["positive", "negative"])},
     )
-    points, labels = annotator_util.point_layer_to_prompts(
-        point_layer_2d, with_stop_annotation=False
-    )
+    points, labels = annotator_util.point_layer_to_prompts(point_layer_2d, with_stop_annotation=False)
     np.testing.assert_array_equal(points, [[2.0, 3.0], [4.0, 5.0]])
     np.testing.assert_array_equal(labels, [1, 0])
 
-    shape_layer_2d = Shapes(
-        data=[np.array([[1.0, 2.0], [1.0, 8.0], [7.0, 8.0], [7.0, 2.0]])],
-        shape_type=["rectangle"],
-    )
+    shape_layer_2d = Shapes(data=[np.array([[1.0, 2.0], [1.0, 8.0], [7.0, 8.0], [7.0, 2.0]])], shape_type=["rectangle"])
     boxes, masks = annotator_util.shape_layer_to_prompts(shape_layer_2d, shape=(16, 16))
     np.testing.assert_array_equal(boxes, [[1.0, 2.0, 7.0, 8.0]])
     assert masks == [None]
@@ -252,9 +228,7 @@ def test_existing_point_and_box_prompt_conversion_in_2d_and_3d():
         data=np.array([[0.0, 1.0, 2.0], [1.0, 3.0, 4.0], [1.0, 5.0, 6.0]]),
         properties={"label": np.array(["negative", "positive", "negative"])},
     )
-    points, labels = annotator_util.point_layer_to_prompts(
-        point_layer_3d, i=1, with_stop_annotation=False
-    )
+    points, labels = annotator_util.point_layer_to_prompts(point_layer_3d, i=1, with_stop_annotation=False)
     np.testing.assert_array_equal(points, [[3.0, 4.0], [5.0, 6.0]])
     np.testing.assert_array_equal(labels, [1, 0])
 
@@ -455,11 +429,7 @@ def test_merge_point_and_scribble_prompts():
 def test_volume_scribbles_pass_layer_validation(monkeypatch):
     from micro_sam.sam_annotator import _widgets
 
-    prompt_layer = _PromptShapesLayer(
-        data=[np.array([[2, 2, 2], [2, 8, 8]])],
-        shape_type=["path"],
-        labels=["positive"],
-    )
+    prompt_layer = _PromptShapesLayer(data=[np.array([[2, 2, 2], [2, 8, 8]])], shape_type=["path"], labels=["positive"])
     viewer = SimpleNamespace(layers={
         "current_object": SimpleNamespace(data=np.zeros((4, 16, 16), dtype="uint32")),
         "prompts": prompt_layer,
@@ -492,10 +462,7 @@ def test_slice_segmentation_merges_3d_scribbles_with_points(monkeypatch):
             return np.ones((32, 32), dtype="uint32")
 
     current_object = _CurrentObject()
-    point_layer = Points(
-        data=np.array([[1.0, 3.0, 4.0]]),
-        properties={"label": np.array(["positive"])},
-    )
+    point_layer = Points(data=np.array([[1.0, 3.0, 4.0]]), properties={"label": np.array(["positive"])})
     prompt_layer = Shapes(
         data=[np.array([[1.0, 8.0, 8.0], [1.0, 16.0, 16.0]])],
         shape_type=["path"],
@@ -564,9 +531,7 @@ def test_track_frame_segmentation_merges_scribbles_for_the_active_track(monkeypa
     widget = SimpleNamespace(_viewer=viewer)
     monkeypatch.setattr(_widgets, "show_info", lambda message: None)
 
-    mask = _widgets.UnifiedSegmentWidget._segment_track_on_frame(
-        widget, state, t=1, track_id=1, shape=(32, 32)
-    )
+    mask = _widgets.UnifiedSegmentWidget._segment_track_on_frame(widget, state, t=1, track_id=1, shape=(32, 32))
 
     # The merge keeps only the track-1 scribble. It drops the track-2 stroke.
     exp_scribble, exp_scribble_labels = annotator_util.scribble_layer_to_prompts(
@@ -629,10 +594,7 @@ def test_sam2_volume_propagation_merges_3d_scribbles_points_and_boxes(monkeypatc
             return np.ones((3, 32, 32), dtype="uint32")
 
     current_object = _CurrentObject()
-    point_layer = Points(
-        data=np.array([[1.0, 3.0, 4.0]]),
-        properties={"label": np.array(["positive"])},
-    )
+    point_layer = Points(data=np.array([[1.0, 3.0, 4.0]]), properties={"label": np.array(["positive"])})
     prompt_layer = Shapes(
         data=[
             np.array([[1.0, 8.0, 8.0], [1.0, 16.0, 16.0]]),
@@ -655,13 +617,7 @@ def test_sam2_volume_propagation_merges_3d_scribbles_points_and_boxes(monkeypatc
         image_embeddings={"input_size": (1024, 1024)},
         interactive_segmenter=segmenter,
     )
-    widget = SimpleNamespace(
-        _viewer=viewer,
-        batched=True,
-        early_stop_patience=0,
-        z_range=None,
-        _last_volume_run=None,
-    )
+    widget = SimpleNamespace(_viewer=viewer, batched=True, early_stop_patience=0, z_range=None, _last_volume_run=None)
     signals = SimpleNamespace(
         pbar_total=_Signal(),
         pbar_description=_Signal(),
@@ -743,9 +699,7 @@ def test_2d_segmentation_merges_scribbles_with_clicks(monkeypatch):
         "prompts": prompt_layer,
         "point_prompts": _Layer(np.empty((0, 2))),
     })
-    state = SimpleNamespace(
-        predictor=object(), image_embeddings={"input_size": (1024, 1024)}, is_sam2=True,
-    )
+    state = SimpleNamespace(predictor=object(), image_embeddings={"input_size": (1024, 1024)}, is_sam2=True)
 
     monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
     monkeypatch.setattr(_widgets, "_validate_layers", lambda viewer: False)
@@ -808,9 +762,7 @@ def test_point_and_box_only_segmentation_is_unchanged(monkeypatch):
         "prompts": prompt_layer,
         "point_prompts": point_layer,
     })
-    state = SimpleNamespace(
-        predictor=object(), image_embeddings={"input_size": (1024, 1024)}, is_sam2=True,
-    )
+    state = SimpleNamespace(predictor=object(), image_embeddings={"input_size": (1024, 1024)}, is_sam2=True)
     boxes = np.array([[2.0, 3.0, 20.0, 21.0]])
     points = np.array([[7.0, 8.0]])
     labels = np.array([1])
@@ -818,13 +770,8 @@ def test_point_and_box_only_segmentation_is_unchanged(monkeypatch):
     monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
     monkeypatch.setattr(_widgets, "_validate_layers", lambda viewer: False)
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(
-        _widgets.vutil, "shape_layer_to_prompts", lambda layer, shape, **kwargs: (boxes, [None]),
-    )
-    monkeypatch.setattr(
-        _widgets.vutil, "point_layer_to_prompts",
-        lambda layer, **kwargs: (points, labels),
-    )
+    monkeypatch.setattr(_widgets.vutil, "shape_layer_to_prompts", lambda layer, shape, **kwargs: (boxes, [None]))
+    monkeypatch.setattr(_widgets.vutil, "point_layer_to_prompts", lambda layer, **kwargs: (points, labels))
     monkeypatch.setattr(
         _widgets.vutil, "scribble_layer_to_prompts",
         lambda layer, image_shape=None, **kwargs: (np.empty((0, 2)), np.empty((0,), dtype="int64")),
@@ -872,9 +819,7 @@ def test_collect_frame_prompts_reads_a_lone_negative_point_as_a_stop():
 def test_collect_frame_prompts_scribble_suppresses_the_stop():
     """The unified rule: a lone negative point is only a stop when it is the frame's sole cue."""
     points = point_layer_3d([[1.0, 10.0, 12.0]], ["negative"])
-    scribble = shape_layer_3d(
-        [np.array([[1.0, 2.0, 2.0], [1.0, 8.0, 8.0]])], ["path"], ["positive"],
-    )
+    scribble = shape_layer_3d([np.array([[1.0, 2.0, 2.0], [1.0, 8.0, 8.0]])], ["path"], ["positive"])
 
     prompts = annotator_util.collect_frame_prompts(points, scribble, (32, 32), i=1)
 
@@ -916,9 +861,7 @@ def test_collect_frame_prompts_mask_shape_suppresses_the_stop():
 def test_collect_frame_prompts_can_disable_the_stop_annotation():
     layer = point_layer_3d([[1.0, 10.0, 12.0]], ["negative"])
 
-    prompts = annotator_util.collect_frame_prompts(
-        layer, empty_shapes(), (32, 32), i=1, with_stop_annotation=False,
-    )
+    prompts = annotator_util.collect_frame_prompts(layer, empty_shapes(), (32, 32), i=1, with_stop_annotation=False)
 
     assert not prompts.is_stop
     np.testing.assert_array_equal(prompts.labels, [0])

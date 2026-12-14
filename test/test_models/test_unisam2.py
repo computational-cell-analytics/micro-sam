@@ -1,5 +1,6 @@
-import torch
 import pytest
+
+import torch
 
 from micro_sam.v2.models.util import UniSAM2
 

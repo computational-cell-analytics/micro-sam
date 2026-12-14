@@ -153,12 +153,8 @@ def _reject_blank_slices(dataset):
 
 def _configure_training_normalization(train_datasets, val_datasets):
     """Enable random percentile augmentation for training and deterministic 2nd/98th validation."""
-    _set_percentile_normalization(
-        train_datasets, lower_percentile_bounds=TRAIN_LOWER_PERCENTILE_BOUNDS,
-    )
-    _set_percentile_normalization(
-        val_datasets, lower_percentile_bounds=VALIDATION_LOWER_PERCENTILE_BOUNDS,
-    )
+    _set_percentile_normalization(train_datasets, lower_percentile_bounds=TRAIN_LOWER_PERCENTILE_BOUNDS)
+    _set_percentile_normalization(val_datasets, lower_percentile_bounds=VALIDATION_LOWER_PERCENTILE_BOUNDS)
     _set_max_sampling_attempts([train_datasets, val_datasets], MAX_SAMPLING_ATTEMPTS)
     _reject_blank_slices([train_datasets, val_datasets])
 
@@ -883,9 +879,7 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         ),
         **{k: v for k, v in kwargs.items() if k != "label_transform2"},
     }
-    train_ds.append(
-        UniDataWrapper(datasets.get_epicure_dataset(n_samples=500, **epicure_kwargs), source_ndim=2)
-    )
+    train_ds.append(UniDataWrapper(datasets.get_epicure_dataset(n_samples=500, **epicure_kwargs), source_ndim=2))
 
     # 32. CartoCell (3D cell segmentation in confocal epithelial cysts)
     # NOTE: The on-disk layout is 'CartoCell/{train_M1,train_M2,validation,test}/{x,y}', which the torch-em loader
@@ -3916,9 +3910,7 @@ def _get_em_mito_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo
                 n_crops = sum(len(paths) for paths in cellmap_groups[split].values())
                 for side, paths in cellmap_groups[split].items():
                     resize = side < 512
-                    em_trafo_fn = mito_label_trafo(
-                        EM_MITO_MIN_SIZE_3D, sampling=(512 / side, 1, 1) if resize else None
-                    )
+                    em_trafo_fn = mito_label_trafo(EM_MITO_MIN_SIZE_3D, sampling=(512 / side, 1, 1) if resize else None)
                     excluded = ["raw_transform", "label_transform2", "sampler"]
                     cellmap_kwargs = {
                         "raw_key": "raw", "label_key": "labels", "patch_shape": (z, side, side), "ndim": 3,

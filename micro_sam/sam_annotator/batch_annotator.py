@@ -5,12 +5,12 @@ from typing import List, Optional, Union, Tuple
 import numpy as np
 import imageio.v3 as imageio
 
-import torch
-
 import napari
 
 from qtpy import QtWidgets
 from qtpy.QtCore import QTimer
+
+import torch
 
 from .annotator import Annotator
 from . import _widgets as widgets
@@ -263,9 +263,7 @@ def image_folder_annotator(
     if initial_segmentation_folder is None:
         initial_segmentations = None
     else:
-        initial_segmentations = sorted(glob(os.path.join(
-            initial_segmentation_folder, initial_segmentation_pattern
-        )))
+        initial_segmentations = sorted(glob(os.path.join(initial_segmentation_folder, initial_segmentation_pattern)))
 
     return batch_annotator(
         image_files, output_folder, ndim=ndim,

@@ -20,9 +20,9 @@ from bioimageio.core.digest_spec import create_sample_for_model
 import torch
 
 from ...util import load_checkpoint
+from .predictor_adaptor import SAM2PredictorAdaptor
 from ...v1.prompt_based_segmentation import _compute_logits_from_mask
 from ..util import FINETUNED_MODELS, _download_finetuned_sam2_model, _read_sam2_checkpoint, detect_sam2_backbone
-from .predictor_adaptor import SAM2PredictorAdaptor
 
 
 DEFAULTS = {

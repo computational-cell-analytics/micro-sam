@@ -1,9 +1,10 @@
 import copy
 import types
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.normalization import to_image
 from micro_sam.v2 import automatic_prompt_generation
@@ -106,11 +107,7 @@ def _fake_apg_predictor():
     model = torch.nn.Identity()
     model.image_size = 8
     model.model_type = "hvit_t"
-    return types.SimpleNamespace(
-        model=model,
-        mask_threshold=0.0,
-        _transforms=types.SimpleNamespace(),
-    )
+    return types.SimpleNamespace(model=model, mask_threshold=0.0, _transforms=types.SimpleNamespace())
 
 
 def test_tiled_apg_build_pool_defaults_to_one_worker_and_reuses_the_model():
@@ -376,9 +373,7 @@ def test_merge_by_score_reports_why_each_record_was_dropped():
         {"segmentation": tiny, "predicted_iou": 0.8, "stability_score": 0.8},
     ]
 
-    segmentation, reasons = merge_by_score(
-        records, shape, max_overlap=0.3, min_size=4, return_reasons=True
-    )
+    segmentation, reasons = merge_by_score(records, shape, max_overlap=0.3, min_size=4, return_reasons=True)
     # The reasons are in the order the records were given, not in merge order.
     assert reasons == ["duplicate", "kept", "too small"]
     assert set(np.unique(segmentation)) == {0, 1}
@@ -421,11 +416,7 @@ def test_merge_by_score_rejects_a_candidate_that_is_mostly_claimed():
 def test_generator_prepares_a_video_embedding_slice(monkeypatch):
     calls = []
     feature = torch.zeros((1, 4, 8, 8), dtype=torch.float32, requires_grad=True)
-    predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=1024),
-        _features=None,
-        _orig_hw=None,
-    )
+    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=1024), _features=None, _orig_hw=None)
 
     def set_slice(image_predictor, image_embeddings, i):
         calls.append((image_embeddings, i))
@@ -436,9 +427,7 @@ def test_generator_prepares_a_video_embedding_slice(monkeypatch):
         image_predictor._orig_hw = [(64, 64)]
 
     predictor.get_image_embedding = lambda: predictor._features["image_embed"]
-    monkeypatch.setattr(
-        "micro_sam.v2.automatic_prompt_generation._set_image_predictor_from_3d_embeddings", set_slice,
-    )
+    monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation._set_image_predictor_from_3d_embeddings", set_slice)
 
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._predictor = predictor
@@ -982,9 +971,7 @@ def test_merge_by_score_reports_reasons_without_changing_the_result():
     ]
 
     plain = merge_by_score(records, shape, max_overlap=0.1, min_size=4)
-    segmentation, reasons = merge_by_score(
-        records, shape, max_overlap=0.1, min_size=4, return_reasons=True,
-    )
+    segmentation, reasons = merge_by_score(records, shape, max_overlap=0.1, min_size=4, return_reasons=True)
     assert np.array_equal(plain, segmentation)
     assert reasons == ["duplicate", "kept", "too small"]
 
@@ -1193,9 +1180,7 @@ def test_volume_refinement_reprompts_every_candidate_on_its_anchor_slice(monkeyp
     segmenter, frames_seen = _volume_generator(monkeypatch, (3, *shape), predictor)
     # The gate is pinned: this test is about the re-prompt, and the refined masks below sit at IoU
     # 0.79 of the first round, which the measured 3d default of 0.85 would veto.
-    candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7},
-    )
+    candidates = _score_volume(segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7})
 
     # One pass over each anchor slice: the features are read once, then scored and refined on.
     assert frames_seen == [0, 2]
@@ -1376,9 +1361,7 @@ def test_volume_generate_runs_the_refinement_end_to_end(monkeypatch):
         },
     )
 
-    segmentation = segmenter.generate(
-        refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7}, min_size=1,
-    )
+    segmentation = segmenter.generate(refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7}, min_size=1)
 
     assert segmentation.shape == (2, *shape)
     assert sorted(np.unique(segmentation)) == [0, 1, 2]
@@ -1472,9 +1455,7 @@ def test_refined_conditioning_reaches_the_real_propagator(monkeypatch):
         ([_mask(shape, slice(20, 29), slice(20, 29))], [0.75]),
     ])
     segmenter, _ = _volume_generator(monkeypatch, (3, *shape), predictor)
-    candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7},
-    )
+    candidates = _score_volume(segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7})
 
     # One candidate alone on its frame gets a single positive and no negatives.
     single = [c for c in candidates if c["frame"] == 2]
@@ -1971,9 +1952,7 @@ def test_volume_apg_progress_reports_scoring_and_propagation(monkeypatch):
         assert threading.get_ident() == caller
         counts[-1] += n
 
-    result = segmenter.generate(
-        refinement=None, propagation_waves=1, pbar_init=initialize, pbar_update=update,
-    )
+    result = segmenter.generate(refinement=None, propagation_waves=1, pbar_init=initialize, pbar_update=update)
     assert result.shape == (3, *shape)
     assert [description for _, description in stages] == [
         "APG: deriving volume prompts", "APG: scoring anchor slices",

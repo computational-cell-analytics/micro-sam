@@ -2,9 +2,10 @@
 
 import platform
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator.annotator import annotator

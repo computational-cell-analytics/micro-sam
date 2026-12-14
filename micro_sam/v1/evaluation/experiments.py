@@ -27,9 +27,7 @@ def full_experiment_settings(
     """
     experiment_settings = []
     if use_boxes:
-        experiment_settings.append(
-            {"use_points": False, "use_boxes": True, "n_positives": 0, "n_negatives": 0}
-        )
+        experiment_settings.append({"use_points": False, "use_boxes": True, "n_positives": 0, "n_negatives": 0})
 
     # set default values for the ranges if none were passed
     if positive_range is None:

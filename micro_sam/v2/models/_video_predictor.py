@@ -6,10 +6,10 @@ from typing import Optional, Dict, Union
 import numpy as np
 from tqdm import tqdm
 
+import torch
+
 from sam2.build_sam import _load_checkpoint
 from sam2.sam2_video_predictor import SAM2VideoPredictor
-
-import torch
 
 
 # Number of recent frames whose precomputed features stay cached on the device during inference. >1
@@ -553,9 +553,7 @@ class CustomVideoPredictor(SAM2VideoPredictor):
                     inference_state["frames_tracked_per_obj"][obj_idx][frame_idx] = {"reverse": reverse}
 
             if release_stale_mask_memory:
-                self._release_stale_mask_memory(
-                    inference_state, batch_size, frame_idx, reverse, start_frame_idx,
-                )
+                self._release_stale_mask_memory(inference_state, batch_size, frame_idx, reverse, start_frame_idx)
             if len(pred_masks_per_obj) > 1:
                 all_pred_masks = torch.cat(pred_masks_per_obj, dim=0)
             else:

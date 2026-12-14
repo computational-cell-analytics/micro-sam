@@ -13,6 +13,7 @@ import imageio.v3 as imageio
 
 import napari
 from napari.utils.notifications import show_info
+
 from magicgui.widgets import Container, PushButton, Label
 
 from qtpy import QtWidgets
@@ -20,8 +21,8 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer
 
 from . import _widgets as widgets
 from ._state import AnnotatorState
-from ._titles import get_dock_title
 from ._tooltips import get_tooltip
+from ._titles import get_dock_title
 from ..util import prepare_annotation_image, read_cached_tiling
 
 

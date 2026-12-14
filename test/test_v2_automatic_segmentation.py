@@ -4,9 +4,10 @@ import warnings
 from pathlib import Path
 from contextlib import nullcontext
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
 from micro_sam.v2.postprocessing import default_postprocessing, run_multicut
@@ -159,10 +160,7 @@ def test_tiled_amg_removes_implicit_embedding_store(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
     temporary_paths, embedding_files, save_paths = _mock_tiled_amg_embeddings(monkeypatch, tmp_path)
 
-    segmenter.initialize(
-        np.zeros((4, 4), dtype="uint8"),
-        tile_shape=(4, 4), halo=(0, 0), verbose=False,
-    )
+    segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert len(temporary_paths) == 1
     assert save_paths == temporary_paths
@@ -180,10 +178,7 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
     segmenter._generate_masks_for_shape = boom
     with pytest.raises(RuntimeError, match="mask generation failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"),
-            tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files[0].closed
@@ -192,14 +187,10 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
 def test_tiled_amg_removes_implicit_store_on_encoder_error(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
-    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(
-        monkeypatch, tmp_path, fail_precompute=True,
-    )
+    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(monkeypatch, tmp_path, fail_precompute=True)
 
     with pytest.raises(RuntimeError, match="encoder failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files == []
@@ -409,23 +400,12 @@ def test_full_inference_uses_decoder_autocast(monkeypatch):
         prediction_function(lambda inputs: inputs, torch.zeros(1))
         return kwargs["output"]
 
-    monkeypatch.setattr(
-        "micro_sam.v2.instance_segmentation.autocast",
-        fake_autocast,
-    )
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
+    monkeypatch.setattr("micro_sam.v2.instance_segmentation.autocast", fake_autocast)
+    monkeypatch.setattr("torch_em.util.prediction.predict_with_halo_pipelined", fake_predict_with_halo_pipelined)
 
     model = _FakeUNETR(img_size=8)
     segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((8, 8), dtype="float32"),
-        ndim=2,
-        batch_size=1,
-        devices="cpu",
-    )
+    output = segmenter._run_full_inference(np.zeros((8, 8), dtype="float32"), ndim=2, batch_size=1, devices="cpu")
 
     assert output.shape == (5, 8, 8)
     assert autocast_devices == [torch.device("cpu")]
@@ -434,29 +414,18 @@ def test_full_inference_uses_decoder_autocast(monkeypatch):
 def test_full_inference_normalizes_each_volume_slice_independently(monkeypatch):
     from micro_sam.v2.normalization import normalize_raw
 
-    crop = np.array(
-        [[[[0.0, 1.0], [2.0, 3.0]], [[100.0, 110.0], [120.0, 130.0]]]],
-        dtype="float32",
-    )
+    crop = np.array([[[[0.0, 1.0], [2.0, 3.0]], [[100.0, 110.0], [120.0, 130.0]]]], dtype="float32")
     preprocessed = {}
 
     def fake_predict_with_halo_pipelined(**kwargs):
         preprocessed["crop"] = kwargs["preprocess"](crop)
         return kwargs["output"]
 
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
+    monkeypatch.setattr("torch_em.util.prediction.predict_with_halo_pipelined", fake_predict_with_halo_pipelined)
 
     model = _FakeUNETR(img_size=8)
     segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((2, 2, 2), dtype="float32"),
-        ndim=3,
-        batch_size=1,
-        devices="cpu",
-    )
+    output = segmenter._run_full_inference(np.zeros((2, 2, 2), dtype="float32"), ndim=3, batch_size=1, devices="cpu")
 
     expected = np.concatenate([normalize_raw(crop, axis=(-2, -1))] * 3, axis=0)
     assert output.shape == (5, 2, 2, 2)
@@ -582,9 +551,7 @@ def test_automatic_3d_ais_keeps_user_embedding_path(monkeypatch):
 def test_automatic_3d_ais_keeps_full_3d_tile_shape(monkeypatch):
     tile_shape = (1, 4, 4)
     halo = (0, 1, 1)
-    calls, _, _, _, _, _ = _stage_3d_ais(
-        monkeypatch, embedding_path=None, tile_shape=tile_shape, halo=halo,
-    )
+    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None, tile_shape=tile_shape, halo=halo)
 
     assert calls["precompute"][2]["tile_shape"] == tile_shape
     assert calls["precompute"][2]["halo"] == halo
@@ -745,9 +712,7 @@ def test_inference_device_intent():
 def test_automatic_ais_uses_same_effective_devices_for_encoder_and_decoder(
     monkeypatch, configured_device, device, devices, expected,
 ):
-    segmenter = UniSAM2InstanceSegmentation(
-        _FakeUNETR(img_size=8), device="cuda:0", inference_device=configured_device,
-    )
+    segmenter = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:0", inference_device=configured_device)
     calls, _, _, _, _, _ = _stage_3d_ais(
         monkeypatch,
         embedding_path=None,
@@ -811,9 +776,7 @@ def test_block_shape_3d_tiling_rejects_in_plane_only():
 
 def test_block_shape_3d_matches_predict_with_halo_arity():
     # predict_with_halo asserts len(block_shape) == len(halo) == ndim.
-    block, block_halo = _block_shape_and_halo(
-        (50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64),
-    )
+    block, block_halo = _block_shape_and_halo((50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64))
     assert len(block) == len(block_halo) == 3
 
 
@@ -1107,9 +1070,7 @@ def test_get_decoder_preserves_the_peft_encoder_architecture(tmp_path, monkeypat
 
     checkpoint = tmp_path / "decoder.pt"
     model_state = {"out_conv.weight": torch.zeros(5, 64, 1, 1, 1)}
-    torch.save(
-        {"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint
-    )
+    torch.save({"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint)
 
     decoder = get_decoder("hvit_l", checkpoint=checkpoint, encoder=object())
 

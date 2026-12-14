@@ -5,15 +5,18 @@ from urllib.parse import urlparse
 
 import zarr
 import z5py
-import torch
 import pytest
-import requests
 import numpy as np
+from urllib3.util.retry import Retry
+from skimage.data import binary_blobs
+
+import requests
+from requests.adapters import HTTPAdapter
+
+import torch
 
 from bioimage_cpp.segmentation import label
-from requests.adapters import HTTPAdapter
-from skimage.data import binary_blobs
-from urllib3.util.retry import Retry
+
 from micro_sam.v1.util import get_sam_model, set_precomputed
 from micro_sam.util import VIT_T_SUPPORT, SamPredictor, get_cache_directory, _compute_data_signature, _open_embeddings
 
@@ -258,9 +261,7 @@ class TestUtil(unittest.TestCase):
         # A missing tag is stale.
         self.assertTrue(run(full_cache(None), IMAGE_PREPROCESSING))
         self.assertTrue(run(full_cache(VIDEO_PREPROCESSING), VIDEO_PREPROCESSING, norm_bounds))
-        self.assertTrue(
-            run(full_cache(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds)
-        )
+        self.assertTrue(run(full_cache(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds))
 
         class PartialEmbeddings(dict):
             def __init__(self, normalization=None, norm_bounds=None):
@@ -274,9 +275,7 @@ class TestUtil(unittest.TestCase):
         self.assertTrue(run(PartialEmbeddings("minmax_per_channel"), IMAGE_PREPROCESSING))
         self.assertTrue(run(PartialEmbeddings(VIDEO_PREPROCESSING), IMAGE_PREPROCESSING))
         self.assertFalse(run(PartialEmbeddings(IMAGE_PREPROCESSING), IMAGE_PREPROCESSING))
-        self.assertFalse(
-            run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, norm_bounds)
-        )
+        self.assertFalse(run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, norm_bounds))
         self.assertTrue(
             run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds)
         )
@@ -344,9 +343,7 @@ class TestUtil(unittest.TestCase):
         def write_cache(name, tile_shape, halo):
             path = os.path.join(self.tmp_folder, name)
             f = _open_embeddings(path, mode="a")
-            _write_embedding_signature(
-                f, raw, predictor, tile_shape, halo, input_size=None, original_size=None,
-            )
+            _write_embedding_signature(f, raw, predictor, tile_shape, halo, input_size=None, original_size=None)
             getattr(f, "file", f).close()
             return path
 
@@ -639,9 +636,7 @@ class TestUtil(unittest.TestCase):
         tile_shape, halo = (256, 256), (16, 16)
 
         input_ = np.random.rand(512, 512).astype("float32")
-        embeddings = precompute_image_embeddings(
-            predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=None
-        )
+        embeddings = precompute_image_embeddings(predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=None)
         for tile_id in range(4):
             self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
 

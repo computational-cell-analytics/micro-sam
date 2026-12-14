@@ -14,9 +14,9 @@ import torch
 
 from torch_em.util.prediction import predict_with_halo
 
-from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.models.util import SemanticSAM2
 from micro_sam.v2.normalization import normalize_raw
+from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.util import (
     autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z,
     _build_sam2_backbone,
@@ -56,9 +56,7 @@ def get_semantic_model(
         if backbone != model_type[:6]:
             print(f"The checkpoint holds a '{backbone}' model, so it is used instead of '{model_type[:6]}'.")
         encoder = _build_sam2_backbone(CFG_PATHS[backbone], None, device, "images").image_encoder
-    model = SemanticSAM2(
-        encoder=encoder, num_classes=num_classes, initial_features=initial_features, device=device
-    )
+    model = SemanticSAM2(encoder=encoder, num_classes=num_classes, initial_features=initial_features, device=device)
     if model_state is not None:
         model.load_state_dict(model_state)
     model.eval()

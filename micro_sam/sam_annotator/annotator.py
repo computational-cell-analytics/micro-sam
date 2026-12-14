@@ -2,10 +2,10 @@ from typing import Optional, Tuple, Union
 
 import numpy as np
 
-import torch
-
 import napari
 from napari.utils.notifications import show_info
+
+import torch
 
 from .. import util
 from . import util as vutil

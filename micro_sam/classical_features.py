@@ -89,9 +89,7 @@ def _resize_plane(plane: np.ndarray, target_hw: Tuple[int, int]) -> np.ndarray:
     # Anti-aliased resize with pixel-center alignment, matching 'skimage.transform.resize'.
     scale = [s / t for s, t in zip(plane.shape, target_hw)]
     matrix = np.array([[scale[0], 0.0, (scale[0] - 1) / 2], [0.0, scale[1], (scale[1] - 1) / 2]])
-    return resample(
-        np.ascontiguousarray(plane), matrix, bounding_box=tuple(slice(0, t) for t in target_hw)
-    )
+    return resample(np.ascontiguousarray(plane), matrix, bounding_box=tuple(slice(0, t) for t in target_hw))
 
 
 def _filter_plane(plane: np.ndarray, features: Sequence[str], sigmas: Sequence[float]) -> list:

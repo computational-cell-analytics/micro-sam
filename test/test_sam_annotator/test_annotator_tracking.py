@@ -3,6 +3,7 @@ import platform
 import pytest
 import numpy as np
 from skimage.data import binary_blobs
+
 from napari.layers import Points, Shapes
 
 from micro_sam.v2.util import DEFAULT_MODEL
@@ -28,12 +29,7 @@ def test_annotator_tracking(make_napari_viewer_proxy):
 
     viewer = make_napari_viewer_proxy()
     # test generating image embedding, then adding micro-sam dock widgets to the GUI
-    viewer = annotator_tracking(
-        image,
-        model_type=DEFAULT_MODEL,
-        viewer=viewer,
-        return_viewer=True
-    )
+    viewer = annotator_tracking(image, model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True)
 
     check_layer_initialization(viewer, image.shape)
     viewer.close()  # must close the viewer at the end of tests

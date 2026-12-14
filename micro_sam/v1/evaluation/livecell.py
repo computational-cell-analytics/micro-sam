@@ -197,9 +197,7 @@ def run_livecell_iterative_prompting(
     predictor = get_sam_model(model_type=model_type, checkpoint_path=checkpoint)
 
     # where the predictions are saved
-    prediction_folder = os.path.join(
-        experiment_folder, "start_with_box" if start_with_box else "start_with_point"
-    )
+    prediction_folder = os.path.join(experiment_folder, "start_with_box" if start_with_box else "start_with_point")
 
     image_paths, gt_paths = _get_livecell_paths(input_folder, "test")
 
@@ -466,9 +464,5 @@ def run_livecell_evaluation() -> None:
             if args.force and os.path.exists(save_path):
                 os.remove(save_path)
 
-            results = evaluation.run_evaluation(
-                gt_paths=gt_paths,
-                prediction_paths=pred_paths,
-                save_path=save_path,
-            )
+            results = evaluation.run_evaluation(gt_paths=gt_paths, prediction_paths=pred_paths, save_path=save_path)
             print(results)

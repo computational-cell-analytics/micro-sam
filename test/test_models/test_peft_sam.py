@@ -1,7 +1,8 @@
 import unittest
 
-import torch
 import pytest
+
+import torch
 
 from micro_sam.v1.util import get_sam_model
 

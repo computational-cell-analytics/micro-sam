@@ -13,12 +13,11 @@ from torch.utils.data import DataLoader
 
 from torch_em.model.hybrid_unetr import HybridUNETR
 
+from micro_sam.v2.util import get_sam2_model
+from micro_sam.v2.models.util import CustomActivation
+from .sam2_trainer import UniSAM2Logger, UniSAM2Trainer
 from micro_sam.util import get_device, training_autocast_dtype
 from micro_sam.v2.loss.directed_distance_based import DirectedDistanceLoss
-from micro_sam.v2.models.util import CustomActivation
-from micro_sam.v2.util import get_sam2_model
-
-from .sam2_trainer import UniSAM2Logger, UniSAM2Trainer
 
 DECODER_PREFIX = "decoder."
 
@@ -98,9 +97,7 @@ class FrozenEncoderHybridUNETR(HybridUNETR):
         checkpoint_path: Optional[Union[str, os.PathLike]] = None,
         perform_range_checks: bool = True,
     ):
-        sam2 = get_sam2_model(
-            model_type=model_type, device="cpu", checkpoint_path=checkpoint_path, input_type="images",
-        )
+        sam2 = get_sam2_model(model_type=model_type, device="cpu", checkpoint_path=checkpoint_path, input_type="images")
         super().__init__(
             backbone="sam2",
             encoder=SAM2MultiScaleEncoder(sam2.image_encoder, img_size=sam2.image_size),

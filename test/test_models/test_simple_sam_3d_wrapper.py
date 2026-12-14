@@ -1,7 +1,8 @@
 import unittest
 
-import torch
 import pytest
+
+import torch
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 

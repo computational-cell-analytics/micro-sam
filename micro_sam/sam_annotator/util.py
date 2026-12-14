@@ -625,9 +625,7 @@ def scribble_layer_to_prompts(
             )
             continue
         if stroke_label not in ("positive", "negative"):
-            warnings.warn(
-                f"Unknown scribble label {stroke_label!r}; the stroke will be ignored.", stacklevel=2
-            )
+            warnings.warn(f"Unknown scribble label {stroke_label!r}; the stroke will be ignored.", stacklevel=2)
             continue
 
         vertices = np.asarray(vertices)
@@ -659,9 +657,7 @@ def scribble_layer_to_prompts(
     points, labels = [], []
     previous_model_points = {0: [], 1: []}
     for (vertices_yx, stroke_label, _, _), sample_count in zip(strokes, sample_counts):
-        sampled = _resample_scribble(
-            vertices_yx, image_shape=image_shape, spacing=spacing, n_points=sample_count
-        )
+        sampled = _resample_scribble(vertices_yx, image_shape=image_shape, spacing=spacing, n_points=sample_count)
         sam_label = 1 if stroke_label == "positive" else 0
         current_model_points = []
         for point in sampled:
@@ -796,9 +792,7 @@ def collect_frame_prompts(
     Returns:
         The prompts of the frame.
     """
-    scribble_points, scribble_labels = scribble_layer_to_prompts(
-        shape_layer, image_shape=shape, i=i, track_id=track_id
-    )
+    scribble_points, scribble_labels = scribble_layer_to_prompts(shape_layer, image_shape=shape, i=i, track_id=track_id)
     have_scribbles = len(scribble_points) > 0
     boxes, masks = shape_layer_to_prompts(shape_layer, shape, i=i, track_id=track_id)
 

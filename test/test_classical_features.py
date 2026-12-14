@@ -1,9 +1,11 @@
 import unittest
 
 import numpy as np
+
 from skimage.data import coins
 from skimage.filters import threshold_otsu
 from skimage.measure import regionprops_table
+
 from bioimage_cpp.segmentation import label
 
 from micro_sam.classical_features import (

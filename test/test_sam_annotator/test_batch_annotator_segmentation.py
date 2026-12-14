@@ -4,9 +4,10 @@ import tempfile
 
 import pytest
 import numpy as np
-from qtpy import QtWidgets
 import imageio.v3 as imageio
 from skimage.data import binary_blobs
+
+from qtpy import QtWidgets
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -65,13 +66,7 @@ def test_batch_annotator(make_napari_viewer_proxy):
 
         viewer = make_napari_viewer_proxy()
         # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = batch_annotator(
-            image_paths,
-            output_folder,
-            model_type=model_type,
-            viewer=viewer,
-            return_viewer=True,
-        )
+        viewer = batch_annotator(image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True)
 
         check_layer_initialization(viewer, (512, 512))
         viewer.close()  # must close the viewer at the end of tests
@@ -92,9 +87,7 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
         output_folder = os.path.join(tmpdir, "segmentation_results")
 
         viewer = make_napari_viewer_proxy()
-        viewer = batch_annotator(
-            image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True,
-        )
+        viewer = batch_annotator(image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True)
 
         state = AnnotatorState()
         next_image = state.widgets["batch_next"]

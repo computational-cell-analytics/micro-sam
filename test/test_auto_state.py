@@ -5,11 +5,14 @@ encoder pass) and populated with hand-built state, so the tests exercise `get_st
 the serialization helpers and the staleness guards without loading a SAM2 checkpoint.
 """
 
-import torch
 import pytest
 import numpy as np
-from bioimage_cpp.utils import Blocking
+
+import torch
+
 from sam2.utils.amg import mask_to_rle_pytorch
+
+from bioimage_cpp.utils import Blocking
 
 from micro_sam.util import _open_embeddings, _create_dataset_with_data
 from micro_sam.v2.instance_segmentation import (
@@ -110,9 +113,7 @@ def test_tiled_amg_get_set_state_roundtrip():
     tile1[2:6, 2:6] = True
     tile2 = np.zeros((16, 16), bool)
     tile2[8:12, 8:12] = True
-    segmenter = _make_tiled_amg_segmenter(
-        [[_rle_mask(tile1)], [_rle_mask(tile2)]], (16, 32), (16, 16), (0, 0),
-    )
+    segmenter = _make_tiled_amg_segmenter([[_rle_mask(tile1)], [_rle_mask(tile2)]], (16, 32), (16, 16), (0, 0))
 
     state = segmenter.get_state()
     assert state["tile_shape"] == (16, 16) and state["halo"] == (0, 0)
@@ -302,16 +303,12 @@ def test_cache_autoseg_state_ais_is_on_demand(tmp_path, monkeypatch):
 
     # Cache hit: the state is loaded from disk and no decoder is run ('decoder=None' would crash the
     # real 'initialize', so a clean return with the cached prediction proves it was reused as-is).
-    segmenter = cache_autoseg_state(
-        "ais", None, raw, None, save_path, ndim=2, model_type="hvit_t_cells", verbose=False,
-    )
+    segmenter = cache_autoseg_state("ais", None, raw, None, save_path, ndim=2, model_type="hvit_t_cells", verbose=False)
     assert initialize_calls == []
     assert np.array_equal(segmenter.get_state()["prediction"], prediction)
 
     # Stale cache (different model): recomputed on demand instead of silently reusing the wrong state.
-    cache_autoseg_state(
-        "ais", None, raw, None, save_path, ndim=2, model_type="hvit_t_other", verbose=False,
-    )
+    cache_autoseg_state("ais", None, raw, None, save_path, ndim=2, model_type="hvit_t_other", verbose=False)
     assert initialize_calls == [True]
 
 
@@ -328,12 +325,8 @@ def test_cache_ais_state_forwards_the_selected_devices(tmp_path, monkeypatch, de
         segmenter.initialize = lambda *args, **kwargs: None
         return segmenter
 
-    monkeypatch.setattr(
-        "micro_sam.v2.instance_segmentation.get_unisam2_segmentation_generator", fake_generator
-    )
-    ps._cache_ais_state_v2(
-        None, np.zeros((8, 8), dtype="uint8"), None, None, ndim=2, devices=devices, verbose=False,
-    )
+    monkeypatch.setattr("micro_sam.v2.instance_segmentation.get_unisam2_segmentation_generator", fake_generator)
+    ps._cache_ais_state_v2(None, np.zeros((8, 8), dtype="uint8"), None, None, ndim=2, devices=devices, verbose=False)
 
     assert captured["inference_device"] == expected
 

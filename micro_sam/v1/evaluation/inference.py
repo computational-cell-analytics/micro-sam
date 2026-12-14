@@ -9,9 +9,10 @@ from typing import Any, Dict, List, Optional, Union, Tuple
 import numpy as np
 from tqdm import tqdm
 import imageio.v3 as imageio
-from segment_anything import SamPredictor
 
 import torch
+
+from segment_anything import SamPredictor
 
 from bioimage_cpp.segmentation import label as connected_components, relabel_sequential
 
@@ -81,9 +82,7 @@ def _get_batched_prompts(gt, gt_ids, use_points, use_boxes, n_positives, n_negat
     bbox_coordinates = [bbox_coordinates[gt_id] for gt_id in gt_ids]
     masks = util.segmentation_to_one_hot(gt.astype("int64"), gt_ids)
 
-    points, point_labels, boxes, _ = prompt_generator(
-        masks, bbox_coordinates, center_coordinates
-    )
+    points, point_labels, boxes, _ = prompt_generator(masks, bbox_coordinates, center_coordinates)
 
     def to_numpy(x):
         if x is None:
@@ -244,9 +243,7 @@ def _get_prompt_caching(prompt_save_dir, use_points, use_boxes, n_positives, n_n
         cached_point_prompts, save_point_prompts, point_prompt_save_path = get_prompt_type_caching(
             use_points, f"points-p{n_positives}-n{n_negatives}.pkl"
         )
-        cached_box_prompts, save_box_prompts, box_prompt_save_path = get_prompt_type_caching(
-            use_boxes, "boxes.pkl"
-        )
+        cached_box_prompts, save_box_prompts, box_prompt_save_path = get_prompt_type_caching(use_boxes, "boxes.pkl")
 
     return (
         cached_point_prompts, save_point_prompts, point_prompt_save_path,

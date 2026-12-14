@@ -12,9 +12,8 @@ import imageio.v3 as imageio
 
 import torch
 from torch.optim import Optimizer
-from torch.utils.data import random_split
-from torch.utils.data import DataLoader, Dataset
 from torch.optim.lr_scheduler import _LRScheduler
+from torch.utils.data import DataLoader, Dataset, random_split
 
 try:
     from qtpy.QtCore import QObject
@@ -407,9 +406,7 @@ def export_instance_segmentation_model(
     decoder_state = OrderedDict([(k, v) for k, v in trained_state.items() if not k.startswith("encoder")])
 
     # Load the original state of the model that was used as the basis of instance segmentation training.
-    predictor = get_sam_model(
-        model_type=model_type, checkpoint_path=initial_checkpoint_path, device="cpu",
-    )
+    predictor = get_sam_model(model_type=model_type, checkpoint_path=initial_checkpoint_path, device="cpu")
     model_state = OrderedDict(predictor.model.state_dict())
 
     # Replace the image encoder weights with the trained ones.
