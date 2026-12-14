@@ -6,9 +6,8 @@ import numpy as np
 import micro_sam.util as util
 import micro_sam.v2.util as v2_util
 import micro_sam.sam_annotator._widgets as widgets
-from micro_sam.v2.util import VRAM_BATCH_SIZES
 
-LARGE_GPU = VRAM_BATCH_SIZES[80]["hvit_t"]
+LARGE_GPU = v2_util.VRAM_BATCH_SIZES[80]["hvit_t"]
 
 
 class _FakeSpinBox:

@@ -252,9 +252,7 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
     with tempfile.TemporaryDirectory() as tmpdir:
         output_folder = os.path.join(tmpdir, "results")
         viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
-        )
+        viewer = batch_pixel_classifier(images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True)
         state = AnnotatorState()
         assert "segmentation" not in viewer.layers  # pixel classification needs no segmentation layer
         viewer.layers["annotations"].data = ann

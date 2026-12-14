@@ -8,8 +8,8 @@ import torch
 
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
-from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
 from micro_sam.sam_annotator.annotator import annotator, Annotator
+from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
 
 
 @pytest.mark.gui

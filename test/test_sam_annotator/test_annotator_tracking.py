@@ -10,8 +10,8 @@ from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator import annotator_tracking
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
-from micro_sam.sam_annotator._widgets import AutoTrackWidget, EmbeddingWidget
 from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
+from micro_sam.sam_annotator._widgets import AutoTrackWidget, EmbeddingWidget
 
 
 @pytest.mark.gui
