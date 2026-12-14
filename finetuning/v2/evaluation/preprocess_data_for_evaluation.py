@@ -2,6 +2,12 @@
 the test crops (eval_crops.json), the tuning crops (tuning_crops.json), the mock 2d slices of the 3d nucleus sets and
 the size bound of the slivers (sliver_sizes.json). All data preparation of the evaluation is in this script.
 
+Shrunk copies ('--downscale'): the datasets in XY_DOWNSCALE have objects that are much larger in y and x than the
+objects of the training data. The evaluation reads a copy of their data that is shrunk in y and x by the given factor
+(`common.DOWNSCALED_DATASETS`), for every method, and scores it against the labels shrunk by the same factor. The raw
+data is shrunk with linear interpolation, the labels with the nearest neighbor. The z axis stays as it is. The copy is
+written once per volume to `common.DOWNSCALED_ROOT`. Write it first: the crops and the sliver sizes are computed on it.
+
 Instance labels ('--instance_labels'): the 3d mitochondria datasets in `common.NECK_WATERSHED_DATASETS` have semantic
 labels, where mitochondria that touch are one connected component. The neck watershed separates them
 (`split_at_necks`):
@@ -35,7 +41,9 @@ plotting scripts. The rule for one dataset (RULE):
    scored objects than the given number is left out too. Slivers are not scored (`common.find_slivers`).
    The datasets in SEAM_DATASETS have labels from an automatic segmentation that was made in blocks. At some block
    faces the id of an object changes, so the object is cut in two. A tile with such a seam is left out
-   (`has_seam`).
+   (`has_seam`). The datasets in MIN_CONTRAST_TO_NOISE have a part of very noisy acquisitions. There a tile whose
+   objects stand out from the background by less than the given number of noise units is left out
+   (`contrast_to_noise`). The measure uses the raw data and the labels only, never a prediction.
 7. The EM panels keep a limited number of tiles, the ones with the most objects: 25 per neurite dataset, shared
    over its volumes in proportion to their tiles (at least one each), and 16 per volume for the organelles.
 
@@ -68,6 +76,7 @@ Sliver sizes ('--sliver_sizes'): see SLIVER_RULE. They are measured on the crops
 for a dataset whose test or tuning crops change.
 
 The full data preparation, in this order. Each step reads the results of the steps before it:
+    python preprocess_data_for_evaluation.py --downscale          # 0. shrunk copies of the datasets with large objects
     python preprocess_data_for_evaluation.py --instance_labels    # 1. instance labels of the semantic 3d labels
     python preprocess_data_for_evaluation.py                      # 2. 3d test crops (eval_crops.json)
     python preprocess_data_for_evaluation.py --split val          # 3. 3d tuning crops (tuning_crops.json)
@@ -77,7 +86,7 @@ The full data preparation, in this order. Each step reads the results of the ste
     python preprocess_data_for_evaluation.py -d mitolab_tem probtem tnbc_mito perez_mito cardiomyocyte_tem_mito
                                                                   # 7. 2d EM test crops (eval_crops.json)
 The JSON files are part of the repository, so a rerun is needed only when the data or a rule changes. Steps 1 and 4
-write to the data root and are needed once per data root.
+write to the data root and are needed once per data root, as is step 0.
 
 Usage examples:
     python preprocess_data_for_evaluation.py --instance_labels
@@ -107,11 +116,11 @@ from skimage.segmentation import watershed
 
 from common import (
     DATA_ROOT, DATASET_SPACING, DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_2D_TUNING_ONLY, DATASETS_3D, DATASETS_3D_LM,
-    DATASETS_DENSE, MIN_OBJECT_SIZE_2D, MOCK_2D_ROOTS,
+    DATASETS_DENSE, DOWNSCALED_DATASETS, MIN_OBJECT_SIZE_2D, MOCK_2D_ROOTS,
     EVAL_CROPS, GT_MIN_SIZE_2D, NECK_WATERSHED_DATASETS, SLIVER_DATASETS, SLIVER_FRACTION, SLIVER_SIZES, TUNING_CROPS,
-    VAL_Z_RANGE, _read_crops, _read_window, cut_objects, drop_severed_objects, em_roi, get_data_paths, has_val_split,
-    instance_labels_path, load_data, load_evaluation_sample_2d, load_evaluation_sample_3d, load_image, load_volume,
-    object_sizes, open_file, read_2d, sorted_path_pairs, val_z_range,
+    VAL_Z_RANGE, _read_crops, _read_window, cut_objects, downscaled_path, drop_severed_objects, em_roi, get_data_paths,
+    has_val_split, instance_labels_path, load_data, load_evaluation_sample_2d, load_evaluation_sample_3d, load_image,
+    load_volume, object_sizes, open_file, original_data_paths, read_2d, sorted_path_pairs, val_z_range,
 )
 from parameter_search import FAMILY_IN_DOMAIN, PIPELINE_CROP_3D, data_type, search_datasets
 
@@ -125,6 +134,14 @@ CROP_SHAPE = (64, 512, 512)
 MIN_RUN_DEPTH = 16
 # The fewest scored objects of a tile, for datasets with few and large objects per tile.
 MIN_SCORED_OBJECTS = {"plantseg_root": 5}
+# The lowest contrast to noise of a tile, for datasets with a part of very noisy acquisitions. Most BlastoSPIM test
+# volumes (series Blast and F) have a contrast to noise of 4.7 to 115; the series H and M and the volumes F2_012 and
+# F9_071 have 1.4 to 3.7, so their nuclei can hardly be told from the background. See `contrast_to_noise`.
+MIN_CONTRAST_TO_NOISE = {"blastospim": 4.0}
+# The factor that shrinks y and x of a dataset whose objects are much larger than in the training data. The BBBC032
+# nuclei are about 114 pixels wide in y and x, so micro-sam2 breaks them into pieces or misses them; shrunk by 3 they
+# are about 38 pixels wide, as in the training data. See `write_downscaled`.
+XY_DOWNSCALE = {"bbbc032": 3}
 # The datasets where a tile with a label seam is left out. A seam is a y or x plane where the labelled voxel pairs
 # across the plane with two different ids are more than SEAM_MIN_FRACTION of all labelled pairs, and more than
 # SEAM_RATIO times the largest fraction of the SEAM_NEIGHBORS planes on each side plus SEAM_OFFSET. The z axis is
@@ -199,6 +216,8 @@ RULE = (
     "dataset are left out, "
     "and for plantseg_root also tiles with fewer than 5 objects that are no slivers. "
     "For zebrafinch_j0126 a tile with a label seam is left out: a y or x plane where the ids of many objects change. "
+    "For blastospim a tile with a contrast to noise below 4 is left out: the median of the nuclei minus the median "
+    "of the background, divided by 1.4826 times the median absolute deviation of the background. "
     "At most 25 tiles per neurite dataset and 16 per organelle volume are kept, the ones with "
     "the most objects. The note of a dataset gives its numbers."
 )
@@ -343,6 +362,25 @@ def split_at_necks(mask, spacing, pool):
             region[pieces == piece] = next_id
             next_id += 1
     return instances, n_components, n_split
+
+
+def write_downscaled(dataset_name, data_root):
+    """Write the copy of the volumes of a dataset that is shrunk in y and x by its factor in XY_DOWNSCALE."""
+    factor = XY_DOWNSCALE[dataset_name]
+    zoom = (1, 1 / factor, 1 / factor)
+    for raw_path, label_path in zip(*original_data_paths(dataset_name, data_root)):
+        raw, labels = load_image(raw_path), load_image(label_path)
+        raw = ndimage.zoom(np.asarray(raw).astype(raw.dtype.newbyteorder("=")), zoom, order=1)
+        labels = ndimage.zoom(np.asarray(labels).astype(labels.dtype.newbyteorder("=")), zoom, order=0)
+        path = downscaled_path(dataset_name, raw_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # The file gets its name when it is complete.
+        with h5py.File(f"{path}.incomplete", "w") as f:
+            for key, data in (("raw", raw), ("labels", labels)):
+                f.create_dataset(key, data=data, compression="gzip", chunks=(1,) + data.shape[1:])
+            f.attrs.update({"xy_factor": factor, "source_raw": raw_path, "source_labels": label_path})
+        os.replace(f"{path}.incomplete", path)
+        print(f"{dataset_name}: {os.path.basename(raw_path)} shrunk to {raw.shape}, {len(np.unique(labels)) - 1} ids.")
 
 
 def write_instance_labels(dataset_name, data_root, pool):
@@ -593,11 +631,27 @@ def has_seam(labels):
     return False
 
 
-def check_tile(paths, z_range, start, shape, find_blank, split, find_seam=False):
+def contrast_to_noise(raw, labels):
+    """The contrast of the objects to the background, in units of the background noise.
+
+    The contrast is the median of the objects minus the median of the background. The noise is the median absolute
+    deviation of the background, scaled by 1.4826 to the standard deviation of a normal distribution. Both are
+    robust to the few bright or saturated voxels. A tile without background or without noise gets infinity.
+    """
+    background, objects = raw[labels == 0], raw[labels != 0]
+    if background.size == 0 or objects.size == 0:
+        return float("inf")
+    center = np.median(background)
+    noise = 1.4826 * float(np.median(np.abs(background - center)))
+    return float("inf") if noise == 0 else float((np.median(objects) - center) / noise)
+
+
+def check_tile(paths, z_range, start, shape, find_blank, split, find_seam=False, find_contrast=False):
     """Load a tile as the evaluation does.
 
     Return its object count, its scored depth, if it has a blank section, for each object its size and if a
-    face of the tile cuts it, and if the tile has a label seam (only searched with 'find_seam').
+    face of the tile cuts it, if the tile has a label seam (only searched with 'find_seam') and its contrast to
+    noise (only measured with 'find_contrast', else None).
     """
     raw, labels, _ = load_evaluation_sample_3d(
         *paths, crop_shape=shape, z_range=z_range, split=split, crop_start=start
@@ -605,7 +659,11 @@ def check_tile(paths, z_range, start, shape, find_blank, split, find_seam=False)
     sections = raw.reshape(len(raw), -1)
     has_blank = bool(find_blank and (sections.min(axis=1) == sections.max(axis=1)).any())
     ids, sizes = object_sizes(labels)
-    return len(ids), len(raw), has_blank, sizes, np.isin(ids, cut_objects(labels)), find_seam and has_seam(labels)
+    contrast = contrast_to_noise(raw, labels) if find_contrast else None
+    return (
+        len(ids), len(raw), has_blank, sizes, np.isin(ids, cut_objects(labels)), find_seam and has_seam(labels),
+        contrast,
+    )
 
 
 def keep_scored(tiles, objects, min_scored):
@@ -727,6 +785,7 @@ def place_crops(dataset_name, split, group, data_root, pool):
     find_blank = dataset_name not in DATASETS_3D_LM
     find_core = data_type(dataset_name) == "dense"
     find_seam = dataset_name in SEAM_DATASETS
+    min_contrast = MIN_CONTRAST_TO_NOISE.get(dataset_name)
     left_out = TUNING_VOLUMES_LEFT_OUT.get(dataset_name, ()) if split == "val" else ()
     volumes = split_volumes(dataset_name, data_root, split)
     jobs, blank_sections, n_short_runs, cores = [], {}, 0, {}
@@ -743,11 +802,14 @@ def place_crops(dataset_name, split, group, data_root, pool):
             blank_sections[name] = in_box
             n_short_runs += len(in_box) + 1 - len(z_runs(box[0], blank))
         for start, shape in place_tiles(box, blank):
-            job = pool.submit(check_tile, paths, z_range, start, shape, find_blank, split, find_seam)
+            job = pool.submit(
+                check_tile, paths, z_range, start, shape, find_blank, split, find_seam, min_contrast is not None
+            )
             jobs.append((name, start, shape, job))
     tiles, depths, objects, n_empty, n_blank, n_thin, n_seam = [], {}, {}, 0, 0, 0, 0
+    low_contrast = []
     for name, start, shape, job in jobs:
-        n_objects, depth, has_blank, sizes, is_cut, seam = job.result()
+        n_objects, depth, has_blank, sizes, is_cut, seam, contrast = job.result()
         if n_objects == 0:
             n_empty += 1
         elif has_blank:
@@ -756,6 +818,8 @@ def place_crops(dataset_name, split, group, data_root, pool):
             n_thin += 1
         elif seam:
             n_seam += 1
+        elif min_contrast is not None and contrast < min_contrast:
+            low_contrast.append(name)
         else:
             tiles.append((n_objects, name, start, shape))
             depths[(name, start)] = depth
@@ -786,6 +850,12 @@ def place_crops(dataset_name, split, group, data_root, pool):
         note = f"{note[:-1]}, {n_counted - len(counted)} with fewer than {min_scored} scored objects."
     if find_seam:
         note = f"{note[:-1]}, {n_seam} with a label seam."
+    if min_contrast is not None:
+        volumes_left_out = sorted({name.split("_image_")[0] for name in low_contrast})
+        note = (
+            f"{note[:-1]}, {len(low_contrast)} with a contrast to noise below {min_contrast} "
+            f"(volumes {', '.join(volumes_left_out)})."
+        )
     if cores:
         note += f" Labelled core (z, y, x ranges): {json.dumps(cores)}."
     if blank_sections:
@@ -1124,6 +1194,17 @@ def run_instance_labels(args, parser, pool):
         write_instance_labels(dataset_name, args.input_path, pool)
 
 
+def run_downscale(args, parser, pool):
+    """Write the shrunk copies of the datasets with large objects."""
+    if set(XY_DOWNSCALE) != set(DOWNSCALED_DATASETS):
+        raise RuntimeError("XY_DOWNSCALE and common.DOWNSCALED_DATASETS name different datasets.")
+    unknown = sorted(set(args.datasets or []) - set(XY_DOWNSCALE))
+    if unknown:
+        parser.error(f"These datasets are not shrunk: {unknown}.")
+    for dataset_name in args.datasets or XY_DOWNSCALE:
+        write_downscaled(dataset_name, args.input_path)
+
+
 def run_mock_2d(args, parser, pool):
     """Write the mock 2d slices of the 3d volumes: tuning slices, and test slices for the nucleus sets."""
     unknown = sorted(set(args.datasets or []) - set(MOCK_2D_ROOTS))
@@ -1174,6 +1255,7 @@ def run_crops(args, parser, pool, groups):
 def main():
     groups = {"test": main_figure_datasets(), "val": tuning_datasets()}
     steps = {
+        "downscale": (run_downscale, "Write the shrunk copies of the datasets with large objects."),
         "instance_labels": (run_instance_labels, "Write the instance labels of the semantic 3d labels (both splits)."),
         "mock_2d": (run_mock_2d, "Write the mock 2d slices of the 3d nucleus, mitochondria and neurite sets."),
         "tuning_crops_2d": (run_tuning_crops_2d, "Place the 2d tuning crops."),

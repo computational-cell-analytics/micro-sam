@@ -19,7 +19,9 @@ from torch_em.util.segmentation import size_filter
 from bioimage_cpp.segmentation import label as connected_components
 
 from micro_sam.v2.normalization import to_image
-from micro_sam.util import segmentation_to_one_hot, mask_data_to_segmentation
+from micro_sam.util import (
+    mask_data_to_segmentation, object_overlaps, object_overlaps_path, save_object_overlaps, segmentation_to_one_hot,
+)
 from micro_sam.prompt_generators import CenterIterativePromptGenerator, IterativePromptGenerator
 from micro_sam.v1.evaluation.inference import (
     _get_batched_prompts, _get_batched_iterative_prompts, _save_segmentation,
@@ -263,6 +265,8 @@ def _run_interactive_segmentation_2d_per_image(
             point_labels = next_labels
 
         _save_segmentation(masks=torch.from_numpy(masks), prediction_path=prediction_paths[iteration])
+        # Each mask is scored against its own object, see 'object_overlaps'.
+        save_object_overlaps(object_overlaps(masks, sampled_binary_y), prediction_paths[iteration])
 
 
 def get_prediction_dir_2d(
@@ -360,7 +364,9 @@ def run_interactive_segmentation_2d(
 
         # We skip the images that have already been segmented
         prediction_paths = [os.path.join(prediction_dir, f"iteration{i:02}", image_name) for i in range(n_iterations)]
-        if all(os.path.exists(prediction_path) for prediction_path in prediction_paths):
+        if all(
+            os.path.exists(path) and os.path.exists(object_overlaps_path(path)) for path in prediction_paths
+        ):
             continue
 
         if image_key is None:
@@ -464,6 +470,7 @@ def run_interactive_segmentation_3d(
     seed: int = 0,
     correction_margin: float = 0.0,
     click_protocol: str = "random",
+    valid_roi: Optional[np.ndarray] = None,
 ) -> str:
     """Run interactive segmentation on 3d inputs using Segment Anything 2.
 
@@ -489,6 +496,8 @@ def run_interactive_segmentation_3d(
             for the next correction click is chosen. 0 chooses among all slices of the object.
         click_protocol: The correction clicks on the worst slice of an object: 'random' samples them at random
             positions in the error regions, 'center' places them at the centers of the largest error regions.
+        valid_roi: Optional mask of the annotated region. The object counts that are saved next to each
+            segmentation (see `micro_sam.util.object_overlaps`) count the predicted masks only inside it.
 
     Returns:
         The folder where segmentations are stored.
@@ -496,7 +505,7 @@ def run_interactive_segmentation_3d(
     prediction_dir, prediction_paths = get_prediction_paths_3d(
         prediction_dir, prediction_fname, start_with_box_prompt, n_iterations
     )
-    if all([os.path.exists(_path) for _path in prediction_paths]):
+    if all(os.path.exists(_path) and os.path.exists(object_overlaps_path(_path)) for _path in prediction_paths):
         cached = imageio.imread(prediction_paths[0])
         if cached.shape == labels.shape:
             print(f"The results are stored at '{prediction_dir}'.")
@@ -549,6 +558,8 @@ def run_interactive_segmentation_3d(
     segmentation = [np.zeros(labels.shape, dtype="uint64") for _ in range(n_iterations)]
     # The area of the object that holds each label, per iteration, to resolve overlaps.
     areas = [np.full(int(max(gt_ids, default=0)) + 1, np.inf) for _ in range(n_iterations)]
+    # The counts of each object and iteration, to score each mask against its own object.
+    overlaps = [[] for _ in range(n_iterations)]
     for gt_id in tqdm(gt_ids, desc="Segmenting per object in the volume"):
         _per_iter_segmentation = _run_interactive_segmentation_3d_per_object(
             gt_ids=gt_id,
@@ -569,8 +580,10 @@ def run_interactive_segmentation_3d(
         # Merge the incoming object. Where objects overlap, the smaller one is kept, as in the 2d
         # evaluation (see 'mask_data_to_segmentation'). Adding the labels would turn an overlap into the
         # sum of both ids, i.e. into a third object.
+        gt_mask = (labels == gt_id)[None]
         for _iter in range(n_iterations):
             mask = _per_iter_segmentation[_iter] > 0
+            overlaps[_iter].append(object_overlaps(mask[None], gt_mask, valid_roi))
             area = mask.sum()
             existing = segmentation[_iter][mask]
             segmentation[_iter][mask] = np.where(areas[_iter][existing] > area, gt_id, existing)
@@ -583,6 +596,9 @@ def run_interactive_segmentation_3d(
         partial_path = Path(prediction_path).with_suffix(".partial.tif")
         imageio.imwrite(partial_path, segmentation[i], compression="zlib")
         os.replace(partial_path, prediction_path)
+        save_object_overlaps(
+            np.concatenate(overlaps[i]) if overlaps[i] else np.zeros((0, 3), dtype="int64"), prediction_path
+        )
 
     return prediction_dir
 

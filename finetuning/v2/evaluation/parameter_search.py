@@ -133,12 +133,14 @@ APG_GRID_3D = {
 # keeps 3 values of 'candidate_threshold' and 'sigma', which were flat in the v6 sweeps. Each proposal
 # group costs a SAM2 pass, so this is 45 groups. The selection axes are cheap and dense. The refinement
 # is off: a refined selection re-prompts SAM2, so it is compared on the best configurations afterwards.
+# The sparse 'density_threshold' goes up to 80 and 'sigma' down to 0.15 (2026-12-09): the searches for the decoders on
+# frozen encoders chose 30 to 50 and 0.25, which were the edge of the grid or past it.
 BROAD_GRIDS_2D = {
     "sparse": {
         "foreground_threshold": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
-        "density_threshold": [2.5, 5.0, 10.0, 20.0, 30.0, 40.0],
+        "density_threshold": [5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 65.0, 80.0],
         "min_size": [10, 25, 50, 100, 200, 500],
-        "sigma": [0.25, 0.5, 1.0, 2.0],
+        "sigma": [0.15, 0.25, 0.5, 1.0, 2.0],
         "n_iter": [50, 100, 200],
         "dt": [0.25, 0.5, 1.0, 2.0],
         "foreground_weight": [0.0, 0.25, 0.5, 0.65, 0.75, 0.9, 1.0],
@@ -166,10 +168,12 @@ BROAD_GRIDS_2D = {
 # (see `apg_3d_base_stages`). Its 'foreground_threshold' and 'sigma' keep the values around the earlier
 # 3d defaults and the 2d winners, which makes 90 combos. 'propagation_waves' only acts on tiled volumes, so it
 # is not swept.
+# The sparse 'density_threshold' goes up to 160 and the dense 'beta' down to 0.2 (2026-12-09): the searches for the
+# decoders on frozen encoders chose 30 to 80 and 0.3 to 0.4, which reached the edge of the grid.
 BROAD_GRIDS_3D = {
     "sparse_3d": {
         "foreground_threshold": [0.3, 0.4, 0.5, 0.6, 0.7],
-        "density_threshold": [5.0, 10.0, 20.0, 30.0, 50.0, 80.0],
+        "density_threshold": [10.0, 20.0, 30.0, 50.0, 80.0, 120.0, 160.0],
         "min_size": [25, 50, 100, 200, 500, 1000],
         "sigma": [0.15, 0.25, 0.5, 1.0],
         "n_iter": [50, 100, 200, 400],
@@ -177,7 +181,7 @@ BROAD_GRIDS_3D = {
         "foreground_weight": [0.0, 0.25, 0.5, 0.65, 0.75, 0.9, 1.0],
     },
     "dense": {
-        "beta": [0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+        "beta": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
         "density_threshold": [1.0, 2.0, 3.0, 5.0, 10.0],
         "sigma": [0.25, 0.5, 1.0, 2.0],
         "n_iter": [12, 25, 50, 100],
