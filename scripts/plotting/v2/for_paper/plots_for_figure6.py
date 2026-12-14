@@ -14,11 +14,17 @@ The figure compares 3d automatic and interactive segmentation of EM mitochondria
 
 The combined figure 'figure_6' puts the four plots together as panels a-e, as Figure 3, in 'figures/final'.
 
+'spheroid_exploded' (in 'automatic/qualitative') is not yet part of the combined figure: the cells and the nuclei of
+the whole FIB-SEM spheroid of the Beghin lab (the export in SPHEROID_SEGMENTATION), as an exploded view, the cells
+translucent in pastel colours and each nucleus solid inside its cell. Render it on a GPU node with
+'--render spheroid_exploded' first.
+
 Usage:
 
     python plots_for_figure6.py
     python plots_for_figure6.py --only automatic_3d
     python plots_for_figure6.py --only figure_6
+    python plots_for_figure6.py --render spheroid_exploded  # on a GPU node, then --only spheroid_exploded
 
 The inputs are the EM organelle tables in 'figures', see 'collect_em_organelle_results.py' and
 'collect_em_interactive_results.py' in the control folder of the baselines_2d experiment, and the regions,
@@ -458,6 +464,90 @@ def crop_white(image, margin=8):
     return image[r0:rows.max() + margin, c0:columns.max() + margin], np.array([c0, r0])
 
 
+# The exploded view of the cells and nuclei of the whole FIB-SEM spheroid (Beghin lab), at s3 of the export.
+SPHEROID_SEGMENTATION = (
+    "/mnt/vast-nhr/projects/cidas/cca/data/beghin_data/PF_Dish_C_pin3new_Spheroid3_segmentation.ome.zarr"
+)
+SPHEROID_EXPLODED_RENDERS = os.path.join(OUTPUT_DIR, "spheroid_exploded")
+SPHEROID_LEVEL = "s3"
+# The z spacing over the xy spacing at s3 (400 / 265.6 nm).
+SPHEROID_Z_SCALE = 400 / 265.6
+# Each cell moves away from the centre of the spheroid by this share of its distance to it.
+SPHEROID_SPREAD = 1.2
+SPHEROID_CELL_OPACITY = 0.3
+SPHEROID_NUCLEUS_RGB = np.array([0.95, 0.95, 0.97])
+SPHEROID_RENDER_SIZE = (1800, 1800)
+
+
+def spheroid_labels():
+    """The cells and the nuclei of the spheroid without the objects that the export excludes: both for the nucleus
+    fragments and artifacts, only the nucleus for the cells whose nucleus is only a seed."""
+    import zarr
+    root = zarr.open_group(SPHEROID_SEGMENTATION, mode="r")
+    cells, nuclei = root[f"cells/{SPHEROID_LEVEL}"][:], root[f"nuclei/{SPHEROID_LEVEL}"][:]
+    both = [e["id"] for e in root.attrs["excluded"] if e["exclude"] == "nucleus and cell"]
+    nucleus_only = [e["id"] for e in root.attrs["excluded"] if e["exclude"] == "nucleus"]
+    cells[np.isin(cells, both)] = 0
+    nuclei[np.isin(nuclei, both + nucleus_only)] = 0
+    return cells, nuclei
+
+
+def spheroid_meshes(labels, colors):
+    """One surface per object, as a dict from the id to the mesh."""
+    from plots_for_figure1 import d_colored_mesh
+    mesh = d_colored_mesh(labels, colors, SPHEROID_Z_SCALE)
+    ids = np.asarray(mesh.cell_data["label"])
+    return {
+        int(i): mesh.extract_cells(np.flatnonzero(ids == i)).extract_surface(algorithm="dataset_surface")
+        for i in np.unique(ids)
+    }
+
+
+def render_spheroid_exploded():
+    """Render the exploded view of the spheroid (GPU node): the cells in pastel colours that differ between
+    neighbours, translucent, and the nuclei solid; a nucleus moves with its cell (it has the id of its cell)."""
+    import pyvista as pv
+    from plots_for_figure1 import d_distinct_colors, d_near_pairs, d_screenshot, d_separate, d_view
+    os.makedirs(SPHEROID_EXPLODED_RENDERS, exist_ok=True)
+    cells, nuclei = spheroid_labels()
+    colors = d_distinct_colors(int(cells.max()), d_near_pairs(cells[::2, ::2, ::2])) * 0.55 + 0.45
+    cell_meshes = spheroid_meshes(d_separate(cells)[0], colors)
+    nucleus_meshes = spheroid_meshes(nuclei, np.tile(SPHEROID_NUCLEUS_RGB, (int(nuclei.max()) + 1, 1)))
+    centre = np.mean([mesh.center for mesh in cell_meshes.values()], axis=0)
+    shifts = {i: (np.asarray(mesh.center) - centre) * SPHEROID_SPREAD for i, mesh in cell_meshes.items()}
+    parts = [(mesh.translate(shifts[i], inplace=False), SPHEROID_CELL_OPACITY) for i, mesh in cell_meshes.items()]
+    parts += [(mesh.translate(shifts[i], inplace=False), 1.0) for i, mesh in nucleus_meshes.items() if i in shifts]
+    bounds = pv.merge([mesh for mesh, _ in parts]).bounds
+    middle = np.array([(bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2, (bounds[4] + bounds[5]) / 2])
+    width, height = SPHEROID_RENDER_SIZE
+    plotter = pv.Plotter(off_screen=True, window_size=(2 * width, 2 * height), lighting="light kit")
+    plotter.set_background("white")
+    for mesh, opacity in parts:
+        plotter.add_mesh(
+            mesh, scalars="rgb", rgb=True, smooth_shading=True, specular=0.25 if opacity < 1 else 0.4,
+            specular_power=25, ambient=0.3, diffuse=0.8, show_scalar_bar=False, opacity=opacity
+        )
+    plotter.camera.focal_point = middle
+    plotter.camera.position = middle + 1000 * d_view(25, -55)[0]
+    plotter.camera.up = (0, 0, 1)
+    plotter.camera.view_angle = 20
+    plotter.reset_camera(bounds=bounds)
+    image = d_screenshot(plotter, SPHEROID_RENDER_SIZE)
+    plotter.close()
+    Image.fromarray(crop_white(image, margin=20)[0]).save(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png"))
+
+
+def plot_spheroid_exploded(region=None):
+    """The exploded view of the spheroid alone, from its render."""
+    image = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png"))
+    width = 3.0
+    fig = fig2.new_figure(width * image.shape[0] / image.shape[1], region)
+    ax = fig.add_axes([(fig2.FIGURE_WIDTH - width) / 2 / fig2.FIGURE_WIDTH, 0, width / fig2.FIGURE_WIDTH, 1])
+    ax.imshow(image)
+    ax.axis("off")
+    return fig
+
+
 # The plots in their order in the combined figure, with their kind and style.
 PLOTS = {
     "automatic_3d": ("automatic", "quantitative", plot_automatic),
@@ -466,6 +556,9 @@ PLOTS = {
     "interactive_3d_qualitative": ("interactive", "qualitative", plot_interactive_qualitative),
 }
 COMBINED_NAME = "figure_6"
+# The plots that are not yet part of the combined figure, and the renders behind them.
+STANDALONE_PLOTS = {"spheroid_exploded": ("automatic", "qualitative", plot_spheroid_exploded)}
+RENDERS = {"spheroid_exploded": render_spheroid_exploded}
 
 
 def make_plot(name, region=None, compact=False):
@@ -475,16 +568,24 @@ def make_plot(name, region=None, compact=False):
 
 
 def main():
-    names = list(PLOTS) + [COMBINED_NAME]
+    names = list(PLOTS) + list(STANDALONE_PLOTS) + [COMBINED_NAME]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", nargs="+", choices=names, default=names, help="Make only these plots.")
+    parser.add_argument("--render", nargs="+", choices=list(RENDERS), help="Make these renders (on a GPU node).")
     args = parser.parse_args()
+    if args.render:
+        for name in args.render:
+            RENDERS[name]()
+        return
     set_style()
     fig2.check_style()
     fig2.OUTPUT_DIR = OUTPUT_DIR
     for name, (kind, style, _) in PLOTS.items():
         if name in args.only:
             fig2.save_figure(make_plot(name), name, kind, style)
+    for name, (kind, style, plot) in STANDALONE_PLOTS.items():
+        if name in args.only and os.path.exists(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png")):
+            fig2.save_figure(plot(), name, kind, style)
     if COMBINED_NAME in args.only:
         fig2.save_combined(*fig2.plot_figure(PLOTS, make_plot), name=COMBINED_NAME, dpi=fig3.COMBINED_DPI)
 

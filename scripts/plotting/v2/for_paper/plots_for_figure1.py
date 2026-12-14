@@ -3233,6 +3233,11 @@ PLATY_FRAME = tuple(round(v * PLATY_RES) for v in (334, 2639, 0, 1468))
 PLATY_DIRECTION_B = np.array([-0.15, 0.25, -1.0]) / np.linalg.norm([-0.15, 0.25, -1.0])
 # the MCF7 spheroid with DAPI and E-cadherin stains, and its nucleus and cell segmentations
 SPHEROID = os.path.join(DATA_ROOT, "beghin_data/mcf7_spheroids/dapi_ecadh_btub/Composite_s23")
+# the final cells and nuclei of the spheroid (micro-sam2 hvit_t with the Hiera-U decoder), as OME-Zarr
+SPHEROID_SEGMENTATION = (
+    "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/beghin_data/mcf7_spheroids/export/"
+    "Composite_s23_segmentation.ome.zarr"
+)
 SPHEROID_XY_UM, SPHEROID_Z_UM = 0.414, 1.5
 # the heart section (Gruen lab): the normalized volume (z, y, x, channel), three crops and their cell masks
 GRUEN = os.path.join(DATA_ROOT, "gruen_lab_data")
@@ -3703,8 +3708,9 @@ def render_spheroid(out):
         ids, inverse = np.unique(labels, return_inverse=True)
         return inverse.reshape(labels.shape).astype("uint16"), len(ids) - 1
 
-    cells, n_cells = relabel(spheroid_cells(tifffile.imread(f"{SPHEROID}_membrane_prediction.tif")))
-    nuclei, n_nuclei = relabel(tifffile.imread(f"{SPHEROID}_nucleus_prediction.tif"))
+    segmentation = zarr.open_group(SPHEROID_SEGMENTATION, mode="r")
+    cells, n_cells = relabel(spheroid_cells(segmentation["cells/s0"][:]))
+    nuclei, n_nuclei = relabel(segmentation["nuclei/s0"][:])
     cells_sep, pairs = d_separate(cells)
     pairs |= d_near_pairs(cells, radius=3)
     cell_colors = d_distinct_colors(n_cells, pairs)
