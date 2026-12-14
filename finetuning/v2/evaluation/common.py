@@ -6,6 +6,7 @@ import os
 import ast
 import csv
 import json
+import zlib
 import warnings
 from glob import glob
 from pathlib import Path
@@ -646,7 +647,7 @@ LM_VAL_Z_SLABS = {
     "embedseg_platy_ish": {"X02_test.tif": EMBEDSEG_VAL_Z["Platynereis-ISH-Nuclei-CBG"]},
     "nis3d": {"data.tif": NIS3D_VAL_Z},
     "nucverse3d": {NUCVERSE_GLIA_VAL_VOLUME: NUCVERSE_GLIA_VAL_Z},
-    "bbbc032": {"BMP4blastocystC3.tif": slice(0, 20)},
+    "bbbc032": {"BMP4blastocystC3.h5": slice(0, 20)},
     "bbbc033": {"BBBC033.h5": slice(0, 6)},
 }
 
@@ -2165,8 +2166,14 @@ def _get_3d_lm_data_paths(
 
     if dataset_name == "bbbc032":
         # Out of domain: single sparsely-instanced volume (56 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
-        img, gt = lm.bbbc032.get_bbbc032_paths(path=os.path.join(p, "bbbc032"), channel=3, download=download)
-        return img, gt, None, None
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        path = downscaled_path(dataset_name, original_data_paths(dataset_name, p, download)[0][0])
+        if not os.path.exists(path):
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {path}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
+        return [path], [path], "raw", "labels"
 
     if dataset_name == "bbbc033":
         # Out of domain: single densely-instanced volume (15 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
@@ -3761,6 +3768,28 @@ NECK_WATERSHED_DATASETS = ("lucchi", "asem_mito", "human_liver_em", "macrophage_
 INSTANCE_LABELS_ROOT = os.path.join(EVAL_CACHE_ROOT, "instance_labels")
 
 
+# The datasets whose evaluation data is a copy shrunk in y and x, because their objects are much larger than the
+# objects of the training data. The copy is written by 'preprocess_data_for_evaluation.py --downscale', which holds
+# the factors (XY_DOWNSCALE). Every method is evaluated on the copy.
+DOWNSCALED_DATASETS = ("bbbc032",)
+DOWNSCALED_ROOT = os.path.join(EVAL_CACHE_ROOT, "downscaled")
+
+
+def original_data_paths(dataset_name, data_root, download=False):
+    """Return the raw and label files of the original data of one of DOWNSCALED_DATASETS, each in a list."""
+    if dataset_name == "bbbc032":
+        img, gt = datasets.light_microscopy.bbbc032.get_bbbc032_paths(
+            path=os.path.join(data_root, "bbbc032"), channel=3, download=download,
+        )
+        return img, gt
+    raise ValueError(f"'{dataset_name}' is not one of DOWNSCALED_DATASETS.")
+
+
+def downscaled_path(dataset_name, raw_path):
+    """Return the file with the shrunk raw data ('raw') and labels ('labels') of one volume of DOWNSCALED_DATASETS."""
+    return os.path.join(DOWNSCALED_ROOT, dataset_name, f"{Path(raw_path).stem}.h5")
+
+
 def instance_labels_path(dataset_name, label_path):
     """Return the file with the instance labels of one volume of NECK_WATERSHED_DATASETS."""
     return os.path.join(INSTANCE_LABELS_ROOT, dataset_name, f"{os.path.basename(label_path)}.h5")
@@ -3903,6 +3932,125 @@ def interactive_run_tag(ndim=2, use_masks=True, mask_threshold=0.0, min_size=0, 
     return tag
 
 
+# Interactive segmentation is scored per object (issue #1460): each predicted mask is compared with its own
+# ground-truth object, from the counts that the inference saves next to each prediction
+# ('micro_sam.util.object_overlaps'). A segmentation that merges all masks would hide a mask where it overlaps with
+# another one. The mean over all objects of a dataset is reported for each iteration: IoU (mIoU), Dice, pixel
+# precision and recall, and the share of objects with an IoU of at least each of OBJECT_IOU_THRESHOLDS
+# ('IoU50' ... 'IoU95', and their mean 'IoU_over_thresholds'). The number of clicks (iterations) until an object
+# reaches an IoU of t, or the number of iterations if it never does, is 'NoC<t>'; the share of objects that never
+# reach it is 'Failure<t>', for t in NOC_THRESHOLDS. Both are the same in the files of all iterations of a run.
+OBJECT_IOU_THRESHOLDS = tuple(round(0.5 + 0.05 * i, 2) for i in range(10))
+NOC_THRESHOLDS = (0.85, 0.9)
+
+
+def object_ious(overlaps):
+    """Return the IoU of each object, from counts with the last axis (ground-truth size, predicted size, overlap)."""
+    overlaps = np.asarray(overlaps, dtype="float64")
+    gt, pred, overlap = overlaps[..., 0], overlaps[..., 1], overlaps[..., 2]
+    return overlap / np.maximum(gt + pred - overlap, 1)
+
+
+def object_metrics(overlaps):
+    """Return the per-object metrics of one iteration, averaged over the objects, from counts of shape (n, 3)."""
+    overlaps = np.asarray(overlaps, dtype="float64").reshape(-1, 3)
+    gt, pred, overlap = overlaps[:, 0], overlaps[:, 1], overlaps[:, 2]
+    if len(overlaps) == 0:
+        return {"mIoU": np.nan, "n_objects": 0}
+    iou = object_ious(overlaps)
+    row = {
+        "mIoU": iou.mean(),
+        "Dice": (2 * overlap / np.maximum(gt + pred, 1)).mean(),
+        "Precision": np.where(pred > 0, overlap / np.maximum(pred, 1), 0.0).mean(),
+        "Recall": (overlap / np.maximum(gt, 1)).mean(),
+    }
+    shares = [(iou >= threshold).mean() for threshold in OBJECT_IOU_THRESHOLDS]
+    row.update({f"IoU{round(100 * t)}": share for t, share in zip(OBJECT_IOU_THRESHOLDS, shares)})
+    row["IoU_over_thresholds"] = float(np.mean(shares))
+    row["n_objects"] = len(overlaps)
+    return row
+
+
+def clicks_to_iou(ious):
+    """Return 'NoC<t>' and 'Failure<t>' for each of NOC_THRESHOLDS, from the IoUs of shape (n_objects, n_iterations)."""
+    ious = np.asarray(ious, dtype="float64")
+    row = {}
+    for threshold in NOC_THRESHOLDS:
+        reached = ious >= threshold
+        clicks = np.where(reached.any(axis=1), reached.argmax(axis=1) + 1, ious.shape[1])
+        name = round(100 * threshold)
+        row[f"NoC{name}"] = clicks.mean() if len(ious) else np.nan
+        row[f"Failure{name}"] = (~reached.any(axis=1)).mean() if len(ious) else np.nan
+    return row
+
+
+def object_scores_path(save_paths):
+    """Return the file with the rows of all objects and iterations of an interactive run, next to its results."""
+    folder, name = os.path.split(save_paths[0])
+    return os.path.join(folder, "per_object", name.replace(".csv", "_all_iterations.csv"))
+
+
+def object_scores_done(save_paths):
+    """Return whether an interactive run is scored per object: its per-object file is written last."""
+    return all(os.path.exists(path) for path in save_paths) and os.path.exists(object_scores_path(save_paths))
+
+
+def load_object_overlaps(prediction_paths):
+    """Load the counts that the inference saved next to the prediction of each iteration of one sample.
+
+    Returns:
+        The counts, with the shape (n_iterations, n_objects, 3).
+    """
+    from micro_sam.util import object_overlaps_path
+    overlaps = [np.load(object_overlaps_path(path)).reshape(-1, 3) for path in prediction_paths]
+    if len({len(o) for o in overlaps}) != 1:
+        raise RuntimeError(f"The iterations of '{prediction_paths[0]}' have different numbers of objects.")
+    return np.stack(overlaps)
+
+
+def write_object_scores(overlaps_per_sample, save_paths, sample_ids=None):
+    """Score an interactive run per object and write one result CSV per iteration and one file with all objects.
+
+    Args:
+        overlaps_per_sample: The counts of each sample, with the shape (n_iterations, n_objects, 3).
+        save_paths: The result CSV of each iteration.
+        sample_ids: The id of each sample, for the per-object file. By default the position.
+
+    Returns:
+        The results of the last iteration.
+    """
+    import pandas as pd
+    n_iterations = len(save_paths)
+    sample_ids = list(range(len(overlaps_per_sample))) if sample_ids is None else list(sample_ids)
+    per_iteration = [
+        np.concatenate([o[iteration] for o in overlaps_per_sample]) if overlaps_per_sample
+        else np.zeros((0, 3), dtype="int64")
+        for iteration in range(n_iterations)
+    ]
+    clicks = clicks_to_iou(object_ious(np.stack(per_iteration, axis=1)))
+    os.makedirs(os.path.dirname(save_paths[0]), exist_ok=True)
+    results = None
+    for iteration, save_path in enumerate(save_paths):
+        results = pd.DataFrame([{**object_metrics(per_iteration[iteration]), **clicks}])
+        tmp_path = f"{save_path}.{os.getpid()}.tmp"
+        results.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, save_path)
+        print(f"Iteration {iteration:02d}: {results.to_dict('records')[0]}")
+
+    rows = []
+    for sample_id, overlaps in zip(sample_ids, overlaps_per_sample):
+        for iteration in range(n_iterations):
+            for index, (gt, pred, overlap) in enumerate(np.asarray(overlaps[iteration]).reshape(-1, 3)):
+                rows.append((sample_id, index, iteration, gt, pred, overlap))
+    table = pd.DataFrame(rows, columns=["sample", "object", "iteration", "gt_size", "pred_size", "overlap"])
+    table["iou"] = object_ious(table[["gt_size", "pred_size", "overlap"]].to_numpy())
+    path = object_scores_path(save_paths)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    table.to_csv(f"{path}.{os.getpid()}.tmp", index=False)
+    os.replace(f"{path}.{os.getpid()}.tmp", path)
+    return results
+
+
 def apply_min_size(labels, min_size, dataset_name):
     """Drop ground-truth objects below 'min_size' pixels, and warn if that removes too many.
 
@@ -4029,6 +4177,18 @@ def dataset_slivers(dataset_name, labels, split="test"):
     if dataset_name not in SLIVER_DATASETS or labels.ndim != 3:
         return None
     return find_slivers(labels, sliver_min_size(dataset_name, split))
+
+
+def without_slivers(dataset_name, labels, split="test"):
+    """Return the ground truth of a volume without its slivers (see `find_slivers`), for the interactive evaluation.
+
+    The interactive evaluation prompts every object of the ground truth. A sliver is no object to prompt, like it
+    is no object to score in the automatic evaluation.
+    """
+    slivers = dataset_slivers(dataset_name, labels, split)
+    if slivers is None or slivers[2] == 0:
+        return labels
+    return np.where(slivers[1], 0, labels).astype(labels.dtype, copy=False)
 
 
 def has_scored_objects(labels, slivers=None):
@@ -4227,7 +4387,7 @@ def load_evaluation_sample_3d(
 
 def load_data(
     dataset_name, data_root, ndim, min_size=0, split="test", crop_shape=None, z_range=None, normalize=True,
-    sample_ids=None,
+    sample_ids=None, drop_slivers=False, max_objects=None,
 ):
     """Yield (image_or_volume, labels, valid_roi) triples for the given dataset.
 
@@ -4250,6 +4410,11 @@ def load_data(
         normalize: Percentile-normalize the image, 2d only. See `load_evaluation_sample_2d`.
         sample_ids: Load and yield only the samples at these positions of the full sequence. The other
             samples are skipped without being read.
+        drop_slivers: Remove the slivers of cut objects from the labels of a volume, see `without_slivers`. The
+            automatic evaluation keeps them and leaves them out when it scores (`exclude_slivers`).
+        max_objects: Keep at most this many objects of a volume, chosen at random or, for the EM neurites
+            (LARGEST_OBJECTS_DATASETS), the largest ones, see `select_objects` (3d only).
+            The interactive evaluation uses INTERACTIVE_MAX_OBJECTS_3D.
 
     Yields:
         One (image_or_volume, labels, valid_roi) triple per sample.
@@ -4263,10 +4428,18 @@ def load_data(
                 sample_id += 1
                 if sample_ids is not None and sample_id not in sample_ids:
                     continue
-                yield load_evaluation_sample_3d(
+                raw, labels, valid_roi = load_evaluation_sample_3d(
                     raw_path, label_path, raw_key, label_key, dataset_name, crop_shape=sample_crop_shape,
                     z_range=sample_z_range, min_size=min_size, split=split, crop_start=crop_start,
                 )
+                if drop_slivers:
+                    labels = without_slivers(dataset_name, labels, split)
+                if max_objects is not None:
+                    labels = select_objects(
+                        labels, max_objects, f"{dataset_name}:{split}:{sample_id}",
+                        largest=dataset_name in LARGEST_OBJECTS_DATASETS,
+                    )
+                yield raw, labels, valid_roi
         else:
             for crop_start, crop_shape_2d in crops_2d(dataset_name, raw_path, split):
                 sample_id += 1
@@ -4293,6 +4466,50 @@ def n_samples(dataset_name, data_root, split="test"):
 # one by one over all iterations, so the datasets with many crops would take most of the compute. The automatic
 # evaluation scores all crops.
 INTERACTIVE_MAX_CROPS_3D = 8
+
+
+# The interactive evaluation scores at most this many objects of a 3d crop (user, 2026-12-11). Every object is
+# prompted and corrected on its own over all iterations, so the dense crops (plant tissue, EM neurites, dense nuclei)
+# with hundreds of objects would take most of the compute and dominate the panel means. 25 objects per crop and at
+# most INTERACTIVE_MAX_CROPS_3D crops give at most 200 objects per dataset. The 2d evaluation scores all objects.
+INTERACTIVE_MAX_OBJECTS_3D = 25
+
+
+# The EM neurite datasets keep the largest objects of a crop instead of a random choice (user, 2026-12-11). Their crops
+# hold hundreds to thousands of segments, most of them small pieces of neurites that pass through the crop. A random
+# choice scores mostly these pieces; the largest objects are the neurites that the crop shows.
+LARGEST_OBJECTS_DATASETS = set(
+    DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
+)
+
+
+def select_objects(labels, max_objects, key, largest=False):
+    """Keep at most 'max_objects' objects of the labels and set the others to background.
+
+    The objects are chosen at random, or, with 'largest', the objects with the most voxels are kept (ties go to
+    the smaller id). The choice depends only on the labels and on 'key', so every method and every rerun scores
+    the same objects. Each object is prompted and scored on its own, so the other objects do not change its result.
+
+    Args:
+        labels: The label volume.
+        max_objects: The number of objects to keep.
+        key: The text that seeds the random choice, e.g. '<dataset>:<split>:<sample id>'.
+        largest: Keep the largest objects instead of a random choice.
+
+    Returns:
+        The labels with the kept objects only.
+    """
+    ids, counts = np.unique(labels, return_counts=True)
+    counts, ids = counts[ids != 0], ids[ids != 0]
+    if len(ids) <= max_objects:
+        return labels
+    if largest:
+        # Sort by size, descending, and by id for equal sizes.
+        keep = np.sort(ids[np.lexsort((ids, -counts))[:max_objects]])
+    else:
+        rng = np.random.default_rng(zlib.crc32(key.encode()))
+        keep = np.sort(rng.choice(ids, size=max_objects, replace=False))
+    return np.where(np.isin(labels, keep), labels, 0).astype(labels.dtype)
 
 
 def interactive_sample_ids_3d(dataset_name, data_root, limit=None):

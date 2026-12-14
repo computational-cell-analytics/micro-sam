@@ -59,7 +59,7 @@ HEADER = """#!/bin/bash
 set -eo pipefail
 source ~/.bashrc
 set -u
-micromamba activate new-stack
+micromamba activate {env}
 export PYTHONUNBUFFERED=1 PYTORCH_ALLOC_CONF=expandable_segments:True
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 cd {code}
@@ -183,6 +183,7 @@ def main():
         "--max_shards", type=int, default=None,
         help="Split the sweep of a dataset into this many tasks (default: the one of tune_decoder.py, 16).",
     )
+    parser.add_argument("--env", default="super", help="The micromamba environment of the jobs.")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run", help="Only write the scripts.")
     args = parser.parse_args()
 
@@ -225,7 +226,7 @@ def main():
         with open(path, "w") as f:
             f.write(HEADER.format(
                 job_name=job_name, partition=args.partition, gres=args.gres, cpus=JOBS[key]["cpus"],
-                mem=JOBS[key]["mem"], time=time_limit or args.time, logs=logs, code=code, setup=setup,
+                mem=JOBS[key]["mem"], time=time_limit or args.time, logs=logs, code=code, setup=setup, env=args.env,
                 commands="\n".join(commands),
             ))
         return path

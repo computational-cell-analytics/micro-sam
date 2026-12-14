@@ -51,16 +51,16 @@
   },
   "bbbc032": {
    "test": {
-    "min_size": 8200.0,
-    "median_size": 82000.0,
-    "n_objects": 91,
-    "n_slivers": 8,
-    "n_crops": 8
+    "min_size": 1563.8,
+    "median_size": 15638.0,
+    "n_objects": 65,
+    "n_slivers": 1,
+    "n_crops": 2
    },
    "val": {
-    "min_size": 6.4,
-    "median_size": 64.0,
-    "n_objects": 5,
+    "min_size": 162.8,
+    "median_size": 1628.0,
+    "n_objects": 2,
     "n_slivers": 0,
     "n_crops": 1
    }
@@ -92,11 +92,11 @@
   },
   "blastospim": {
    "test": {
-    "min_size": 1206.3,
-    "median_size": 12063.0,
-    "n_objects": 843,
-    "n_slivers": 22,
-    "n_crops": 46
+    "min_size": 1064.0,
+    "median_size": 10640.0,
+    "n_objects": 568,
+    "n_slivers": 15,
+    "n_crops": 27
    },
    "val": {
     "min_size": 1524.9,

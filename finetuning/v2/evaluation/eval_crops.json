@@ -1,6 +1,6 @@
 {
  "rule": "The crops are 32x512x512, capped by the test region. They tile the bounding box of the annotation without overlap and stay clear of tuning data. Crops with fewer than 20% of the median object count of the dataset are left out. 2d sets without an entry are scored on the whole image (FULL_IMAGE_2D in common.py) or on the 512x512 center crop. The note of a dataset gives its exceptions.",
- "rule_main_figures_3d": "3d datasets of the main figures, placed by preprocess_data_for_evaluation.py: the crops tile the bounding box of the objects in the test region, for the neurite datasets the largest box inside the labelled core of the volume. The z axis is split into round(depth / 64) equal tiles (at least one), each in-plane axis into the fewest equal tiles of at most 512 pixels, so every crop has its own shape (crop_shapes). EM: a blank raw section splits the z axis, a run of fewer than 16 sections between blank sections is left out, and a tile with a blank section is left out. A tile whose slices with objects span fewer than 16 slices is left out, unless the tile itself is thinner. Tiles with fewer than 20% of the median object count of the dataset are left out, and for plantseg_root also tiles with fewer than 5 objects that are no slivers. For zebrafinch_j0126 a tile with a label seam is left out: a y or x plane where the ids of many objects change. At most 25 tiles per neurite dataset and 16 per organelle volume are kept, the ones with the most objects. The note of a dataset gives its numbers.",
+ "rule_main_figures_3d": "3d datasets of the main figures, placed by preprocess_data_for_evaluation.py: the crops tile the bounding box of the objects in the test region, for the neurite datasets the largest box inside the labelled core of the volume. The z axis is split into round(depth / 64) equal tiles (at least one), each in-plane axis into the fewest equal tiles of at most 512 pixels, so every crop has its own shape (crop_shapes). EM: a blank raw section splits the z axis, a run of fewer than 16 sections between blank sections is left out, and a tile with a blank section is left out. A tile whose slices with objects span fewer than 16 slices is left out, unless the tile itself is thinner. Tiles with fewer than 20% of the median object count of the dataset are left out, and for plantseg_root also tiles with fewer than 5 objects that are no slivers. For zebrafinch_j0126 a tile with a label seam is left out: a y or x plane where the ids of many objects change. For blastospim a tile with a contrast to noise below 4 is left out: the median of the nuclei minus the median of the background, divided by 1.4826 times the median absolute deviation of the background. At most 25 tiles per neurite dataset and 16 per organelle volume are kept, the ones with the most objects. The note of a dataset gives its numbers.",
  "datasets": {
   "gonuclear": {
    "crop_shape": [64, 512, 512],
@@ -3889,10 +3889,6 @@
     "F29_004_image_0001.h5": [
      [29, 321, 317]
     ],
-    "F2_012_image_0001.h5": [
-     [59, 256, 461],
-     [59, 257, 461]
-    ],
     "F30_004_image_0001.h5": [
      [28, 247, 302]
     ],
@@ -3920,51 +3916,6 @@
     "F49_148_image_0001.h5": [
      [49, 496, 478]
     ],
-    "F9_071_image_0001.h5": [
-     [36, 314, 399]
-    ],
-    "H1_006_image_0001.h5": [
-     [26, 314, 323]
-    ],
-    "H2_016_image_0001.h5": [
-     [29, 299, 349]
-    ],
-    "H3_002_image_0001.h5": [
-     [32, 310, 348]
-    ],
-    "H4_012_image_0001.h5": [
-     [30, 355, 336]
-    ],
-    "H5_007_image_0001.h5": [
-     [37, 356, 323]
-    ],
-    "H7_004_image_0001.h5": [
-     [25, 329, 370]
-    ],
-    "H7_008_image_0001.h5": [
-     [25, 321, 369]
-    ],
-    "H8_016_image_0001.h5": [
-     [27, 262, 334]
-    ],
-    "H8_021_image_0001.h5": [
-     [28, 390, 346]
-    ],
-    "H9_008_image_0001.h5": [
-     [27, 354, 348]
-    ],
-    "M10_015_image_0001.h5": [
-     [31, 337, 327]
-    ],
-    "M14_020_image_0001.h5": [
-     [33, 366, 294]
-    ],
-    "M3_008_image_0001.h5": [
-     [26, 244, 302]
-    ],
-    "M4_012_image_0001.h5": [
-     [27, 242, 295]
-    ],
     "M6_021_image_0001.h5": [
      [29, 205, 326]
     ],
@@ -3973,15 +3924,9 @@
     ],
     "M7_007_image_0001.h5": [
      [31, 306, 366]
-    ],
-    "M8_015_image_0001.h5": [
-     [29, 365, 342]
-    ],
-    "M8_016_image_0001.h5": [
-     [31, 344, 271]
     ]
    },
-   "note": "46 of 47 tiles are kept, with 25-68 scored slices and 8-62 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 1 below 2.4 objects, 0 over the limit.",
+   "note": "27 of 47 tiles are kept, with 25-68 scored slices and 8-62 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 3.2 objects, 0 over the limit, 20 with a contrast to noise below 4.0 (volumes F11_070, F2_012, F9_071, H1_006, H2_016, H3_002, H4_012, H5_007, H7_004, H7_008, H8_016, H8_021, H9_008, M10_015, M14_020, M3_008, M4_012, M8_015, M8_016).",
    "starts": {
     "Blast_074_image_0001.h5": [
      [12, 268, 854],
@@ -4017,10 +3962,7 @@
     "F29_004_image_0001.h5": [
      [14, 637, 391]
     ],
-    "F2_012_image_0001.h5": [
-     [5, 340, 170],
-     [5, 596, 170]
-    ],
+    "F2_012_image_0001.h5": [],
     "F30_004_image_0001.h5": [
      [11, 368, 337]
     ],
@@ -4048,51 +3990,21 @@
     "F49_148_image_0001.h5": [
      [5, 385, 256]
     ],
-    "F9_071_image_0001.h5": [
-     [6, 344, 185]
-    ],
-    "H1_006_image_0001.h5": [
-     [6, 459, 152]
-    ],
-    "H2_016_image_0001.h5": [
-     [4, 451, 181]
-    ],
-    "H3_002_image_0001.h5": [
-     [3, 417, 139]
-    ],
-    "H4_012_image_0001.h5": [
-     [5, 400, 126]
-    ],
-    "H5_007_image_0001.h5": [
-     [3, 480, 158]
-    ],
-    "H7_004_image_0001.h5": [
-     [20, 252, 168]
-    ],
-    "H7_008_image_0001.h5": [
-     [20, 255, 171]
-    ],
-    "H8_016_image_0001.h5": [
-     [20, 293, 194]
-    ],
-    "H8_021_image_0001.h5": [
-     [18, 202, 220]
-    ],
-    "H9_008_image_0001.h5": [
-     [14, 317, 290]
-    ],
-    "M10_015_image_0001.h5": [
-     [0, 494, 236]
-    ],
-    "M14_020_image_0001.h5": [
-     [6, 234, 346]
-    ],
-    "M3_008_image_0001.h5": [
-     [14, 295, 132]
-    ],
-    "M4_012_image_0001.h5": [
-     [14, 302, 134]
-    ],
+    "F9_071_image_0001.h5": [],
+    "H1_006_image_0001.h5": [],
+    "H2_016_image_0001.h5": [],
+    "H3_002_image_0001.h5": [],
+    "H4_012_image_0001.h5": [],
+    "H5_007_image_0001.h5": [],
+    "H7_004_image_0001.h5": [],
+    "H7_008_image_0001.h5": [],
+    "H8_016_image_0001.h5": [],
+    "H8_021_image_0001.h5": [],
+    "H9_008_image_0001.h5": [],
+    "M10_015_image_0001.h5": [],
+    "M14_020_image_0001.h5": [],
+    "M3_008_image_0001.h5": [],
+    "M4_012_image_0001.h5": [],
     "M6_021_image_0001.h5": [
      [13, 541, 177]
     ],
@@ -4102,12 +4014,8 @@
     "M7_007_image_0001.h5": [
      [1, 522, 137]
     ],
-    "M8_015_image_0001.h5": [
-     [1, 536, 215]
-    ],
-    "M8_016_image_0001.h5": [
-     [0, 538, 243]
-    ]
+    "M8_015_image_0001.h5": [],
+    "M8_016_image_0001.h5": []
    }
   },
   "morphonet_celegans": {
@@ -4235,28 +4143,16 @@
   "bbbc032": {
    "crop_shape": [64, 512, 512],
    "crop_shapes": {
-    "BMP4blastocystC3.tif": [
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369],
-     [76, 380, 369]
+    "BMP4blastocystC3.h5": [
+     [76, 252, 245],
+     [76, 252, 245]
     ]
    },
-   "note": "8 of 8 tiles are kept, with 51-76 scored slices and 5-19 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 2.1 objects, 0 over the limit.",
+   "note": "2 of 2 tiles are kept, with 76-76 scored slices and 28-37 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 6.5 objects, 0 over the limit.",
    "starts": {
-    "BMP4blastocystC3.tif": [
-     [20, 316, 150],
-     [20, 316, 519],
-     [20, 696, 150],
-     [20, 696, 519],
-     [96, 316, 150],
-     [96, 316, 519],
-     [96, 696, 150],
-     [96, 696, 519]
+    "BMP4blastocystC3.h5": [
+     [20, 106, 50],
+     [96, 106, 50]
     ]
    }
   },
