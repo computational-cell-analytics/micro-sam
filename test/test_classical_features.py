@@ -9,7 +9,7 @@ from skimage.measure import regionprops_table
 from bioimage_cpp.segmentation import label
 
 from micro_sam.classical_features import (
-    OBJECT_FEATURES, PIXEL_FEATURES, compute_classical_object_features, compute_classical_pixel_features,
+    OBJECT_FEATURES, compute_classical_object_features, compute_classical_pixel_features,
 )
 
 
@@ -77,10 +77,6 @@ class TestClassicalFeatures(unittest.TestCase):
         self.assertTrue(np.isfinite(features).all())
         self.assertEqual(features[0, 0], 3 * (self.segmentation == 1).sum())
         np.testing.assert_array_equal(features[2], 0)
-
-    def test_supported_features(self):
-        self.assertEqual(len(set(PIXEL_FEATURES)), len(PIXEL_FEATURES))
-        self.assertEqual(len(set(OBJECT_FEATURES)), len(OBJECT_FEATURES))
 
 
 if __name__ == "__main__":

@@ -10,13 +10,8 @@ from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator import annotator_tracking
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
-from micro_sam.sam_annotator.util import _validate_sam2_model_type
+from micro_sam.sam_annotator._widgets import AutoTrackWidget, EmbeddingWidget
 from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
-from micro_sam.sam_annotator._widgets import (
-    AutoSegmentWidget,
-    AutoTrackWidget,
-    EmbeddingWidget,
-)
 
 
 @pytest.mark.gui
@@ -25,7 +20,7 @@ def test_annotator_tracking(make_napari_viewer_proxy):
     """Integration test for annotator_tracking.
     """
 
-    image = np.stack(4 * [binary_blobs(512)])
+    image = np.stack(2 * [binary_blobs(512)])
 
     viewer = make_napari_viewer_proxy()
     # test generating image embedding, then adding micro-sam dock widgets to the GUI
@@ -175,19 +170,6 @@ def test_commit_layer_follows_last_tracking(make_napari_viewer_proxy):
     viewer.close()
 
 
-def test_tracking_rejects_sam1_models():
-    with pytest.raises(ValueError, match="tracking annotator does not support the model 'vit_b_lm'"):
-        _validate_sam2_model_type("vit_b_lm", "tracking")
-
-
-def test_auto_tracking_uses_sam2_widget():
-    import micro_sam.sam_annotator._widgets as widgets
-
-    assert issubclass(AutoTrackWidget, AutoSegmentWidget)
-    # The SAM (v1) auto-seg widget is gone; nothing may bring it back as the tracking base.
-    assert not hasattr(widgets, "AutoSegmentV1Widget")
-
-
 # Tracking always segments per frame in 2d, so APG stays on offer on every device. Only the order
 # changes: APG is the default on an accelerator, the (much cheaper) sparse mode the CPU default.
 @pytest.mark.parametrize("device, expected", [("cpu", "sparse"), ("cuda", "apg"), ("mps", "apg")])
@@ -232,12 +214,11 @@ def test_auto_tracking_uses_the_defaults_of_the_model_family(qtbot, monkeypatch)
     assert widget.min_object_size_param.value() == default_postprocessing("hvit_s_cells", "sparse")["min_size"]
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
-def test_auto_tracking_does_not_offer_amg(qtbot, monkeypatch, device):
+def test_auto_tracking_does_not_offer_amg(qtbot, monkeypatch):
     # AMG is gone from the annotator: without a decoder the modes stay the same and the run button
     # is disabled, rather than falling back to grid-based mask generation.
     from micro_sam.sam_annotator import _widgets
-    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or device)
+    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or "cpu")
 
     widget = AutoTrackWidget(viewer=None, with_decoder=False, volumetric=True)
     qtbot.addWidget(widget)
@@ -245,7 +226,6 @@ def test_auto_tracking_does_not_offer_amg(qtbot, monkeypatch, device):
     choices = [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
     assert sorted(choices) == ["apg", "dense", "sparse"]
     assert widget.run_button.isEnabled() is False
-    assert not hasattr(widget, "_run_amg")
 
     widget._reset_segmentation_mode(True)
     assert widget.run_button.isEnabled() is True

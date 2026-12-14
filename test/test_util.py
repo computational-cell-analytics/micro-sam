@@ -1,4 +1,5 @@
 import os
+import sys
 import unittest
 from shutil import rmtree
 from urllib.parse import urlparse
@@ -35,6 +36,7 @@ class TestUtil(unittest.TestCase):
 
     # Check that the URLs for all models are valid.
     @pytest.mark.v1
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="The URLs do not depend on the platform.")
     def test_model_registry(self):
         from micro_sam.v1.util import models
 
@@ -131,21 +133,6 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(empty.shape, (0, 4))
         self.assertEqual(empty.dtype, np.float32)
 
-    def test_normalize_raw_dtypes(self):
-        from micro_sam.v2.normalization import normalize_raw
-
-        raw = np.arange(10_000, dtype="float32").reshape(100, 100)
-
-        # Floating and 8-/16-bit integer output dtypes are all supported.
-        for dtype in ["float16", "float32", "float64", "uint8", "int8", "uint16", "int16"]:
-            normalized = normalize_raw(raw, output_dtype=dtype)
-            self.assertEqual(normalized.dtype, np.dtype(dtype))
-
-        # 32-/64-bit integer, boolean and complex output dtypes are rejected.
-        for dtype in ["int32", "uint32", "int64", "uint64", "bool", "complex64", "complex128"]:
-            with self.assertRaises(ValueError):
-                normalize_raw(raw, output_dtype=dtype)
-
     def test_normalize_raw_output_ranges(self):
         from micro_sam.v2.normalization import normalize_raw
 
@@ -155,14 +142,21 @@ class TestUtil(unittest.TestCase):
         full_ranges = {"uint8": (0, 255), "int8": (-128, 127), "uint16": (0, 65535), "int16": (-32768, 32767)}
         for dtype, (low, high) in full_ranges.items():
             normalized = normalize_raw(raw, output_dtype=dtype)
+            self.assertEqual(normalized.dtype, np.dtype(dtype))
             self.assertEqual(normalized.min(), low)
             self.assertEqual(normalized.max(), high)
 
         # Floating output dtypes are normalized to [0, 1].
         for dtype in ["float16", "float32", "float64"]:
             normalized = normalize_raw(raw, output_dtype=dtype)
+            self.assertEqual(normalized.dtype, np.dtype(dtype))
             self.assertAlmostEqual(float(normalized.min()), 0.0, places=3)
             self.assertAlmostEqual(float(normalized.max()), 1.0, places=3)
+
+        # 32-/64-bit integer, boolean and complex output dtypes are rejected.
+        for dtype in ["int32", "uint32", "int64", "uint64", "bool", "complex64", "complex128"]:
+            with self.assertRaises(ValueError):
+                normalize_raw(raw, output_dtype=dtype)
 
     def test_normalize_raw_input_ranges(self):
         from micro_sam.v2.normalization import normalize_raw

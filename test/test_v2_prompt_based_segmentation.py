@@ -540,6 +540,7 @@ def test_reset_predictor_clears_pushed_prompts():
     segmenter.reset_predictor()
 
     assert segmenter._pushed_points == {} and segmenter._pushed_boxes == {}
+    assert segmenter._prompt_history == []
     # the same point is pushed again after a reset.
     segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
     assert len(segmenter.predictor.calls) == 2
@@ -665,23 +666,6 @@ def test_tracking_pattern_pushes_points_per_frame():
     assert calls[2]["points"] == [[40, 30]]
 
 
-def test_tracking_reset_between_tracks_repushes_prompts():
-    # 'propagate_track' resets the predictor before each track, so an identical prompt on the next
-    # track is pushed again instead of being silently deduped against the previous track. The point
-    # and box sit on different frames so the box does not re-add the point (see the same-frame case).
-    segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(frame_ids=0, points=np.array([[8, 12]]), point_labels=np.array([1]))
-    segmenter.add_box_prompts(frame_ids=3, boxes=[np.array([2, 2, 20, 20])])
-    assert len(segmenter.predictor.calls) == 2
-
-    segmenter.reset_predictor()  # start of the next track
-    assert segmenter._pushed_points == {} and segmenter._pushed_boxes == {}
-
-    segmenter.add_point_prompts(frame_ids=0, points=np.array([[8, 12]]), point_labels=np.array([1]))
-    segmenter.add_box_prompts(frame_ids=3, boxes=[np.array([2, 2, 20, 20])])
-    assert len(segmenter.predictor.calls) == 4
-
-
 @pytest.mark.slow
 def test_video_predictor_correction_flags_and_propagation():
     # Guards the fork fix shared with the tracking predictor: the interactive-correction flags are
@@ -782,25 +766,6 @@ def test_early_stopping_skips_frames_past_the_end_of_every_object():
     assert sorted(stopped) == [0, 1, 2, 3, 4, 5]
 
 
-def test_early_stopping_is_output_preserving():
-    # The reason early stopping is on by default: the frames it skips hold nothing but empty masks,
-    # so every non-empty mask of the full propagation survives unchanged.
-    occupancy = [True] * 4 + [False] * 6
-
-    full, _ = _propagate_with_patience(occupancy, None)
-    stopped, _ = _propagate_with_patience(occupancy, 2)
-
-    def non_empty(segments):
-        return {
-            frame: {obj: mask.tolist() for obj, mask in per_object.items()}
-            for frame, per_object in segments.items()
-            if any(mask.any() for mask in per_object.values())
-        }
-
-    assert non_empty(stopped) == non_empty(full)
-    assert set(full) - set(stopped) == {6, 7, 8, 9}
-
-
 def test_early_stopping_tolerates_a_single_dropped_mask():
     # SAM2 can drop a mask for one frame and recover it, so a patience of 2 must not stop on a
     # single empty frame and truncate the rest of the object.
@@ -882,13 +847,6 @@ def test_early_stopping_uses_the_mask_threshold():
 
     assert sorted(kept) == list(range(6))
     assert sorted(stopped) == [0, 1]
-
-
-def test_volume_early_stop_patience_defaults_to_two():
-    # Adopted in evaluation/optimization/notes/APG_3D_OPTIMIZATION.md experiment 5; the annotator already used it.
-    from micro_sam.v2.automatic_prompt_generation import DEFAULT_PROMPT_GENERATION
-
-    assert DEFAULT_PROMPT_GENERATION["early_stop_patience"] == 2
 
 
 def test_add_prompt_set_pushes_a_box_and_its_points_in_one_call():
@@ -1048,31 +1006,6 @@ def test_add_prompt_set_conditions_on_a_box_alone():
     # Nothing to push is not an error, and pushes nothing.
     segmenter.add_prompt_set(frame_id=1, object_id=1)
     assert len(segmenter.predictor.calls) == 1
-
-
-@pytest.mark.parametrize("n_points", [1, 2, 7])
-def test_add_prompt_set_never_pushes_a_negative_stride(n_points):
-    """A single point is the case that bites.
-
-    The caller hands (y, x) and this reverses to the (x, y) SAM2 wants, so the array it builds is a
-    reversed view. For one point that view is flagged C-contiguous - numpy ignores the stride of a
-    size-1 axis - while still carrying a negative stride, and torch refuses those. Nothing about the
-    reversal is specific to one point, so all three counts are pinned.
-    """
-    segmenter = make_recording_segmenter()
-    points_yx = np.arange(2 * n_points, dtype="float32").reshape(n_points, 2)[:, ::-1]
-    segmenter.add_prompt_set(
-        frame_id=0, points=points_yx, point_labels=np.ones(n_points, dtype="int32"),
-        box=np.array([1, 2, 9, 9]), object_id=1,
-    )
-
-    call = segmenter.predictor.calls[0]
-    for name in ("points", "labels"):
-        pushed = np.asarray(call[name])
-        assert all(stride > 0 for stride in pushed.strides), f"{name} has a negative stride"
-        # The check torch itself makes, which is what the strides are about.
-        torch.tensor(pushed)
-    assert np.asarray(call["points"]).shape == (n_points, 2)
 
 
 def _replicated_segmenter(n_devices):

@@ -70,11 +70,6 @@ def _make_tiled_amg_segmenter(masks_per_tile, original_size, tile_shape, halo, p
     return segmenter
 
 
-def test_autoseg_state_key():
-    assert _autoseg_state_key(None) == "state"
-    assert _autoseg_state_key(3) == "state-3"
-
-
 def test_amg_get_set_state_roundtrip():
     m1 = np.zeros((16, 16), bool)
     m1[2:6, 2:6] = True

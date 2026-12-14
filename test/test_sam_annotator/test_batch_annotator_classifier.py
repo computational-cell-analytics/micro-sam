@@ -25,97 +25,6 @@ def _images(n, size=256):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_object_classifier_navigation(make_napari_viewer_proxy, wait_for_job):
-    """Drive the object-classifier batch harness: train, then advance to save the prediction, the
-    classifier and the accumulated features/labels, and load the next image.
-    """
-    images = _images(2)
-    segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(2)]
-    # Annotate two objects with two classes so the random forest has something to train on.
-    ann = np.zeros((256, 256), dtype="uint32")
-    object_ids = np.unique(segmentations[0])[1:3]
-    ann[segmentations[0] == object_ids[0]] = 1
-    ann[segmentations[0] == object_ids[1]] = 2
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_folder = os.path.join(tmpdir, "results")
-        viewer = make_napari_viewer_proxy()
-        viewer = batch_object_classifier(
-            images, segmentations, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
-        )
-
-        state = AnnotatorState()
-        # The batch starts on the first image with image, segmentation, annotations and prediction layers.
-        for name in ("image", "segmentation", "annotations", "prediction"):
-            assert name in viewer.layers
-
-        # Paint the annotations and train+predict, then advance.
-        viewer.layers["annotations"].data = ann
-        state.annotator._run_train_and_predict(True)
-        wait_for_job()
-        assert state.object_rf is not None
-        assert viewer.layers["prediction"].data.sum() > 0
-
-        state.widgets["batch_next"]()
-        wait_for_job()
-
-        # The prediction, the classifier and the training data are saved.
-        assert os.path.exists(os.path.join(output_folder, "prediction_00000.tif"))
-        rf_path = os.path.join(output_folder, "rf.joblib")
-        assert os.path.exists(rf_path)
-        stored = load(rf_path)
-        assert "rf" in stored and "model_spec" in stored
-        # The training data has the two labeled objects of image 0.
-        assert load(os.path.join(output_folder, "training_data.joblib"))["00000"][1].shape[0] == 2
-
-        # We advanced to the second image. With state forwarding on (the default), the carried-forward
-        # classifier auto-predicts on it without any new annotations.
-        np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
-        assert viewer.layers["prediction"].data.sum() > 0
-
-        viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_pixel_classifier_navigation(make_napari_viewer_proxy, wait_for_job):
-    """Drive the pixel-classifier batch harness through one train + advance cycle."""
-    images = _images(2)
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_folder = os.path.join(tmpdir, "results")
-        viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True)
-
-        state = AnnotatorState()
-        assert "segmentation" not in viewer.layers  # pixel classification needs no segmentation layer
-        for name in ("image", "annotations", "prediction"):
-            assert name in viewer.layers
-
-        viewer.layers["annotations"].data = ann
-        state.annotator._run_train_and_predict(True)
-        wait_for_job()
-        assert state.pixel_rf is not None
-        assert viewer.layers["prediction"].data.sum() > 0
-
-        state.widgets["batch_next"]()
-        wait_for_job()
-
-        assert os.path.exists(os.path.join(output_folder, "prediction_00000.tif"))
-        assert os.path.exists(os.path.join(output_folder, "rf.joblib"))
-        assert os.path.exists(os.path.join(output_folder, "training_data.joblib"))
-        # With state forwarding on (the default), advancing auto-predicts on the second image.
-        np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
-        assert viewer.layers["prediction"].data.sum() > 0
-
-        viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
     """The object classifier carries morphology features from grayscale to RGB by default."""
     images = _images(2)
@@ -202,44 +111,6 @@ def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_kept_classifier_follows_settings(make_napari_viewer_proxy, wait_for_job):
-    """A kept classifier predicts on the next image only with its feature settings and with 'Keep Classifier'."""
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            _images(2), os.path.join(tmpdir, "results"), model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
-        )
-        state = AnnotatorState()
-        viewer.layers["annotations"].data = ann
-        state.annotator._run_train_and_predict(True)
-        wait_for_job()
-        state.widgets["batch_next"]()
-        wait_for_job()
-        button = state.annotator._train_button
-        assert button.text == "Predict [Shift + T]"
-        assert viewer.layers["prediction"].data.sum() > 0
-
-        # The training data of image 0 has the old upsampling, so the classifier cannot be used or retrained.
-        state.annotator._set_options(False, None, "anyup")
-        assert button.text == "Train and Predict [Shift + T]"
-        state.annotator._set_options(False, None, "interpolation")
-        assert button.text == "Predict [Shift + T]"
-
-        # Without 'Keep Classifier' the classifier of image 0 and its prediction are dropped.
-        state.widgets["batch_forward_state"].value = False
-        assert state.pixel_rf is None
-        assert viewer.layers["prediction"].data.sum() == 0
-        assert button.text == "Train and Predict [Shift + T]"
-
-        viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
     """Auto-predict and retune an unlabeled image using the earlier image's annotations."""
     images = _images(2)
@@ -274,11 +145,15 @@ def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wa
         assert button.text == "Train and Predict [Shift + T]"
         annotator._set_options(False, None, "interpolation")
         assert button.text == "Predict [Shift + T]"
+        # The training data of image 0 has another upsampling, so the classifier cannot be used or retrained.
+        annotator._set_options(False, None, "anyup")
+        assert button.text == "Train and Predict [Shift + T]"
         annotator._set_options(True, 8, "interpolation")
 
         # Without 'Keep Classifier' the classifier of the earlier image is dropped. It is retrained after that.
         state.widgets["batch_forward_state"].value = False
         assert annotator._get_rf() is None
+        assert viewer.layers["prediction"].data.sum() == 0
         assert button.text == "Train and Predict [Shift + T]"
         state.widgets["batch_forward_state"].value = True
         assert button.text == "Train and Predict [Shift + T]"
@@ -330,7 +205,8 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         state.widgets["batch_next"]()
         wait_for_job()
         assert os.path.exists(os.path.join(output_folder, "annotations_00000.tif"))
-        assert load(os.path.join(output_folder, "rf.joblib"))["rf"] is not None
+        stored = load(os.path.join(output_folder, "rf.joblib"))
+        assert stored["rf"] is not None and "model_spec" in stored
         assert imageio.imread(os.path.join(output_folder, "prediction_00000.tif")).any()
         assert state.batch_training_data["00000"][1].shape[0] == 4
 
@@ -374,17 +250,22 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
     ann[120:170, 120:170] = 2
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        output_folder = os.path.join(tmpdir, "results")
         viewer = make_napari_viewer_proxy()
         viewer = batch_pixel_classifier(
-            images, os.path.join(tmpdir, "results"), model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
+            images, output_folder, model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
         )
         state = AnnotatorState()
+        assert "segmentation" not in viewer.layers  # pixel classification needs no segmentation layer
         viewer.layers["annotations"].data = ann
         state.annotator._run_train_and_predict(True)
         wait_for_job()
 
         state.widgets["batch_next"]()
         wait_for_job()
+        for name in ("prediction_00000.tif", "rf.joblib", "training_data.joblib"):
+            assert os.path.exists(os.path.join(output_folder, name))
+        np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
         n_rows = state.batch_training_data["00000"][1].shape[0]
         state.widgets["batch_previous"]()
         wait_for_job()

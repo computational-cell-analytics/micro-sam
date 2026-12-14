@@ -54,26 +54,6 @@ def test_maximize_dock_uses_public_qt_parent(qtbot):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_annotator(make_napari_viewer_proxy):
-    """Integration test for `batch_annotator`.
-    """
-    n_images = 3
-    model_type = DEFAULT_MODEL
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        image_paths = _create_images(tmpdir, n_images)
-        output_folder = os.path.join(tmpdir, "segmentation_results")
-
-        viewer = make_napari_viewer_proxy()
-        # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = batch_annotator(image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True)
-
-        check_layer_initialization(viewer, (512, 512))
-        viewer.close()  # must close the viewer at the end of tests
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
     """Go forward and back in a segmentation batch.
 
@@ -89,6 +69,7 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
         viewer = make_napari_viewer_proxy()
         viewer = batch_annotator(image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True)
 
+        check_layer_initialization(viewer, (512, 512))
         state = AnnotatorState()
         next_image = state.widgets["batch_next"]
         previous_image = state.widgets["batch_previous"]

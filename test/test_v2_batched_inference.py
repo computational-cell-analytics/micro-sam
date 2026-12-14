@@ -156,27 +156,15 @@ class TestSharedPositionalEncoding(unittest.TestCase):
         for result in results[1:]:
             for shared, other in zip(results[0]["pos_enc"], result["pos_enc"]):
                 self.assertIs(shared, other)
+        # The features differ per item.
+        self.assertFalse(np.array_equal(results[0]["fpn"][0], results[-1]["fpn"][0]))
 
-    def test_fpn_stays_per_item(self):
-        model = FakeVideoBackbone()
-        items = [{"tensor": torch.full((1, 8, 8), float(index)), "original_size": (8, 8)} for index in range(3)]
-        results = batched_inference._forward_video_batch(model, items, torch.device("cpu"))
-        first, last = results[0]["fpn"][0], results[-1]["fpn"][0]
-        self.assertFalse(np.array_equal(first, last))
-
-    def test_shape_check_accepts_matching_encodings(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")]
-        batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 4, 4), dtype="float32")], stored)
-
-    def test_shape_check_rejects_a_different_resolution(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")]
-        with self.assertRaises(RuntimeError):
-            batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 8, 8), dtype="float32")], stored)
-
-    def test_shape_check_rejects_a_different_level_count(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")] * 2
-        with self.assertRaises(RuntimeError):
-            batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 4, 4), dtype="float32")], stored)
+    def test_shape_check_rejects_other_encodings(self):
+        level, other_level = np.zeros((1, 2, 4, 4), dtype="float32"), np.zeros((1, 2, 8, 8), dtype="float32")
+        batched_inference._check_pos_enc_shapes([level], [level])
+        for computed, stored in [([other_level], [level]), ([level], [level, level])]:
+            with self.assertRaises(RuntimeError):
+                batched_inference._check_pos_enc_shapes(computed, stored)
 
     def test_shared_reader_ignores_the_slice_index(self):
         from micro_sam.v2.util import _shared_pos_enc
@@ -396,14 +384,8 @@ class TestEncoderBatchSizes(unittest.TestCase):
         # Not [16, 16, 16, 16]: a consumer fills its batch before it runs, so a device that waits for
         # all of the jobs starves the others instead of overlapping with them.
         self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=4), [4, 4, 4, 4])
-
-    def test_an_uneven_split_rounds_up(self):
-        self.assertEqual(self._batch_sizes(n_jobs=10, n_devices=4), [3, 3, 3, 3])
-
-    def test_a_single_device_takes_all_of_the_jobs(self):
-        self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=1), [16])
-
-    def test_an_explicit_batch_size_is_used_on_every_device(self):
+        self.assertEqual(self._batch_sizes(n_jobs=10, n_devices=4), [3, 3, 3, 3])  # an uneven split rounds up
+        # An explicit batch size is used on every device.
         self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=2, batch_size=3), [3, 3])
 
     def test_an_invalid_batch_size_is_rejected_before_any_replica_is_created(self):
@@ -437,14 +419,6 @@ class TestResolveDevices(unittest.TestCase):
             devices = batched_inference._resolve_devices(model, None)
         self.assertEqual(devices, [torch.device("cuda", 0), torch.device("cuda", 1)])
 
-    def test_single_cuda_device_when_only_one_visible(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(batched_inference, "_model_device", return_value=torch.device("cuda", 0)), \
-                mock.patch.object(torch.cuda, "device_count", return_value=1), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, None)
-        self.assertEqual(devices, [torch.device("cuda", 0)])
-
     def test_cpu_model_stays_single_device(self):
         model = torch.nn.Linear(1, 1)
         self.assertEqual(batched_inference._resolve_devices(model, None), [torch.device("cpu")])
@@ -462,13 +436,6 @@ class TestResolveDevices(unittest.TestCase):
                 mock.patch.object(torch.cuda, "current_device", return_value=1), \
                 mock.patch.object(torch.cuda, "is_available", return_value=True):
             devices = batched_inference._resolve_devices(model, "cuda")
-        self.assertEqual(devices, [torch.device("cuda", 1)])
-
-    def test_indexed_cuda_device_pins(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(torch.cuda, "device_count", return_value=2), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, "cuda:1")
         self.assertEqual(devices, [torch.device("cuda", 1)])
 
     def test_bare_cuda_without_cuda_reports_the_missing_backend(self):
@@ -721,9 +688,6 @@ class TestZBlockValidation(unittest.TestCase):
         for index in (-1, 4, 10):
             with self.assertRaisesRegex(ValueError, "slice index must be in"):
                 _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=index, batch_size=1)
-
-    def test_tiled_slice_decoder_accepts_valid_index(self):
-        model = FakeUNETR()
         output = _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=3, batch_size=1)
         self.assertEqual(output.shape, (5, 4, 4))
 

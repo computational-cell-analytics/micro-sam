@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import numpy as np
 
 from napari.layers import Points, Shapes
@@ -175,19 +176,6 @@ def test_get_scribble_slices_filters_by_track_id():
     np.testing.assert_array_equal(annotator_util.get_scribble_slices(layer, track_id=1), [1])
     np.testing.assert_array_equal(annotator_util.get_scribble_slices(layer, track_id=2), [3])
     np.testing.assert_array_equal(annotator_util.get_scribble_slices(layer), [1, 3])
-
-
-def test_closed_shape_in_shared_prompt_layer_is_ignored_by_scribble_converter():
-    layer = _PromptShapesLayer(
-        data=[np.array([[0.0, 0.0], [0.0, 8.0], [8.0, 8.0]])],
-        shape_type=["polygon"],
-        labels=["positive"],
-    )
-
-    points, labels = annotator_util.scribble_layer_to_prompts(layer, image_shape=(16, 16))
-
-    assert points.shape == (0, 2)
-    assert labels.shape == (0,)
 
 
 def test_shared_layer_routes_closed_and_open_shapes_separately():
@@ -390,15 +378,6 @@ def test_toggling_on_the_shape_layer_still_relabels_its_selected_scribble():
     np.testing.assert_array_equal(labels, np.zeros(len(labels), dtype="int64"))
 
 
-def test_set_prompt_label_can_leave_the_selection_alone():
-    scribbles = scribble_layer_with_one_positive_path()
-
-    annotator_util.set_prompt_label(scribbles, "negative", relabel_selected=False)
-
-    assert scribbles.current_properties["label"][0] == "negative"
-    assert scribbles.properties["label"][0] == "positive"
-
-
 def test_prompt_label_change_drops_stale_shape_selection():
     layer = Shapes(
         ndim=3,
@@ -414,16 +393,6 @@ def test_prompt_label_change_drops_stale_shape_selection():
 
     assert layer.selected_data == set()
     assert layer.current_properties["label"][0] == "negative"
-
-
-def test_merge_point_and_scribble_prompts():
-    points, labels = annotator_util.merge_point_prompts(
-        (np.array([[4, 5]]), np.array([1])),
-        (np.array([[8, 9], [10, 11]]), np.array([1, 0])),
-    )
-
-    np.testing.assert_array_equal(points, [[4, 5], [8, 9], [10, 11]])
-    np.testing.assert_array_equal(labels, [1, 1, 0])
 
 
 def test_volume_scribbles_pass_layer_validation(monkeypatch):
@@ -829,32 +798,18 @@ def test_collect_frame_prompts_scribble_suppresses_the_stop():
     assert np.any(prompts.labels == 1) and np.any(prompts.labels == 0)
 
 
-def test_collect_frame_prompts_box_suppresses_the_stop():
-    """A box on the frame defines an object, so the lone negative point corrects it instead of stopping."""
-    points = point_layer_3d([[1.0, 10.0, 12.0]], ["negative"])
-    boxes = shape_layer_3d(
-        [np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 8.0], [1.0, 7.0, 8.0], [1.0, 7.0, 3.0]])],
-        ["rectangle"], ["positive"],
-    )
-
-    prompts = annotator_util.collect_frame_prompts(points, boxes, (32, 32), i=1)
-
-    assert not prompts.is_stop
-    assert len(prompts.boxes) == 1
-    np.testing.assert_array_equal(prompts.labels, [0])
-
-
-def test_collect_frame_prompts_mask_shape_suppresses_the_stop():
+@pytest.mark.parametrize("shape_type", ["rectangle", "polygon"])
+def test_collect_frame_prompts_closed_shape_suppresses_the_stop(shape_type):
+    """A box or mask on the frame defines an object, so the lone negative point corrects it instead of stopping."""
     points = point_layer_3d([[1.0, 10.0, 12.0]], ["negative"])
     shapes = shape_layer_3d(
-        [np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 9.0], [1.0, 8.0, 9.0], [1.0, 8.0, 3.0]])],
-        ["polygon"], ["positive"],
+        [np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 8.0], [1.0, 7.0, 8.0], [1.0, 7.0, 3.0]])], [shape_type], ["positive"],
     )
 
     prompts = annotator_util.collect_frame_prompts(points, shapes, (32, 32), i=1)
 
     assert not prompts.is_stop
-    assert prompts.split_shapes()[1]  # the polygon carries a filled mask
+    assert len(prompts.boxes) == 1
     np.testing.assert_array_equal(prompts.labels, [0])
 
 

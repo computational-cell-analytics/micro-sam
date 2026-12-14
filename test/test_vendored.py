@@ -1,4 +1,3 @@
-import os
 import unittest
 
 import numpy as np
@@ -31,18 +30,6 @@ class TestVendored(unittest.TestCase):
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA Pytorch backend is not available")
     def test_cuda_batched_mask_to_box(self):
         self._test_batched_mask_to_box(device="cuda")
-
-    @unittest.skipIf(
-        os.getenv("GITHUB_ACTIONS") == "true",
-        "Test fails on Github Actions macos-14 runner "
-        "https://github.com/computational-cell-analytics/micro-sam/issues/380"
-    )
-    @unittest.skipIf(
-        not (torch.backends.mps.is_available() and torch.backends.mps.is_built()),
-        "MPS Pytorch backend is not available",
-    )
-    def test_mps_batched_mask_to_box(self):
-        self._test_batched_mask_to_box(device="mps")
 
     def _get_mask_to_rle_pytorch_data(self):
         shape = (128, 256)

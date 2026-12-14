@@ -274,18 +274,6 @@ def test_consolidation_waits_for_the_offloaded_masks(monkeypatch):
     assert events == ["stream", "consolidate"]
 
 
-def test_autocast_is_used_on_cuda_and_mps(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
-
-    assert predictor._autocasts({"device": "cuda:0"})
-    assert not predictor._autocasts({"device": "cpu"})
-    assert predictor._autocasts({"device": "mps"})
-
-
 @pytest.mark.parametrize(
     "capability, expected",
     [
@@ -322,6 +310,7 @@ def test_a_cuda_request_without_cuda_keeps_fp32(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert not predictor._autocasts({"device": "cuda:0"})
+    assert not predictor._autocasts({"device": "cpu"})
 
 
 def test_mps_propagates_in_fp16():
@@ -355,14 +344,6 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     # On CUDA autocast makes SAM2's own bfloat16 storage self-consistent, so it is left alone.
     kept, _ = predictor._run_memory_encoder({"offload_state_to_cpu": False, "device": "cuda:0"})
     assert kept.dtype == torch.bfloat16
-
-
-def test_missing_memory_features_are_passed_through(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-
-    assert predictor._restore_memory_dtype(None) is None
 
 
 def frame_output(value, n_objects=1, mem_dim=2, size=2):

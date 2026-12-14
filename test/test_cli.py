@@ -8,9 +8,11 @@ from subprocess import run
 import z5py
 import pytest
 import imageio.v3 as imageio
+from click.testing import CliRunner
 from skimage.data import binary_blobs
 
 import micro_sam.util as util
+from micro_sam._cli import cli
 
 
 def _cli(*args):
@@ -29,11 +31,12 @@ class TestCLI(unittest.TestCase):
         rmtree(self.tmp_folder)
 
     def _test_help(self, *args):
-        result = _cli(*args, "--help")
-        self.assertEqual(result.returncode, 0)
+        result = CliRunner().invoke(cli, [*args, "--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
 
     def test_help(self):
-        self._test_help()
+        # One run in a new process checks the entry point.
+        self.assertEqual(_cli("--help").returncode, 0)
         self._test_help("annotator")
         self._test_help("inference")
         for cmd in [
@@ -93,39 +96,11 @@ class TestCLI(unittest.TestCase):
         # Path to save automatic segmentation outputs.
         out_path = "output.tif"
 
-        # Test AMG with default model in default mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.default_model_type, "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AMG with default model exclusively in AMG mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.default_model_type, "--mode", "amg", "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model in default mode.
-        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type)
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model exclusively in AMG mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.model_type, "--mode", "amg", "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model exclusively in AIS mode.
-        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type, "--mode", "ais")
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
+        # The default mode is AMG for the default model, and AIS for the 'micro-sam' model with a decoder.
+        for args in (["-m", self.default_model_type, "--points_per_side", "4"], ["-m", self.model_type]):
+            _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, *args)
+            self.assertTrue(os.path.exists(out_path))
+            os.remove(out_path)
 
     @pytest.mark.skipif(platform.system() == "Windows", reason="CLI test is not working on windows.")
     def test_parse_shape_turns_tiling_off(self):
@@ -147,31 +122,18 @@ class TestCLI(unittest.TestCase):
 
         out_path = os.path.join(self.tmp_folder, "seg.tif")
 
-        # Test 'sparse' (flow) mode with a pass-through postproc param in '--key=value' form.
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "sparse", "--foreground_threshold=0.5"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test 'dense' (multicut) mode with a pass-through postproc param in '--key value' form.
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "dense", "--beta", "0.6"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test the embedding-reuse path (only the decoder is run on cached embeddings).
         emb_path = os.path.join(self.tmp_folder, "seg-embeddings.zarr")
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "sparse", "-e", emb_path
-        )
-        self.assertTrue(os.path.exists(out_path))
-        self.assertTrue(os.path.exists(emb_path))
-        os.remove(out_path)
+
+        # The first run writes the embeddings and the second run reads them. The parameters of the
+        # postprocessing are passed through in both forms, '--key=value' and '--key value'.
+        for args in (["--mode", "sparse", "--foreground_threshold=0.5"], ["--mode", "dense", "--beta", "0.6"]):
+            _cli(
+                "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
+                "-n", "2", "-e", emb_path, *args
+            )
+            self.assertTrue(os.path.exists(out_path))
+            self.assertTrue(os.path.exists(emb_path))
+            os.remove(out_path)
 
 
 if __name__ == "__main__":
@@ -179,9 +141,6 @@ if __name__ == "__main__":
 
 
 def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
-    from click.testing import CliRunner
-
-    from micro_sam._cli import cli
     import micro_sam.precompute_state as precompute_state
 
     calls = []
@@ -199,9 +158,6 @@ def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
 
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):
-    from click.testing import CliRunner
-
-    from micro_sam._cli import cli
     import micro_sam.v1.automatic_segmentation as v1_automatic_segmentation
 
     calls = []

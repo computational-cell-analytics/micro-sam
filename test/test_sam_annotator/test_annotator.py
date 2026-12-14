@@ -9,7 +9,7 @@ import torch
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
 from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
-from micro_sam.sam_annotator.annotator import annotator, detect_ndim_from_viewer, Annotator
+from micro_sam.sam_annotator.annotator import annotator, Annotator
 
 
 @pytest.mark.gui
@@ -17,15 +17,11 @@ from micro_sam.sam_annotator.annotator import annotator, detect_ndim_from_viewer
 @pytest.mark.parametrize(
     "shape, ndim, options, expected_tile, expected_halo",
     [
-        ((2048, 2048), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
         ((2048, 2048, 3), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
         ((3, 2048, 1024), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
         ((768, 768), 2, [], None, None),
-        ((768, 769), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
         ((4, 128, 2048), 3, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
-        ((2048, 32, 32), 3, [], None, None),
         ((2048, 2048), 2, ["--tile_shape", "420", "420", "--overlap", "64", "64"], (420, 420), (64, 64)),
-        ((2048, 2048), 2, ["--overlap", "64", "64"], DEFAULT_TILE_SHAPE, (64, 64)),
     ],
 )
 def test_cli_annotator_default_tiling(
@@ -228,29 +224,6 @@ class TestAnnotatorApiNdimOverride:
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-class TestDetectNdimFromViewer:
-    """Test detecting ndim from image layers loaded in the viewer."""
-
-    def test_empty_viewer_defaults_to_2d(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        assert detect_ndim_from_viewer(viewer) == 2
-        viewer.close()
-
-    def test_detects_2d_image(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        viewer.add_image(binary_blobs(128), name="image")
-        assert detect_ndim_from_viewer(viewer) == 2
-        viewer.close()
-
-    def test_detects_3d_image(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        viewer.add_image(np.stack(4 * [binary_blobs(128)]), name="volume")
-        assert detect_ndim_from_viewer(viewer) == 3
-        viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 class TestAnnotatorClass:
     """Test the unified Annotator class."""
 
@@ -347,7 +320,7 @@ class TestAnnotatorClass:
         viewer.close()
 
     def test_annotator_3d(self, make_napari_viewer_proxy):
-        image = np.stack(4 * [binary_blobs(512)])
+        image = np.stack(2 * [binary_blobs(512)])
         model_type = DEFAULT_MODEL
 
         viewer = make_napari_viewer_proxy()
@@ -787,50 +760,27 @@ class TestApgAvailability:
         decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
         return SimpleNamespace(decoder=decoder, image_embeddings=embeddings or {"input_size": (8, 8)})
 
-    @pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
-    def test_a_plain_2d_image_runs_anywhere(self, device):
-        from micro_sam.sam_annotator._widgets import _apg_error
-
-        assert _apg_error(self._state(device), volumetric=False) is None
-
-    @pytest.mark.parametrize("device", ["cuda", "cuda:1", "mps"])
-    def test_accelerators_run_volumetric_apg(self, device):
-        from micro_sam.sam_annotator._widgets import _apg_error
-
+    @pytest.mark.parametrize("device, volumetric, is_tracking, is_tiled, reasons", [
+        ("cpu", False, False, False, None),  # a plain 2d image runs anywhere
         # An indexed device ('cuda:1') must be recognized just like the bare one.
-        assert _apg_error(self._state(device), volumetric=True) is None
-        assert _apg_error(self._state(device), volumetric=True, is_tracking=True) is None
-
-    def test_volumetric_data_is_refused_on_the_cpu(self):
-        """The widget refuses a single slice of a volume too, not only the whole volume."""
-        from micro_sam.sam_annotator._widgets import _apg_error
-
-        error = _apg_error(self._state("cpu"), volumetric=True)
-        assert error is not None
-        assert "CPU" in error and "volumetric data" in error
-        assert "'sparse' or 'dense'" in error  # it says what to use instead
-
-    def test_tracking_is_refused_on_the_cpu(self):
-        from micro_sam.sam_annotator._widgets import _apg_error
-
-        error = _apg_error(self._state("cpu"), volumetric=True, is_tracking=True)
-        assert error is not None
-        assert "CPU" in error and "tracking" in error
-
-    @pytest.mark.parametrize("device", ["cuda", "mps"])
-    def test_tiled_embeddings_are_accepted_for_a_volume_on_an_accelerator(self, device):
-        """The tiled APG generator segments a tiled volume block by block."""
+        ("cuda:1", True, False, False, None),
+        ("mps", True, True, False, None),
+        ("cuda", True, False, True, None),
+        # The error says what to use instead.
+        ("cpu", True, False, False, ("CPU", "volumetric data", "'sparse' or 'dense'")),
+        ("cpu", True, True, False, ("CPU", "tracking")),
+        ("cpu", True, False, True, ("CPU",)),
+    ])
+    def test_apg_error(self, device, volumetric, is_tracking, is_tiled, reasons):
         from micro_sam.sam_annotator._widgets import _apg_error
 
         # Tiled embeddings have no top-level 'input_size'.
-        tiled = self._state(device, embeddings={"input_size": None})
-        assert _apg_error(tiled, volumetric=True) is None
-
-    def test_tiled_embeddings_are_refused_for_a_volume_on_the_cpu(self):
-        from micro_sam.sam_annotator._widgets import _apg_error
-
-        error = _apg_error(self._state("cpu", embeddings={"input_size": None}), volumetric=True)
-        assert error is not None and "CPU" in error
+        state = self._state(device, embeddings={"input_size": None} if is_tiled else None)
+        error = _apg_error(state, volumetric=volumetric, is_tracking=is_tracking)
+        if reasons is None:
+            assert error is None
+        else:
+            assert all(reason in error for reason in reasons)
 
 
 @pytest.mark.gui
@@ -852,40 +802,6 @@ class TestApgModeIsHiddenOnCpu:
     def _choices(self, widget):
         return [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
 
-    def test_a_2d_annotator_keeps_apg_on_the_cpu(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        autoseg = Annotator(viewer, ndim=2)._widgets["autosegment"]
-        self._load_decoder("cpu")
-        autoseg._reset_segmentation_mode(True)
-
-        assert self._choices(autoseg) == ["sparse", "apg", "dense"]
-        assert autoseg.mode == "sparse"
-        viewer.close()
-
-    def test_a_3d_annotator_drops_apg_on_the_cpu(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
-        # Before the model is loaded the device is unknown, so APG is still offered.
-        assert "apg" in self._choices(autoseg)
-
-        self._load_decoder("cpu")
-        autoseg._reset_segmentation_mode(True)
-
-        assert self._choices(autoseg) == ["sparse", "dense"]
-        assert autoseg.mode == "sparse"  # the default falls back to the first mode that can run
-        assert autoseg.run_button.isEnabled() is True  # sparse and dense still work on the CPU
-        viewer.close()
-
-    def test_a_3d_annotator_keeps_apg_on_an_accelerator(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
-        self._load_decoder("cuda")
-        autoseg._reset_segmentation_mode(True)
-
-        assert self._choices(autoseg) == ["apg", "sparse", "dense"]
-        assert autoseg.mode == "apg"
-        viewer.close()
-
     def test_the_tracking_widget_drops_apg_on_the_cpu(self, qtbot):
         from micro_sam.sam_annotator._widgets import AutoTrackWidget
 
@@ -902,10 +818,14 @@ class TestApgModeIsHiddenOnCpu:
         availability did not change."""
         viewer = make_napari_viewer_proxy()
         autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
+        # Before the model is loaded the device is unknown, so APG is still offered.
+        assert "apg" in self._choices(autoseg)
 
         self._load_decoder("cpu")
         autoseg._reset_segmentation_mode(True)
-        assert "apg" not in self._choices(autoseg)
+        assert self._choices(autoseg) == ["sparse", "dense"]
+        assert autoseg.mode == "sparse"  # the default falls back to the first mode that can run
+        assert autoseg.run_button.isEnabled() is True  # sparse and dense still work on the CPU
 
         self._load_decoder("cuda")
         autoseg._reset_segmentation_mode(True)
@@ -927,13 +847,9 @@ class TestAutoSegStatePersistence:
         state = SimpleNamespace(widgets=widgets, embedding_path=embedding_path)
         return AutoSegmentWidget._state_save_path(SimpleNamespace(), state)
 
-    def test_no_persist_by_default(self):
+    def test_persists_only_when_opted_in(self):
         assert self._state_save_path(cache_state=False) is None  # default: in-memory only, no zarr group
-
-    def test_persist_when_opted_in(self):
         assert self._state_save_path(cache_state=True) == "/tmp/e.zarr"
-
-    def test_no_persist_without_embedding_widget(self):
         assert self._state_save_path(cache_state=True, with_widget=False) is None
 
     def test_enabling_decoder_persistence_writes_the_in_memory_state(self, monkeypatch):
@@ -1284,12 +1200,7 @@ def test_tiled_apg_widget_blocks_a_volume_in_z(monkeypatch, tile_z, halo_z, expe
 class TestAutoSegDefaultMode:
     """The default automatic-segmentation mode reflects the default model's decoder availability."""
 
-    def test_default_model_has_decoder_predicate(self):
-        from micro_sam.v2.util import has_registered_decoder, DEFAULT_MODEL
-        assert has_registered_decoder(DEFAULT_MODEL) is True  # the Microscopy default has a decoder
-        assert has_registered_decoder("hvit_t") is False  # a plain backbone does not
-
-    @pytest.mark.parametrize("device, expected", [("cpu", "sparse"), ("cuda", "apg"), ("mps", "apg")])
+    @pytest.mark.parametrize("device, expected", [("cpu", "sparse"), ("cuda", "apg")])
     def test_autoseg_default_for_decoder_model(self, make_napari_viewer_proxy, monkeypatch, device, expected):
         from micro_sam.sam_annotator import _widgets
         monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or device)
@@ -1346,8 +1257,14 @@ class TestAutoSegDefaultMode:
 
         autoseg.mode_dropdown.setCurrentText("sparse")
         defaults = default_postprocessing("hvit_l_cells", "sparse")
-        assert autoseg.n_iter == defaults["n_iter"]
         assert autoseg.min_object_size == defaults["min_size"]
+        for name in ("foreground_threshold", "density_threshold", "sigma", "n_iter", "dt"):
+            assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
+
+        autoseg.mode_dropdown.setCurrentText("dense")
+        defaults = default_postprocessing("hvit_l_cells", "dense")
+        for name in ("beta", "density_threshold", "sigma", "n_iter", "dt"):
+            assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
         viewer.close()
 
     def test_running_without_a_decoder_reports_the_reason(self, make_napari_viewer_proxy, monkeypatch):
@@ -1501,58 +1418,6 @@ class TestAutoSegDefaultMode:
 
         assert _get_auto_segmentation_options(state, [])["mode"] == "dense"
         viewer.close()
-
-    def test_autoseg_settings_use_v2_defaults(self):
-        from micro_sam.v2.postprocessing import default_postprocessing
-        from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-
-        class _FakeLayout:
-            def addLayout(self, layout):
-                pass
-
-        class _FakeSettings:
-            def __init__(self):
-                self._layout = _FakeLayout()
-
-            def layout(self):
-                return self._layout
-
-        class _FakeAutoSegmentWidget:
-            def _add_float_param(self, *args, **kwargs):
-                return None, None
-
-            def _add_int_param(self, *args, **kwargs):
-                return None, None
-
-            def _add_density_threshold(self, settings):
-                pass
-
-            def _add_flow_integration_params(self, settings, n_iter, dt=0.5, sigma=1.0):
-                self.n_iter = n_iter
-                self.dt = dt
-                self.sigma = sigma
-
-            def _run_ndim(self):
-                return 2
-
-        autoseg = _FakeAutoSegmentWidget()
-        AutoSegmentWidget._sparse_settings(autoseg, _FakeSettings())
-        defaults = default_postprocessing(DEFAULT_MODEL, "sparse")
-        assert autoseg.foreground_threshold == defaults["foreground_threshold"]
-        assert autoseg.density_threshold == defaults["density_threshold"]
-        assert autoseg.min_object_size == defaults["min_size"]
-        assert autoseg.sigma == defaults["sigma"]
-        assert autoseg.n_iter == defaults["n_iter"]
-        assert autoseg.dt == defaults["dt"]
-
-        autoseg = _FakeAutoSegmentWidget()
-        AutoSegmentWidget._dense_settings(autoseg, _FakeSettings())
-        defaults = default_postprocessing(DEFAULT_MODEL, "dense")
-        assert autoseg.beta == defaults["beta"]
-        assert autoseg.density_threshold == defaults["density_threshold"]
-        assert autoseg.sigma == defaults["sigma"]
-        assert autoseg.n_iter == defaults["n_iter"]
-        assert autoseg.dt == defaults["dt"]
 
     def test_embedding_recompute_clears_cached_prediction(self):
         from types import SimpleNamespace

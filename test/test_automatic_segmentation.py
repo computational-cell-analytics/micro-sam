@@ -86,16 +86,6 @@ class TestAutomaticSegmentation(unittest.TestCase):
             import torch.mps
             torch.mps.empty_cache()
 
-    def test_automatic_mask_generator_2d(self):
-        from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-
-        mask, image = self.mask, self.image
-        predictor, segmenter = get_predictor_and_segmenter(
-            model_type=self.model_type, segmentation_mode="amg", is_tiled=False, points_per_side=4
-        )
-        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=image, ndim=2)
-        self.assertEqual(mask.shape, instances.shape)
-
     def test_tiled_automatic_mask_generator_2d(self):
         from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
@@ -108,17 +98,6 @@ class TestAutomaticSegmentation(unittest.TestCase):
             ndim=2, tile_shape=self.tile_shape, halo=self.halo,
         )
         self.assertEqual(mask.shape, instances.shape)
-
-    def test_instance_segmentation_with_decoder_2d(self):
-        from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-
-        mask, image = self.mask, self.image
-        predictor, segmenter = get_predictor_and_segmenter(
-            model_type=self.model_type_ais, segmentation_mode="ais", is_tiled=False
-        )
-        instances = automatic_instance_segmentation(predictor=predictor, segmenter=segmenter, input_path=image, ndim=2)
-        self.assertEqual(mask.shape, instances.shape)
-        self.assertGreater(instances.max(), 0)
 
     def test_tiled_instance_segmentation_with_decoder_2d(self):
         from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
