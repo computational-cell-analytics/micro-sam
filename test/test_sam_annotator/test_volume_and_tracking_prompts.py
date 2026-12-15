@@ -120,7 +120,20 @@ def test_batched_volume_gives_each_positive_point_its_own_object(monkeypatch):
 
     segmenter, _ = run_volume_segmentation(monkeypatch, point_layer, empty_shape_layer(), batched=True)
 
-    assert prompt_objects(segmenter) == [([1, 1], [1, 0]), ([2, 2], [1, 0])]
+    # The second object is too far from the negative point.
+    assert prompt_objects(segmenter) == [([1, 1], [1, 0]), ([2], [1])]
+
+
+def test_batched_volume_gives_a_negative_point_to_the_nearest_shape(monkeypatch):
+    point_layer = Points(
+        data=np.array([[2.0, 25.0, 25.0], [2.0, 5.0, 5.0]]),
+        properties={"label": np.array(["positive", "negative"])},
+    )
+
+    segmenter, _ = run_volume_segmentation(monkeypatch, point_layer, polygon_layer(), batched=True)
+
+    # The polygon is object 1 and the positive point is object 2.
+    assert prompt_objects(segmenter) == [([1], [0]), ([2], [1])]
 
 
 def test_batched_volume_rejects_a_negative_only_prompt_set(monkeypatch):
@@ -157,7 +170,7 @@ def single_negative_layer(frame=2.0):
     return Points(data=np.array([[frame, 5.0, 5.0]]), properties={"label": np.array(["negative"])})
 
 
-def test_batched_volume_shares_a_single_negative_with_a_box_object(monkeypatch):
+def test_batched_volume_gives_a_single_negative_to_a_box_object(monkeypatch):
     """A lone negative is only a stop when nothing else on the slice defines an object."""
     segmenter, _ = run_volume_segmentation(
         monkeypatch, single_negative_layer(), rectangle_layer(frame=2.0), batched=True
@@ -168,7 +181,7 @@ def test_batched_volume_shares_a_single_negative_with_a_box_object(monkeypatch):
     assert prompt_objects(segmenter) == [([1], [0])]
 
 
-def test_batched_volume_shares_a_single_negative_with_a_mask_object(monkeypatch):
+def test_batched_volume_gives_a_single_negative_to_a_mask_object(monkeypatch):
     segmenter, _ = run_volume_segmentation(monkeypatch, single_negative_layer(), polygon_layer(), batched=True)
 
     assert segmenter.mask_calls[0]["object_id"] == [1]
@@ -223,7 +236,7 @@ def run_slice_segmentation(monkeypatch, point_layer, prompt_layer, batched, shap
     return segmenter, messages
 
 
-def test_batched_slice_shares_a_single_negative_with_the_box_object(monkeypatch):
+def test_batched_slice_gives_a_single_negative_to_the_box_object(monkeypatch):
     segmenter, _ = run_slice_segmentation(
         monkeypatch, single_negative_layer(), rectangle_layer(frame=2.0), batched=True
     )
@@ -233,6 +246,18 @@ def test_batched_slice_shares_a_single_negative_with_the_box_object(monkeypatch)
     assert call["object_id"] == 1 and len(call["boxes"]) == 1
     # The negative reaches the box object instead of being discarded as a stop annotation.
     assert np.asarray(call["labels"]).tolist() == [0]
+
+
+def test_batched_slice_gives_a_negative_point_to_the_nearest_object(monkeypatch):
+    point_layer = Points(
+        data=np.array([[2.0, 25.0, 25.0], [2.0, 5.0, 5.0]]),
+        properties={"label": np.array(["positive", "negative"])},
+    )
+
+    segmenter, _ = run_slice_segmentation(monkeypatch, point_layer, polygon_layer(), batched=True)
+
+    # The positive point is object 1 and the polygon is object 2.
+    assert [np.asarray(call["labels"]).tolist() for call in segmenter.calls] == [[1], [0]]
 
 
 def test_batched_slice_ignores_a_lone_negative_without_a_shape(monkeypatch):

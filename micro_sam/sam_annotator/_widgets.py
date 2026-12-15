@@ -1989,7 +1989,19 @@ def _bound_z_range_by_stops(prompted_slices, stop_slices, n_slices, z_range=None
     return (z_min, z_max), ignored
 
 
-def _plan_volume_prompts(merged_prompts, shape_prompts, is_batched):
+def _mask_to_box(mask):
+    """Return the (y0, x0, y1, x1) box of a mask. An empty mask has a box that is never the nearest one."""
+    ys, xs = np.nonzero(mask)
+    return np.array([ys.min(), xs.min(), ys.max(), xs.max()]) if len(ys) else np.full(4, np.inf)
+
+
+def _get_segmenter_view_shape(segmenter, shape):
+    """Return the in-plane shape that the model of a volume segmenter sees at once."""
+    from micro_sam.v2.prompt_based_segmentation import _get_view_shape
+    return _get_view_shape(shape, getattr(segmenter, "tile_shape", None), getattr(segmenter, "halo", None))
+
+
+def _plan_volume_prompts(merged_prompts, shape_prompts, is_batched, view_shape):
     """Plan every prompt push of a volume segmentation round, in the order they must be pushed.
 
     Shapes come first: SAM2 requires a box before any point on the same object and frame, so pushing
@@ -1997,56 +2009,61 @@ def _plan_volume_prompts(merged_prompts, shape_prompts, is_batched):
     order they were drawn in.
 
     In batched mode each box, mask and positive point is an object of its own, drawing ids from one
-    shared counter, and a slice's negative points correct every object on that slice. In standard mode
-    every prompt feeds the single object the segmenter defaults to.
+    shared counter, and a negative point corrects the objects near to it on its slice. In standard
+    mode every prompt feeds the single object the segmenter defaults to.
 
     Args:
         merged_prompts: Per-slice '(points, labels)', including the points a scribble expands into.
         shape_prompts: Per-slice '(boxes, masks)', with the rectangles separated from the filled shapes.
         is_batched: Whether each positive prompt defines an object of its own.
+        view_shape: The in-plane shape that the model sees at once, see `assign_negative_points`.
 
     Returns:
         The pushes as '(kind, frame_id, object_ids, payload)' tuples. The payload is '(points, labels)'
         for a point push and the list of shapes otherwise; 'object_ids' is None in standard mode.
     """
+    from micro_sam.v2.prompt_based_segmentation import assign_negative_points
+
+    if not is_batched:
+        plan = [
+            (kind, frame_id, None, shapes)
+            for frame_id, frame_shapes in shape_prompts.items()
+            for kind, shapes in zip(("box", "mask"), frame_shapes) if shapes
+        ]
+        return plan + [("point", frame_id, None, prompts) for frame_id, prompts in merged_prompts.items()]
+
+    # The negative points of each object, per slice: the positive points first, then the boxes and the masks.
+    frame_positives, frame_negatives = {}, {}
+    for frame_id in {**shape_prompts, **merged_prompts}:
+        points, labels = merged_prompts.get(frame_id, (np.zeros((0, 2)), np.zeros(0, dtype=int)))
+        boxes, masks = shape_prompts.get(frame_id, ([], []))
+        frame_positives[frame_id] = points[labels == 1]
+        frame_negatives[frame_id] = assign_negative_points(
+            points[labels != 1], frame_positives[frame_id],
+            list(boxes) + [_mask_to_box(mask) for mask in masks], view_shape,
+        )
+
     plan = []
     object_id = 0
-
-    def negatives_on(frame_id):
-        # Only batched objects need the negatives shared explicitly; in standard mode they already
-        # reach the one object through the point pushes below.
-        if not is_batched:
-            return np.zeros((0, 2))
-        points, labels = merged_prompts.get(frame_id, (np.zeros((0, 2)), np.zeros(0, dtype=int)))
-        return points[labels != 1]
-
     for frame_id, (boxes, masks) in shape_prompts.items():
-        negatives = negatives_on(frame_id)
-        negative_labels = np.zeros(len(negatives), dtype=int)
+        shape_negatives = iter(frame_negatives[frame_id][len(frame_positives[frame_id]):])
         for kind, shapes in (("box", boxes), ("mask", masks)):
             if not shapes:
                 continue
-            ids = list(range(object_id + 1, object_id + 1 + len(shapes))) if is_batched else None
+            ids = list(range(object_id + 1, object_id + 1 + len(shapes)))
             object_id += len(shapes)
             plan.append((kind, frame_id, ids, shapes))
-            if ids is not None and len(negatives):
-                for obj_id in ids:
-                    plan.append(("point", frame_id, [obj_id] * len(negatives), (negatives, negative_labels)))
+            for obj_id, negatives in zip(ids, shape_negatives):
+                if len(negatives):
+                    labels = np.zeros(len(negatives), dtype=int)
+                    plan.append(("point", frame_id, [obj_id] * len(negatives), (negatives, labels)))
 
-    for frame_id, (points, labels) in merged_prompts.items():
-        if not is_batched:
-            plan.append(("point", frame_id, None, (points, labels)))
-            continue
-        negatives = points[labels != 1]
-        negative_labels = np.zeros(len(negatives), dtype=int)
-        for positive in points[labels == 1]:
+    for frame_id in merged_prompts:
+        for positive, negatives in zip(frame_positives[frame_id], frame_negatives[frame_id]):
             object_id += 1
-            if len(negatives):
-                pts = np.concatenate([positive[None], negatives])
-                lbs = np.concatenate([[1], negative_labels])
-            else:
-                pts, lbs = positive[None], np.array([1])
-            plan.append(("point", frame_id, [object_id] * len(pts), (pts, lbs)))
+            points = np.concatenate([positive[None], negatives])
+            labels = np.array([1] + [0] * len(negatives))
+            plan.append(("point", frame_id, [object_id] * len(points), (points, labels)))
 
     return plan
 
@@ -3554,41 +3571,33 @@ class UnifiedSegmentWidget(_WidgetBase):
     def _segment_slice_batched(self, z, points, labels, boxes, masks, shape):
         """Batched multi-object segmentation for a single slice with SAM2.
 
-        Mirrors the 2d batched convention: one object per positive point (each combined with the
-        shared negative points) and one object per box. A box from a polygon/ellipse (its entry in
+        Mirrors the 2d batched convention: one object per positive point and one object per box. A
+        negative point corrects the objects near to it. A box from a polygon/ellipse (its entry in
         `masks` is not None) also carries its soft mask cue. The boxes are expected in the reordered
         layout used by `segment_slice`.
         """
+        from micro_sam.v2.prompt_based_segmentation import assign_negative_points
+
         state = AnnotatorState()
-        points = np.zeros((0, 2)) if points is None else np.asarray(points)
-        labels = np.zeros((0,), dtype=int) if labels is None else np.asarray(labels)
         positive_points = points[labels == 1]
-        negative_points = points[labels != 1]
-        n_neg = len(negative_points)
+        negatives = assign_negative_points(
+            points[labels != 1], positive_points, [box[[1, 0, 3, 2]] for box in boxes],
+            _get_segmenter_view_shape(state.interactive_segmenter, shape),
+        )
 
         seg = np.zeros(tuple(shape), dtype="uint32")
-        object_id = 0
-
-        # One object per positive point, each combined with the shared negative points.
-        for pos in positive_points:
-            pts = np.concatenate([pos[None], negative_points], axis=0) if n_neg else pos[None]
-            lbs = np.concatenate([[1], np.zeros(n_neg, dtype=int)]) if n_neg else np.array([1])
-            object_id += 1
+        for object_id, object_negatives in enumerate(negatives, start=1):
+            object_points, object_labels = object_negatives, np.zeros(len(object_negatives), dtype=int)
+            box_id = object_id - 1 - len(positive_points)
+            kwargs = {}
+            if box_id < 0:
+                object_points = np.concatenate([positive_points[object_id - 1][None], object_points])
+                object_labels = np.concatenate([[1], object_labels])
+            else:
+                kwargs = {"boxes": [boxes[box_id]], "masks": [masks[box_id]]}
             mask = state.interactive_segmenter.segment_slice(
-                frame_idx=z, points=pts[:, ::-1].copy(), labels=lbs, object_id=object_id,
-            )
-            if mask is not None:
-                seg[mask > 0] = object_id
-
-        # One object per box (with its mask cue if it is a polygon/ellipse), each combined with the
-        # shared negative points.
-        for bidx, box in enumerate(boxes):
-            neg = negative_points[:, ::-1].copy() if n_neg else None
-            neg_labels = np.zeros(n_neg, dtype=int) if n_neg else None
-            object_id += 1
-            mask = state.interactive_segmenter.segment_slice(
-                frame_idx=z, points=neg, labels=neg_labels, boxes=[box],
-                masks=[masks[bidx]] if masks is not None else None, object_id=object_id,
+                frame_idx=z, points=object_points[:, ::-1].copy(), labels=object_labels,
+                object_id=object_id, **kwargs,
             )
             if mask is not None:
                 seg[mask > 0] = object_id
@@ -3712,7 +3721,8 @@ class UnifiedSegmentWidget(_WidgetBase):
 
         # Plan the whole round before touching the state: the object each prompt is routed to
         # depends on the prompt set as a whole, and the sync below needs that routing.
-        plan = _plan_volume_prompts(merged_prompts, shape_prompts, is_batched)
+        view_shape = _get_segmenter_view_shape(state.interactive_segmenter, shape_yx)
+        plan = _plan_volume_prompts(merged_prompts, shape_prompts, is_batched, view_shape)
         signatures = _volume_prompt_signatures(plan)
 
         # A patience of 0 disables early stopping (propagate through the whole volume).

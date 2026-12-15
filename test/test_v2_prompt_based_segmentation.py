@@ -14,6 +14,8 @@ from micro_sam.v2.prompt_based_segmentation import (
     ReplicatedPromptableSegmentation3D,
     TiledPromptableSegmentation3D,
     _find_hand_offs,
+    _get_view_shape,
+    assign_negative_points,
     promptable_segmentation_2d,
     tiled_promptable_segmentation_2d,
 )
@@ -142,18 +144,54 @@ def test_batched_2d_mask_prompt_survives_point_prompts():
     assert box_calls[0]["mask_input"].min() < 0
 
 
-def test_batched_2d_negative_points_are_shared_with_every_object():
+def test_negative_points_go_to_the_objects_near_to_them():
+    # The objects are two points and two overlapping boxes.
+    positives, boxes = [[2, 2], [2, 30]], [[10, 0, 20, 12], [10, 8, 20, 20]]
+    negatives = [[4, 3], [3, 27], [15, 2], [15, 10]]
+
+    assigned = assign_negative_points(negatives, positives, boxes, (32, 32))
+
+    # The last point lies in both boxes, so it corrects both.
+    assert [a.tolist() for a in assigned] == [[[4, 3]], [[3, 27]], [[15, 2], [15, 10]], [[15, 10]]]
+    assert [len(a) for a in assign_negative_points([], positives, boxes, (32, 32))] == [0, 0, 0, 0]
+    assert assign_negative_points(negatives, [], [], (32, 32)) == []
+
+
+def test_negative_point_corrects_an_object_that_leaks_into_its_neighbour():
+    # The negative point is nearest to the second object, but the first one is within the radius.
+    positives, negatives = [[50, 50], [50, 59], [50, 90]], [[50, 58]]
+
+    assert [len(a) for a in assign_negative_points(negatives, positives, [], (100, 100))] == [1, 1, 0]
+    # The radius depends on what the model sees at once, which is a tile for tiled embeddings.
+    view_shape = _get_view_shape((100, 100), (30, 30), (10, 10))
+    assert view_shape == (50, 50)
+    assert [len(a) for a in assign_negative_points(negatives, positives, [], view_shape)] == [0, 1, 0]
+
+
+def test_batched_2d_negative_point_corrects_only_the_near_object():
     predictor = FakeImagePredictor()
 
-    promptable_segmentation_2d(
-        predictor, points=np.array([[2, 3], [4, 5], [12, 12]]), labels=np.array([1, 1, 0]),
-        boxes=[np.array([1, 1, 8, 8])], masks=[None], batched=True,
+    seg = promptable_segmentation_2d(
+        predictor, points=np.array([[2, 3], [2, 12], [3, 13]]), labels=np.array([1, 1, 0]),
+        boxes=[np.array([8, 1, 14, 8])], masks=[None], batched=True,
     )
 
-    point_call = predictor.calls[0]
-    # Two objects, each the positive point followed by the shared negative one.
-    assert np.asarray(point_call["point_labels"]).tolist() == [[1, 0], [1, 0]]
-    assert np.asarray(box_calls_of(predictor)[0]["point_labels"]).tolist() == [[0]]
+    point_calls = [call for call in predictor.calls if call["box"] is None]
+    assert [call["point_labels"].tolist() for call in point_calls] == [[[1]], [[1, 0]]]
+    assert point_calls[1]["point_coords"].tolist() == [[[12, 2], [13, 3]]]
+    assert box_calls_of(predictor)[0]["point_labels"] is None
+    # The box is the last object, so it overwrites the points.
+    assert (seg == 3).all()
+
+
+def test_batched_2d_overlap_respects_object_order_across_batches():
+    predictor = FakeImagePredictor()
+    points = np.array([[2, 3], [2, 12], [12, 3], [3, 13]])
+    seg = promptable_segmentation_2d(predictor, points=points, labels=np.array([1, 1, 1, 0]), batched=True)
+
+    # Only object 2 has a negative point, so it is predicted after objects 1 and 3.
+    assert [call["point_labels"].tolist() for call in predictor.calls] == [[[1], [1]], [[1, 0]]]
+    assert (seg == 3).all()
 
 
 def test_points_with_multiple_boxes_are_rejected():
@@ -234,6 +272,24 @@ def test_tiled_2d_batched_box_is_segmented_in_every_tile_it_overlaps(monkeypatch
 
     assert sorted(tiles) == [0, 1]
     assert (seg == 1).all()
+
+
+def test_tiled_2d_batched_negative_point_ignores_a_farther_object_of_its_tile(monkeypatch):
+    predictor = FakeImagePredictor(shape=(8, 12))
+    monkeypatch.setattr("micro_sam.v2.util.set_precomputed", lambda *args, tile_id: None)
+    monkeypatch.setattr(
+        "micro_sam.v2.prompt_based_segmentation._get_image_predictor_devices",
+        lambda predictor_, devices: [(predictor, torch.device("cpu"))],
+    )
+    features = SimpleNamespace(attrs={"shape": (8, 16), "tile_shape": (8, 8), "halo": (0, 4)})
+
+    # The negative point lies in the outer block of both tiles, but its nearest object is in tile 1.
+    tiled_promptable_segmentation_2d(
+        predictor, {"features": features}, points=np.array([[4, 1], [4, 10], [4, 9]]), labels=np.array([1, 1, 0]),
+        batched=True, extend_over_tiles=False,
+    )
+
+    assert [call["point_labels"].tolist() for call in predictor.calls] == [[[1]], [[1, 0]]]
 
 
 def make_tiled_segmenter(halo=(0, 0), tile_segmenter=FakeTileSegmenter):
