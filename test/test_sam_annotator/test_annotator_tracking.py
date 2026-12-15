@@ -283,6 +283,96 @@ def test_update_lineage_seeds_daughters(make_napari_viewer_proxy):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("layer_name", ["point_prompts", "prompts"])
+@pytest.mark.parametrize("track_id, track_state", [("1", "division"), ("2", "track"), ("2", "division")])
+def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy, layer_name, track_id, track_state):
+    from micro_sam.sam_annotator._state import AnnotatorState
+    from micro_sam.sam_annotator._widgets import _update_lineage
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
+    annotator = AnnotatorTracking(viewer)
+    state = AnnotatorState()
+    state.lineage, state.current_track_id = {1: []}, 1
+    _update_lineage(viewer, mother=1)
+    _, state_menu, track_id_menu = annotator._tracking_widget
+    state_menu.value, track_id_menu.value = track_state, track_id
+
+    layer = viewer.layers[layer_name]
+    viewer.layers.selection.active = layer
+
+    def add_prompt(frame):
+        if layer_name == "point_prompts":
+            layer.add(np.array([[frame, 4, 4]]))
+        else:
+            layer.add(_box(frame), shape_type="rectangle")
+
+    # All prompts have the same properties, so the menus follow their selection.
+    add_prompt(0)
+    add_prompt(1)
+    interactive = annotator._widgets["interactive"]
+    interactive._on_apply_to_volume_changed(True)
+    interactive.clear()
+
+    assert len(layer.data) == 0
+    assert (state_menu.value, track_id_menu.value, track_id_menu.choices) == ("track", "1", ("1",))
+    assert (state.current_track_id, state.lineage) == (1, {1: []})
+
+    add_prompt(0)
+    assert (layer.properties["state"][0], layer.properties["track_id"][0]) == ("track", "1")
+    viewer.close()
+
+
+def _divided_track_widget(monkeypatch, current_frame=0):
+    from micro_sam.sam_annotator import _widgets
+
+    properties = {
+        "label": np.array(["positive"] * 2), "state": np.array(["division", "track"]), "track_id": np.array(["1"] * 2),
+    }
+    points = Points(np.array([[2, 8, 8], [4, 8, 8]]), properties=properties, ndim=3)
+    layer = SimpleNamespace(data=np.zeros((6, 16, 16), dtype="uint32"), refresh=lambda: None)
+    layer.data[:3, 4:8, 4:8] = 1
+    viewer = SimpleNamespace(layers={"current_object": layer, "point_prompts": points, "prompts": Shapes(ndim=3)})
+    state = SimpleNamespace(image_shape=layer.data.shape, current_track_id=1, lineage={1: [2, 3], 2: [], 3: []})
+    messages = []
+    monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
+    monkeypatch.setattr(_widgets, "show_info", messages.append)
+    monkeypatch.setattr(_widgets, "_update_lineage", lambda viewer, mother: None)
+    monkeypatch.setattr(_widgets.vutil, "current_slice", lambda viewer, layer: current_frame)
+    mask = np.ones((16, 16), dtype=bool)
+    widget = SimpleNamespace(_viewer=viewer, _segment_track_on_frame=lambda *args: mask)
+    return widget, layer, messages
+
+
+@pytest.mark.parametrize("frame, is_segmented", [(1, True), (2, True), (4, False)])
+def test_frame_segmentation_stops_after_the_division(monkeypatch, frame, is_segmented):
+    from micro_sam.sam_annotator._widgets import UnifiedSegmentWidget
+
+    widget, layer, messages = _divided_track_widget(monkeypatch, current_frame=frame)
+    before = layer.data.copy()
+    UnifiedSegmentWidget._run_frame_segmentation(widget)
+
+    if is_segmented:
+        assert (layer.data[frame] == 1).all()
+        assert messages == []
+    else:
+        np.testing.assert_array_equal(layer.data, before)
+        assert len(messages) == 1 and "division in frame 2" in messages[0]
+
+
+def test_tracking_of_a_divided_track_shows_a_message(monkeypatch):
+    from micro_sam.sam_annotator._widgets import UnifiedSegmentWidget
+
+    widget, layer, messages = _divided_track_widget(monkeypatch)
+    before = layer.data.copy()
+    UnifiedSegmentWidget._run_tracking(widget)
+
+    np.testing.assert_array_equal(layer.data, before)
+    assert len(messages) == 1 and "division in frame 2" in messages[0]
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_commit_layer_follows_last_tracking(make_napari_viewer_proxy):
     viewer = make_napari_viewer_proxy()
     widget = AnnotatorTracking(viewer)
