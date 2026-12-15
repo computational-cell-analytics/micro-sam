@@ -3221,30 +3221,33 @@ class ClassificationEmbeddingWidget(EmbeddingWidget):
 #
 
 
-def _division_frame_for_track(point_layer, track_id):
+def _division_frame_for_track(point_layer, shape_layer, track_id):
     """Frame at which 'track_id' is annotated to divide, or None.
 
-    A division is a point tagged with the 'division' track-state for this track; the earliest such
-    frame is the mother track's last frame (propagation is bounded above there).
+    A division is a point or a shape of this track with the 'division' track-state. The frame of the
+    earliest division is the last frame of the mother track.
     """
-    props = point_layer.properties
-    if not len(point_layer.data) or "state" not in props or "track_id" not in props:
-        return None
-    states = np.asarray(props["state"])
-    track_ids_prop = np.asarray(props["track_id"])
-    z_all = np.round(point_layer.data[:, 0]).astype(int)
-    div_mask = (states == "division") & (track_ids_prop == str(track_id))
-    return int(z_all[div_mask].min()) if np.any(div_mask) else None
+    frames = []
+    for layer in (point_layer, shape_layer):
+        props = layer.properties
+        if not len(layer.data) or "state" not in props or "track_id" not in props:
+            continue
+        frames.extend(
+            int(np.round(np.atleast_2d(data)[0, 0]))
+            for data, state, this_track_id in zip(layer.data, props["state"], props["track_id"])
+            if state == "division" and str(this_track_id) == str(track_id)
+        )
+    return min(frames, default=None)
 
 
-def _mother_division_frame(point_layer, lineage, track_id):
+def _mother_division_frame(point_layer, shape_layer, lineage, track_id):
     """Division frame of 'track_id's mother, or None if it is not a daughter of a dividing track.
 
     A daughter does not exist before its mother divides, so its mask must start the frame after.
     """
     for mother, daughters in lineage.items():
         if track_id in daughters:
-            return _division_frame_for_track(point_layer, mother)
+            return _division_frame_for_track(point_layer, shape_layer, mother)
     return None
 
 
@@ -3333,7 +3336,9 @@ def _track_propagation(state, track_id, division_frame, point_layer, box_layer):
         if box_layer.data else np.zeros(0, dtype=int)
     )
     for t in z_boxes:
-        boxes, _ = vutil.shape_layer_to_prompts(box_layer, shape=shape[1:], i=int(t), track_id=track_id)
+        boxes, _ = vutil.shape_layer_to_prompts(
+            box_layer, shape=shape[1:], i=int(t), track_id=track_id, exclude_states=("division",),
+        )
         box_prompts.extend((int(t), box) for box in boxes)
         if boxes:
             have_positive_cue = True
@@ -3854,10 +3859,11 @@ class UnifiedSegmentWidget(_WidgetBase):
         state = AnnotatorState()
         track_id = state.current_track_id
         point_layer = self._viewer.layers["point_prompts"]
+        shape_layer = self._viewer.layers["prompts"]
         layer = self._viewer.layers["current_object"]
 
         # A division of a segmented track only erases the track after the division timepoint.
-        division_frame = _division_frame_for_track(point_layer, track_id)
+        division_frame = _division_frame_for_track(point_layer, shape_layer, track_id)
         if division_frame is not None and np.any(layer.data[:division_frame + 1] == track_id):
             after = layer.data[division_frame + 1:]
             after[after == track_id] = 0
@@ -3914,7 +3920,7 @@ class UnifiedSegmentWidget(_WidgetBase):
                 show_info("The tracking found no object. The annotator keeps the old track.")
                 return
             # A daughter starts on the timepoint after the division of its mother.
-            mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
+            mother_division = _mother_division_frame(point_layer, shape_layer, state.lineage, track_id)
             layer.data[layer.data == track_id] = 0
             for t, packed_mask in packed_track.items():
                 if mother_division is None or t > mother_division:
@@ -3942,7 +3948,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         layer = self._viewer.layers["current_object"]
         # Propagate the current track. Its propagated mask is labelled with its track id.
         track_id = state.current_track_id
-        division_frame = _division_frame_for_track(point_layer, track_id)
+        division_frame = _division_frame_for_track(point_layer, box_layer, track_id)
 
         # A division is a cleanup, not a (re)segmentation: when the mother is already segmented, its
         # frames up to and including the division are correct (tracking is forward-only), so we just
@@ -3957,7 +3963,7 @@ class UnifiedSegmentWidget(_WidgetBase):
             return None
 
         def finish(seg):
-            mother_division = _mother_division_frame(point_layer, state.lineage, track_id)
+            mother_division = _mother_division_frame(point_layer, box_layer, state.lineage, track_id)
             # A division seeds two daughter tracks, so the user can continue from the division.
             if division_frame is not None:
                 _update_lineage(self._viewer, mother=track_id)
@@ -4681,6 +4687,9 @@ class InteractiveTrackingWidget(_WidgetBase):
         """
         if _job_running():
             return None
+        # Napari keeps the last prompt selected, so the menus would still change it.
+        for name in ("point_prompts", "prompts"):
+            self._viewer.layers[name].selected_data = set()
         self.segment_requested.emit()
         return self._segment_widget(self._viewer)
 

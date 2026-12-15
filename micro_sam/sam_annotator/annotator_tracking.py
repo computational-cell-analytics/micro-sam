@@ -27,6 +27,13 @@ STATE_COLOR_CYCLE = [
 ]
 """@private"""
 
+# Transparent (track) and translucent magenta (division), for the fill of the shape prompts
+STATE_FILL_CYCLE = [
+    "#00000000",
+    "#FF00FF70",
+]
+"""@private"""
+
 
 # This solution is a bit hacky, so I won't move it to _widgets.py yet.
 def create_tracking_menu(
@@ -89,62 +96,34 @@ def create_tracking_menu(
                 track_id_menu.value = new_id
                 state.current_track_id = int(new_id)
 
-    # def update_state_boxes(event):
-    #     new_state = str(box_layer.current_properties["state"][0])
-    #     if new_state != state_menu.value:
-    #         state_menu.value = new_state
-
     # napari 0.9 no longer syncs 'current_properties' with the selection on shape layers (napari/napari#9221).
-    def update_track_id_boxes(*args):
-        if "track_id" not in box_layer.properties:
-            return
+    def update_menus_boxes(*args):
         selected = list(box_layer.selected_data)
-        track_ids = set(box_layer.properties["track_id"][selected])
-        if len(track_ids) != 1:  # A mixed selection would relabel every selected box.
-            return
-        new_id = str(track_ids.pop())
-        if new_id != track_id_menu.value:
-            track_id_menu.value = new_id
-            state.current_track_id = int(new_id)
+        for name, menu in (("track_id", track_id_menu), ("state", state_menu)):
+            if name not in box_layer.properties:
+                continue
+            values = set(box_layer.properties[name][selected])
+            if len(values) != 1:  # A mixed selection would relabel every selected box.
+                continue
+            new_value = str(values.pop())
+            if new_value != menu.value:
+                menu.value = new_value
 
     points_layer.events.current_properties.connect(update_state)
     points_layer.events.current_properties.connect(update_track_id)
-    # box_layer.events.current_properties.connect(update_state_boxes)
-    box_layer.selected_data.events.items_changed.connect(update_track_id_boxes)
+    box_layer.selected_data.events.items_changed.connect(update_menus_boxes)
 
     def state_changed(new_state):
-        current_properties = points_layer.current_properties
-        current_properties["state"] = np.array([new_state])
-        points_layer.current_properties = current_properties
-        points_layer.refresh_colors()
+        for layer in (points_layer, box_layer):
+            vutil.set_track_property(layer, "state", new_state, viewer)
 
     def track_id_changed(new_track_id):
-        current_properties = points_layer.current_properties
-        current_properties["track_id"] = np.array([new_track_id])
-        # Note: this fails with a key error after committing a lineage with multiple tracks.
-        # I think this does not cause any further errors, so we just skip this.
-        try:
-            points_layer.current_properties = current_properties
-        except KeyError:
-            pass
-        state.current_track_id = int(new_track_id)
-
-    # def state_changed_boxes(new_state):
-    #     current_properties = box_layer.current_properties
-    #     current_properties["state"] = np.array([new_state])
-    #     box_layer.current_properties = current_properties
-    #     box_layer.refresh_colors()
-
-    def track_id_changed_boxes(new_track_id):
-        current_properties = box_layer.current_properties
-        current_properties["track_id"] = np.array([new_track_id])
-        box_layer.current_properties = current_properties
+        for layer in (points_layer, box_layer):
+            vutil.set_track_property(layer, "track_id", new_track_id, viewer)
         state.current_track_id = int(new_track_id)
 
     state_menu.changed.connect(state_changed)
     track_id_menu.changed.connect(track_id_changed)
-    # state_menu.changed.connect(state_changed_boxes)
-    track_id_menu.changed.connect(track_id_changed_boxes)
 
     state_menu.set_choice("track")
     return tracking_widget
@@ -239,7 +218,9 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # Add the layer for the box and scribble prompts. It carries a positive or negative 'label'
         # (for open scribbles) next to the 'track_id', so one layer supports boxes and scribbles.
-        _box_prompt_property_choices = {"track_id": ["1"], "label": self._point_labels}
+        _box_prompt_property_choices = {
+            "track_id": ["1"], "label": self._point_labels, "state": self._track_state_labels,
+        }
 
         box_layer_mismatch = True
         if "prompts" in self._viewer.layers:
@@ -252,40 +233,45 @@ class AnnotatorTracking(_AnnotatorBase):
             )
 
         if box_layer_mismatch and "prompts" not in self._viewer.layers:
-            # Using the box layer to set divisions currently doesn't work.
-            # That's why some of the code below is commented out.
             # Boxes stay green (positive). The 'label' color cycle shows open scribbles as green or red.
+            # The fill shows the boxes that mark a division.
             self._box_prompt_layer = self._viewer.add_shapes(
                 shape_type="rectangle",
                 edge_width=4,
                 ndim=self._ndim,
-                face_color="transparent",
+                face_color="state",
+                face_color_cycle=STATE_FILL_CYCLE,
                 name="prompts",
                 edge_color="label",
                 edge_color_cycle=vutil.LABEL_COLOR_CYCLE,
                 property_choices=_box_prompt_property_choices,
-                # property_choices={"track_id": ["1"], "state": self._track_state_labels},
-                # edge_color_cycle=STATE_COLOR_CYCLE,
             )
             self._box_prompt_layer.edge_color_mode = "cycle"
+            self._box_prompt_layer.face_color_mode = "cycle"
             _new_box_layer = True
         else:
             self._box_prompt_layer = self._viewer.layers["prompts"]
             _new_box_layer = False
 
-        # A box layer that already exists has no 'label' property, so fill it in. Then connect the
-        # scribble label helpers (green and red coloring, non-scribble normalization), like the
-        # base annotator does.
-        if "label" not in self._box_prompt_layer.properties:
+        # Add the 'label' and 'state' properties if a box layer from another annotator does not have them.
+        defaults = {"label": "positive", "state": "track"}
+        missing = {name: value for name, value in defaults.items() if name not in self._box_prompt_layer.properties}
+        if missing:
             properties = dict(self._box_prompt_layer.properties)
-            properties["label"] = np.full(len(self._box_prompt_layer.data), "positive", dtype=object)
-            self._box_prompt_layer.properties = properties
             current_properties = self._box_prompt_layer.current_properties
-            current_properties["label"] = np.array(["positive"])
+            for name, value in missing.items():
+                properties[name] = np.full(len(self._box_prompt_layer.data), value, dtype=object)
+                current_properties[name] = np.array([value])
+            self._box_prompt_layer.properties = properties
             self._box_prompt_layer.current_properties = current_properties
+        if "label" in missing:
             self._box_prompt_layer.edge_color_cycle = vutil.LABEL_COLOR_CYCLE
             self._box_prompt_layer.edge_color = "label"
             self._box_prompt_layer.edge_color_mode = "cycle"
+        if "state" in missing:
+            self._box_prompt_layer.face_color_cycle = STATE_FILL_CYCLE
+            self._box_prompt_layer.face_color = "state"
+            self._box_prompt_layer.face_color_mode = "cycle"
         if not self._box_prompt_layer.metadata.get("micro_sam_prompt_labels_configured", False):
             self._box_prompt_layer.events.data.connect(vutil.normalize_prompt_shape_labels)
             self._box_prompt_layer.events.mode.connect(vutil.sync_prompt_shape_current_color)

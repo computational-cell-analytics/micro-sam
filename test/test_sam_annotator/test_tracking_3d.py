@@ -48,13 +48,16 @@ def point_layer(data, labels=None, states=None, track_ids=None):
     return Points(data=np.array(data, dtype="float64").reshape(n, 4), properties=properties, ndim=4)
 
 
-def box_layer(boxes=()):
+def box_layer(boxes=(), states=None):
     """Build the shape layer from boxes given as (t, z, y0, x0, y1, x1)."""
     data = [
         np.array([[t, z, y0, x0], [t, z, y0, x1], [t, z, y1, x1], [t, z, y1, x0]], dtype="float64")
         for t, z, y0, x0, y1, x1 in boxes
     ]
-    properties = {"label": np.array(["positive"] * len(data)), "track_id": np.array(["1"] * len(data))}
+    properties = {
+        "label": np.array(["positive"] * len(data)), "state": np.array(states or ["track"] * len(data)),
+        "track_id": np.array(["1"] * len(data)),
+    }
     return Shapes(data=data or None, shape_type="rectangle", properties=properties, ndim=4)
 
 
@@ -165,6 +168,18 @@ def test_division_bounds_the_mother_and_seeds_the_daughters(monkeypatch):
 
     # The division marker is not a prompt.
     assert [call[0] for call in tracker.point_calls] == [0]
+    assert tracker.predict_calls == [(0, 2)]
+    assert mothers == [1]
+    assert not current_object.data[3:].any()
+
+
+def test_division_box_bounds_the_mother(monkeypatch):
+    shapes = box_layer([(0, 1, 4, 5, 14, 15), (2, 1, 4, 5, 14, 15)], states=["track", "division"])
+    widget, tracker, current_object, mothers, _ = make_widget(monkeypatch, point_layer([]), shapes)
+
+    widget._run_tracking_3d()
+
+    assert [call[0] for call in tracker.box_calls] == [0]
     assert tracker.predict_calls == [(0, 2)]
     assert mothers == [1]
     assert not current_object.data[3:].any()
