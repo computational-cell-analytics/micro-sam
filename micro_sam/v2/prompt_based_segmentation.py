@@ -1300,21 +1300,25 @@ class PromptableSegmentation3D:
         device = self.inference_state["device"]
         orig_hw = tuple(int(s) for s in self.volume.shape[1:3])
         image_size = predictor.image_size
-        scale = float(image_size) / max(orig_hw)  # Resize-longest, into the model frame.
 
+        if self._image_style_trafo is None:
+            self._image_style_trafo = ResizeLongestSideTransforms(resolution=image_size, mask_threshold=0.0)
         image_embed, high_res_feats = self._image_features_for_frame(frame_idx)
 
         # Box (labels 2, 3) plus any correction points, in (x, y), scaled into the model frame.
         coords, labs = [], []
         if box is not None:
-            box = np.asarray(box, dtype="float32").reshape(2, 2) * scale
+            box = np.asarray(box, dtype="float32").reshape(2, 2)
             coords.append(torch.as_tensor(box, dtype=torch.float, device=device))
             labs.append(torch.tensor([2, 3], dtype=torch.int, device=device))
         if points is not None and len(points) > 0:
-            pts = np.asarray(points, dtype="float32") * scale
+            pts = np.asarray(points, dtype="float32")
             coords.append(torch.as_tensor(pts, dtype=torch.float, device=device))
             labs.append(torch.as_tensor(np.asarray(labels), dtype=torch.int, device=device))
-        concat_points = (torch.cat(coords)[None], torch.cat(labs)[None]) if coords else None
+        concat_points = None
+        if coords:
+            scaled = self._image_style_trafo.transform_coords(torch.cat(coords), normalize=True, orig_hw=orig_hw)
+            concat_points = (scaled[None], torch.cat(labs)[None])
 
         # Soft low-res mask logits (1, 256, 256) from the filled shape, matching the frame's resize+pad.
         mask_input = None
@@ -1333,8 +1337,6 @@ class PromptableSegmentation3D:
             high_res_features=high_res_feats,
         )
 
-        if self._image_style_trafo is None:
-            self._image_style_trafo = ResizeLongestSideTransforms(resolution=image_size, mask_threshold=0.0)
         seg = self._image_style_trafo.postprocess_masks(low_res_masks, orig_hw)
         return (seg.squeeze() > 0.0).cpu().numpy().astype("uint32")
 
