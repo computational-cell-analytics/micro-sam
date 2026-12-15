@@ -340,6 +340,24 @@ def test_tiled_negative_point_goes_only_to_its_object():
     assert segmenter._segmenters[(1, 0)].points == [(2, 0, 3, 6, 1), (2, 0, 3, 3, 0)]
 
 
+def test_tiled_mask_prompt_skips_tiles_without_mask_pixels():
+    class RecordingMaskTile(FakeTileSegmenter):
+        def add_mask_prompts(self, masks, **kwargs):
+            self.mask, = masks
+
+    # The bounding box of the L-shaped mask touches all four tiles, but tile 1 holds it only in its halo.
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[1:15, 1:7] = True
+    mask[12:15, 1:15] = True
+    segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingMaskTile)
+    segmenter.add_mask_prompts(frame_ids=0, masks=[mask])
+
+    assert segmenter.active_tiles == [0, 2, 3]
+    assert np.array_equal(segmenter._segmenters[(0, 0)].mask, mask[:10, :10])
+    assert np.array_equal(segmenter._segmenters[(2, 0)].mask, mask[6:, :10])
+    assert np.array_equal(segmenter._segmenters[(3, 0)].mask, mask[6:, 6:])
+
+
 class PromptedTile:
     """A tile whose object 1 reaches into the inner block of its right neighbour on every slice."""
 

@@ -2018,6 +2018,9 @@ class TiledPromptableSegmentation3D:
                 continue
             box_yx = np.array([ys.min(), xs.min(), ys.max() + 1, xs.max() + 1])
             for tid in _box_to_tiles(self.tiling, self.halo, box_yx):
+                # The box can touch tiles without any mask pixel. These would be active without a prompt.
+                if not mask[_inner_block_slices(self.tiling, self.halo, tid)[1]].any():
+                    continue
                 self._get_segmenter(tid).add_mask_prompts(
                     frame_ids=frame_ids, masks=[_crop_mask_to_tile(self.tiling, self.halo, tid, mask)],
                     object_id=obj_id, refine=refine,
