@@ -11,7 +11,8 @@ import torch.nn.functional as F
 def get_preprocess_shape(old_h: int, old_w: int, target_length: int) -> Tuple[int, int]:
     """Return the aspect-preserving shape whose longest side is ``target_length``."""
     scale = float(target_length) / max(old_h, old_w)
-    return int(old_h * scale + 0.5), int(old_w * scale + 0.5)
+    # A narrow edge tile must still contribute at least one pixel on its short axis.
+    return max(1, int(old_h * scale + 0.5)), max(1, int(old_w * scale + 0.5))
 
 
 def resize_longest_side_and_pad_tensor(
@@ -151,9 +152,13 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         if normalize:
             if orig_hw is None:
                 raise ValueError("orig_hw is required when normalizing prompt coordinates.")
-            scale = float(self.resolution) / max(orig_hw)
-            coords[..., 0] *= scale
-            coords[..., 1] *= scale
+            # The resize rounds the short side to a whole pixel, so each axis needs its own scale.
+            old_h, old_w = orig_hw
+            new_h, new_w = get_preprocess_shape(old_h, old_w, self.resolution)
+            if not coords.is_floating_point():
+                coords = coords.float()
+            coords[..., 0] *= new_w / old_w
+            coords[..., 1] *= new_h / old_h
         else:
             coords *= self.resolution
         return coords

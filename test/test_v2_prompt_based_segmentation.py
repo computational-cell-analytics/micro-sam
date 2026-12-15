@@ -543,6 +543,30 @@ def make_recording_segmenter():
     return segmenter
 
 
+def test_image_style_slice_uses_rounded_prompt_coordinates(monkeypatch):
+    segmenter = make_recording_segmenter()
+    segmenter.volume = np.zeros((1, 4, 9), dtype="uint8")
+    segmenter.inference_state = {"device": "cpu"}
+    segmenter._image_style_trafo = None
+    segmenter.predictor.image_size = 8
+    monkeypatch.setattr(segmenter, "_image_features_for_frame", lambda frame_idx: (None, None))
+
+    class PromptEncoder:
+        def __call__(self, points, boxes, masks):
+            coords, labels = points
+            torch.testing.assert_close(coords, torch.tensor([[[0., 0.], [8., 4.], [4., 2.]]]))
+            assert labels.tolist() == [[2, 3, 1]]
+            return None, None
+
+        def get_dense_pe(self):
+            return None
+
+    segmenter.predictor.sam_prompt_encoder = PromptEncoder()
+    segmenter.predictor.sam_mask_decoder = lambda **kwargs: (torch.ones(1, 1, 8, 8), None, None, None)
+    mask = segmenter._image_style_predict(0, box=[0, 0, 9, 4], points=[[4.5, 2]], labels=[1])
+    assert mask.shape == (4, 9)
+
+
 def test_add_multiple_point_prompts_in_one_call():
     segmenter = make_recording_segmenter()
     segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 0]))
