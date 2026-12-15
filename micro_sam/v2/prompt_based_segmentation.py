@@ -534,7 +534,7 @@ def _batched_promptable_segmentation_2d(predictor, positives, negatives, boxes, 
         has_mask = is_box and masks is not None and masks[index - n_points] is not None
         batches.setdefault((is_box, len(negatives[index]), index if has_mask else None), []).append(index)
 
-    object_masks = [None] * n_objects
+    seg = np.zeros(tuple(shape), dtype="uint32")
     for (is_box, n_negatives, mask_index), indices in batches.items():
         kwargs = {"multimask_output": False}
         point_coords = np.stack([np.asarray(negatives[i]).reshape(-1, 2) for i in indices])
@@ -555,12 +555,8 @@ def _batched_promptable_segmentation_2d(predictor, positives, negatives, boxes, 
         # A single object is returned as (C, H, W).
         out_masks = np.asarray(out_masks).reshape(len(indices), -1, *shape)
         for index, out_mask in zip(indices, out_masks):
-            object_masks[index] = out_mask[0] > 0
-
-    # A later object overwrites an earlier one, independent of the batches.
-    seg = np.zeros(tuple(shape), dtype="uint32")
-    for object_id, object_mask in enumerate(object_masks, start=1):
-        seg[object_mask] = object_id
+            # Higher object IDs win overlaps regardless of batch order.
+            np.maximum(seg, index + 1, out=seg, where=out_mask[0] > 0)
     return seg
 
 

@@ -184,6 +184,16 @@ def test_batched_2d_negative_point_corrects_only_the_near_object():
     assert (seg == 3).all()
 
 
+def test_batched_2d_overlap_respects_object_order_across_batches():
+    predictor = FakeImagePredictor()
+    points = np.array([[2, 3], [2, 12], [12, 3], [3, 13]])
+    seg = promptable_segmentation_2d(predictor, points=points, labels=np.array([1, 1, 1, 0]), batched=True)
+
+    # Only object 2 has a negative point, so it is predicted after objects 1 and 3.
+    assert [call["point_labels"].tolist() for call in predictor.calls] == [[[1], [1]], [[1, 0]]]
+    assert (seg == 3).all()
+
+
 def test_points_with_multiple_boxes_are_rejected():
     """SAM2 cannot broadcast one point batch over several boxes, so this is skipped, not crashed."""
     predictor = FakeImagePredictor()
