@@ -32,7 +32,7 @@ tooltips = {
     },
     "unified_segment": {
         "apply_to_volume": "Segment the current slice or the full volume.",
-        "batched": "Segment one object per positive point and per box.",
+        "batched": "Segment one object per positive point and per box. A negative point corrects the near objects.",
         "batched_scribble_disabled": "Not available with scribble prompts. Remove the scribbles to use it.",
         "segment_button": "Segment the object from the prompts. Shortcut: S.",
         "clear_button": "Clear the prompts and the current object. Shortcut: Shift + C.",

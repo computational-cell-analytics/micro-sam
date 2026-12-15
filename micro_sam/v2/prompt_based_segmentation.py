@@ -207,6 +207,46 @@ def _points_in_block(points, block):
     return np.all([(rounded[:, axis] >= s.start) & (rounded[:, axis] < s.stop) for axis, s in enumerate(block)], axis=0)
 
 
+def _get_view_shape(shape, tile_shape=None, halo=None):
+    """Return the in-plane shape that the model sees at once: the image, or a tile with its halo."""
+    if tile_shape is None:
+        return tuple(shape)
+    return tuple(min(s, t + 2 * h) for s, t, h in zip(shape, tile_shape, halo))
+
+
+def assign_negative_points(negatives, positives, boxes, view_shape, relative_radius=0.1) -> List[np.ndarray]:
+    """Assign each negative point to the objects of a batched segmentation that it corrects.
+
+    Each positive point and each box is one object. A negative point far from an object corrupts its mask, so a
+    negative point goes only to the nearest object and to the objects within a radius. The nearest object alone is
+    not enough: a mask that leaks into another object needs the negative point next to the prompt of that object.
+    The distance to a box is zero inside of it.
+
+    Args:
+        negatives: The negative points, in (y, x) order.
+        positives: The positive points, in (y, x) order.
+        boxes: The boxes, in (y0, x0, y1, x1) order.
+        view_shape: The in-plane shape that the model sees at once, see `_get_view_shape`.
+        relative_radius: The radius as a fraction of the longest side of 'view_shape'.
+
+    Returns:
+        The negative points of each object. The positive points come first, then the boxes.
+    """
+    negatives = np.asarray(negatives, dtype="float64").reshape(-1, 2)
+    positives = np.asarray(positives, dtype="float64").reshape(-1, 2)
+    boxes = np.asarray(boxes, dtype="float64").reshape(-1, 4)
+    # A point is a box without extent.
+    extents = np.concatenate([np.tile(positives, 2), boxes])
+    if len(extents) == 0 or len(negatives) == 0:
+        return [np.zeros((0, 2)) for _ in extents]
+
+    offsets = np.maximum(extents[:, None, :2] - negatives[None], negatives[None] - extents[:, None, 2:])
+    distances = np.linalg.norm(np.maximum(offsets, 0), axis=-1)
+    radius = relative_radius * max(view_shape)
+    is_assigned = np.isclose(distances, distances.min(axis=0)) | (distances <= radius)
+    return [negatives[keep] for keep in is_assigned]
+
+
 def _paste_inner_block(out, tiling, halo, tile_id, seg, only_background=False):
     """Paste the inner block of a tile result into 'out'.
 
@@ -394,7 +434,12 @@ def promptable_segmentation_2d(
 
     # Batched multi-object segmentation: each positive point and each box defines a separate object.
     if batched:
-        return _batched_promptable_segmentation_2d(predictor, points, labels, boxes, masks)
+        points = np.asarray(points) if have_points else np.zeros((0, 2))
+        labels = np.asarray(labels) if have_points else np.zeros((0,), dtype=int)
+        boxes = boxes if have_boxes else []
+        positives = points[labels == 1]
+        negatives = assign_negative_points(points[labels != 1], positives, boxes, predictor._orig_hw[0])
+        return _batched_promptable_segmentation_2d(predictor, positives, negatives, boxes, masks)
 
     # SAM2 concatenates boxes and points along the prompt axis, so boxes cannot share a point batch.
     if have_points and have_boxes and len(boxes) > 1:
@@ -471,77 +516,51 @@ def _promptable_segmentation_2d_with_masks(predictor, points, labels, boxes, mas
     return out
 
 
-def _batched_promptable_segmentation_2d(predictor, points, labels, boxes, masks=None):
+def _batched_promptable_segmentation_2d(predictor, positives, negatives, boxes, masks=None):
     """Batched 2D segmentation where each positive point and each box defines a separate object.
 
-    Negative points are shared as negative prompts for every object. A box that comes from a
-    polygon/ellipse (its entry in 'masks' is not None) also carries a soft mask-logit cue. This
-    matches the batched convention of the SAM v1 annotator and the 3D unified segment widget.
+    'negatives' holds the negative points of each object, see 'assign_negative_points'. A box that comes
+    from a polygon/ellipse (its entry in 'masks' is not None) also carries a soft mask-logit cue.
     """
     shape = predictor._orig_hw[0]
-
-    points = np.zeros((0, 2)) if points is None else np.asarray(points)
-    labels = np.zeros((0,), dtype=int) if labels is None else np.asarray(labels)
-    positive_points = points[labels == 1]
-    negative_points = points[labels != 1]
-    n_neg = len(negative_points)
-
-    seg = np.zeros(tuple(shape), dtype="uint32")
-    object_id = 0
-
-    def _assign(masks):
-        nonlocal object_id
-        masks = np.asarray(masks)
-        if masks.ndim == 3:  # A single object is returned as (C, H, W); add the object dimension.
-            masks = masks[None]
-        for curr_mask in masks:
-            object_id += 1
-            seg[curr_mask[0] > 0] = object_id
-
-    # One object per positive point, each combined with the shared negative points.
-    if len(positive_points) > 0:
-        obj_points, obj_labels = [], []
-        for pos in positive_points:
-            pts = np.concatenate([pos[None], negative_points], axis=0) if n_neg else pos[None]
-            lbs = np.concatenate([[1], np.zeros(n_neg, dtype=int)]) if n_neg else np.array([1])
-            obj_points.append(pts)
-            obj_labels.append(lbs)
-        # Reverse the last axis to convert (row, col) to the (x, y) convention SAM2 expects.
-        batched_points = np.stack(obj_points)[..., ::-1].copy()
-        batched_labels = np.stack(obj_labels)
-        # Keep 'masks': the box branch below needs the mask prompts, not this prediction.
-        point_masks, _, _ = predictor.predict(
-            point_coords=batched_points, point_labels=batched_labels, multimask_output=False,
-        )
-        _assign(point_masks)
-
-    # One object per box, each combined with the shared negative points.
-    if boxes is not None and len(boxes) > 0:
-        have_box_masks = masks is not None and any(m is not None for m in masks)
-        if have_box_masks:
-            # A batched predict shares one 'mask_input', so each box needs its own pass.
-            for bidx, box in enumerate(boxes):
-                kwargs = {"box": np.array([_process_box(box, shape)]), "multimask_output": False}
-                if masks[bidx] is not None:
-                    kwargs["mask_input"] = _compute_logits_from_mask(np.asarray(masks[bidx]))
-                if n_neg:
-                    kwargs["point_coords"] = negative_points[None][..., ::-1].copy()
-                    kwargs["point_labels"] = np.zeros((1, n_neg), dtype=int)
-                out_masks, _, _ = predictor.predict(**kwargs)
-                _assign(out_masks)
-        else:
-            processed_boxes = np.array([_process_box(b, shape) for b in boxes])
-            kwargs = {"box": processed_boxes, "multimask_output": False}
-            if n_neg:
-                neg = np.repeat(negative_points[None], len(processed_boxes), axis=0)[..., ::-1].copy()
-                kwargs["point_coords"] = neg
-                kwargs["point_labels"] = np.zeros((len(processed_boxes), n_neg), dtype=int)
-            out_masks, _, _ = predictor.predict(**kwargs)
-            _assign(out_masks)
-
-    if object_id == 0:
+    n_points, n_objects = len(positives), len(positives) + len(boxes)
+    if n_objects == 0:
         return None
 
+    # SAM2 needs the same number of points for each object of a batch, and a batch shares one 'mask_input'.
+    batches = {}
+    for index in range(n_objects):
+        is_box = index >= n_points
+        has_mask = is_box and masks is not None and masks[index - n_points] is not None
+        batches.setdefault((is_box, len(negatives[index]), index if has_mask else None), []).append(index)
+
+    object_masks = [None] * n_objects
+    for (is_box, n_negatives, mask_index), indices in batches.items():
+        kwargs = {"multimask_output": False}
+        point_coords = np.stack([np.asarray(negatives[i]).reshape(-1, 2) for i in indices])
+        point_labels = np.zeros((len(indices), n_negatives), dtype=int)
+        if is_box:
+            kwargs["box"] = np.array([_process_box(boxes[i - n_points], shape) for i in indices])
+            if mask_index is not None:
+                kwargs["mask_input"] = _compute_logits_from_mask(np.asarray(masks[mask_index - n_points]))
+        else:
+            point_coords = np.concatenate([np.stack([positives[i] for i in indices])[:, None], point_coords], axis=1)
+            point_labels = np.concatenate([np.ones((len(indices), 1), dtype=int), point_labels], axis=1)
+        if point_coords.shape[1] > 0:
+            # Reverse the last axis to convert (row, col) to the (x, y) convention SAM2 expects.
+            kwargs["point_coords"] = point_coords[..., ::-1].copy()
+            kwargs["point_labels"] = point_labels
+
+        out_masks, _, _ = predictor.predict(**kwargs)
+        # A single object is returned as (C, H, W).
+        out_masks = np.asarray(out_masks).reshape(len(indices), -1, *shape)
+        for index, out_mask in zip(indices, out_masks):
+            object_masks[index] = out_mask[0] > 0
+
+    # A later object overwrites an earlier one, independent of the batches.
+    seg = np.zeros(tuple(shape), dtype="uint32")
+    for object_id, object_mask in enumerate(object_masks, start=1):
+        seg[object_mask] = object_id
     return seg
 
 
@@ -567,18 +586,20 @@ def tiled_promptable_segmentation_2d(
     In batched mode, each positive point and each box is one object with a global id, in the same order as
     without tiling.
 
-    A negative point goes to every prompted tile whose outer block holds it. With 'extend_over_tiles', a tile
-    can predict an object in the inner block of a neighbouring tile. Then the neighbour segments the object
-    again from a positive point in the overlap, and so on until the object ends. Without it, the tile borders
-    cut the objects. 'min_hand_off_size' is the minimal size of the object in the inner block of the neighbour,
-    in pixels.
+    A negative point goes to every prompted tile whose outer block holds it. In batched mode, it corrects only
+    the objects near to it, see `assign_negative_points`.
+
+    With 'extend_over_tiles', a tile can predict an object in the inner block of a neighbouring tile. Then the
+    neighbour segments the object again from a positive point in the overlap, and so on until the object ends.
+    Without it, the tile borders cut the objects. 'min_hand_off_size' is the minimal size of the object in the
+    inner block of the neighbour, in pixels.
 
     Independent active tiles run concurrently on persistent predictor replicas. By default all
     visible CUDA devices are used; pass `devices` to select or restrict them.
     """
     from bioimage_cpp.utils import Blocking
 
-    from micro_sam.v2.util import set_precomputed
+    from micro_sam.v2.util import configure_image_predictor, set_precomputed
 
     feats = image_embeddings["features"]
     shape = tuple(int(s) for s in feats.attrs["shape"])
@@ -617,36 +638,50 @@ def tiled_promptable_segmentation_2d(
                     None if box_mask is None else _crop_mask_to_tile(tiling, halo, tid, box_mask)
                 )
 
-    def negatives_in(tile_id, inner_only=False):
+    # Assign the negative points in the image and not per tile, because the nearest object can be in another tile.
+    object_negatives = assign_negative_points(
+        negatives, positives, boxes if have_boxes else [], _get_view_shape(shape, tile_shape, halo)
+    ) if batched else None
+
+    def negatives_in(tile_id, object_id=None, inner_only=False):
         """Return the negative points in the outer (or inner) block of a tile, local to its outer block."""
         outer = _outer_block_slices(tiling, halo, tile_id)
         region = _inner_block_slices(tiling, halo, tile_id)[1] if inner_only else outer
-        return negatives[_points_in_block(negatives, region)] - np.array([s.start for s in outer])
+        candidates = negatives if object_id is None else object_negatives[object_id - 1]
+        return candidates[_points_in_block(candidates, region)] - np.array([s.start for s in outer])
 
     tile_jobs = []
     for tile_id in sorted(set(tile_points) | set(tile_boxes)):
         tboxes = tile_boxes.get(tile_id, [])
         y0, x0 = (s.start for s in _outer_block_slices(tiling, halo, tile_id))
         tpoints = np.asarray(tile_points.get(tile_id, [])).reshape(-1, 2) - np.array([y0, x0])
-        # SAM2 rejects points with several boxes, so such a tile gets only the negative points of its inner block.
-        tnegatives = negatives_in(tile_id, inner_only=not batched and len(tboxes) > 1)
-        local_points = np.concatenate([tpoints, tnegatives])
-        local_labels = np.concatenate([np.ones(len(tpoints), dtype=int), np.zeros(len(tnegatives), dtype=int)])
-        local_boxes = [b - np.array([y0, x0, y0, x0]) for b in tboxes] if tboxes else None
-        local_masks = tile_masks.get(tile_id) if tboxes else None
-        tile_jobs.append((tile_id, local_points, local_labels, local_boxes, local_masks))
+        local_boxes = [b - np.array([y0, x0, y0, x0]) for b in tboxes]
+        if batched:
+            tile_ids = tile_point_ids.get(tile_id, []) + tile_box_ids.get(tile_id, [])
+            tnegatives = [negatives_in(tile_id, object_id) for object_id in tile_ids]
+        else:
+            # SAM2 rejects points with several boxes, so such a tile gets only the negative points of its inner block.
+            tnegatives = negatives_in(tile_id, inner_only=len(tboxes) > 1)
+        tile_jobs.append((tile_id, tpoints, tnegatives, local_boxes, tile_masks.get(tile_id)))
 
     predictor_devices = _get_image_predictor_devices(predictor, devices)
     inference_devices = [device for _, device in predictor_devices]
 
     def run_prompts(worker_id, job):
-        tile_id, local_points, local_labels, local_boxes, local_masks = job
+        tile_id, local_positives, local_negatives, local_boxes, local_masks = job
         local_predictor, _ = predictor_devices[worker_id]
         set_precomputed(local_predictor, image_embeddings, tile_id=tile_id)
-        tile_seg = promptable_segmentation_2d(
-            local_predictor, image=None, points=local_points, labels=local_labels,
-            boxes=local_boxes, masks=local_masks, batched=batched,
-        )
+        if batched:
+            configure_image_predictor(local_predictor)
+            tile_seg = _batched_promptable_segmentation_2d(
+                local_predictor, local_positives, local_negatives, local_boxes, local_masks
+            )
+        else:
+            local_labels = np.array([1] * len(local_positives) + [0] * len(local_negatives), dtype=int)
+            tile_seg = promptable_segmentation_2d(
+                local_predictor, points=np.concatenate([local_positives, local_negatives]), labels=local_labels,
+                boxes=local_boxes, masks=local_masks,
+            )
         if tile_seg is None:
             return None
         tile_seg = np.asarray(tile_seg, dtype="uint32")
@@ -659,10 +694,10 @@ def tiled_promptable_segmentation_2d(
         return tile_seg
 
     def run_hand_off(worker_id, hand_off):
-        tile_id, _, _, (point,) = hand_off
+        tile_id, object_id, _, (point,) = hand_off
         local_predictor, _ = predictor_devices[worker_id]
         set_precomputed(local_predictor, image_embeddings, tile_id=tile_id)
-        tile_negatives = negatives_in(tile_id)
+        tile_negatives = negatives_in(tile_id, object_id if batched else None)
         seg = promptable_segmentation_2d(
             local_predictor, points=np.concatenate([point[None], tile_negatives]),
             labels=np.concatenate([[1], np.zeros(len(tile_negatives), dtype=int)]),
