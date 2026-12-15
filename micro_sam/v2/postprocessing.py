@@ -325,9 +325,37 @@ def _seeded_watershed(hmap, seeds, fg_mask, boundary, boundary_mask_threshold):
     return watershed(hmap, markers=first, mask=fg_mask)
 
 
-def _flow_segmentation(foreground, distances, boundary, parameters, n_threads):
+def _seed_unseeded_regions(seeds: np.ndarray, fg_mask: np.ndarray) -> np.ndarray:
+    """Add each connected foreground region that touches the border and contains no seed as a seed of its own.
+
+    Only regions at the border of the image or volume are added: there an object can lose its seed because it is
+    cut and its centre lies outside. An unseeded region inside is mostly debris or a faint fragment (2026-12-15: 49 of
+    50 such regions in the medussa test images were false positives), so it stays background.
+
+    Args:
+        seeds: The labelled seeds, shape (*spatial).
+        fg_mask: The boolean foreground mask, same shape.
+
+    Returns:
+        The seeds with the unseeded border regions added, with labels after the existing ones.
+    """
+    regions = label(fg_mask)
+    seeded = np.unique(regions[seeds > 0])
+    faces = [np.take(regions, index, axis=axis) for axis in range(regions.ndim) for index in (0, -1)]
+    at_border = np.unique(np.concatenate([face.ravel() for face in faces]))
+    unseeded = (regions > 0) & ~np.isin(regions, seeded) & np.isin(regions, at_border)
+    if not unseeded.any():
+        return seeds
+    extra = label(unseeded).astype(seeds.dtype)
+    offset = seeds.dtype.type(seeds.max())
+    return np.where(unseeded, extra + offset, seeds).astype(seeds.dtype)
+
+
+def _flow_segmentation(foreground, distances, boundary, parameters, n_threads, fill_unseeded=True):
     fg_mask = foreground > parameters["foreground_threshold"]
     seeds = label(_flow_seed_mask(fg_mask, distances, parameters, n_threads))
+    if fill_unseeded:
+        seeds = _seed_unseeded_regions(seeds, fg_mask)
     hmap = _flow_heightmap(foreground, distances, boundary, parameters)
     seg = _seeded_watershed(hmap, seeds, fg_mask, boundary, parameters["boundary_mask_threshold"])
 
@@ -435,6 +463,7 @@ def flow_instance_segmentation(
     verbose: bool = True,
     pbar_init: Optional[Callable] = None,
     pbar_update: Optional[Callable] = None,
+    fill_unseeded: bool = True,
     **parameters,
 ):
     """Instance segmentation from the decoder prediction via flow following.
@@ -474,6 +503,11 @@ def flow_instance_segmentation(
         pbar_init: Callback that starts an external progress bar with '(total, description)'.
             It is called once for each pass of the block-wise path and replaces the progress bar.
         pbar_update: Callback that advances the external progress bar. Give it together with 'pbar_init'.
+        fill_unseeded: Make each connected foreground region that touches the border of the image or volume and has
+            no seed one object of its own. An object that is cut by the border can have its centre, where its flow
+            converges, outside, so that its density stays below 'density_threshold' and it gets no seed. Unseeded
+            regions inside stay background. False keeps only the seeded objects.
+            Only the in-memory path applies it, the block-wise path keeps only the seeded objects.
         parameters: The post-processing parameters:
             foreground_threshold: Foreground binarisation threshold.
             n_iter: Number of flow-integration steps.
@@ -509,7 +543,9 @@ def flow_instance_segmentation(
     foreground = _read_channel(prediction, 0)
     distances = np.stack([_read_channel(prediction, channel) for channel in range(4 - ndim, 4)])
     boundary = _read_channel(prediction, 4) if _uses_boundary(parameters) else None
-    segmentation = _flow_segmentation(foreground, distances, boundary, parameters, n_threads=num_workers)
+    segmentation = _flow_segmentation(
+        foreground, distances, boundary, parameters, n_threads=num_workers, fill_unseeded=fill_unseeded,
+    )
     if output is None:
         return segmentation.astype("uint32", copy=False)
     output = _get_container(output, spatial_shape, "uint32", "output")
