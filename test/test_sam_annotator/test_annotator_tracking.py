@@ -1,4 +1,5 @@
 import platform
+from types import SimpleNamespace
 
 import pytest
 import numpy as np
@@ -83,9 +84,9 @@ def test_division_frame_detection():
     }
     layer = Points(data, properties=properties, ndim=3)
 
-    assert _division_frame_for_track(layer, 1) == 3  # track 1 divides at frame 3
-    assert _division_frame_for_track(layer, 2) is None  # track 2 has no division
-    assert _division_frame_for_track(layer, 3) is None  # unknown track
+    assert _division_frame_for_track(layer, Shapes(ndim=3), 1) == 3  # track 1 divides at frame 3
+    assert _division_frame_for_track(layer, Shapes(ndim=3), 2) is None  # track 2 has no division
+    assert _division_frame_for_track(layer, Shapes(ndim=3), 3) is None  # unknown track
 
 
 def test_mother_division_frame():
@@ -97,10 +98,10 @@ def test_mother_division_frame():
     layer = Points(data, properties=properties, ndim=3)
 
     lineage = {1: [2, 3], 2: [], 3: []}
-    assert _mother_division_frame(layer, lineage, 2) == 10  # daughter of track 1 (divides at 10)
-    assert _mother_division_frame(layer, lineage, 3) == 10
-    assert _mother_division_frame(layer, lineage, 1) is None  # the mother itself is not a daughter
-    assert _mother_division_frame(layer, lineage, 4) is None  # unknown track
+    assert _mother_division_frame(layer, Shapes(ndim=3), lineage, 2) == 10  # daughter of track 1 (divides at 10)
+    assert _mother_division_frame(layer, Shapes(ndim=3), lineage, 3) == 10
+    assert _mother_division_frame(layer, Shapes(ndim=3), lineage, 1) is None  # the mother itself is not a daughter
+    assert _mother_division_frame(layer, Shapes(ndim=3), lineage, 4) is None  # unknown track
 
 
 def test_division_marker_excluded_from_prompts():
@@ -124,6 +125,132 @@ def test_division_marker_excluded_from_prompts():
     # Without the filter both points come through (the buggy behavior).
     points_all, _ = point_layer_to_prompts(layer, i=3, track_id=1)
     assert len(points_all) == 2
+
+
+def _box(frame, start=0, stop=8):
+    corners = [[start, start], [start, stop], [stop, stop], [stop, start]]
+    return np.array([[frame, y, x] for y, x in corners], dtype="float64")
+
+
+def _division_shapes():
+    properties = {
+        "label": np.array(["positive"] * 3),
+        "state": np.array(["track", "division", "division"]),
+        "track_id": np.array(["1", "1", "1"]),
+    }
+    path = np.array([[3, 1, 1], [3, 4, 4], [3, 8, 4]], dtype="float64")
+    shape_types = ["rectangle", "rectangle", "path"]
+    return Shapes([_box(0), _box(3), path], shape_type=shape_types, properties=properties, ndim=3)
+
+
+def test_division_frame_detection_from_shapes():
+    from micro_sam.sam_annotator._widgets import _division_frame_for_track, _mother_division_frame
+
+    shapes, points = _division_shapes(), Points(ndim=3)
+    assert _division_frame_for_track(points, shapes, 1) == 3
+    assert _division_frame_for_track(points, shapes, 2) is None
+    assert _mother_division_frame(points, shapes, {1: [2, 3], 2: [], 3: []}, 2) == 3
+
+    # The earliest division of both layers bounds the track.
+    properties = {"state": np.array(["division"]), "track_id": np.array(["1"])}
+    points = Points(np.array([[2, 10, 10]]), properties=properties, ndim=3)
+    assert _division_frame_for_track(points, shapes, 1) == 2
+
+
+def test_division_shapes_excluded_from_prompts():
+    from micro_sam.sam_annotator._widgets import _track_propagation
+    from micro_sam.sam_annotator.util import collect_frame_prompts
+
+    choices = {"label": ["positive", "negative"], "state": ["track", "division"], "track_id": ["1"]}
+    shapes, points = _division_shapes(), Points(ndim=3, property_choices=choices)
+
+    prompts = collect_frame_prompts(points, shapes, (16, 16), i=3, track_id=1, exclude_states=("division",))
+    assert len(prompts.boxes) == len(prompts.points) == 0
+    prompts = collect_frame_prompts(points, shapes, (16, 16), i=3, track_id=1)
+    assert len(prompts.boxes) == 1 and len(prompts.points) > 0
+
+    state = SimpleNamespace(image_shape=(6, 16, 16))
+    point_prompts, box_prompts, z_range = _track_propagation(state, 1, 3, points, shapes)
+    assert point_prompts == []
+    assert [frame for frame, _ in box_prompts] == [0]
+    assert z_range == (0, 3)
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("layer_name", ["point_prompts", "prompts"])
+def test_track_menus_set_the_prompt_properties(make_napari_viewer_proxy, layer_name):
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
+    annotator = AnnotatorTracking(viewer)
+    state = AnnotatorState()
+    state.lineage, state.current_track_id = {1: []}, 1
+    _, state_menu, track_id_menu = annotator._tracking_widget
+    layer = viewer.layers[layer_name]
+    viewer.layers.selection.active = layer
+    interactive = annotator._widgets["interactive"]
+    interactive._segment_widget = lambda viewer: None  # The test does not need the segmentation.
+    layer.mode = "add" if layer_name == "point_prompts" else "add_rectangle"
+
+    def add_prompt(frame):
+        viewer.dims.set_current_step(0, frame)
+        if layer_name == "point_prompts":
+            layer.add(np.array([[frame, 4, 4]]))
+        else:
+            layer.add(_box(frame), shape_type="rectangle")
+            layer.selected_data = {len(layer.data) - 1}  # Napari selects a shape that the user draws.
+
+    def properties():
+        return list(zip(layer.properties["track_id"], layer.properties["state"]))
+
+    # The menu changes the last prompt of the user.
+    add_prompt(0)
+    add_prompt(2)
+    state_menu.value = "division"
+    assert properties() == [("1", "track"), ("1", "division")]
+
+    # The menus do not change a prompt in another frame.
+    viewer.dims.set_current_step(0, 3)
+    state_menu.value = "track"
+    track_id_menu.choices = ["1", "2", "3"]
+    track_id_menu.value = "2"
+    assert properties() == [("1", "track"), ("1", "division")]
+
+    # The menus do not change a prompt after its segmentation.
+    add_prompt(3)
+    interactive.segment()
+    track_id_menu.value = "3"
+    assert properties() == [("1", "track"), ("1", "division"), ("2", "track")]
+
+    # The menus follow the selection. This does not change the selected prompt.
+    viewer.dims.set_current_step(0, 2)
+    layer.mode = "select"
+    layer.selected_data = {1}
+    assert (track_id_menu.value, state_menu.value) == ("1", "division")
+    assert state.current_track_id == 1
+    assert properties() == [("1", "track"), ("1", "division"), ("2", "track")]
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_division_box_is_filled(make_napari_viewer_proxy):
+    viewer = make_napari_viewer_proxy()
+    annotator = AnnotatorTracking(viewer)
+    layer = viewer.layers["prompts"]
+
+    annotator._tracking_widget[1].value = "division"
+    layer.add(_box(0), shape_type="rectangle")
+    annotator._tracking_widget[1].value = "track"
+    layer.add(_box(1), shape_type="rectangle")
+
+    np.testing.assert_allclose(layer.face_color[0, :3], [1, 0, 1])
+    assert layer.face_color[0, 3] > 0
+    assert layer.face_color[1, 3] == 0
+    np.testing.assert_allclose(layer.edge_color[0], layer.edge_color[1])
+    viewer.close()
 
 
 @pytest.mark.gui

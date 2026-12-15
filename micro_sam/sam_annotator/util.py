@@ -49,13 +49,64 @@ def _validate_sam2_model_type(model_type: str, tool: str) -> None:
         )
 
 
+def _set_current_property(layer, name, value):
+    """Set the value of a property for the next prompt. The selected prompts keep their values."""
+    current_properties = layer.current_properties
+    current_properties[name] = np.array([value])
+    # Napari would otherwise write every current property to the selected prompts.
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
+
+
+def _set_property_of_prompts(layer, name, value, indices):
+    """Set the value of one property for the given prompts."""
+    values = np.asarray(layer.properties.get(name, []), dtype=object).copy()
+    indices = [index for index in indices if index < len(values)]
+    # The lengths differ while napari removes a prompt.
+    if len(values) != len(layer.data) or all(values[index] == value for index in indices):
+        return
+
+    values[indices] = value
+    current_properties = layer.current_properties
+    layer.properties = {**layer.properties, name: values}
+    # The assignment to 'properties' resets the current properties.
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
+    layer.refresh_colors()
+
+
+def set_track_property(layer, name, value, viewer=None):
+    """Set the track id or the track state for the next prompt.
+
+    The selected prompts also take the new value if their layer is active and one of them is in the
+    current frame. Otherwise the function clears the selection, because napari keeps a finished prompt
+    selected. For example, the mother keeps its division when the user starts to track a daughter.
+
+    Args:
+        layer: The prompt layer.
+        name: The name of the property, 'track_id' or 'state'.
+        value: The new value.
+        viewer: The napari viewer. Without it, all selected prompts take the new value.
+    """
+    selected = [index for index in layer.selected_data if index < len(layer.data)]
+    set_selected = relabels_selection(layer, viewer)
+    if set_selected and viewer is not None:
+        frame = current_slice(viewer, layer)
+        set_selected = any(int(np.round(np.atleast_2d(layer.data[index])[0, 0])) == frame for index in selected)
+    if selected and not set_selected:
+        layer.selected_data = set()
+
+    _set_current_property(layer, name, value)
+    if selected and set_selected:
+        _set_property_of_prompts(layer, name, value, selected)
+
+
 def set_prompt_label(layer, new_label, relabel_selected: bool = True):
     """Set the current prompt label and relabel selected shapes consistently.
 
-    Napari Points applies ``current_properties`` changes to selected points in all modes. Shapes,
-    however, only applies them to selected shapes in select or pan/zoom mode. Explicitly updating
-    the selected open shapes here keeps changing the prompt menu or pressing ``T`` consistent for
-    both layer types, including immediately after drawing a path, polyline or line.
+    The function updates the selected points and open shapes in all modes. Napari updates selected
+    shapes only in the select and pan/zoom modes. So the prompt menu and the ``T`` key have the same
+    effect on both layer types. The other properties keep their values.
 
     Args:
         layer: The prompt layer.
@@ -76,33 +127,16 @@ def set_prompt_label(layer, new_label, relabel_selected: bool = True):
 
     is_shapes = isinstance(layer, napari.layers.Shapes)
     if not relabel_selected and layer.selected_data:
-        # Napari applies current_properties to the selection itself - to selected points in every mode,
-        # and to selected shapes in select and pan/zoom mode - and it selects a prompt right after it is
-        # placed. A prompt that has to keep its own label therefore cannot stay selected while the
-        # drawing default changes. Dropping the selection is right here anyway: that prompt is finished
-        # and the user has moved to the other layer.
+        # Napari keeps the last prompt selected, so a later change would still reach it.
         layer.selected_data = set()
 
-    current_properties = layer.current_properties
-    current_properties["label"] = np.array([new_label])
-    layer.current_properties = current_properties
-
-    if relabel_selected and is_shapes and layer.selected_data:
-        properties = dict(layer.properties)
-        labels = np.asarray(properties.get("label", []), dtype=object).copy()
-        shape_types = list(layer.shape_type)
-        if len(labels) == len(shape_types):
-            for index in layer.selected_data:
-                if shape_types[index] in SCRIBBLE_SHAPE_TYPES:
-                    labels[index] = new_label
-            properties["label"] = labels
-            layer.properties = properties
-
-            # Keep the drawing default on the requested label. Updating the feature table above
-            # may infer a current value from the edited selection.
-            current_properties = layer.current_properties
-            current_properties["label"] = np.array([new_label])
-            layer.current_properties = current_properties
+    _set_current_property(layer, "label", new_label)
+    if relabel_selected and layer.selected_data:
+        selected = list(layer.selected_data)
+        if is_shapes:
+            shape_types = layer.shape_type
+            selected = [index for index in selected if shape_types[index] in SCRIBBLE_SHAPE_TYPES]
+        _set_property_of_prompts(layer, "label", new_label, selected)
 
     layer.refresh()
     if isinstance(layer, napari.layers.Shapes):
@@ -185,7 +219,8 @@ def normalize_prompt_shape_labels(layer_or_event):
     properties = dict(layer.properties)
     properties["label"] = normalized
     layer.properties = properties
-    layer.current_properties = current_properties
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
     layer.refresh_colors()
 
 
@@ -323,6 +358,13 @@ def merge_label_layers(layers: List[napari.layers.Labels], shape: Tuple[int, ...
 #
 
 
+def _keep_states(layer, exclude_states) -> np.ndarray:
+    """Return a boolean array that is False for the prompts with an excluded track-state."""
+    if exclude_states is None or "state" not in layer.properties:
+        return np.ones(len(layer.data), dtype=bool)
+    return ~np.isin(np.asarray(layer.properties["state"], dtype=str), list(exclude_states))
+
+
 def point_layer_to_prompts(
     layer: napari.layers.Points, i=None, track_id=None, with_stop_annotation=True, exclude_states=None,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -347,9 +389,7 @@ def point_layer_to_prompts(
     assert len(points) == len(labels)
 
     # Drop points tagged with an excluded track-state (division markers are not prompts).
-    keep = np.ones(len(points), dtype=bool)
-    if exclude_states is not None and "state" in layer.properties:
-        keep = ~np.isin(np.asarray(layer.properties["state"]), list(exclude_states))
+    keep = _keep_states(layer, exclude_states)
 
     if i is None:
         assert points.shape[1] == 2, f"{points.shape}"
@@ -560,6 +600,7 @@ def scribble_layer_to_prompts(
     max_points: int = 64,
     deduplication_distance: float = 4.0,
     track_id=None,
+    exclude_states=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Convert positive/negative open strokes into sparse SAM point prompts.
 
@@ -583,6 +624,7 @@ def scribble_layer_to_prompts(
             overlapping strokes with the same label are considered duplicates.
         track_id: Id of the current track. Required for tracking data. When given, the function
             converts only the strokes whose ``track_id`` property matches.
+        exclude_states: The track-states to drop. See `point_layer_to_prompts`.
 
     Returns:
         Sampled coordinates in ``(y, x)`` order and SAM labels (positive ``1``, negative ``0``).
@@ -610,10 +652,10 @@ def scribble_layer_to_prompts(
             raise AssertionError("Scribble shapes and track ids must have matching lengths.")
 
     strokes = []
-    for vertices, shape_type, stroke_label, stroke_track_id in zip(
-        shape_data, shape_types, stroke_labels, stroke_track_ids
+    for vertices, shape_type, stroke_label, stroke_track_id, keep in zip(
+        shape_data, shape_types, stroke_labels, stroke_track_ids, _keep_states(layer, exclude_states)
     ):
-        if track_id is not None and stroke_track_id != track_id:
+        if not keep or (track_id is not None and stroke_track_id != track_id):
             continue
         if shape_type in ("rectangle", "ellipse", "polygon"):
             continue
@@ -792,9 +834,11 @@ def collect_frame_prompts(
     Returns:
         The prompts of the frame.
     """
-    scribble_points, scribble_labels = scribble_layer_to_prompts(shape_layer, image_shape=shape, i=i, track_id=track_id)
+    scribble_points, scribble_labels = scribble_layer_to_prompts(
+        shape_layer, image_shape=shape, i=i, track_id=track_id, exclude_states=exclude_states,
+    )
     have_scribbles = len(scribble_points) > 0
-    boxes, masks = shape_layer_to_prompts(shape_layer, shape, i=i, track_id=track_id)
+    boxes, masks = shape_layer_to_prompts(shape_layer, shape, i=i, track_id=track_id, exclude_states=exclude_states)
 
     prompts = point_layer_to_prompts(
         point_layer, i=i, track_id=track_id, exclude_states=exclude_states,
@@ -814,7 +858,7 @@ def collect_frame_prompts(
 
 
 def shape_layer_to_prompts(
-    layer: napari.layers.Shapes, shape: Tuple[int, int], i=None, track_id=None
+    layer: napari.layers.Shapes, shape: Tuple[int, int], i=None, track_id=None, exclude_states=None,
 ) -> Tuple[List[np.ndarray], List[Optional[np.ndarray]]]:
     """Extract prompts for SAM from a napari shape layer.
 
@@ -826,6 +870,7 @@ def shape_layer_to_prompts(
         shape: The image shape.
         i: Index for the data (required for 3d or timeseries data).
         track_id: Id of the current track (required for tracking data).
+        exclude_states: The track-states to drop. See `point_layer_to_prompts`.
 
     Returns:
         The box prompts.
@@ -875,15 +920,21 @@ def shape_layer_to_prompts(
     if len(shape_data) == 0:
         return [], []
 
-    if i is not None:
+    keep = _keep_states(layer, exclude_states)
+    if i is None:
+        shape_data = [data for data, this_keep in zip(shape_data, keep) if this_keep]
+        shape_types = [shape_type for shape_type, this_keep in zip(shape_types, keep) if this_keep]
+    else:
         index = np.atleast_1d(i)
         if track_id is None:
-            prompt_selection = [j for j, data in enumerate(shape_data) if (data[:, :len(index)] == index).all()]
+            prompt_selection = [
+                j for j, data in enumerate(shape_data) if keep[j] and (data[:, :len(index)] == index).all()
+            ]
         else:
             track_ids = np.array(list(map(int, layer.properties["track_id"])))
             prompt_selection = [
                 j for j, (data, this_track_id) in enumerate(zip(shape_data, track_ids))
-                if ((data[:, :len(index)] == index).all() and this_track_id == track_id)
+                if keep[j] and (data[:, :len(index)] == index).all() and this_track_id == track_id
             ]
 
         shape_data = [shape_data[j][:, len(index):] for j in prompt_selection]

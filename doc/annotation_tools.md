@@ -83,10 +83,10 @@ Most elements are the same as in the [segmentation annotator](#segmentation-anno
 - The menu for automatic tracking: `Automatic Tracking` segments each frame and links the objects across frames with [trackastra](https://github.com/weigertlab/trackastra). Keep the segmentation `Mode` at `sparse` for cells. Automatic tracking can take quite long without a GPU. With `All Frames` and without `Track Timeseries`, each frame is segmented on its own, without linking objects across frames. Without both, only the current frame is segmented.
 - `Commit` stores the tracks in `committed_objects` and shows them in the `tracks` layer. `Export` saves the tracking results in the Cell Tracking Challenge (CTC), GEFF or TrackMate XML format.
 
-To track a cell that divides, use point prompts:
-1. Track the mother cell as usual. In the last frame before the division, place a point on it, set `track_state` to `division` and run `Segment Object` again with `Apply to Volume`.
-2. Go to the first frame after the division and place a point on one of the daughter cells. Set `track_state` back to `track`, set `track_id` to a new id (for example from 1 to 2), and track the daughter cell until its next division or the end of the timeseries.
-3. Go back to the first frame after the division, place a point on the other daughter cell, set `track_id` to the next new id (for example 3), and track it in the same way.
+You can use point, box or scribble prompts to track a cell that divides. The annotator shows a point or a box that marks a division in magenta.
+1. Track the mother cell as usual. In the last frame before the division, place a prompt on it, set `track_state` to `division` and run `Segment Object` again with `Apply to Volume`.
+2. Go to the first frame after the division and place a prompt on one of the daughter cells. Set `track_state` back to `track`, set `track_id` to a new id (for example from 1 to 2), and track the daughter cell until its next division or the end of the timeseries.
+3. Go back to the first frame after the division, place a prompt on the other daughter cell, set `track_id` to the next new id (for example 3), and track it in the same way.
 
 The tracking annotator only supports 2d image data with a time dimension. Volumetric data with a time dimension is not supported.
 
