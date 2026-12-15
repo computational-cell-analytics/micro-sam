@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from importlib import import_module
 
+import pytest
 import numpy as np
 
 from napari.layers import Points, Shapes
@@ -83,7 +84,7 @@ def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t
     monkeypatch.setattr(_widgets.vutil, "current_slice", lambda viewer, layer: current_t)
 
     widget = SimpleNamespace(_viewer=viewer, _push_prompts_3d=_widgets.UnifiedSegmentWidget._push_prompts_3d)
-    for name in ("_collect_prompts_3d", "_run_tracking_3d", "_run_timepoint_segmentation"):
+    for name in ("_collect_prompts_3d", "_run_tracking_3d", "_run_timepoint_segmentation", "_run_frame_segmentation"):
         method = getattr(_widgets.UnifiedSegmentWidget, name)
         setattr(widget, name, lambda *args, method=method, **kwargs: method(widget, *args, **kwargs))
     return widget, tracker, current_object, mothers, messages
@@ -187,15 +188,45 @@ def test_division_box_bounds_the_mother(monkeypatch):
 
 def test_division_of_a_segmented_mother_only_truncates_it(monkeypatch):
     points = point_layer([[0, 1, 10, 12], [2, 1, 10, 12]], states=["track", "division"])
-    widget, tracker, current_object, mothers, _ = make_widget(monkeypatch, points, box_layer())
+    widget, tracker, current_object, mothers, messages = make_widget(monkeypatch, points, box_layer())
     current_object.data[:] = 1
 
     widget._run_tracking_3d()
 
     assert tracker.predict_calls == []
     assert mothers == [1]
+    assert messages == []
     assert (current_object.data[:3] == 1).all()
     assert not current_object.data[3:].any()
+
+
+def test_tracking_of_a_divided_track_shows_a_message(monkeypatch):
+    points = point_layer([[2, 1, 10, 12], [3, 1, 10, 12]], states=["division", "track"])
+    widget, tracker, current_object, _, messages = make_widget(
+        monkeypatch, points, box_layer(), lineage={1: [2, 3], 2: [], 3: []},
+    )
+    current_object.data[:3] = 1
+
+    widget._run_tracking_3d()
+
+    assert tracker.predict_calls == []
+    assert len(messages) == 1 and "division in frame 2" in messages[0]
+    assert not current_object.data[3:].any()
+
+
+@pytest.mark.parametrize("current_t, is_segmented", [(1, True), (2, True), (3, False)])
+def test_timepoint_segmentation_stops_after_the_division(monkeypatch, current_t, is_segmented):
+    data = [[2, 1, 5, 5], [1, 1, 10, 12], [2, 1, 10, 12], [3, 1, 10, 12]]
+    points = point_layer(data, states=["division", "track", "track", "track"])
+    widget, tracker, current_object, _, messages = make_widget(
+        monkeypatch, points, box_layer(), lineage={1: [2, 3], 2: [], 3: []}, current_t=current_t,
+    )
+
+    widget._run_frame_segmentation()
+
+    assert tracker.timepoint_calls == ([current_t] if is_segmented else [])
+    assert bool(current_object.data[current_t].any()) is is_segmented
+    assert len(messages) == (0 if is_segmented else 1)
 
 
 def test_daughter_starts_after_the_division_of_its_mother(monkeypatch):

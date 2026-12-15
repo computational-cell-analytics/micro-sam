@@ -1230,7 +1230,8 @@ def _reset_tracking_state(viewer):
     viewer.layers["point_prompts"].property_choices["track_id"] = ["1"]
     viewer.layers["prompts"].property_choices["track_id"] = ["1"]
 
-    # Reset the choices in the track_id menu (index 2: prompt, track_state, track_id).
+    # Reset the track_state menu and the choices in the track_id menu (prompt, track_state, track_id).
+    state.annotator._tracking_widget[1].value = "track"
     state.annotator._tracking_widget[2].value = "1"
     state.annotator._tracking_widget[2].choices = ["1"]
 
@@ -1291,8 +1292,9 @@ def clear_track(
         all_frames: Choose whether to clear the annotations for all or only the current frame.
     """
     if all_frames:
-        _reset_tracking_state(viewer)
+        # Remove the prompts first, because the menus follow the selection of the removed prompts.
         vutil.clear_annotations(viewer)
+        _reset_tracking_state(viewer)
     else:
         i = vutil.current_slice(viewer, viewer.layers["current_object"])
         vutil.clear_annotations_slice(viewer, i=i)
@@ -3299,6 +3301,27 @@ def _update_lineage(viewer, mother=None):
     viewer.layers["prompts"].property_choices["track_id"] = list(track_ids)
 
 
+def _end_track_at_division(viewer, layer, track_id, division_frame):
+    """Erase a segmented track after its division and seed its daughters.
+
+    Args:
+        viewer: The napari viewer.
+        layer: The label layer with the tracks.
+        track_id: The id of the track that divides.
+        division_frame: The last frame of the track.
+    """
+    after = layer.data[division_frame + 1:]
+    after[after == track_id] = 0
+    layer.refresh()
+
+    if AnnotatorState().lineage.get(track_id):  # The track already has daughters.
+        show_info(
+            f"Track {track_id} ends at its division in frame {division_frame}. Select a daughter track to continue, "
+            "or turn off 'Apply to All Frames' to correct an earlier frame."
+        )
+    _update_lineage(viewer, mother=track_id)
+
+
 def _track_propagation(state, track_id, division_frame, point_layer, box_layer):
     """Collect the prompts of a track and the frames to propagate it through.
 
@@ -3637,12 +3660,22 @@ class UnifiedSegmentWidget(_WidgetBase):
     def _run_frame_segmentation(self):
         """Execute per-frame segmentation for the current track (tracking mode)."""
         state = AnnotatorState()
+        t = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
+        track_id = state.current_track_id
+
+        division_frame = _division_frame_for_track(
+            self._viewer.layers["point_prompts"], self._viewer.layers["prompts"], track_id
+        )
+        if division_frame is not None and t > division_frame:
+            show_info(
+                f"Track {track_id} ends at its division in frame {division_frame}. "
+                f"Select another track to segment frame {t}."
+            )
+            return
+
         if len(state.image_shape) == 4:
             return self._run_timepoint_segmentation()
         shape = state.image_shape[1:]
-        t = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
-
-        track_id = state.current_track_id
         new_mask = self._segment_track_on_frame(state, t, track_id, shape)
         if new_mask is None:
             print("You either haven't provided any prompts or invalid prompts. The segmentation will be skipped.")
@@ -3875,10 +3908,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         # A division of a segmented track only erases the track after the division timepoint.
         division_frame = _division_frame_for_track(point_layer, shape_layer, track_id)
         if division_frame is not None and np.any(layer.data[:division_frame + 1] == track_id):
-            after = layer.data[division_frame + 1:]
-            after[after == track_id] = 0
-            _update_lineage(self._viewer, mother=track_id)
-            layer.refresh()
+            _end_track_at_division(self._viewer, layer, track_id, division_frame)
             return None
 
         plan, prompted, stops, have_positive_cue = self._collect_prompts_3d(state, track_id)
@@ -3966,10 +3996,7 @@ class UnifiedSegmentWidget(_WidgetBase):
         # mother is not segmented yet do we fall back to a bounded propagation so it still gets
         # created up to the division frame.
         if division_frame is not None and np.any(layer.data[:division_frame + 1] == track_id):
-            f = division_frame + 1
-            layer.data[f:][layer.data[f:] == track_id] = 0
-            layer.refresh()
-            _update_lineage(self._viewer, mother=track_id)
+            _end_track_at_division(self._viewer, layer, track_id, division_frame)
             return None
 
         def finish(seg):
@@ -4709,8 +4736,9 @@ class InteractiveTrackingWidget(_WidgetBase):
             return
 
         if self.apply_to_volume:
-            _reset_tracking_state(self._viewer)
+            # Remove the prompts first, because the menus follow the selection of the removed prompts.
             vutil.clear_annotations(self._viewer)
+            _reset_tracking_state(self._viewer)
         else:
             i = vutil.current_slice(self._viewer, self._viewer.layers["current_object"])
             vutil.clear_annotations_slice(self._viewer, i=i)
