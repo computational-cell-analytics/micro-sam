@@ -1,5 +1,6 @@
-import numpy as np
 import pytest
+import numpy as np
+
 import torch
 
 from micro_sam.v2.transforms.resize import (

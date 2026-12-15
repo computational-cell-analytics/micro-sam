@@ -1305,7 +1305,7 @@ class PromptableSegmentation3D:
             self._image_style_trafo = ResizeLongestSideTransforms(resolution=image_size, mask_threshold=0.0)
         image_embed, high_res_feats = self._image_features_for_frame(frame_idx)
 
-        # Box (labels 2, 3) plus any correction points, in (x, y), scaled into the model frame.
+        # Collect the box (labels 2, 3) and the correction points, in (x, y) of the original frame.
         coords, labs = [], []
         if box is not None:
             box = np.asarray(box, dtype="float32").reshape(2, 2)

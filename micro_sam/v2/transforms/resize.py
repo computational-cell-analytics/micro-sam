@@ -152,7 +152,7 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         if normalize:
             if orig_hw is None:
                 raise ValueError("orig_hw is required when normalizing prompt coordinates.")
-            # The short side is rounded to a whole pixel before padding.
+            # The resize rounds the short side to a whole pixel, so each axis needs its own scale.
             old_h, old_w = orig_hw
             new_h, new_w = get_preprocess_shape(old_h, old_w, self.resolution)
             if not coords.is_floating_point():
