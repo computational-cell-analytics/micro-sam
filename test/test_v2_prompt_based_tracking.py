@@ -100,6 +100,20 @@ def test_store_of_another_checkpoint_is_rejected(tmp_path):
         OnDemandEmbeddings(encoder, volume, path)
 
 
+def test_store_of_another_precision_is_reused(tmp_path):
+    from micro_sam.util import _open_embeddings
+
+    volume, path = make_volume(), tmp_path / "embeddings.zarr"
+    OnDemandEmbeddings(Encoder(), volume, path, batch_size=4)
+    _open_embeddings(str(path), mode="a").attrs["precision"] = "bf16"
+
+    encoder = Encoder()
+    with pytest.warns(UserWarning, match="computed in bf16"):
+        embeddings = OnDemandEmbeddings(encoder, volume, path, batch_size=4)
+    assert embeddings.n_computed == 4
+    assert encoder.batch_sizes == []
+
+
 def test_subset_reads_the_planes_of_its_index_list(tmp_path):
     volume = make_volume()
     embeddings = OnDemandEmbeddings(Encoder(), volume, tmp_path / "embeddings.zarr", batch_size=2)

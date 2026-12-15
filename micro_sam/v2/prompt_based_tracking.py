@@ -18,8 +18,8 @@ import numpy as np
 import torch
 
 from micro_sam.v2.normalization import VIDEO_PREPROCESSING
-from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
+from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size, warn_about_precision
 from micro_sam.util import (
     _open_embeddings, _compute_data_signature, _create_dataset_with_data, make_temp_embedding_path,
 )
@@ -114,18 +114,18 @@ class OnDemandEmbeddings(dict):
             "model_hash": getattr(self.model, "_hash", None),
             "normalization": VIDEO_PREPROCESSING,
             "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
-            # The encoder precision changes the stored values, so planes of another precision do not match.
-            "precision": precision_name(device),
             # The annotator reads 'input_size' as the mark of a usable store.
             "input_size": self.image_size,
             "original_size": [int(size) for size in volume.shape[1:3]],
         }
+        precision = precision_name(device)
         if "computed" in self.root:
             for key, value in signature.items():
                 if key not in self.root.attrs or self.root.attrs[key] != value:
                     raise RuntimeError(
                         f"The embeddings at '{self.path}' have another '{key}'. Use a new path for the embeddings."
                     )
+            warn_about_precision(self.path, self.root.attrs.get("precision"), precision)
             self._computed = self.root["computed"][:].astype(bool)
             self._datasets = (
                 self.root["features"], _load_feature_levels(self.root["pos_enc"], True),
@@ -134,6 +134,7 @@ class OnDemandEmbeddings(dict):
         else:
             for key, value in signature.items():
                 self.root.attrs[key] = value
+            self.root.attrs["precision"] = precision
             self._computed = np.zeros(self.n_planes, dtype=bool)
             self._datasets = None
             # The first plane gives the shapes of the datasets.

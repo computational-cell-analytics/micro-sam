@@ -279,6 +279,35 @@ class TestUtil(unittest.TestCase):
         del empty_cache["features"]
         self.assertFalse(run(empty_cache, IMAGE_PREPROCESSING))
 
+    def test_embeddings_of_another_precision_are_reused(self):
+        import warnings
+        from types import SimpleNamespace
+
+        from micro_sam.util import _get_embedding_signature
+        from micro_sam.v2.util import _check_saved_embeddings
+        from micro_sam.v2.normalization import IMAGE_PREPROCESSING
+
+        predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
+        raw = np.arange(100).reshape(10, 10)
+        signature = _get_embedding_signature(raw, predictor, tile_shape=None, halo=None)
+
+        def is_stale(**attrs):
+            attrs = {"input_size": [10, 10], "normalization": IMAGE_PREPROCESSING, **signature, **attrs}
+            embeddings = SimpleNamespace(attrs=attrs)
+            return _check_saved_embeddings(raw, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING)
+
+        # Embeddings from a GPU must stay usable on the CPU.
+        for precision in ("bf16", "fp16"):
+            with self.assertWarnsRegex(UserWarning, f"computed in {precision}"):
+                self.assertFalse(is_stale(precision=precision))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertFalse(is_stale(precision="fp32"))
+            self.assertFalse(is_stale())
+            # Another model still invalidates the embeddings.
+            self.assertTrue(is_stale(precision="bf16", model_hash="other"))
+
     def test_read_cached_tiling(self):
         from types import SimpleNamespace
 

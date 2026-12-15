@@ -89,6 +89,23 @@ def precision_name(device: Device = None) -> str:
     return {torch.bfloat16: "bf16", torch.float16: "fp16", None: "fp32"}[autocast_dtype(device)]
 
 
+def warn_about_precision(save_path: Union[str, os.PathLike], saved: Optional[str], expected: str) -> None:
+    """Warn if saved embeddings have another precision than the current device.
+
+    The saved embeddings stay valid, e.g. to compute them on a GPU and to annotate on a CPU.
+
+    Args:
+        save_path: The path to the saved embeddings.
+        saved: The precision of the saved embeddings. None if they do not record it.
+        expected: The precision of the current device.
+    """
+    if saved is not None and saved != expected:
+        warnings.warn(
+            f"The embeddings at '{save_path}' were computed in {saved}, but this device uses {expected}. "
+            "They are used as they are. Results can differ slightly from embeddings computed on this device."
+        )
+
+
 def to_float32(value: Any) -> Any:
     """Cast the floating point tensors of a nested structure to fp32.
 
@@ -905,7 +922,8 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
 
     Returns True if the saved embeddings are stale and should be recomputed (the model, tiling,
     preprocessing or normalization bounds changed), False if they can be loaded. Raises if they
-    belong to different image data (data signature mismatch). `preprocessing` is the policy expected
+    belong to different image data (data signature mismatch). Another precision only leads to a
+    warning, so embeddings can move between devices. `preprocessing` is the policy expected
     for the current path (2d image or 3d / video, see `micro_sam.v2.normalization`).
     """
     # We can have an empty zarr file that was already created to save the embeddings in. A
@@ -925,7 +943,6 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
     from micro_sam.util import _get_embedding_signature
     signature = _get_embedding_signature(input_, predictor, tile_shape, halo)
     signature["normalization"] = preprocessing
-    signature["precision"] = precision_name(_predictor_device(predictor))
     if bounds_digest is not None:
         signature["normalization_bounds_digest"] = bounds_digest
 
@@ -933,7 +950,7 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
     for key, val in signature.items():
         # Missing current preprocessing metadata means stale. We still tolerate other legacy signature fields.
         if key not in f.attrs:
-            if key in ("normalization", "normalization_bounds_digest", "precision"):
+            if key in ("normalization", "normalization_bounds_digest"):
                 stale = True
             continue
         if f.attrs[key] == val:
@@ -954,6 +971,9 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
             continue
         # Model, tiling or normalization changed: the saved embeddings are stale and must be recomputed.
         stale = True
+
+    if not stale:
+        warn_about_precision(save_path, f.attrs.get("precision"), precision_name(_predictor_device(predictor)))
     return stale
 
 
@@ -968,7 +988,7 @@ def _write_embedding_signature(
     bounds_digest = _normalization_bounds_digest(norm_bounds) if preprocessing == VIDEO_PREPROCESSING else None
     if bounds_digest is not None:
         f.attrs["normalization_bounds_digest"] = bounds_digest
-    # The encoder precision changes the stored values, so another one is stale.
+    # Only for the warning in `_check_saved_embeddings`.
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
 
