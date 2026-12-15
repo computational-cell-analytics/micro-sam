@@ -9,7 +9,9 @@ import numpy as np
 import torch
 
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
-from micro_sam.v2.postprocessing import default_postprocessing, multicut_boundary_map, run_multicut
+from micro_sam.v2.postprocessing import (
+    default_postprocessing, flow_instance_segmentation, multicut_boundary_map, run_multicut,
+)
 from micro_sam.v2.util import DEFAULT_TILE_Z, DEFAULT_HALO_Z, ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
     _block_shape_and_halo, _set_image_predictor_from_backbone, _decode_3d_feature_batch,
@@ -69,6 +71,68 @@ def test_run_multicut_reports_slice_progress_to_callbacks(capsys):
     assert calls[0] == ("init", 3)
     assert sum(n for kind, n in calls if kind == "update") == 3
     assert "Slice-wise oversegmentation" not in capsys.readouterr().err
+
+
+def _cut_object(shape=(8, 24, 24)):
+    """An object that fills the volume, with its flow pointing out of the volume (its centre lies outside)."""
+    foreground = np.ones(shape, dtype="float32")
+    distances = np.zeros((3, *shape), dtype="float32")
+    distances[2] = 1.0  # The flow is the negated distance: every voxel moves towards x = 0 and leaves the volume.
+    return foreground, distances
+
+
+def test_flow_segmentation_keeps_an_object_without_a_seed():
+    foreground, distances = _cut_object()
+    seg = flow_instance_segmentation(
+        foreground, distances, foreground_threshold=0.5, n_iter=20, dt=1.0, sigma=1.0, density_threshold=1e6,
+        min_size=10, foreground_weight=1.0,
+    )
+    assert np.unique(seg[seg > 0]).tolist() == [1]
+    assert (seg > 0).all()
+
+
+def test_flow_segmentation_drops_an_object_without_a_seed_when_disabled():
+    foreground, distances = _cut_object()
+    seg = flow_instance_segmentation(
+        foreground, distances, foreground_threshold=0.5, n_iter=20, dt=1.0, sigma=1.0, density_threshold=1e6,
+        min_size=10, foreground_weight=1.0, fill_unseeded=False,
+    )
+    assert seg.max() == 0
+
+
+def test_flow_segmentation_seeds_only_the_regions_without_a_seed():
+    # Two separate objects: the left one has a seed at its centre; the right one touches the border at x = 47 and
+    # its flow leaves the volume there, so it has none.
+    shape = (8, 24, 48)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[:, 4:20, 2:20] = 1.0
+    foreground[:, 4:20, 28:48] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    zz, yy, xx = np.meshgrid(*(np.arange(n, dtype="float32") for n in shape), indexing="ij")
+    left = foreground.astype(bool) & (xx < 24)
+    for axis, (grid, centre) in enumerate(zip((zz, yy, xx), (3.5, 11.5, 10.5))):
+        distances[axis][left] = (grid - centre)[left] / 10.0
+    distances[2][foreground.astype(bool) & (xx >= 24)] = -1.0
+    seg = flow_instance_segmentation(
+        foreground, distances, foreground_threshold=0.5, n_iter=50, dt=1.0, sigma=1.0, density_threshold=50.0,
+        min_size=10, foreground_weight=1.0,
+    )
+    assert len(np.unique(seg[:, 4:20, 2:20])) == 1 and seg[4, 12, 10] > 0
+    assert len(np.unique(seg[:, 4:20, 28:48])) == 1 and seg[4, 12, 37] > 0
+    assert seg[4, 12, 10] != seg[4, 12, 37]
+
+
+def test_flow_segmentation_does_not_fill_an_unseeded_region_inside():
+    # A blob inside the volume whose flow converges nowhere gets no seed and stays background.
+    shape = (8, 24, 24)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[2:6, 8:16, 8:16] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    seg = flow_instance_segmentation(
+        foreground, distances, foreground_threshold=0.5, n_iter=20, dt=1.0, sigma=1.0, density_threshold=1e6,
+        min_size=10, foreground_weight=1.0,
+    )
+    assert seg.max() == 0
 
 
 def test_multicut_boundary_map_inverts_and_scales_the_foreground():

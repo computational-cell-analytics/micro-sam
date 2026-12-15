@@ -278,8 +278,10 @@ def search_command(args):
 
     claims = os.path.join(context["experiment_folder"], "queue", "claims")
     if args.retry_failed and os.path.isdir(claims):
+        # Only the claims of tasks (named by their index) are retried. A claim that is renamed here keeps a 'failed'
+        # marker, so it must not be renamed again at the next start: the name would grow until it is too long.
         for name in os.listdir(claims):
-            if os.path.exists(os.path.join(claims, name, "failed")):
+            if name.isdigit() and os.path.exists(os.path.join(claims, name, "failed")):
                 os.rename(os.path.join(claims, name), os.path.join(claims, f"{name}.failed.{time.time():.0f}"))
 
     runner = make_runner(search, context, staged, args.threads, args.slots, args.max_shards)
