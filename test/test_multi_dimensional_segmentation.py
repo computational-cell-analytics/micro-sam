@@ -69,6 +69,25 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         for z in range(1, n_slices):
             self.assertTrue(np.array_equal(ids0, np.unique(merged_seg[z])))
 
+    def test_merge_instance_segmentation_3d_with_closing_and_empty_outer_slice(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        # An empty slice among the first or last 'gap_closing' slices must not lead to reused ids.
+        for name, slices_b in (("first", range(2, 6)), ("last", range(7, 8))):
+            with self.subTest(empty_slice=name):
+                seg = np.zeros((8, 64, 64), dtype="uint32")
+                seg[0, 5:15, 5:15] = 1
+                for seg_id, z in enumerate(slices_b, 2):
+                    seg[z, 40:50, 40:50] = seg_id
+
+                merged_seg = merge_instance_segmentation_3d(seg, gap_closing=2, verbose=False)
+
+                ids_a, ids_b = np.unique(merged_seg[seg == 1]), np.unique(merged_seg[seg > 1])
+                self.assertEqual(len(ids_a), 1)
+                self.assertEqual(len(ids_b), 1)
+                self.assertNotIn(0, (ids_a[0], ids_b[0]))
+                self.assertNotEqual(ids_a[0], ids_b[0])
+
     @unittest.skipIf(Trackastra is None, "Requires trackastra")
     def test_track_across_frames(self):
         from micro_sam.v1.multi_dimensional_segmentation import track_across_frames, get_napari_track_data

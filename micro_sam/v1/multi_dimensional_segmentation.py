@@ -252,7 +252,9 @@ def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
         # Closing does not work for the first and last gap slices
         if z < gap_closing or z >= (n_slices - gap_closing):
             seg_z, _, _ = relabel_sequential(seg_z, offset=offset)
-            offset = int(seg_z.max()) + 1
+            max_z = seg_z.max()
+            if max_z > 0:
+                offset = int(max_z) + 1
             return seg_z, offset
 
         # Apply connected components to the closed segmentation.
