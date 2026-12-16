@@ -1259,8 +1259,8 @@ class PromptableSegmentation3D:
 
         Args:
             update_progress: Optional callback invoked with the number of newly processed slices.
-            early_stop_patience: Stop a direction after this many consecutive empty slices.
-                'None' propagates to the end of the volume.
+            early_stop_patience: Stop a direction after this many consecutive empty slices past the
+                outermost prompted slice. 'None' propagates to the end of the volume.
             z_range: An optional inclusive '(z_min, z_max)' bound on the propagated slices.
             mask_threshold: The logit threshold that binarizes the masks. Early stopping uses it too.
             return_logits: Return the float32 mask logits instead of the boolean masks. This keeps
@@ -1459,8 +1459,8 @@ class PromptableSegmentation3D:
 
         Args:
             update_progress: Optional callback invoked with the number of newly processed slices.
-            early_stop_patience: Stop a direction after this many consecutive empty slices.
-                'None' propagates to the end of the volume.
+            early_stop_patience: Stop a direction after this many consecutive empty slices past the
+                outermost prompted slice. 'None' propagates to the end of the volume.
             z_range: An optional inclusive '(z_min, z_max)' bound on the propagated slices.
             mask_threshold: The logit threshold that binarizes the masks.
 

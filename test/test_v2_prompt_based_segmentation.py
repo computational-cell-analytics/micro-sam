@@ -799,7 +799,7 @@ class TrackingPropagationPredictor:
     'occupancy' gives one entry per frame: True for a frame whose object mask is non-empty. The
     predictor records how many frames were actually pulled, which is what early stopping is meant to
     reduce - the frames it never yields are the network evaluations that were skipped. As in SAM2, both
-    directions start at 'start_frame', the lowest prompted slice.
+    directions start at 'start_frame', the lowest prompted slice, and a reverse pass from slice 0 is empty.
     """
 
     def __init__(self, occupancy, start_frame=0):
@@ -810,7 +810,10 @@ class TrackingPropagationPredictor:
 
     def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False, verbose=True):
         self.verbose = verbose
-        frames = range(self.start_frame, -1, -1) if reverse else range(self.start_frame, len(self.occupancy))
+        if reverse:
+            frames = range(self.start_frame, -1, -1) if self.start_frame > 0 else ()
+        else:
+            frames = range(self.start_frame, len(self.occupancy))
         for frame_idx in frames:
             self.frames_yielded += 1
             logits = torch.full((1, 1, 4, 4), 1.0 if self.occupancy[frame_idx] else -1.0)
@@ -894,7 +897,7 @@ def test_early_stopping_never_stops_between_prompted_slices():
     assert [frame for frame, per_object in segments.items() if per_object[1].any()] == [5, 6, 7, 12, 13, 14, 15]
 
 
-def test_early_stopping_backwards_starts_at_the_lowest_prompt():
+def test_early_stopping_backwards_does_not_count_the_prompted_slice():
     # Prompts on slices 3 and 8. The reverse pass starts at slice 3, so the gap on slices 5-6 is never visited.
     occupancy = [True, False, False, False, True, False, False, True, True, True]
 
