@@ -798,18 +798,23 @@ class TrackingPropagationPredictor:
 
     'occupancy' gives one entry per frame: True for a frame whose object mask is non-empty. The
     predictor records how many frames were actually pulled, which is what early stopping is meant to
-    reduce - the frames it never yields are the network evaluations that were skipped.
+    reduce - the frames it never yields are the network evaluations that were skipped. As in SAM2, both
+    directions start at 'start_frame', the lowest prompted slice, and a reverse pass from slice 0 is empty.
     """
 
-    def __init__(self, occupancy):
+    def __init__(self, occupancy, start_frame=0):
         self.occupancy = occupancy
+        self.start_frame = start_frame
         self.frames_yielded = 0
         self.verbose = None
 
     def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False, verbose=True):
         self.verbose = verbose
-        frames = range(len(self.occupancy))
-        for frame_idx in (reversed(frames) if reverse else frames):
+        if reverse:
+            frames = range(self.start_frame, -1, -1) if self.start_frame > 0 else ()
+        else:
+            frames = range(self.start_frame, len(self.occupancy))
+        for frame_idx in frames:
             self.frames_yielded += 1
             logits = torch.full((1, 1, 4, 4), 1.0 if self.occupancy[frame_idx] else -1.0)
             yield frame_idx, [1], logits
@@ -817,7 +822,7 @@ class TrackingPropagationPredictor:
 
 def _propagate_with_patience(occupancy, patience, prompted_frames=(), reverse=False):
     segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
-    segmenter.predictor = TrackingPropagationPredictor(occupancy)
+    segmenter.predictor = TrackingPropagationPredictor(occupancy, start_frame=min(prompted_frames, default=0))
     segmenter.inference_state = {}
     segmenter._clear_pushed_prompts()
     segmenter._pushed_points = {(1, frame): set() for frame in prompted_frames}
@@ -888,18 +893,18 @@ def test_early_stopping_never_stops_between_prompted_slices():
     segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(5, 12))
 
     # Propagation runs through the gap and stops only after two empty slices past the last prompt.
-    assert sorted(segments) == list(range(18))
+    assert sorted(segments) == list(range(5, 18))
     assert [frame for frame, per_object in segments.items() if per_object[1].any()] == [5, 6, 7, 12, 13, 14, 15]
 
 
-def test_early_stopping_backwards_counts_only_below_the_lowest_prompt():
-    # Prompts on slices 3 and 9, the object is lost on slices 4-7 and the reverse pass starts at slice 9.
-    occupancy = [False, True, True, True, False, False, False, False, True, True]
+def test_early_stopping_backwards_does_not_count_the_prompted_slice():
+    # Prompts on slices 3 and 8. The reverse pass starts at slice 3, so the gap on slices 5-6 is never visited.
+    occupancy = [True, False, False, False, True, False, False, True, True, True]
 
-    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(3, 9), reverse=True)
+    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(3, 8), reverse=True)
 
-    # The gap above slice 3 is crossed, the stop comes on slice 0 below the lowest prompt.
-    assert sorted(segments) == list(range(10))
+    # The empty prompted slice 3 does not count, so the stop comes after the empty slices 2 and 1.
+    assert list(segments) == [3, 2, 1]
 
 
 class LogitPropagationPredictor:

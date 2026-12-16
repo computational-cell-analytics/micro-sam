@@ -25,7 +25,7 @@ tooltips = {
         "settings": "Model, tiling, batch size, save path, device and the feature PCA.",
     },
     "segmentnd": {
-        "early_stop_patience": "Stop after this many slices without the object. 0: no stop.",
+        "early_stop_patience": "Stop after this many empty slices beyond the outermost prompts. 0: no stop.",
         "use_full_z_range": "Segment through all slices. Clear to set a slice range.",
         "z_range": "The slices to segment.",
         "settings": "Early stop and slice range for the volume segmentation.",
