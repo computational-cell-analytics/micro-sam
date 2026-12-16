@@ -3850,7 +3850,7 @@ class UnifiedSegmentWidget(_WidgetBase):
     @staticmethod
     def _push_prompts_3d(segmenter, plan):
         """Replace the prompts of the tracker with the collected prompts."""
-        segmenter.reset_predictor()
+        segmenter.clear_prompts()
         for t, z, prompts in plan:
             if prompts.boxes:
                 segmenter.add_box_prompts(t, z, prompts.boxes)

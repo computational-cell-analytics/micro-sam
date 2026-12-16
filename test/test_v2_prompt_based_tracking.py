@@ -174,7 +174,7 @@ def make_tracker(calls):
     tracker = PromptableTracking3D.__new__(PromptableTracking3D)
     tracker.shape = (3, 4, 16, 16)
     tracker._points, tracker._boxes = {}, {}
-    tracker._volumes, tracker._run_keys = {}, None
+    tracker._volumes = {}
 
     def segment(t):
         calls.append(t)
@@ -208,3 +208,25 @@ def test_tracker_segments_a_volume_again_only_if_its_prompts_change():
     mask[3, 3] = True
     tracker._volume_from_mask(2, 1, mask)
     assert calls == [1, 1, 2, 2]
+    # A new volume replaces the volume of its timepoint, so the corrections do not increase the cache.
+    assert sorted(tracker._volumes) == [1, 2]
+
+
+def test_tracker_keeps_the_features_of_an_unchanged_timepoint():
+    class Segmenter:
+        calls = []
+
+        def release(self):
+            self.calls.append("release")
+
+        def reset_tracking(self):
+            self.calls.append("reset_tracking")
+
+    tracker = PromptableTracking3D.__new__(PromptableTracking3D)
+    tracker.shape = (3, 4, 16, 16)
+    tracker._volume_segmenter, tracker._volume_planes, tracker._volume_timepoint = Segmenter(), [0, 1, 2, 3], 0
+
+    for t in (0, 2, 2, 1):
+        tracker._enter_timepoint(t)
+    assert Segmenter.calls == ["reset_tracking", "release", "reset_tracking", "release"]
+    assert tracker._volume_planes == [4, 5, 6, 7]

@@ -223,8 +223,8 @@ class PromptableTracking3D:
     The prompts of a timepoint give the volume of the object in it. The tracker propagates the object forward in
     time from the first prompted timepoint. A later prompted timepoint corrects the track.
 
-    The tracker keeps the volumes of its last run. A new run segments a volume again only if its prompts changed,
-    so a correction is fast on the timepoints that it does not change.
+    The tracker keeps the last volume of each timepoint. A new run segments a volume again only if its prompts
+    changed, so a correction is fast on the timepoints that it does not change.
 
     Args:
         predictor: The SAM2 video predictor.
@@ -261,8 +261,10 @@ class PromptableTracking3D:
         )
         self._points = {}  # (t, z) -> list of (y, x, label)
         self._boxes = {}  # (t, z) -> list of boxes
-        # The volumes of the last run, packed: the key of the volume prompts -> packed boolean mask.
-        self._volumes, self._run_keys = {}, None
+        # The timepoint whose planes the volume segmenter reads.
+        self._volume_timepoint = 0
+        # The last volume of each timepoint: t -> (key of the volume prompts, packed boolean mask).
+        self._volumes = {}
 
     def add_point_prompts(self, t: int, z: int, points: np.ndarray, point_labels: np.ndarray):
         """Add point prompts, (N, 2) in (y, x) order, on the plane z of the timepoint t."""
@@ -279,9 +281,13 @@ class PromptableTracking3D:
         self._points = {key: value for key, value in self._points.items() if key[0] != t}
         self._boxes = {key: value for key, value in self._boxes.items() if key[0] != t}
 
-    def reset_predictor(self):
-        """Remove all prompts and free the device memory of the propagation. The volumes of the last run stay."""
+    def clear_prompts(self):
+        """Remove all prompts. The cached features and the cached volumes stay."""
         self._points, self._boxes = {}, {}
+
+    def reset_predictor(self):
+        """Remove all prompts and free the device memory of the propagation. The cached volumes stay."""
+        self.clear_prompts()
         self._volume_segmenter.reset_predictor()
         self._time_segmenter.reset_predictor()
 
@@ -290,22 +296,26 @@ class PromptableTracking3D:
         return sorted({t for t, _ in (*self._points, *self._boxes)})
 
     def _enter_timepoint(self, t):
+        if t == self._volume_timepoint:
+            # The planes do not change, so the cached features of the planes stay valid.
+            self._volume_segmenter.reset_tracking()
+            return
         self._volume_segmenter.release()
         self._volume_planes[:] = range(t * self.shape[1], (t + 1) * self.shape[1])
+        self._volume_timepoint = t
 
-    def _cached_volume(self, key, segment):
-        """Get the volume of the last run with the same prompts, or segment it."""
+    def _cached_volume(self, t, key, segment):
+        """Get the cached volume of the timepoint if it has the same key, or segment the volume.
+
+        The cache holds one volume per timepoint, so the number of corrections does not increase its size.
+        """
         key = hashlib.sha1(repr(key).encode()).hexdigest()
-        packed = self._volumes.get(key)
-        if packed is None:
-            volume_mask = segment()
-            packed = np.packbits(volume_mask)
-            self._volumes[key] = packed
-        else:
+        cached_key, packed = self._volumes.get(t, (None, None))
+        if cached_key == key:
             volume_shape = self.shape[1:]
-            volume_mask = np.unpackbits(packed, count=int(np.prod(volume_shape))).reshape(volume_shape) == 1
-        if self._run_keys is not None:
-            self._run_keys.add(key)
+            return np.unpackbits(packed, count=int(np.prod(volume_shape))).reshape(volume_shape) == 1
+        volume_mask = segment()
+        self._volumes[t] = (key, np.packbits(volume_mask))
         return volume_mask
 
     def segment_timepoint(self, t: int) -> np.ndarray:
@@ -318,7 +328,7 @@ class PromptableTracking3D:
             [(key, [box.tolist() for box in boxes]) for key, boxes in self._boxes.items() if key[0] == t],
             [(key, points) for key, points in self._points.items() if key[0] == t],
         )
-        return self._cached_volume(("prompts", t, prompts), lambda: self._segment_timepoint(t))
+        return self._cached_volume(t, ("prompts", prompts), lambda: self._segment_timepoint(t))
 
     def _segment_timepoint(self, t):
         self._enter_timepoint(t)
@@ -335,7 +345,7 @@ class PromptableTracking3D:
     def _volume_from_mask(self, t, z, mask):
         """Segment the volume of the object at a timepoint from its mask on one plane."""
         mask_digest = hashlib.sha1(np.packbits(mask).tobytes()).hexdigest()
-        return self._cached_volume(("mask", t, z, mask_digest), lambda: self._segment_from_mask(t, z, mask))
+        return self._cached_volume(t, ("mask", z, mask_digest), lambda: self._segment_from_mask(t, z, mask))
 
     def _segment_from_mask(self, t, z, mask):
         self._enter_timepoint(t)
@@ -359,11 +369,11 @@ class PromptableTracking3D:
         """
         n_timepoints, n_planes, height, width = self.shape
         t_min, t_max = (0, n_timepoints - 1) if t_range is None else t_range
-        self._run_keys = set()
-        yield from self._propagate(t_min, t_max)
-        # Keep only the volumes of this run, which bounds the memory to one track.
-        self._volumes = {key: value for key, value in self._volumes.items() if key in self._run_keys}
-        self._run_keys = None
+        try:
+            yield from self._propagate(t_min, t_max)
+        finally:
+            # The next run starts from a new state, so this state must not hold device memory until then.
+            self._time_segmenter.release()
 
     def _propagate(self, t_min, t_max):
         n_timepoints, n_planes, height, width = self.shape
