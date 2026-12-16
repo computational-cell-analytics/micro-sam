@@ -76,7 +76,7 @@ from skimage.exposure import equalize_adapthist
 from skimage.segmentation import find_boundaries
 
 from micro_sam.v2.util import DEFAULT_TILE_Z, DEFAULT_HALO_Z
-from micro_sam.v2.batched_inference import NORMALIZATION_SAMPLE_SLICES, _volume_normalization_bounds
+from micro_sam.v2.batched_inference import _normalization_sample_slices, _volume_normalization_bounds
 from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
 
@@ -454,8 +454,8 @@ def get_volume_norm_bounds(downsample):
     stretches the camera noise to the full range (slab 0 spans 106-126, the whole volume 107-881).
     """
     n_slices = RAW_SHAPE[0] // downsample
-    step = max(1, n_slices // NORMALIZATION_SAMPLE_SLICES)
-    sample = np.concatenate([load_downsampled_volume(downsample, (z, z + 1)) for z in range(0, n_slices, step)])
+    slices = _normalization_sample_slices(n_slices)
+    sample = np.concatenate([load_downsampled_volume(downsample, (z, z + 1)) for z in slices])
     return _volume_normalization_bounds(sample)
 
 

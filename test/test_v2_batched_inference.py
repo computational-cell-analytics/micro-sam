@@ -109,6 +109,26 @@ class TestVolumeNormalization(unittest.TestCase):
 
         self.assertEqual(tuple(bound.shape for bound in bounds), ((1, 1, 1), (1, 1, 1)))
 
+    def test_sample_covers_all_planes_of_a_flattened_timeseries(self):
+        # A fixed step selected only the plane z = 0 for these shapes.
+        for n_timepoints, n_planes in [(64, 40), (96, 25), (512, 40), (1024, 30)]:
+            slices = batched_inference._normalization_sample_slices(n_timepoints * n_planes)
+            self.assertLessEqual(len(slices), batched_inference.NORMALIZATION_SAMPLE_SLICES)
+            self.assertEqual(len(np.unique(slices % n_planes)), n_planes)
+            # The sample also spans the timepoints.
+            self.assertGreater(len(np.unique(slices // n_planes)), 60)
+
+    def test_sample_uses_all_slices_of_a_small_volume(self):
+        np.testing.assert_array_equal(batched_inference._normalization_sample_slices(100), np.arange(100))
+
+    def test_large_slices_are_subsampled_in_plane(self):
+        volume = np.zeros((4, 64, 64), dtype="uint8")
+        volume[:, ::2, ::2] = 200
+        with mock.patch.object(batched_inference, "NORMALIZATION_SAMPLE_PIXELS", 4 * 32 * 32):
+            lower, upper = batched_inference._volume_normalization_bounds(volume)
+        # The in-plane step of 2 keeps only the pixels with the value 200.
+        self.assertEqual((float(lower.squeeze()), float(upper.squeeze())), (200.0, 200.0))
+
     def test_embedding_cache_distinguishes_normalization_bounds(self):
         from micro_sam.v2.util import precompute_image_embeddings
 
