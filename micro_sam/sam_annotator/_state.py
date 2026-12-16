@@ -243,6 +243,7 @@ class AnnotatorState(metaclass=Singleton):
                 self.image_embeddings = OnDemandEmbeddings(
                     self.predictor, FlatPlanes(image_data), save_path=save_path,
                     group_size=image_data.shape[1], batch_size=batch_size,
+                    pbar_init=pbar_init, pbar_update=pbar_update,
                 )
             else:
                 self.image_embeddings = self.compute_image_embeddings(

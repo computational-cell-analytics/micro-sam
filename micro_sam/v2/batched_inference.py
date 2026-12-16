@@ -25,19 +25,59 @@ STOP = object()
 
 # Slices sampled to estimate whole-volume normalization statistics, so a lazy volume (dask / zarr /
 # h5py) is never materialized all at once just to compute them.
-NORMALIZATION_SAMPLE_SLICES = 32
+NORMALIZATION_SAMPLE_SLICES = 512
+
+# The largest number of pixels in the sample. It bounds the memory and the time of the percentile
+# computation: the sample takes 512 MB as float32. Larger slices are subsampled in-plane.
+NORMALIZATION_SAMPLE_PIXELS = 2 ** 27
 
 
-def _volume_normalization_bounds(input_: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _normalization_sample_slices(n_slices: int) -> np.ndarray:
+    """Get the indices of the slices that the normalization statistics are estimated from.
+
+    The function splits the slices into intervals of equal size and takes one slice per interval.
+    The position in the interval follows the golden ratio sequence, so it differs between intervals.
+    A fixed step can select the same phase of a period in the slices again and again. For example, the
+    planes of a 3d timeseries, (T, Z, Y, X), are flattened to T * Z slices, and a step that is a multiple
+    of Z selects only the plane z = 0 of each timepoint.
+
+    Args:
+        n_slices: The number of slices in the volume.
+
+    Returns:
+        The sorted slice indices. All slices if the volume has at most NORMALIZATION_SAMPLE_SLICES.
+    """
+    n_samples = min(n_slices, NORMALIZATION_SAMPLE_SLICES)
+    intervals = np.arange(n_samples)
+    golden_ratio = (1 + 5 ** 0.5) / 2
+    positions = (intervals * golden_ratio) % 1
+    return np.unique(((intervals + positions) * n_slices / n_samples).astype("int64"))
+
+
+def _volume_normalization_bounds(
+    input_: np.ndarray, update_progress: Optional[Callable] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Percentile bounds from a sample of z slices spanning the whole volume.
 
     Every slice or tile the volume is later split into is normalized with these bounds (see
     `_compute_3d` / `_compute_tiled_3d`), so they all share one normalization instead of each
     estimating its own from a smaller, biased crop.
+
+    Args:
+        input_: The volume.
+        update_progress: The callback for the progress. It gets the number of new sampled slices.
     """
-    n_slices = int(input_.shape[0])
-    step = max(1, n_slices // NORMALIZATION_SAMPLE_SLICES)
-    sample = np.stack([np.asarray(input_[z]) for z in range(0, n_slices, step)])
+    slices = _normalization_sample_slices(int(input_.shape[0]))
+    pixels_per_slice = int(input_.shape[1]) * int(input_.shape[2])
+    in_plane_step = int(np.ceil(np.sqrt(pixels_per_slice * len(slices) / NORMALIZATION_SAMPLE_PIXELS)))
+    in_plane_step = max(1, in_plane_step)
+    sample = []
+    for z in slices:
+        # The copy releases the full slice, because a view keeps it in memory.
+        sample.append(np.asarray(input_[z])[::in_plane_step, ::in_plane_step].copy())
+        if update_progress is not None:
+            update_progress(1)
+    sample = np.stack(sample)
     if sample.ndim == 4:
         bounds = compute_percentile_bounds(sample, axis=(0, 1, 2))
         return tuple(bound[0] for bound in bounds)

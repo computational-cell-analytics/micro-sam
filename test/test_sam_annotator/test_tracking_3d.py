@@ -18,7 +18,7 @@ class Tracker:
         self.found = found
         self.point_calls, self.box_calls, self.predict_calls, self.timepoint_calls = [], [], [], []
 
-    def reset_predictor(self):
+    def clear_prompts(self):
         self.point_calls, self.box_calls = [], []
 
     def add_point_prompts(self, t, z, points, point_labels):

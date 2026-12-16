@@ -41,6 +41,7 @@ import torch
 from micro_sam.v2.util import precompute_image_embeddings
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D
+from micro_sam.v2.prompt_based_tracking import _largest_plane
 
 from interactive_tracking import box_of, iou
 from common import use_tmpdir_for_embeddings
@@ -129,19 +130,8 @@ def build_tracker(raw, model_type, embedding_path, device):
 
 def add_box(tracker, gt_volume, t):
     """Draw the box of the object on its largest plane."""
-    z = int(np.argmax(gt_volume.sum(axis=(1, 2))))
+    z = _largest_plane(gt_volume)
     tracker.add_box_prompts(t, z, [box_of(gt_volume[z])])
-
-
-def largest_plane(volume_mask):
-    return int(np.argmax(volume_mask.sum(axis=(1, 2))))
-
-
-def volume_from_plane(tracker, t, z, mask):
-    """Segment the volume of the object at a timepoint from a mask on one plane, refined on this plane first."""
-    tracker._enter_timepoint(t)
-    tracker._volume_segmenter.add_mask_prompts(frame_ids=z, masks=[mask], refine=True)
-    return tracker._volume_segmenter.predict(early_stop_patience=tracker.z_patience) == 1
 
 
 def carry_over_track(tracker, t_range):
@@ -150,8 +140,9 @@ def carry_over_track(tracker, t_range):
     track = {}
     for t in range(t_range[0], t_range[1] + 1):
         if t > t_range[0]:
-            z = largest_plane(volume_mask)
-            volume_mask = volume_from_plane(tracker, t, z, volume_mask[z])
+            z = _largest_plane(volume_mask)
+            # The mask is refined on its plane first.
+            volume_mask = tracker._segment_from_mask(t, z, volume_mask[z], refine=True)
         if not volume_mask.any():
             break
         track[t] = volume_mask
@@ -189,7 +180,7 @@ class ProjectionLift:
                 continue
             # The object lies on the plane where the projected mask is brightest.
             z = int(np.argmax(self.raw[t][:, mask].mean(axis=1)))
-            volume_mask = volume_from_plane(self.tracker, t, z, mask)
+            volume_mask = self.tracker._segment_from_mask(t, z, mask, refine=True)
             if volume_mask.any():
                 track[t] = volume_mask
         return track

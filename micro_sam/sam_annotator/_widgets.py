@@ -19,7 +19,7 @@ from scipy.ndimage import find_objects
 
 import napari
 from napari.utils import progress
-from napari.utils.notifications import show_info
+from napari.utils.notifications import show_info, show_warning
 
 from qtpy import QtWidgets
 from qtpy.QtGui import QStandardItem, QStandardItemModel
@@ -1157,11 +1157,17 @@ def _start_job(widget, work, on_done=None, viewer=None):
         if not isinstance(error, JobCancelled):
             raise error
 
+    def warned(warning):
+        # The worker drops the warnings of the job if no slot gets them. Ignore those of other packages.
+        message, _, filename = warning[:3]
+        if Path(util.__file__).parent in Path(filename).parents:
+            show_warning(str(message))
+
     CANCEL_JOB.clear()
     app = QtWidgets.QApplication.instance()
     app.aboutToQuit.connect(CANCEL_JOB.set)
     panel.destroyed.connect(CANCEL_JOB.set)
-    worker = create_worker(work, _connect={"errored": errored}, _start_thread=False)
+    worker = create_worker(work, _connect={"errored": errored, "warned": warned}, _start_thread=False)
     released = []
 
     def release():
@@ -2757,6 +2763,10 @@ class EmbeddingWidget(_WidgetBase):
             try:
                 f = util._open_embeddings(self.embeddings_save_path, mode="a")
 
+                # A run that was cancelled before the first result leaves an empty store.
+                if len(f) == 0 and len(f.attrs) == 0:
+                    return False
+
                 # Validate that the embeddings are complete.
                 # Note: 'input_size' is the last value set in the attrs of f,
                 # so we can use it as a proxy to check if the embeddings are fully computed
@@ -3322,12 +3332,77 @@ def _end_track_at_division(viewer, layer, track_id, division_frame):
     _update_lineage(viewer, mother=track_id)
 
 
+def _tracking_range(prompted_frames, stop_frames, have_positive_cue, n_frames, division_frame):
+    """Get the frames to propagate a track through.
+
+    The tracking only goes forward, so the track starts at its first prompted frame. The track ends at the
+    frame before the first stop annotation that lies after all prompted frames. A division also ends it.
+
+    Args:
+        prompted_frames: The frames with a prompt of the track.
+        stop_frames: The frames with a stop annotation of the track.
+        have_positive_cue: Whether the track has a positive prompt.
+        n_frames: The number of frames.
+        division_frame: The frame of the division of the track, or None if it does not divide.
+
+    Returns:
+        The inclusive frame range, or None if there is nothing to propagate.
+    """
+    if not prompted_frames:
+        print("The track has no prompts. The annotator skips the tracking.")
+        return None
+    if not have_positive_cue:
+        show_info(
+            "Negative prompts alone cannot track an object. "
+            "Add a positive point, positive scribble or box prompt."
+        )
+        return None
+
+    stop_range, _ = _bound_z_range_by_stops(prompted_frames, stop_frames, n_frames)
+    first = min(prompted_frames)
+    last = n_frames - 1 if stop_range is None else stop_range[1]
+    if division_frame is not None:  # The division frame is the last frame of the mother.
+        last = min(last, division_frame)
+    # The division can lie before the first prompted frame.
+    return None if last < first else (first, last)
+
+
+def _finish_tracking(viewer, track_id, division_frame, frames=None, get_mask=None):
+    """Write the result of a tracking run to the label layer and update the lineage.
+
+    Args:
+        viewer: The napari viewer.
+        track_id: The id of the track.
+        division_frame: The frame of the division of the track, or None if it does not divide.
+        frames: The frames in which the tracking found the object. None if the tracking did not run.
+        get_mask: The function that returns the boolean mask of the object in a frame.
+    """
+    # A division seeds two daughter tracks, so the user can continue from the division.
+    if division_frame is not None:
+        _update_lineage(viewer, mother=track_id)
+    if frames is None:
+        return
+    if len(frames) == 0:
+        show_info("The tracking found no object. The annotator keeps the old track.")
+        return
+
+    layer = viewer.layers["current_object"]
+    # A daughter does not exist before its mother divides, so it starts on the frame after the division.
+    mother_division = _mother_division_frame(
+        viewer.layers["point_prompts"], viewer.layers["prompts"], AnnotatorState().lineage, track_id,
+    )
+    layer.data[layer.data == track_id] = 0
+    for t in frames:
+        if mother_division is None or t > mother_division:
+            layer.data[t][get_mask(t)] = track_id
+    layer.refresh()
+
+
 def _track_propagation(state, track_id, division_frame, point_layer, box_layer):
     """Collect the prompts of a track and the frames to propagate it through.
 
-    Tracking is forward-only: it starts at the first prompted frame and never runs to earlier
-    frames. A frame whose only prompt for this track is a single negative point is a 'stop'
-    annotation. A stop on the highest annotated frame bounds propagation above.
+    A frame whose only prompt for this track is a single negative point is a 'stop' annotation.
+    See `_tracking_range` for the frames.
 
     Args:
         state: The annotator state.
@@ -3384,29 +3459,10 @@ def _track_propagation(state, track_id, division_frame, point_layer, box_layer):
             have_positive_cue = True
             prompted_frames.append(int(t))
 
-    if not prompted_frames:
+    frame_range = _tracking_range(prompted_frames, stop_frames, have_positive_cue, shape[0], division_frame)
+    if frame_range is None:
         return None
-    if not have_positive_cue:
-        show_info(
-            "Negative prompts alone cannot track an object. "
-            "Add a positive point, positive scribble or box prompt."
-        )
-        return None
-
-    # Forward-only propagation: start at the first prompted frame and never go to earlier
-    # frames. A stop annotation on the highest annotated frame bounds propagation above
-    # ('predict' enforces the z-range); a division bounds the mother at the division frame -
-    # its last frame (only reached when the mother is not segmented yet, see '_run_tracking').
-    annotated = sorted(set(prompted_frames) | set(stop_frames))
-    stop_upper = annotated[-1] in stop_frames
-    z_lo = min(prompted_frames)
-    z_hi = max(prompted_frames) if stop_upper else shape[0] - 1
-    if division_frame is not None:  # The division frame is the mother's last frame.
-        z_hi = min(z_hi, division_frame)
-
-    if z_hi < z_lo:  # The division precedes the track's first frame: nothing to segment.
-        return None
-    return point_prompts, box_prompts, (z_lo, z_hi)
+    return point_prompts, box_prompts, frame_range
 
 
 class UnifiedSegmentWidget(_WidgetBase):
@@ -3850,7 +3906,7 @@ class UnifiedSegmentWidget(_WidgetBase):
     @staticmethod
     def _push_prompts_3d(segmenter, plan):
         """Replace the prompts of the tracker with the collected prompts."""
-        segmenter.reset_predictor()
+        segmenter.clear_prompts()
         for t, z, prompts in plan:
             if prompts.boxes:
                 segmenter.add_box_prompts(t, z, prompts.boxes)
@@ -3912,40 +3968,27 @@ class UnifiedSegmentWidget(_WidgetBase):
             return None
 
         plan, prompted, stops, have_positive_cue = self._collect_prompts_3d(state, track_id)
-        if not prompted:
-            print("The track has no prompts. The annotator skips the tracking.")
-            return None
-        if not have_positive_cue:
-            show_info(
-                "Negative prompts alone cannot track an object. "
-                "Add a positive point, positive scribble or box prompt."
-            )
-            return None
+        t_range = _tracking_range(prompted, stops, have_positive_cue, state.image_shape[0], division_frame)
+        if t_range is None:
+            return _finish_tracking(self._viewer, track_id, division_frame)
 
-        annotated = sorted(set(prompted) | set(stops))
-        t_lo = min(prompted)
-        t_hi = max(prompted) if annotated[-1] in stops else state.image_shape[0] - 1
-        if division_frame is not None:
-            t_hi = min(t_hi, division_frame)
-        if t_hi < t_lo:
-            return None
+        from micro_sam.v2.prompt_based_tracking import pack_mask, unpack_mask
 
         description = f"Track object {track_id}"
         pbar, pbar_signals = _create_pbar_for_threadworker(description)
         segmenter, embeddings = state.interactive_segmenter, state.image_embeddings
         progress_update = _progress_update(pbar_signals)
         volume_shape = state.image_shape[1:]
-        volume_size = int(np.prod(volume_shape))
 
         def propagate():
             try:
                 with _report_plane_encoding(embeddings, pbar_signals, description):
                     self._push_prompts_3d(segmenter, plan)
-                    pbar_signals.pbar_total.emit(segmenter.get_progress_total((t_lo, t_hi)))
+                    pbar_signals.pbar_total.emit(segmenter.get_progress_total(t_range))
                     packed_track = {}
-                    for t, mask in segmenter.propagate(t_range=(t_lo, t_hi)):
+                    for t, mask in segmenter.propagate(t_range=t_range):
                         if mask.any():
-                            packed_track[t] = np.packbits(mask)
+                            packed_track[t] = pack_mask(mask)
                         pbar_signals.pbar_description.emit(description)
                         progress_update(1)
                     return packed_track
@@ -3953,20 +3996,10 @@ class UnifiedSegmentWidget(_WidgetBase):
                 pbar_signals.pbar_stop.emit()
 
         def finish(packed_track):
-            # A division seeds two daughter tracks, so the user can continue from the division.
-            if division_frame is not None:
-                _update_lineage(self._viewer, mother=track_id)
-            if not packed_track:
-                show_info("The tracking found no object. The annotator keeps the old track.")
-                return
-            # A daughter starts on the timepoint after the division of its mother.
-            mother_division = _mother_division_frame(point_layer, shape_layer, state.lineage, track_id)
-            layer.data[layer.data == track_id] = 0
-            for t, packed_mask in packed_track.items():
-                if mother_division is None or t > mother_division:
-                    mask = np.unpackbits(packed_mask, count=volume_size).reshape(volume_shape).astype(bool)
-                    layer.data[t][mask] = track_id
-            layer.refresh()
+            _finish_tracking(
+                self._viewer, track_id, division_frame, sorted(packed_track),
+                lambda t: unpack_mask(packed_track[t], volume_shape),
+            )
 
         return _start_job(self, propagate, finish, viewer=self._viewer)
 
@@ -3999,27 +4032,15 @@ class UnifiedSegmentWidget(_WidgetBase):
             _end_track_at_division(self._viewer, layer, track_id, division_frame)
             return None
 
-        def finish(seg):
-            mother_division = _mother_division_frame(point_layer, box_layer, state.lineage, track_id)
-            # A division seeds two daughter tracks, so the user can continue from the division.
-            if division_frame is not None:
-                _update_lineage(self._viewer, mother=track_id)
-            if seg is None:
-                print("No prompts were given for the track(s). The tracking will be skipped.")
-                return
-            # Clear the old mask for this track, then set the propagated one. A daughter must not
-            # occupy its mother's frames: clip its mask to start the frame after the mother's division.
-            if mother_division is not None:
-                seg = seg.copy()
-                seg[:mother_division + 1] = 0
-            layer.data[layer.data == track_id] = 0
-            layer.data[seg == 1] = track_id
-            layer.refresh()
-
         propagation = _track_propagation(state, track_id, division_frame, point_layer, box_layer)
         if propagation is None:
-            return finish(None)
+            return _finish_tracking(self._viewer, track_id, division_frame)
         point_prompts, box_prompts, z_range = propagation
+
+        def finish(seg):
+            masks = seg == 1
+            frames = np.flatnonzero(masks.any(axis=(1, 2))).tolist()
+            _finish_tracking(self._viewer, track_id, division_frame, frames, masks.__getitem__)
 
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Track object {track_id}")
         segmenter = state.interactive_segmenter

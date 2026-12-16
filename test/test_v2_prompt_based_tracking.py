@@ -174,7 +174,7 @@ def make_tracker(calls):
     tracker = PromptableTracking3D.__new__(PromptableTracking3D)
     tracker.shape = (3, 4, 16, 16)
     tracker._points, tracker._boxes = {}, {}
-    tracker._volumes, tracker._run_keys = {}, None
+    tracker._volumes = {}
 
     def segment(t):
         calls.append(t)

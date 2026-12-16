@@ -1178,6 +1178,10 @@ def precompute_image_embeddings(
         if _check_saved_embeddings(
             input_, predictor, f, save_path, in_plane_tile_shape, in_plane_halo, preprocessing, norm_bounds,
         ):
+            warnings.warn(
+                f"The saved embeddings at '{save_path}' do not match the current model, tiling or normalization. "
+                "They will be overwritten and computed again."
+            )
             # Close the old handle before truncating the store.
             getattr(f, "file", f).close()
             f = _open_embeddings(save_path, mode="w")
