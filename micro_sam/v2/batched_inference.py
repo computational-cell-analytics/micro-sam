@@ -54,18 +54,29 @@ def _normalization_sample_slices(n_slices: int) -> np.ndarray:
     return np.unique(((intervals + positions) * n_slices / n_samples).astype("int64"))
 
 
-def _volume_normalization_bounds(input_: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _volume_normalization_bounds(
+    input_: np.ndarray, update_progress: Optional[Callable] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Percentile bounds from a sample of z slices spanning the whole volume.
 
     Every slice or tile the volume is later split into is normalized with these bounds (see
     `_compute_3d` / `_compute_tiled_3d`), so they all share one normalization instead of each
     estimating its own from a smaller, biased crop.
+
+    Args:
+        input_: The volume.
+        update_progress: The callback for the progress. It gets the number of new sampled slices.
     """
     slices = _normalization_sample_slices(int(input_.shape[0]))
     pixels_per_slice = int(input_.shape[1]) * int(input_.shape[2])
     in_plane_step = int(np.ceil(np.sqrt(pixels_per_slice * len(slices) / NORMALIZATION_SAMPLE_PIXELS)))
     in_plane_step = max(1, in_plane_step)
-    sample = np.stack([np.asarray(input_[z])[::in_plane_step, ::in_plane_step] for z in slices])
+    sample = []
+    for z in slices:
+        sample.append(np.asarray(input_[z])[::in_plane_step, ::in_plane_step])
+        if update_progress is not None:
+            update_progress(1)
+    sample = np.stack(sample)
     if sample.ndim == 4:
         bounds = compute_percentile_bounds(sample, axis=(0, 1, 2))
         return tuple(bound[0] for bound in bounds)

@@ -21,11 +21,11 @@ from micro_sam.v2.normalization import VIDEO_PREPROCESSING
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
 from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size, warn_about_precision
 from micro_sam.util import (
-    _open_embeddings, _compute_data_signature, _create_dataset_with_data, make_temp_embedding_path,
+    _open_embeddings, _compute_data_signature, _create_dataset_with_data, handle_pbar, make_temp_embedding_path,
 )
 from micro_sam.v2.batched_inference import (
     _create_feature_dataset, _create_feature_levels, _forward_video_batch, _load_feature_levels,
-    _prepare_video_frame, _volume_normalization_bounds,
+    _normalization_sample_slices, _prepare_video_frame, _volume_normalization_bounds,
 )
 
 
@@ -87,11 +87,15 @@ class OnDemandEmbeddings(dict):
             computed together with its neighbors in the same group. None uses one group for all planes.
         batch_size: The largest number of planes that the encoder computes at a time. None uses the
             recommended batch size of the device.
+        verbose: Whether to show the progress of the first read of the volume.
+        pbar_init: The callback that starts an external progress bar. It gets the total and the description.
+        pbar_update: The callback that updates an external progress bar. It gets the number of new steps.
     """
 
     def __init__(
         self, predictor, volume, save_path: Optional[Union[str, os.PathLike]] = None,
         group_size: Optional[int] = None, batch_size: Optional[int] = None,
+        verbose: bool = True, pbar_init: Optional[Callable] = None, pbar_update: Optional[Callable] = None,
     ):
         self.volume = volume
         self.model = getattr(predictor, "model", predictor)
@@ -104,12 +108,26 @@ class OnDemandEmbeddings(dict):
         self.batch_size = max(1, int(batch_size))
         # Called with the planes before the encoder computes them, e.g. to show the progress.
         self.on_compute = None
-        self.bounds = _volume_normalization_bounds(volume)
         self.path = make_temp_embedding_path() if save_path is None else str(save_path)
         self.root = _open_embeddings(self.path, mode="a")
+        if "features" in self.root and "computed" not in self.root:
+            raise RuntimeError(
+                f"The embeddings at '{self.path}' are not on-demand embeddings of a 3d timeseries. They are "
+                "complete embeddings, or their first computation did not finish. "
+                "Use a new path for the embeddings or delete them."
+            )
+
+        # The normalization and the data signature read the volume, which takes long for a large volume.
+        _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
+        pbar_init(len(_normalization_sample_slices(self.n_planes)) + self.n_planes, "Read timeseries")
+        try:
+            self.bounds = _volume_normalization_bounds(volume, update_progress=pbar_update)
+            data_signature = _compute_data_signature(volume, update_progress=pbar_update)
+        finally:
+            pbar_close()
 
         signature = {
-            "data_signature": _compute_data_signature(volume),
+            "data_signature": data_signature,
             "model_name": getattr(self.model, "model_type", ""),
             "model_hash": getattr(self.model, "_hash", None),
             "normalization": VIDEO_PREPROCESSING,
