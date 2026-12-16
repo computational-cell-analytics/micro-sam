@@ -1348,17 +1348,10 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
     # Check whether all layers exist as expected or create new ones automatically.
     state.annotator._require_layers(layer_choices=[layer, "committed_objects"])
 
-    # Check if we have a z_range. If yes, use it to set a bounding box.
-    if state.z_range is None:
-        bb = np.s_[:]
-    else:
-        z_min, z_max = state.z_range
-        bb = np.s_[z_min : (z_max + 1)]  # noqa
-
     # Cast the dtype of the segmentation we work with correctly.
     # Otherwise we run into type conversion errors later.
     dtype = viewer.layers["committed_objects"].data.dtype
-    seg = viewer.layers[layer].data[bb].astype(dtype)
+    seg = viewer.layers[layer].data.astype(dtype)
     shape = seg.shape
 
     # We parallelize these operations because they take quite long for large volumes.
@@ -1378,7 +1371,7 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
     mask = np.zeros(seg.shape, dtype="bool")
     mask = elf.parallel.apply_operation(seg, 0, np.not_equal, out=mask, block_shape=util.get_block_shape(shape))
     if preserve_mode != "none":
-        prev_seg = viewer.layers["committed_objects"].data[bb]
+        prev_seg = viewer.layers["committed_objects"].data
         # The mode 'pixels' corresponds to a naive implementation where only committed pixels are preserved.
         preserve_mask = prev_seg != 0
         # If the preserve mask is empty we don't need to do anything else here, because we don't have prev objects.
@@ -1391,14 +1384,14 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
 
     # Write the current object to committed objects.
     seg[mask] += id_offset
-    viewer.layers["committed_objects"].data[bb][mask] = seg[mask]
+    viewer.layers["committed_objects"].data[mask] = seg[mask]
     viewer.layers["committed_objects"].refresh()
 
     # If this is a SAM2 promptable segmentation workflow, reset the prompts after the user clicks commit.
     if state.interactive_segmenter is not None:
         state.interactive_segmenter.reset_predictor()
 
-    return id_offset, seg, mask, bb
+    return id_offset, seg, mask
 
 
 def _get_auto_segmentation_options(state, object_ids):
@@ -1420,7 +1413,7 @@ def _get_promptable_segmentation_options(state, object_ids):
     return segmentation_options, False
 
 
-def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
+def _commit_to_file(path, viewer, layer, seg, mask, extra_attrs=None):
     # NOTE: zarr-python is quite inefficient and writes empty blocks.
     # So we have to use z5py here.
 
@@ -1479,9 +1472,9 @@ def _commit_to_file(path, viewer, layer, seg, mask, bb, extra_attrs=None):
         dtype=seg.dtype,
     )
     ds.n_threads = mp.cpu_count()
-    data = ds[bb]
+    data = ds[:]
     data[mask] = seg[mask]
-    ds[bb] = data
+    ds[:] = data
 
     # Write additional information to attrs.
     if extra_attrs is not None:
@@ -1693,7 +1686,7 @@ def commit_track(
             This feature is still experimental.
     """
     # Commit the segmentation layer.
-    id_offset, seg, mask, bb = _commit_impl(viewer, layer, preserve_mode, preservation_threshold)
+    id_offset, seg, mask = _commit_impl(viewer, layer, preserve_mode, preservation_threshold)
 
     # Update the lineages: the ones of the automatic tracking, or the single one of the interactive tracking.
     state = AnnotatorState()
@@ -1721,7 +1714,6 @@ def commit_track(
             layer,
             seg,
             mask,
-            bb,
             extra_attrs={"committed_lineages": state.committed_lineages},
         )
 
