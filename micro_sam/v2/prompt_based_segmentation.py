@@ -332,7 +332,9 @@ def _find_hand_offs(tiling, halo, tile_id, seg, done, object_id=None, all_slices
     return hand_offs
 
 
-def _map_hand_offs(tiling, halo, sources, done, devices, function, all_slices=False, min_size=50):
+def _map_hand_offs(
+    tiling, halo, sources, done, devices, function, all_slices=False, min_size=50, before_round=None,
+):
     """Run the hand-offs of the tile results in rounds, until no object reaches a new tile.
 
     Args:
@@ -346,6 +348,7 @@ def _map_hand_offs(tiling, halo, sources, done, devices, function, all_slices=Fa
             are global. It returns None, or the result of the hand-off as (first slice, boolean (Z, H, W)).
         all_slices: Whether to hand off the objects on every slice with an overlap, see `_find_hand_offs`.
         min_size: The minimal size of the overlap, see `_find_hand_offs`.
+        before_round: Optional callback, called with the hand-offs of a round before the round runs.
 
     Returns:
         The (tile id, object id, first slice, boolean (Z, H, W)) results of the hand-offs.
@@ -363,6 +366,8 @@ def _map_hand_offs(tiling, halo, sources, done, devices, function, all_slices=Fa
                 tiling, halo, tile_id, seg, done, object_id=object_id, all_slices=all_slices, min_size=min_size,
             )
         ]
+        if before_round is not None and hand_offs:
+            before_round(hand_offs)
         sources = []
         for (tile_id, object_id, *_), result in zip(hand_offs, map_jobs_over_devices(devices, hand_offs, run)):
             if result is None or not result[1].any():
@@ -1454,7 +1459,9 @@ class PromptableSegmentation3D:
 
         return seg
 
-    def predict(self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0):
+    def predict(
+        self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0, extend_progress=None,
+    ):
         """Propagate the pushed prompts and paint the objects into one label volume.
 
         Where objects overlap, the object with the higher id wins.
@@ -1465,6 +1472,8 @@ class PromptableSegmentation3D:
                 'None' propagates to the end of the volume.
             z_range: An optional inclusive '(z_min, z_max)' bound on the propagated slices.
             mask_threshold: The logit threshold that binarizes the masks.
+            extend_progress: Not used. `get_progress_total` gives all steps. The parameter keeps the interface
+                of `TiledPromptableSegmentation3D.predict`.
 
         Returns:
             The label volume, with the shape of the input volume.
@@ -1681,7 +1690,9 @@ class TiledPromptableSegmentation3D:
         from micro_sam.v2.util import _load_list_datasets
 
         bb = _outer_block_slices(self.tiling, self.halo, tile_id)
-        sub_volume = np.ascontiguousarray(self.volume[:, bb[0], bb[1]])
+        # The segmenter reads the shape of its volume only, so this array holds no data.
+        tile_shape = (self.volume.shape[0], bb[0].stop - bb[0].start, bb[1].stop - bb[1].start)
+        sub_volume = np.broadcast_to(np.uint8(0), tile_shape + tuple(self.volume.shape[3:]))
 
         feats = self.volume_embeddings["features"]
         tile_dataset = feats[str(tile_id)]
@@ -1729,12 +1740,12 @@ class TiledPromptableSegmentation3D:
         labels = np.concatenate([[1], np.zeros(len(negatives), dtype=int)])
         return points, labels
 
-    def _map_hand_offs(self, sources, done, function, all_slices=False):
+    def _map_hand_offs(self, sources, done, function, all_slices=False, before_round=None):
         """Run the hand-offs on the devices of this segmenter, see the module function `_map_hand_offs`."""
         devices = [device for _, device in self._predictor_devices]
         return _map_hand_offs(
             self.tiling, self.halo, sources, done, devices, function, all_slices=all_slices,
-            min_size=self.min_hand_off_size,
+            min_size=self.min_hand_off_size, before_round=before_round,
         )
 
     def map_tiles(
@@ -2075,7 +2086,9 @@ class TiledPromptableSegmentation3D:
                 )
         self._push_negative_points()
 
-    def predict(self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0):
+    def predict(
+        self, update_progress=None, early_stop_patience=None, z_range=None, mask_threshold=0.0, extend_progress=None,
+    ):
         """Propagate the prompts in every active tile and stitch the results into the full volume.
 
         Object ids are preserved across tiles (the inner blocks are disjoint), so an object that was
@@ -2086,8 +2099,12 @@ class TiledPromptableSegmentation3D:
         the neighbour continues the object. With 'propagate_hand_offs', the neighbour segments the object on the
         slice of the largest overlap and propagates it. If the object reaches a negative point of the neighbour on
         another slice, the point corrects it there and the neighbour propagates again. Otherwise, it segments the
-        object on every slice of the overlap, with the mask decoder only. 'update_progress' does not count these
-        passes.
+        object on every slice of the overlap, with the mask decoder only.
+
+        `get_progress_total` does not count these passes, because the prompted tiles must finish first. Pass
+        'extend_progress' to count them. It is called before each round of hand-offs, with the number of steps
+        to add to the progress total. Then 'update_progress' also reports these steps. It is called from the
+        worker threads for them. Without 'extend_progress', 'update_progress' does not count these passes.
         """
         segmentation = np.zeros(self.shape, dtype="uint64")
 
@@ -2108,7 +2125,7 @@ class TiledPromptableSegmentation3D:
             hand_off_points, hand_off_labels = self._hand_off_prompts(tile_id, point, negatives)
             return segmenter._image_style_predict(z, points=hand_off_points, labels=hand_off_labels) > 0
 
-        def decode_hand_off(worker_id, hand_off):
+        def decode_hand_off(worker_id, hand_off, step=None):
             tile_id, object_id, zs, points = hand_off
             segmenter = self._get_hand_off_segmenter(tile_id, worker_id)
             stack = None
@@ -2117,9 +2134,11 @@ class TiledPromptableSegmentation3D:
                 if stack is None:
                     stack = np.zeros((zs[-1] - zs[0] + 1,) + seg.shape, dtype=bool)
                 stack[z - zs[0]] = seg
+                if step is not None:
+                    step(1)
             return zs[0], stack
 
-        def propagate_hand_off(worker_id, hand_off):
+        def propagate_hand_off(worker_id, hand_off, step=None):
             tile_id, object_id, (z,), (point,) = hand_off
             segmenter = self._get_hand_off_segmenter(tile_id, worker_id)
             seed = decode_slice(segmenter, tile_id, object_id, z, point)
@@ -2127,6 +2146,7 @@ class TiledPromptableSegmentation3D:
                 return None
             propagate_kwargs = dict(
                 early_stop_patience=early_stop_patience, z_range=z_range, mask_threshold=mask_threshold, verbose=False,
+                update_progress=step,
             )
             try:
                 segmenter.add_mask_prompts(frame_ids=z, masks=[seed], object_id=object_id, refine=False)
@@ -2157,7 +2177,40 @@ class TiledPromptableSegmentation3D:
             for object_id in self._get_segmenter(tile_id)._anchor_per_object()
         }
         run_hand_off = propagate_hand_off if self.propagate_hand_offs else decode_hand_off
-        hand_offs = self._map_hand_offs(sources, done, run_hand_off, all_slices=not self.propagate_hand_offs)
+        n_slices = self.shape[0] if z_range is None else int(z_range[1] - z_range[0] + 1)
+
+        def hand_off_steps(hand_off):
+            """Return the upper bound of the progress steps of a hand-off."""
+            tile_id, object_id, zs, _ = hand_off
+            if not self.propagate_hand_offs:
+                return len(zs)
+            # A negative point on another slice than the seed slice can start a second pass.
+            _, frame_ids, _ = self._tile_negative_points(tile_id, {object_id})
+            return n_slices * (2 if any(frame_id != zs[0] for frame_id in frame_ids) else 1)
+
+        def run_and_report(worker_id, hand_off):
+            budget, spent = hand_off_steps(hand_off), 0
+
+            def step(n):
+                nonlocal spent
+                n = min(n, budget - spent)
+                spent += n
+                if n:
+                    update_progress(n)
+
+            result = run_hand_off(worker_id, hand_off, step)
+            # An early stop or a pass that did not run leaves steps. Report them, so that the progress gets complete.
+            step(budget - spent)
+            return result
+
+        def extend_by_round(hand_offs):
+            extend_progress(sum(hand_off_steps(hand_off) for hand_off in hand_offs))
+
+        count_hand_offs = update_progress is not None and extend_progress is not None
+        hand_offs = self._map_hand_offs(
+            sources, done, run_and_report if count_hand_offs else run_hand_off,
+            all_slices=not self.propagate_hand_offs, before_round=extend_by_round if count_hand_offs else None,
+        )
         for tile_id, object_id, first, stack in hand_offs:
             # The objects prompted in this tile take priority over a handed-off one.
             _paste_inner_block(
