@@ -615,6 +615,44 @@ class TestCommitLayerSelection:
 
 
 @pytest.mark.gui
+@pytest.mark.slow
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_commit_keeps_edits_outside_the_segmented_slices(make_napari_viewer_proxy, wait_for_job):
+    """Manual edits are committed in all slices, not only in the slices that were segmented (issue #995)."""
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    volume = np.zeros((8, 256, 256), dtype="float32")
+    volume[:, 48:88, 48:88] = 1.0
+    viewer = annotator(
+        volume, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3, return_viewer=True,
+    )
+    widgets = AnnotatorState().widgets
+    interactive = widgets["interactive"]
+    interactive.apply_to_volume_checkbox.setChecked(True)
+    interactive.full_z_range_checkbox.setChecked(False)
+    interactive.z_range_slider.setValue((2, 4))
+    viewer.layers["point_prompts"].data = np.array([[3.0, 68.0, 68.0]])
+    viewer.layers["point_prompts"].properties = {"label": np.array(["positive"], dtype=object)}
+    interactive.segment()
+    wait_for_job()
+
+    layer = viewer.layers["current_object"]
+    assert np.unique(np.nonzero(layer.data)[0]).tolist() == [2, 3, 4]
+
+    # Extend the object inside and outside the segmented slices, and erase a part of it.
+    object_id = int(layer.data.max())
+    layer.paint((3, 150, 150), object_id)
+    layer.paint((6, 150, 150), object_id)
+    layer.paint((3, 68, 68), 0)
+    edited = layer.data != 0
+    assert edited[6].any() and not edited[3, 68, 68]
+
+    widgets["commit"](viewer)
+    np.testing.assert_array_equal(viewer.layers["committed_objects"].data != 0, edited)
+    viewer.close()
+
+
+@pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 class TestZTilingControls:
     """The z block / halo controls live on the (volumetric) auto-seg widget, not the embedding widget."""

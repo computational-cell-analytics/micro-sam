@@ -74,9 +74,6 @@ class AnnotatorState(metaclass=Singleton):
     # Dict to keep track of all widgets, so that we can update their states.
     widgets: Dict[str, QWidget] = field(default_factory=dict)
 
-    # z-range to limit the data being committed in 3d / tracking.
-    z_range: Optional[Tuple[int, int]] = None
-
     # annotator_class
     annotator: Optional["micro_sam.sam_annotator._annotator._AnnotatorBase"] = None
 
@@ -417,7 +414,6 @@ class AnnotatorState(metaclass=Singleton):
         self.lineage = None
         self.auto_lineages = None
         self.committed_lineages = None
-        self.z_range = None
         self.data_signature = None
         self.interactive_segmenter = None
         self.is_sam2 = None
