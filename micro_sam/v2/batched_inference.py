@@ -73,7 +73,8 @@ def _volume_normalization_bounds(
     in_plane_step = max(1, in_plane_step)
     sample = []
     for z in slices:
-        sample.append(np.asarray(input_[z])[::in_plane_step, ::in_plane_step])
+        # The copy releases the full slice, because a view keeps it in memory.
+        sample.append(np.asarray(input_[z])[::in_plane_step, ::in_plane_step].copy())
         if update_progress is not None:
             update_progress(1)
     sample = np.stack(sample)

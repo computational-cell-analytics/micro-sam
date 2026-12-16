@@ -19,7 +19,7 @@ from scipy.ndimage import find_objects
 
 import napari
 from napari.utils import progress
-from napari.utils.notifications import show_info
+from napari.utils.notifications import show_info, show_warning
 
 from qtpy import QtWidgets
 from qtpy.QtGui import QStandardItem, QStandardItemModel
@@ -1157,11 +1157,17 @@ def _start_job(widget, work, on_done=None, viewer=None):
         if not isinstance(error, JobCancelled):
             raise error
 
+    def warned(warning):
+        # The worker drops the warnings of the job if no slot gets them. Ignore those of other packages.
+        message, _, filename = warning[:3]
+        if Path(util.__file__).parent in Path(filename).parents:
+            show_warning(str(message))
+
     CANCEL_JOB.clear()
     app = QtWidgets.QApplication.instance()
     app.aboutToQuit.connect(CANCEL_JOB.set)
     panel.destroyed.connect(CANCEL_JOB.set)
-    worker = create_worker(work, _connect={"errored": errored}, _start_thread=False)
+    worker = create_worker(work, _connect={"errored": errored, "warned": warned}, _start_thread=False)
     released = []
 
     def release():
@@ -2756,6 +2762,10 @@ class EmbeddingWidget(_WidgetBase):
         ):
             try:
                 f = util._open_embeddings(self.embeddings_save_path, mode="a")
+
+                # A run that was cancelled before the first result leaves an empty store.
+                if len(f) == 0 and len(f.attrs) == 0:
+                    return False
 
                 # Validate that the embeddings are complete.
                 # Note: 'input_size' is the last value set in the attrs of f,
