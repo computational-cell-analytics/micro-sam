@@ -24,7 +24,7 @@ Usage:
     # One group (dataset, method, model, prompt) on one device:
     python runtime_benchmarking_script.py run --device_tag a100 -d livecell --method apg -m hvit_t
     # All groups of a device in turn (e.g. on a Mac):
-    python runtime_benchmarking_script.py run --device_tag m2 --device mps --all
+    python runtime_benchmarking_script.py run --device_tag m2 --device mps --all --cellposesam_precision fp16
     python runtime_benchmarking_script.py collect
 """
 
@@ -300,11 +300,17 @@ def automatic_runner(method, size, dataset, device, timer):
     return run
 
 
-def cellposesam_runner(dataset, device, timer):
+def cellposesam_runner(dataset, device, timer, precision="bf16"):
     """CellposeSAM as in 'evaluate_automatic_baselines.py': 2d, or 'do_3D' for a volume."""
     from cellpose import models
     gpu = not str(device).startswith("cpu")
-    model = models.CellposeModel(gpu=gpu, pretrained_model="cpsam", device=torch.device(device) if gpu else None)
+    model = models.CellposeModel(
+        gpu=gpu, pretrained_model="cpsam", device=torch.device(device) if gpu else None,
+        use_bfloat16=precision == "bf16",
+    )
+    if precision == "fp16":
+        # Cellpose offers only bf16 and fp32, so the fp32 weights are converted.
+        model.net.dtype = torch.float16
     ndim = DATASETS[dataset]
 
     def run(raw):
@@ -460,7 +466,9 @@ def release_memory(device):
         torch.mps.empty_cache()
 
 
-def run_group(device_tag, device, dataset, method, model, deadline, threads, max_samples=None):
+def run_group(
+    device_tag, device, dataset, method, model, deadline, threads, max_samples=None, cellposesam_precision="bf16"
+):
     """Time all samples of one group that have no result yet. Stops before 'deadline' (time.time())."""
     paths = group_paths(device_tag, dataset, method, model)[:max_samples]
     paths = [p for p in paths if open_sample(result_path(device_tag, dataset, method, model, p))]
@@ -475,12 +483,14 @@ def run_group(device_tag, device, dataset, method, model, deadline, threads, max
     if method in ("ais", "apg"):
         runner, interactive = automatic_runner(method, model, dataset, device, timer), False
     elif method == "cellposesam":
-        runner, interactive = cellposesam_runner(dataset, device, timer), False
+        runner, interactive = cellposesam_runner(dataset, device, timer, cellposesam_precision), False
     elif method == "segneuron":
         runner, interactive = segneuron_runner(dataset, device, timer), False
     else:
         runner, interactive = interactive_runner(method, model, dataset, device, timer), True
     info = environment(device, threads)
+    if method == "cellposesam":
+        info["precision"] = cellposesam_precision
 
     def call(raw, labels):
         return runner(raw, labels) if interactive else runner(raw)
@@ -675,7 +685,9 @@ def run(args):
             continue
         print(f"Group {group} on {device} ({args.device_tag}).", flush=True)
         try:
-            finished = run_group(args.device_tag, device, *group, deadline, threads, args.max_samples)
+            finished = run_group(
+                args.device_tag, device, *group, deadline, threads, args.max_samples, args.cellposesam_precision
+            )
         except Exception:
             # One failing group must not end the job: the error is logged, and the next group runs.
             import traceback
@@ -733,6 +745,10 @@ def main():
     parser.add_argument("--threads", type=int, default=None, help="The torch threads. Default: the Slurm CPUs.")
     parser.add_argument("--max_samples", type=int, default=None, help="Time only the first samples, for a check.")
     parser.add_argument("--seconds", type=float, default=None, help="Stop starting new samples after this time.")
+    parser.add_argument(
+        "--cellposesam_precision", choices=["bf16", "fp16"], default="bf16",
+        help="The precision of CellposeSAM. Its default is bf16. fp16 is faster on Apple silicon."
+    )
     args = parser.parse_args()
     if args.command == "export":
         export()

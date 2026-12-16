@@ -15,6 +15,7 @@ import torch
 import sam2
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
+from sam2.modeling.backbones.image_encoder import ImageEncoder
 
 from micro_sam.v2.models._video_predictor import _build_sam2_video_predictor
 from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, to_image
@@ -124,6 +125,29 @@ def to_float32(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return type(value)(to_float32(item) for item in value)
     return value
+
+
+class _HalfPrecisionImageEncoder(ImageEncoder):
+    """A SAM2 image encoder with half precision weights, which takes and returns fp32."""
+
+    def forward(self, sample: torch.Tensor) -> dict:
+        dtype = next(self.parameters()).dtype
+        with torch.autocast(device_type=sample.device.type, enabled=False):
+            return to_float32(super().forward(sample.to(dtype)))
+
+
+def _use_half_precision_encoder(model: torch.nn.Module) -> None:
+    """Convert the image encoder of a SAM2 model on MPS to fp16 weights, which are faster than autocast there.
+
+    The encoder is changed in place, because the UniSAM2 decoder shares it. Use this for inference only.
+
+    Args:
+        model: The SAM2 model. It is not changed on other devices.
+    """
+    encoder = model.image_encoder
+    if type(encoder) is ImageEncoder and next(encoder.parameters()).device.type == "mps":
+        encoder.to(autocast_dtype("mps"))
+        encoder.__class__ = _HalfPrecisionImageEncoder
 
 
 def encode_image(predictor, image: np.ndarray) -> None:
@@ -782,6 +806,9 @@ def get_sam2_model(
         from micro_sam.models.peft import serialize_peft_kwargs
         # Training reads the PEFT settings from here, so that it continues with the same PEFT layers.
         model.peft_config = serialize_peft_kwargs(peft_kwargs)
+    # Only inference uses the video predictor. Training builds the image model, which stays in fp32.
+    if input_type == "videos":
+        _use_half_precision_encoder(model)
 
     # Both predictor wrappers and direct model use need this metadata for embedding signatures.
     model.model_type = model_type
@@ -884,8 +911,10 @@ def get_sam2_image_predictor(model, **kwargs):
     """Build a SAM2 image predictor with resize-longest preprocessing and the device precision.
 
     The predictor takes the 'model_type', 'model_name' and '_hash' of a model from `get_sam2_model`,
-    which the embedding cache writes to its signature and checks.
+    which the embedding cache writes to its signature and checks. On MPS, this converts the image encoder
+    of the model to fp16 in place, so do not train the model afterwards.
     """
+    _use_half_precision_encoder(model)
     predictor = configure_image_predictor(_PrecisionImagePredictor(model, **kwargs))
     for name in ("model_type", "model_name", "_hash"):
         if hasattr(model, name):

@@ -464,3 +464,49 @@ def test_the_cache_falls_back_to_the_fixed_cap(monkeypatch):
     # Off the accelerator there is nothing to size against.
     assert _cache_capacity("cpu", 100 * 10**6, 40) == MAX_CACHED_FRAMES
     assert _cache_capacity("cuda:0", None, 40) == MAX_CACHED_FRAMES
+
+
+def _tiny_image_encoder():
+    from sam2.modeling.backbones.hieradet import Hiera
+    from sam2.modeling.backbones.image_encoder import FpnNeck, ImageEncoder
+    from sam2.modeling.position_encoding import PositionEmbeddingSine
+
+    trunk = Hiera(embed_dim=16, num_heads=1, stages=(1, 1, 2, 1), global_att_blocks=(3,))
+    neck = FpnNeck(PositionEmbeddingSine(num_pos_feats=16), d_model=16, backbone_channel_list=trunk.channel_list)
+    return ImageEncoder(trunk=trunk, neck=neck, scalp=1).eval()
+
+
+def test_the_encoder_stays_in_fp32_outside_mps():
+    from sam2.modeling.backbones.image_encoder import ImageEncoder
+    from micro_sam.v2.util import _use_half_precision_encoder
+
+    model = SimpleNamespace(image_encoder=_tiny_image_encoder())
+    _use_half_precision_encoder(model)
+
+    assert type(model.image_encoder) is ImageEncoder
+    assert all(param.dtype == torch.float32 for param in model.image_encoder.parameters())
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Needs Apple silicon.")
+def test_the_encoder_runs_in_fp16_on_mps():
+    """The encoder is converted in place, because the UniSAM2 decoder shares it."""
+    from micro_sam.v2.util import _use_half_precision_encoder, autocast
+
+    encoder = _tiny_image_encoder().to("mps")
+    image = torch.rand(1, 3, 128, 128, device="mps")
+    with torch.inference_mode():
+        expected = encoder(image)
+    keys = list(encoder.state_dict())
+
+    model = SimpleNamespace(image_encoder=encoder)
+    for _ in range(2):  # A second predictor on the same model must not change it again.
+        _use_half_precision_encoder(model)
+    with torch.inference_mode(), autocast("mps"):
+        output = encoder(image)
+
+    assert model.image_encoder is encoder
+    assert list(encoder.state_dict()) == keys
+    assert all(param.dtype == torch.float16 for param in encoder.parameters())
+    assert all(feature.dtype == torch.float32 for feature in output["backbone_fpn"])
+    for feature, reference in zip(output["backbone_fpn"], expected["backbone_fpn"]):
+        torch.testing.assert_close(feature, reference, rtol=0.05, atol=0.02)
