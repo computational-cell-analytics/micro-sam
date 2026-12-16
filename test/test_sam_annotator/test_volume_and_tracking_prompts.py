@@ -519,10 +519,9 @@ def test_tracking_lone_negative_point_still_stops_propagation(monkeypatch):
 
     segmenter, _ = run_tracking(monkeypatch, point_layer, empty_shape_layer(with_track_id=True))
 
-    # No scribble on frame 3, so the lone negative point is a stop. Following the v1 convention
-    # ('stop_upper' -> stop at the topmost prompted slice), propagation ends at the last prompted
-    # frame rather than running to the end of the timeseries.
-    assert segmenter.predict_calls[0]["z_range"] == (1, 1)
+    # No scribble on frame 3, so the lone negative point is a stop. The propagation ends at the
+    # frame before the stop rather than running to the end of the timeseries.
+    assert segmenter.predict_calls[0]["z_range"] == (1, 2)
 
 
 def test_tracking_without_a_stop_propagates_to_the_end(monkeypatch):

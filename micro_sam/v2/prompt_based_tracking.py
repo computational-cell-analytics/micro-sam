@@ -235,6 +235,16 @@ def _largest_plane(volume_mask):
     return int(np.argmax(volume_mask.sum(axis=(1, 2))))
 
 
+def pack_mask(mask: np.ndarray) -> np.ndarray:
+    """Pack a boolean mask to one bit per element."""
+    return np.packbits(mask)
+
+
+def unpack_mask(packed: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
+    """Get the boolean mask with the given shape from the result of `pack_mask`."""
+    return np.unpackbits(packed, count=int(np.prod(shape))).reshape(shape) == 1
+
+
 class PromptableTracking3D:
     """Promptable tracking of one object in a 3d timeseries.
 
@@ -330,10 +340,9 @@ class PromptableTracking3D:
         key = hashlib.sha1(repr(key).encode()).hexdigest()
         cached_key, packed = self._volumes.get(t, (None, None))
         if cached_key == key:
-            volume_shape = self.shape[1:]
-            return np.unpackbits(packed, count=int(np.prod(volume_shape))).reshape(volume_shape) == 1
+            return unpack_mask(packed, self.shape[1:])
         volume_mask = segment()
-        self._volumes[t] = (key, np.packbits(volume_mask))
+        self._volumes[t] = (key, pack_mask(volume_mask))
         return volume_mask
 
     def segment_timepoint(self, t: int) -> np.ndarray:
@@ -365,9 +374,9 @@ class PromptableTracking3D:
         mask_digest = hashlib.sha1(np.packbits(mask).tobytes()).hexdigest()
         return self._cached_volume(t, ("mask", z, mask_digest), lambda: self._segment_from_mask(t, z, mask))
 
-    def _segment_from_mask(self, t, z, mask):
+    def _segment_from_mask(self, t, z, mask, refine=False):
         self._enter_timepoint(t)
-        self._volume_segmenter.add_mask_prompts(frame_ids=z, masks=[mask], refine=False)
+        self._volume_segmenter.add_mask_prompts(frame_ids=z, masks=[mask], refine=refine)
         return self._volume_segmenter.predict(early_stop_patience=self.z_patience) == 1
 
     def get_progress_total(self, t_range: Optional[Tuple[int, int]] = None) -> int:
