@@ -444,10 +444,13 @@ class HandOffTile:
     def add_point_prompts(self, frame_ids, points, point_labels, object_id):
         self.points.extend(zip(object_id, frame_ids, points.tolist(), point_labels.tolist()))
 
-    def propagate_prompts(self, **kwargs):
+    def propagate_prompts(self, update_progress=None, **kwargs):
         self.n_propagations += 1
         masks = np.zeros((4, 1, 8, 10), dtype=bool)
         masks[:3, :, 2:6, :6] = True
+        # An early stop: the last slice is not reported.
+        if update_progress is not None:
+            update_progress(3)
         return {frame_id: {1: mask} for frame_id, mask in enumerate(masks)}
 
     def reset_tracking(self):
@@ -499,6 +502,18 @@ def test_hand_off_without_negative_points_propagates_once(monkeypatch):
 
     assert hand_off_tiles[1].points == []
     assert hand_off_tiles[1].n_propagations == 1
+
+
+@pytest.mark.parametrize("negative_points, expected", [(set(), 4), ({(1, 2, 4.0, 12.0)}, 8)])
+def test_hand_off_progress_matches_the_extended_total(monkeypatch, negative_points, expected):
+    # 4 slices per pass. A negative point on another slice than the seed slice adds a second pass.
+    segmenter, _ = make_hand_off_segmenter(monkeypatch, negative_points)
+    steps, extensions = [], []
+
+    segmenter.predict(update_progress=steps.append, extend_progress=extensions.append)
+
+    assert extensions == [expected]
+    assert sum(steps) == expected
 
 
 class RecordingPredictor:

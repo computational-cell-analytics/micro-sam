@@ -1056,6 +1056,23 @@ def _progress_update(pbar_signals):
     return update
 
 
+def _progress_extend(pbar_signals, total):
+    """Create the callback of a job that adds steps to the total of the progress bar.
+
+    Args:
+        pbar_signals: The signals of the napari progress bar.
+        total: The total of the progress bar before the first call.
+
+    Returns:
+        The function that adds a number of steps to the total.
+    """
+    def extend(n):
+        nonlocal total
+        total += n
+        pbar_signals.pbar_total.emit(total)
+    return extend
+
+
 def _job_running():
     """Check if a background job runs.
 
@@ -3844,12 +3861,15 @@ class UnifiedSegmentWidget(_WidgetBase):
                 _push_volume_prompts(segmenter, plan)
 
                 # Propagate the prompts throughout the volume and combine the propagated segmentations.
-                # Tiled segmenters count one step per slice in each tile activated above.
-                pbar_signals.pbar_total.emit(segmenter.get_progress_total(z_range))
+                # Tiled segmenters count one step per slice in each tile activated above. They extend the total
+                # for the objects that they continue in further tiles.
+                total = segmenter.get_progress_total(z_range)
+                pbar_signals.pbar_total.emit(total)
                 pbar_signals.pbar_description.emit("Propagate in volume")
                 return segmenter.predict(
                     update_progress=_progress_update(pbar_signals),
                     early_stop_patience=early_stop_patience, z_range=z_range,
+                    extend_progress=_progress_extend(pbar_signals, total),
                 )
             finally:
                 pbar_signals.pbar_stop.emit()
@@ -4053,9 +4073,11 @@ class UnifiedSegmentWidget(_WidgetBase):
                     segmenter.add_point_prompts(frame_ids=t, points=points, point_labels=labels)
                 for t, box in box_prompts:
                     segmenter.add_box_prompts(frame_ids=t, boxes=[box])
-                pbar_signals.pbar_total.emit(segmenter.get_progress_total(z_range))
+                total = segmenter.get_progress_total(z_range)
+                pbar_signals.pbar_total.emit(total)
                 return segmenter.predict(
                     update_progress=_progress_update(pbar_signals), early_stop_patience=None, z_range=z_range,
+                    extend_progress=_progress_extend(pbar_signals, total),
                 )
             finally:
                 pbar_signals.pbar_stop.emit()
