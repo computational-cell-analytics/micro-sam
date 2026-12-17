@@ -34,11 +34,11 @@ from bioimage_cpp.utils import Blocking
 from micro_sam.v1.inference import _merge_segmentations
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
-from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_boundary_map, run_multicut
+from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.util import (
     get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, _load_list_datasets,
-    DEFAULT_BASE_MODEL, Devices, UNISAM2_OUTPUT_CHANNELS,
+    DEFAULT_BASE_MODEL, Devices,
 )
 
 DEFAULT_SEGMENTATION_MODE_WITH_DECODER = "ais"
@@ -573,7 +573,6 @@ def get_amg_segmenter(
 def amg_3d_segmentation(
     volume: np.ndarray,
     segmenter: AutomaticMaskGenerationSegmenter,
-    with_background: bool = True,
     gap_closing: Optional[int] = None,
     min_z_extent: Optional[int] = None,
     tile_shape: Optional[Tuple[int, int]] = None,
@@ -596,7 +595,6 @@ def amg_3d_segmentation(
         volume: The input volume, shape (Z, Y, X), or (Z, Y, X, C) with a trailing channel axis.
         segmenter: The automatic mask generation segmenter. Use a
             `TiledAutomaticMaskGenerationSegmenter` together with `tile_shape` and `halo`.
-        with_background: Whether the segmentation has background. By default 'True'.
         gap_closing: If given, gaps in the segmentation are closed with a binary closing operation.
             The value is the number of iterations for the closing. By default 'None'.
         min_z_extent: Require a minimal extent in z for the segmented objects. This can help to
@@ -659,8 +657,6 @@ def amg_3d_segmentation(
 
     segmentation = merge_instance_segmentation_3d(
         segmentation,
-        beta=0.5,
-        with_background=with_background,
         gap_closing=gap_closing,
         min_z_extent=min_z_extent,
         verbose=verbose,
@@ -726,43 +722,6 @@ def get_decoder(model_type, checkpoint=None, device=None):
     decoder.load_state_dict(state["decoder_state"])
     decoder.checkpoint_hash = _compute_hash(checkpoint)
     return decoder.to(device).eval()
-
-
-def _segment_from_predictions(prediction: np.ndarray, mode: str = "sparse", **kwargs) -> np.ndarray:
-    """Convert UniSAM2 predictions into an instance segmentation.
-
-    Args:
-        prediction: The UniSAM2 predictions, shape (5, *spatial). Channel 0 is the foreground probability,
-            channels 1-3 are the directed distances and channel 4 is the object boundary, which the sparse mode
-            forwards as 'boundary'.
-        mode: The segmentation mode. 'sparse' uses flow-based segmentation (LM data, 2d and 3d),
-            'dense' uses multicut-based segmentation (EM data, 2d and 3d).
-        kwargs: Additional parameters forwarded to the postprocessing function
-            (`flow_instance_segmentation` for 'sparse', `run_multicut` for 'dense'). For 'dense', 'boundary_weight'
-            mixes the predicted boundary into the boundary map, see `multicut_boundary_map`.
-
-    Returns:
-        The instance segmentation, uint32 array with the spatial shape of the prediction.
-    """
-    if prediction.shape[0] != UNISAM2_OUTPUT_CHANNELS:
-        raise ValueError(
-            f"Expected a UniSAM2 prediction with {UNISAM2_OUTPUT_CHANNELS} channels (foreground, three directed "
-            f"distances, boundary), got {prediction.shape[0]}."
-        )
-    foreground = prediction[0]
-    if mode == "dense":
-        kwargs = dict(kwargs)
-        boundary_map = multicut_boundary_map(foreground, prediction[4], kwargs.pop("boundary_weight", None))
-        # Multicut uses the in-plane (y, x) distance channels.
-        distances = np.stack([prediction[2], prediction[3]])
-        # run_multicut takes a volume, so 2d data runs as a single slice, which has no z-edges.
-        if boundary_map.ndim == 2:
-            seg = run_multicut(boundary_map[None], distances[:, None], **kwargs)[0]
-        else:
-            seg = run_multicut(boundary_map, distances, **kwargs)
-    else:
-        seg = flow_instance_segmentation(foreground, prediction[1:4], boundary=prediction[4], **kwargs)
-    return seg.astype("uint32")
 
 
 class UniSAM2InstanceSegmentation(AutoSegBase):
@@ -897,7 +856,8 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         """Convert the stored predictions into an instance segmentation.
 
         Args:
-            mode: The segmentation mode, 'sparse' (flow) or 'dense' (multicut).
+            mode: The segmentation mode. 'sparse' uses `flow_instance_segmentation` (LM data),
+                'dense' uses `multicut_segmentation` (EM data).
             kwargs: Additional parameters forwarded to the postprocessing.
 
         Returns:
@@ -906,9 +866,8 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         if not self._is_initialized:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
         kwargs.setdefault("model_type", self._model_type)
-        # The post-processing runs in memory, so a prediction on disk is read in full.
-        prediction = self._prediction if isinstance(self._prediction, np.ndarray) else self._prediction[:]
-        return _segment_from_predictions(prediction, mode=mode, **kwargs)
+        segment = multicut_segmentation if mode == "dense" else flow_instance_segmentation
+        return segment(self._prediction, **kwargs)
 
     def get_state(self) -> dict:
         """Return the cached decoder predictions so they can be serialized and later restored.

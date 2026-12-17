@@ -59,7 +59,7 @@ tooltips = {
         "prompt_batch_size": "Prompts per model step.",
         "n_objects_per_pass": "Objects per pass through the volume.",
         "early_stop_patience": "Stop after this many slices without the object. 0: no stop.",
-        "beta": "Boundary bias. Higher merges more objects.",
+        "beta": "Boundary bias. A higher value gives more objects.",
         "n_iter": "Number of flow steps.",
         "dt": "Flow step size.",
         "sigma": "Smoothing of the seed map.",

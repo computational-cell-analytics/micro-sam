@@ -5311,12 +5311,12 @@ class AutoSegmentWidget(_WidgetBase):
         if self.mode == "dense":
             return dict(
                 beta=self.beta, density_threshold=self.density_threshold, n_iter=self.n_iter,
-                dt=self.dt, sigma=self.sigma, n_threads=self.n_threads,
+                dt=self.dt, sigma=self.sigma, num_workers=self.n_threads,
             )
         return dict(
             foreground_threshold=self.foreground_threshold, density_threshold=self.density_threshold,
             min_size=self.min_object_size, n_iter=self.n_iter, dt=self.dt, sigma=self.sigma,
-            n_threads=self.n_threads,
+            num_workers=self.n_threads,
         )
 
     def _apg_kwargs(self, ndim):

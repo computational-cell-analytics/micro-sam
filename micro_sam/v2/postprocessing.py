@@ -5,8 +5,8 @@ into instance segmentation maps. Two strategies are provided:
 
 - ``flow_instance_segmentation``: CellPose-style flow following. Suitable for LM data
   (2D and 3D).
-- ``run_multicut``: Slice-wise oversegmentation + graph multicut. Suitable for EM data
-  with large, densely-packed objects (3D only).
+- ``multicut_segmentation``: Slice-wise oversegmentation + graph multicut. Suitable for EM data
+  with large, densely-packed objects (2D and 3D).
 """
 
 from concurrent import futures
@@ -15,9 +15,13 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 
 from bioimage_cpp.flow import compute_flow_density
+from bioimage_cpp.graph import project_node_labels_to_pixels, region_adjacency_graph
+from bioimage_cpp.graph.features import edge_map_features
 from bioimage_cpp.segmentation import label, watershed
+from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition
+from bioimage_py.wrapper import RoiSource
 
-from .util import DEFAULT_MODEL, parameter_family
+from .util import DEFAULT_MODEL, UNISAM2_OUTPUT_CHANNELS, parameter_family
 from .._model_settings import DEFAULT_POSTPROCESSING
 
 
@@ -27,7 +31,7 @@ def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse"
     Args:
         model_type: The model, e.g. 'hvit_t_cells' or 'hvit_s_em_mito', or a SAM2 backbone, e.g. 'hvit_t', which
             uses the 'cells' defaults. Its family and backbone select the table, see `parameter_family`.
-        mode: 'sparse' (`flow_instance_segmentation`) or 'dense' (`run_multicut`).
+        mode: 'sparse' (`flow_instance_segmentation`) or 'dense' (`multicut_segmentation`).
         is_volume: Whether to use the '3d' table of the 'sparse' mode instead of the '2d' one. The 'dense'
             mode has one table for both.
 
@@ -106,90 +110,43 @@ def watershed_heightmap(
     return np.ascontiguousarray(hmap, dtype="float32")
 
 
-def flow_instance_segmentation(
-    foreground: np.ndarray,
-    directed_distances: np.ndarray,
-    model_type: str = DEFAULT_MODEL,
-    foreground_threshold: Optional[float] = None,
-    n_iter: Optional[int] = None,
-    dt: Optional[float] = None,
-    sigma: Optional[float] = None,
-    spacing: Optional[Tuple] = None,
-    density_threshold: Optional[float] = None,
-    min_size: Optional[int] = None,
-    foreground_weight: Optional[float] = None,
-    n_threads: int = 8,
-    boundary: Optional[np.ndarray] = None,
-    boundary_weight: Optional[float] = None,
-    boundary_mask_threshold: Optional[float] = None,
-) -> np.ndarray:
-    """Instance segmentation from directed-distance predictions via flow following.
+def _resolve_parameters(parameters, defaults, optional=()):
+    unknown = sorted(set(parameters) - set(defaults) - set(optional))
+    if unknown:
+        raise TypeError(f"Unknown post-processing parameters: {', '.join(unknown)}.")
+    resolved = dict.fromkeys(optional)
+    resolved.update(defaults)
+    resolved.update({name: value for name, value in parameters.items() if value is not None})
+    return resolved
 
-    Integrates a CellPose-style flow field derived from the directed distances,
-    extracts convergence-density seeds, and finalises instances with a seeded
-    watershed. Works for both 2D and 3D inputs.
 
-    If 3 distance channels are supplied for a 2D foreground map the leading
-    z-channel is automatically dropped, so you can always pass the three distance
-    channels ``out[1:4]`` regardless of dimensionality. Any other channel count raises,
-    so that an auxiliary channel appended to the prediction is never read as a distance.
-
-    Args:
-        foreground: Foreground probability map, shape (Y, X) or (Z, Y, X).
-        directed_distances: Distance channels stacked along axis 0,
-            shape (ndim, *spatial) or (3, *spatial) for 2D input.
-        model_type: The SAM2 backbone the predictions came from, e.g. 'hvit_t'. Selects the default
-            for any of the tunable parameters below left as None, see `default_postprocessing`.
-        foreground_threshold: Foreground binarisation threshold.
-        n_iter: Number of flow-integration steps.
-        dt: Integration step size.
-        sigma: Gaussian sigma for smoothing the convergence-density map.
-        spacing: Anisotropic voxel spacing for 3D inputs, e.g. (4, 1, 1).
-        density_threshold: Convergence-density threshold for seed extraction.
-        min_size: Minimum object size (pixels/voxels) to keep.
-        foreground_weight: Weight of the foreground term in the watershed heightmap, see
-            `watershed_heightmap`.
-        n_threads: Number of threads for the flow computation.
-        boundary: The predicted object-boundary probability (channel 4 of the UniSAM2 prediction), same shape as
-            the foreground. Only used through the two keywords below.
-        boundary_weight: Adds ``boundary_weight * boundary`` to the watershed height map, so that the fronts of
-            two touching objects meet on the predicted boundary. None or 0 leaves the height map unchanged.
-        boundary_mask_threshold: Excludes the pixels with ``boundary > threshold`` from the first seeded watershed
-            and assigns them afterwards by flooding from the resulting instances, so that no instance grows
-            across a predicted boundary. None disables the exclusion.
-
-    Returns:
-        Instance segmentation, uint32 array, same spatial shape as foreground.
-    """
-    defaults = default_postprocessing(model_type, "sparse", is_volume=foreground.ndim == 3)
-    if foreground_threshold is None:
-        foreground_threshold = defaults["foreground_threshold"]
-    if n_iter is None:
-        n_iter = defaults["n_iter"]
-    if dt is None:
-        dt = defaults["dt"]
-    if sigma is None:
-        sigma = defaults["sigma"]
-    if density_threshold is None:
-        density_threshold = defaults["density_threshold"]
-    if min_size is None:
-        min_size = defaults["min_size"]
-    if foreground_weight is None:
-        foreground_weight = defaults["foreground_weight"]
-
-    ndim = foreground.ndim
-    if directed_distances.shape[0] == 3 and ndim == 2:
-        directed_distances = directed_distances[1:]  # Drop the (pseudo) z channel of a 2d prediction.
-    if directed_distances.shape[0] != ndim:
+def _spatial_shape(prediction):
+    shape = tuple(prediction.shape)
+    if shape[0] != UNISAM2_OUTPUT_CHANNELS or len(shape) not in (3, 4):
         raise ValueError(
-            f"Expected {ndim} distance channels (or 3 for 2d input), got {directed_distances.shape[0]}. Pass the "
-            "three distance channels 'prediction[1:4]'; the boundary channel goes into 'boundary'."
+            f"Expected a prediction with the shape ({UNISAM2_OUTPUT_CHANNELS}, [Z,] Y, X) (foreground, three "
+            f"directed distances, boundary), got {shape}."
         )
-    if boundary is None and (boundary_weight is not None or boundary_mask_threshold is not None):
-        raise ValueError("'boundary_weight' and 'boundary_mask_threshold' need the predicted boundary map.")
-    if boundary is not None and boundary.shape != foreground.shape:
-        raise ValueError(f"The boundary map {boundary.shape} must have the shape of the foreground {foreground.shape}.")
+    return shape[1:]
 
+
+def _read_channel(prediction, channel):
+    return np.asarray(RoiSource(prediction, (channel,), squeeze=True)[:])
+
+
+def _write_output(segmentation, output):
+    if output is None:
+        return segmentation.astype("uint32", copy=False)
+    if tuple(output.shape) != segmentation.shape:
+        raise ValueError(f"The output {tuple(output.shape)} must have the shape {segmentation.shape}.")
+    output[:] = segmentation.astype("uint32", copy=False)
+    return output
+
+
+def _flow_segmentation(
+    foreground, directed_distances, boundary=None, *, foreground_threshold, n_iter, dt, sigma, spacing,
+    density_threshold, min_size, foreground_weight, boundary_weight, boundary_mask_threshold, n_threads,
+):
     fg_mask = foreground > foreground_threshold
 
     density = _compute_flow_density(
@@ -198,10 +155,10 @@ def flow_instance_segmentation(
 
     seeds = label(density > density_threshold)
     hmap = watershed_heightmap(foreground, directed_distances, foreground_weight)
-    if boundary is not None and boundary_weight is not None and boundary_weight != 0:
+    if boundary_weight:
         # The predicted boundary becomes a ridge, so the fronts of two touching objects meet on it.
         hmap = np.ascontiguousarray(hmap + np.float32(boundary_weight) * np.clip(boundary, 0, 1), dtype="float32")
-    if boundary is not None and boundary_mask_threshold is not None:
+    if boundary_mask_threshold is not None:
         # Flood everything but the boundary pixels first, then let the instances claim the boundary pixels.
         open_mask = fg_mask & ~(boundary > boundary_mask_threshold)
         first = watershed(hmap, markers=np.where(open_mask, seeds, 0).astype(seeds.dtype), mask=open_mask)
@@ -215,7 +172,58 @@ def flow_instance_segmentation(
         seg[np.isin(seg, discard)] = 0
         seg = watershed(hmap, markers=seg, mask=fg_mask)
 
-    return seg.astype("uint32")
+    return seg
+
+
+def flow_instance_segmentation(
+    prediction, output=None, *, model_type: str = DEFAULT_MODEL, num_workers: int = 8, **parameters,
+):
+    """Instance segmentation from the decoder prediction via flow following.
+
+    Integrates a CellPose-style flow field derived from the directed distances,
+    extracts convergence-density seeds, and finalises instances with a seeded
+    watershed. Works for both 2D and 3D inputs.
+
+    Args:
+        prediction: The decoder prediction with the shape (5, [Z,] Y, X): foreground, three directed distances
+            (z, y, x) and the object boundary. It is a numpy array, a zarr array or a z5py dataset.
+            The z distance is not read for a 2D prediction. The boundary is read only if
+            'boundary_weight' or 'boundary_mask_threshold' is set.
+        output: The container for the segmentation with the shape ([Z,] Y, X) in uint32.
+            By default a numpy array is allocated.
+        model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
+            for each parameter below that is not given or None, see `default_postprocessing`.
+        num_workers: Number of threads for the flow computation.
+        parameters: The post-processing parameters:
+            foreground_threshold: Foreground binarisation threshold.
+            n_iter: Number of flow-integration steps.
+            dt: Integration step size.
+            sigma: Gaussian sigma for smoothing the convergence-density map.
+            density_threshold: Convergence-density threshold for seed extraction.
+            min_size: Minimum object size (pixels/voxels) to keep.
+            foreground_weight: Weight of the foreground term in the watershed heightmap, see
+                `watershed_heightmap`.
+            spacing: Anisotropic voxel spacing for 3D inputs, e.g. (4, 1, 1). No default.
+            boundary_weight: Adds ``boundary_weight * boundary`` to the watershed height map, so that the fronts of
+                two touching objects meet on the predicted boundary. None or 0 leaves the height map unchanged.
+            boundary_mask_threshold: Excludes the pixels with ``boundary > threshold`` from the first seeded
+                watershed and assigns them afterwards by flooding from the resulting instances, so that no
+                instance grows across a predicted boundary. None disables the exclusion.
+
+    Returns:
+        The instance segmentation: 'output', or a new uint32 array.
+    """
+    ndim = len(_spatial_shape(prediction))
+    parameters = _resolve_parameters(
+        parameters, default_postprocessing(model_type, "sparse", is_volume=ndim == 3),
+        optional=("spacing", "boundary_weight", "boundary_mask_threshold"),
+    )
+    foreground = _read_channel(prediction, 0)
+    distances = np.stack([_read_channel(prediction, channel) for channel in range(4 - ndim, 4)])
+    uses_boundary = bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
+    boundary = _read_channel(prediction, 4) if uses_boundary else None
+    segmentation = _flow_segmentation(foreground, distances, boundary, n_threads=num_workers, **parameters)
+    return _write_output(segmentation, output)
 
 
 def multicut_boundary_map(
@@ -276,7 +284,7 @@ def run_multicut(
         distances: In-plane distance channels (ydist, xdist), shape (2, Z, Y, X).
         model_type: The SAM2 backbone the predictions came from, e.g. 'hvit_t'. Selects the default
             for any of the tunable parameters below left as None, see `default_postprocessing`.
-        beta: Multicut boundary bias; higher values favour more merging.
+        beta: Multicut boundary bias. A higher value gives more objects, a lower value merges more.
         density_threshold: Convergence-density threshold for seed extraction
             in the slice-wise oversegmentation.
         n_iter: Flow integration steps for the oversegmentation seeding.
@@ -304,12 +312,6 @@ def run_multicut(
     if sigma is None:
         sigma = defaults["sigma"]
 
-    from elf.segmentation.features import (
-        compute_rag, compute_boundary_mean_and_length,
-        compute_z_edge_mask, project_node_labels_to_pixels,
-    )
-    from elf.segmentation.multicut import compute_edge_costs, multicut_decomposition
-
     n_slices = boundary_map.shape[0]
     overseg = np.zeros(boundary_map.shape, dtype="uint64")
 
@@ -333,34 +335,85 @@ def run_multicut(
     from micro_sam.util import handle_pbar
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
     pbar_init(n_slices, "Slice-wise oversegmentation")
-    offsets = []
+    ids_per_slice = []
     with futures.ThreadPoolExecutor(n_threads) as tp:
         # The results arrive in the calling thread, so a GUI callback can safely repaint.
-        for offset in tp.map(_run_overseg, range(n_slices)):
-            offsets.append(offset)
+        for n_ids in tp.map(_run_overseg, range(n_slices)):
+            ids_per_slice.append(n_ids)
             pbar_update(1)
     pbar_close()
 
-    offsets = np.array(offsets, dtype="uint64")
-    offsets = np.roll(offsets, 1)
-    offsets[0] = 0
-    overseg += np.cumsum(offsets)[:, None, None]
+    overseg[1:] += np.cumsum(ids_per_slice, dtype="uint64")[:-1, None, None]
 
-    rag = compute_rag(overseg)
-    if rag.numberOfEdges == 0:  # A single region leaves nothing to merge.
-        return overseg.astype("uint64")
+    rag = region_adjacency_graph(overseg, number_of_threads=n_threads)
+    if rag.number_of_edges == 0:  # A single region leaves nothing to merge.
+        return overseg
 
-    feats = compute_boundary_mean_and_length(rag, overseg, boundary_map)
-    z_edges = None if n_slices == 1 else compute_z_edge_mask(rag, overseg)
+    features = edge_map_features(rag, overseg, boundary_map, number_of_threads=n_threads)
+    # The ids of each slice start at one, so node 0 has no pixels.
+    node_slices = np.concatenate([[0], np.repeat(np.arange(n_slices), ids_per_slice)])
+    uv_ids = rag.uv_ids()
+    z_edges = node_slices[uv_ids[:, 0]] != node_slices[uv_ids[:, 1]]
     # 'xyz' weights in-plane and z edges as separate populations, so it needs both to be present.
-    if z_edges is None or z_edges.all() or not z_edges.any():
-        costs = compute_edge_costs(feats[:, 0], edge_sizes=feats[:, 1], weighting_scheme="all", beta=beta)
+    if z_edges.all() or not z_edges.any():
+        costs = compute_edge_costs(features[:, 0], edge_sizes=features[:, 1], weighting_scheme="all", beta=beta)
     else:
         costs = compute_edge_costs(
-            feats[:, 0], edge_sizes=feats[:, 1],
+            features[:, 0], edge_sizes=features[:, 1],
             weighting_scheme="xyz", z_edge_mask=z_edges, beta=beta,
         )
-    node_labels = multicut_decomposition(rag, costs)
-    seg = project_node_labels_to_pixels(rag, overseg, node_labels)
+    node_labels = multicut_decomposition(rag, costs, n_threads=n_threads)
+    return project_node_labels_to_pixels(rag, overseg, node_labels, number_of_threads=n_threads)
 
-    return seg.astype("uint64")
+
+def multicut_segmentation(
+    prediction, output=None, *, model_type: str = DEFAULT_MODEL, num_workers: int = 8,
+    verbose: bool = True, pbar_init: Optional[Callable] = None, pbar_update: Optional[Callable] = None,
+    **parameters,
+):
+    """Instance segmentation from the decoder prediction via slice-wise oversegmentation + multicut.
+
+    Works for both 2D and 3D inputs. See `run_multicut` for the algorithm.
+
+    Args:
+        prediction: The decoder prediction with the shape (5, [Z,] Y, X): foreground, three directed distances
+            (z, y, x) and the object boundary. It is a numpy array, a zarr array or a z5py dataset.
+            The z distance is not read. The boundary is read only if 'boundary_weight' is set.
+        output: The container for the segmentation with the shape ([Z,] Y, X) in uint32.
+            By default a numpy array is allocated.
+        model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
+            for each parameter below that is not given or None, see `default_postprocessing`.
+        num_workers: Number of threads.
+        verbose: Whether to report the progress of the slice-wise oversegmentation.
+        pbar_init: Callback that starts an external progress bar with '(total, description)'.
+            The external progress bar replaces the terminal progress bar.
+        pbar_update: Callback that advances the external progress bar by a number of slices.
+            Give it together with 'pbar_init'.
+        parameters: The post-processing parameters:
+            beta: Multicut boundary bias. A higher value gives more objects, a lower value merges more.
+            density_threshold: Convergence-density threshold for seed extraction
+                in the slice-wise oversegmentation.
+            n_iter: Flow integration steps for the oversegmentation seeding.
+            dt: Flow integration step size.
+            sigma: Gaussian sigma for smoothing the convergence-density map.
+            boundary_weight: The weight of the predicted boundary in the boundary map, see
+                `multicut_boundary_map`. None or 0 uses the inverted foreground only.
+
+    Returns:
+        The instance segmentation: 'output', or a new uint32 array.
+    """
+    spatial_shape = _spatial_shape(prediction)
+    parameters = _resolve_parameters(
+        parameters, default_postprocessing(model_type, "dense"), optional=("boundary_weight",),
+    )
+    boundary_weight = parameters.pop("boundary_weight")
+    boundary = _read_channel(prediction, 4) if boundary_weight else None
+    boundary_map = multicut_boundary_map(_read_channel(prediction, 0), boundary, boundary_weight)
+    distances = np.stack([_read_channel(prediction, 2), _read_channel(prediction, 3)])
+    if len(spatial_shape) == 2:  # An image runs as a volume with one slice, which has no z edges.
+        boundary_map, distances = boundary_map[None], distances[:, None]
+    segmentation = run_multicut(
+        boundary_map, distances, n_threads=num_workers,
+        verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update, **parameters,
+    )
+    return _write_output(segmentation.reshape(spatial_shape), output)
