@@ -262,21 +262,43 @@ def current_slice(viewer: napari.Viewer, layer) -> int:
 
 def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
     """@private"""
-    point_layer = viewer.layers["point_prompts"]
-    point_layer.selected_data = set(range(len(point_layer.data)))
-    point_layer.remove_selected()
-    point_layer.refresh()
-    if "prompts" in viewer.layers:
-        # Select all prompts and then remove them.
-        # This is how it worked before napari 0.5.
-        # viewer.layers["prompts"].data = []
-        viewer.layers["prompts"].selected_data = set(range(len(viewer.layers["prompts"].data)))
-        viewer.layers["prompts"].remove_selected()
-        viewer.layers["prompts"].refresh()
+    # Do not select the prompts to remove them: the menus follow the selection and can reset it.
+    for name in ("point_prompts", "prompts"):
+        if name in viewer.layers:
+            layer = viewer.layers[name]
+            layer.remove(list(range(len(layer.data))))
+            layer.refresh()
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data = np.zeros(viewer.layers["current_object"].data.shape, dtype="uint32")
     viewer.layers["current_object"].refresh()
+
+
+def remove_prompts_outside_image(viewer: napari.Viewer) -> int:
+    """Remove the prompts that lie completely outside of the image, for example from a click next to it.
+
+    The function keeps a shape that is only partly outside. The conversion to prompts clips it to the image.
+
+    Args:
+        viewer: The napari viewer.
+
+    Returns:
+        The number of removed prompts.
+    """
+    shape = np.array(viewer.layers["current_object"].data.shape)
+    n_removed = 0
+    for name in ("point_prompts", "prompts"):
+        layer = viewer.layers[name]
+        outside = []
+        for index, data in enumerate(layer.data):
+            coordinates = np.round(np.atleast_2d(data))
+            if np.any(coordinates.max(axis=0) < 0) or np.any(coordinates.min(axis=0) >= shape):
+                outside.append(index)
+        if outside:
+            layer.remove(outside)
+            layer.refresh()
+        n_removed += len(outside)
+    return n_removed
 
 
 def parse_label_ids(text: str) -> List[int]:
@@ -325,17 +347,13 @@ def remove_label_ids(layer: napari.layers.Labels, label_ids: List[int]) -> np.nd
 
 def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=True) -> None:
     """@private"""
-    point_layer = viewer.layers["point_prompts"]
-    point_layer.selected_data = set(np.flatnonzero(point_layer.data[:, 0] == i))
-    point_layer.remove_selected()
-    point_layer.refresh()
-    if "prompts" in viewer.layers:
-        prompt_layer = viewer.layers["prompts"]
-        prompt_layer.selected_data = {
-            index for index, prompt in enumerate(prompt_layer.data) if (prompt[:, 0] == i).all()
-        }
-        prompt_layer.remove_selected()
-        prompt_layer.refresh()
+    for name in ("point_prompts", "prompts"):
+        if name in viewer.layers:
+            layer = viewer.layers[name]
+            # Otherwise a later label change would relabel the selected prompts of the other slices.
+            layer.selected_data = set()
+            layer.remove([index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()])
+            layer.refresh()
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data[i] = 0
@@ -718,6 +736,9 @@ def scribble_layer_to_prompts(
     previous_model_points = {0: [], 1: []}
     for (vertices_yx, stroke_label, _, _), sample_count in zip(strokes, sample_counts):
         sampled = _resample_scribble(vertices_yx, image_shape=image_shape, spacing=spacing, n_points=sample_count)
+        # A stroke can leave the image. Only its samples in the image are valid prompts.
+        rounded = np.round(sampled)
+        sampled = sampled[np.all((rounded >= 0) & (rounded < image_shape_array), axis=1)]
         sam_label = 1 if stroke_label == "positive" else 0
         current_model_points = []
         for point in sampled:
@@ -738,7 +759,7 @@ def scribble_layer_to_prompts(
             labels.append(sam_label)
         previous_model_points[sam_label].extend(current_model_points)
 
-    return np.asarray(points), np.asarray(labels, dtype="int64")
+    return np.asarray(points).reshape(-1, 2), np.asarray(labels, dtype="int64")
 
 
 def get_scribble_slices(layer: napari.layers.Shapes, track_id=None) -> np.ndarray:
@@ -927,9 +948,9 @@ def shape_layer_to_prompts(
             else:
                 warnings.warn(f"Shape type {type_} is not supported and will be ignored.")
 
-        # map to correct box format
+        # Map to the correct box format and clip the boxes to the image.
         boxes = [
-            np.array([box[:, 0].min(), box[:, 1].min(), box[:, 0].max(), box[:, 1].max()]) for box in boxes
+            np.concatenate([np.clip(box.min(axis=0), 0, shape), np.clip(box.max(axis=0), 0, shape)]) for box in boxes
         ]
         return boxes, masks
 

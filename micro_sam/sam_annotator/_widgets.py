@@ -1315,7 +1315,6 @@ def clear_track(
         all_frames: Choose whether to clear the annotations for all or only the current frame.
     """
     if all_frames:
-        # Remove the prompts first, because the menus follow the selection of the removed prompts.
         vutil.clear_annotations(viewer)
         _reset_tracking_state(viewer)
     else:
@@ -1948,6 +1947,13 @@ def _validation_window_for_missing_layer(layer_choice):
     return _generate_message(message_type="error", message=msg)
 
 
+def _remove_prompts_outside_image(viewer: "napari.viewer.Viewer") -> None:
+    """Remove the prompts outside of the image and tell the user about it."""
+    n_removed = vutil.remove_prompts_outside_image(viewer)
+    if n_removed > 0:
+        show_info(f"The annotator removed {n_removed} prompt(s) outside of the image.")
+
+
 def _validate_layers(
     viewer: "napari.viewer.Viewer", automatic_segmentation: bool = False
 ) -> bool:
@@ -1956,6 +1962,7 @@ def _validate_layers(
     state.annotator._require_layers()
 
     if not automatic_segmentation:
+        _remove_prompts_outside_image(viewer)
         # Check prompts layer.
         if (
             len(viewer.layers["prompts"].data) == 0
@@ -4536,6 +4543,7 @@ class InteractiveSegmentationWidget(_WidgetBase):
             return _generate_message("error", msg)
 
         # With an object id, the other objects of the current result do not change.
+        _remove_prompts_outside_image(self._viewer)
         prompts = self._get_mask_prompts()
         current, signature = None, _prompt_signature(prompts)
         if object_id is not None:
@@ -4783,7 +4791,6 @@ class InteractiveTrackingWidget(_WidgetBase):
             return
 
         if self.apply_to_volume:
-            # Remove the prompts first, because the menus follow the selection of the removed prompts.
             vutil.clear_annotations(self._viewer)
             _reset_tracking_state(self._viewer)
         else:
