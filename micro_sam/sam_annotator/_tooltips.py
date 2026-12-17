@@ -87,6 +87,8 @@ tooltips = {
         "export_button": "Export the tracks (CTC, GEFF or TrackMate XML).",
     },
     "batch_annotator": {
+        "input": "The images to annotate: all images in a folder, or the image layers selected in napari.",
+        "layers": "Select the image layers in the napari layer list (Ctrl or Shift + click).",
         "folder": "Folder with the images.",
         "output_folder": "Folder for the results.",
         "continue_annotation": "Start at the first image without a result. Clear to start at the first image.",

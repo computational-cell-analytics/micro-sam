@@ -7,6 +7,9 @@ task-agnostic; everything task-specific lives in the concrete adapter.
 """
 
 import os
+import re
+from typing import Any, Tuple
+from dataclasses import dataclass
 
 import numpy as np
 import imageio.v3 as imageio
@@ -27,6 +30,32 @@ from ._titles import get_dock_title
 from ..util import prepare_annotation_image, read_cached_tiling
 
 
+@dataclass(frozen=True)
+class BatchLayer:
+    """A napari image layer as batch entry.
+
+    The name is fixed, so the names of the result files do not change if the user renames the layer.
+    """
+    name: str
+    data: Any
+    scale: Tuple[float, ...]
+
+    @classmethod
+    def from_layer(cls, layer):
+        """Create the batch entry for an image layer. The name is also valid as a file name."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", layer.name)
+        return cls(
+            name=name, data=layer.data[0] if layer.multiscale else layer.data, scale=tuple(layer.scale),
+        )
+
+
+def get_entry_name(entry):
+    """Return the name of a batch entry for its result files: the layer name or the file name without extension."""
+    if isinstance(entry, BatchLayer):
+        return entry.name
+    return os.path.splitext(os.path.basename(entry))[0]
+
+
 def load_batch_image(entry, ndim=None):
     """Load one batch image and prepare it in the same way as the annotator does.
 
@@ -34,13 +63,16 @@ def load_batch_image(entry, ndim=None):
     `micro_sam.util.prepare_annotation_image`, so all batch tools treat an image in the same way.
 
     Args:
-        entry: The image as an array, or the path to its file.
+        entry: The image as an array, the path to its file, or a `BatchLayer`.
         ndim: The spatial dimensionality (2 or 3), or None to derive it from the image.
 
     Returns:
         The prepared image and its spatial dimensionality.
     """
-    image = entry if isinstance(entry, np.ndarray) else imageio.imread(entry)
+    if isinstance(entry, BatchLayer):
+        image = np.asarray(entry.data)  # This also loads lazy data, such as a dask array.
+    else:
+        image = entry if isinstance(entry, np.ndarray) else imageio.imread(entry)
     image, ndim, _ = prepare_annotation_image(image, ndim=ndim)
     return image, ndim
 
@@ -145,7 +177,7 @@ class BatchAnnotatorTask:
     #: Folder where per-item results are written. Set by the harness before the session starts.
     output_folder = None
 
-    #: Whether the batch inputs are in-memory arrays (True) or file paths (False). Set by the harness.
+    #: Whether the batch inputs are arrays (True) or named entries: files or layers (False). Set by the harness.
     have_inputs_as_arrays = False
 
     #: Whether the task supports going back to the previous item.
@@ -160,6 +192,17 @@ class BatchAnnotatorTask:
     def _add_image_layer(self, viewer, image):
         """Add the image layer of the batch. The viewer can already contain other image layers."""
         self.image_layer = _add_image_layer(viewer, image, rgb=image.ndim > self.ndim)
+
+    def _set_image_scale(self, entry):
+        """Set the scale of the current image. Only an image layer has a scale other than one."""
+        ndim = self.image_layer.ndim
+        scale = entry.scale if isinstance(entry, BatchLayer) else (1.0,) * ndim
+        if len(scale) != ndim:  # The batch image does not have the singleton axes of the layer.
+            scale = tuple(value for value, size in zip(scale, entry.data.shape) if size > 1)
+        if len(scale) != ndim:
+            scale = (1.0,) * ndim
+        self.image_layer.scale = scale
+        AnnotatorState().image_scale = scale
 
     def result_filename(self, entry, index: int) -> str:
         """Return the filename (relative to `output_folder`) of this item's saved result.
@@ -238,10 +281,10 @@ def run_batch(
     """Drive a batch annotation session for any task.
 
     Args:
-        images: The batch entries (in-memory arrays or file paths).
+        images: The batch entries (in-memory arrays, file paths or `BatchLayer` objects).
         output_folder: The folder where per-item results are saved.
         task: The task adapter that encodes the task-specific behavior.
-        have_inputs_as_arrays: Whether `images` holds arrays (True) or file paths (False).
+        have_inputs_as_arrays: Whether `images` holds arrays (True) or named entries (False).
         viewer: An optional pre-initialized napari viewer.
         return_viewer: Whether to return the viewer instead of starting the napari event loop.
         skip_done: Whether to skip items whose result already exists in `output_folder`.
@@ -270,7 +313,8 @@ def run_batch(
     def _item_title(index):
         name = f"Image {index + 1}/{n_images}"
         if not have_inputs_as_arrays:
-            name += f": {os.path.basename(images[index])}"
+            entry = images[index]
+            name += f": {entry.name if isinstance(entry, BatchLayer) else os.path.basename(entry)}"
         return name
 
     # Prepare the shared model and per-item embeddings (task-specific).
@@ -314,7 +358,7 @@ def run_batch(
     _maximize_dock_vertically(annotator)
 
     def _go_to(index):
-        print("Loading image:", images[index] if not have_inputs_as_arrays else f"at index {index}")
+        print(f"Loading {_item_title(index)}")
         _, pbar_signals = widgets._create_pbar_for_threadworker(f"Load image {index + 1}/{n_images}")
 
         # Load the image and compute its embeddings in a background job, so that the viewer stays responsive.
@@ -331,7 +375,11 @@ def run_batch(
             current_index = index
             visited.add(index)
             image, prepared = result
+            previous_scale = AnnotatorState().image_scale
             task.advance(viewer, annotator, images[index], image, index, prepared)
+            # With another scale, the image can be outside of the current view.
+            if AnnotatorState().image_scale != previous_scale:
+                viewer.reset_view()
             item_label.value = _item_title(index)
             if prev_button is not None:
                 prev_button.enabled = index > 0

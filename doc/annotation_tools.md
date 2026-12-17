@@ -17,7 +17,7 @@ The plugin menu contains the following tools:
 - [Tracking Annotator](#tracking-annotator): interactive and automatic tracking of cells in a timeseries.
 - [Object Classifier](#object-classifier): classification of segmented objects.
 - [Pixel Classifier](#pixel-classifier): semantic segmentation by classifying every pixel.
-- [Batch Annotator](#batch-annotator): interactive annotation of all images in a folder with one of the tools above, one after the other.
+- [Batch Annotator](#batch-annotator): interactive annotation of all images in a folder, or of several image layers, with one of the tools above, one after the other.
 
 The plugin menu also contains sample data, and `Set cache directory` for choosing where the models and embeddings are stored.
 
@@ -118,12 +118,14 @@ You can export the trained classifier and apply it to other images with `micro_s
 
 ## Batch Annotator
 
-The batch annotator runs one of the other tools for all images in a folder, one image after the other. This makes it convenient to annotate many images without having to restart the tool for every image. It can be started by
+The batch annotator runs one of the other tools for all images in a folder, or for several image layers in napari, one image after the other. This makes it convenient to annotate many images without having to restart the tool for every image. It can be started by
 - clicking `Batch Annotator` in the plugin menu after starting `napari`.
 - running `$ micro_sam annotator batch -i <FOLDER> -o <OUTPUT_FOLDER> --task <TASK>` in the command line.
 - calling `micro_sam.sam_annotator.batch_annotator` or `micro_sam.sam_annotator.image_folder_annotator` in a python script. Check out [examples/image_series_annotator.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/image_series_annotator.py) for details.
 
 You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
+To annotate images that are already open in napari, set `Input` to `Selected Layers` and select the image layers in the layer list (`Ctrl` or `Shift` + click). The tool goes through them from the bottom to the top of the layer list, names the results after the layers, and hides the selected layers. All selected layers must be 2d images or all must be 3d images. A segmentation folder is not available for this input. For object classification, select the labels layer of the current image in the `Segmentation` dropdown instead.
+To try this, open the sample data `Image series example data`.
 `Next Image` (or `N`) saves the result of the current image and opens the next one. `Previous Image` (or `Shift + N`) saves the result of the current image and opens the previous image with its saved result. For the classification tasks, `Keep Classifier` trains the classifier on the annotations of all images so far. Clear it to train on the annotations of the current image alone.
 Images that already have a result in the output folder are skipped, so you can continue an annotation session later. For the classification tasks, the output folder also keeps the training data, so the classifier of a later session continues to train on the annotations of the earlier sessions. The tool saves the training data of each image, also while `Keep Classifier` is cleared. For segmentation, uncheck `Continue Annotation` to start again at the first image, for example to review the results.
 

@@ -20,7 +20,7 @@ from napari.utils.notifications import show_warning
 from ._titles import PLUGIN_NAME
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
-from ._batch import BatchAnnotatorTask, load_batch_image
+from ._batch import BatchAnnotatorTask, get_entry_name, load_batch_image
 from .util import _sync_embedding_widget, _sync_tiling_widget
 from ..v2.util import ImageEmbeddings, resolve_default_tiling
 
@@ -63,7 +63,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         # The key of the item in the batch training data and in its file names. It stays the same across sessions.
         if self.have_inputs_as_arrays:
             return f"{index:05}"
-        return os.path.splitext(os.path.basename(entry))[0]
+        return get_entry_name(entry)
 
     def _item_filename(self, entry, index, suffix):
         key = self._item_key(entry, index)
@@ -202,6 +202,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         AnnotatorState().batch_item = self._item_key(entry, index)
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
         self._add_image_layer(viewer, image)
+        self._set_image_scale(entry)
         self._set_layers(viewer, index)
 
         annotator = self.classifier_class(viewer)
@@ -219,7 +220,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         self._recover_legacy_training_data(annotator)
         # Train on the restored annotations and on the training data of earlier sessions. Then predict.
         has_annotations = self._restore_annotations(viewer, entry, index)
-        if has_annotations or self._has_other_training_data(annotator):
+        if self._has_targets(annotator) and (has_annotations or self._has_other_training_data(annotator)):
             annotator._run_train_and_predict(background=False)
         return annotator
 
@@ -252,7 +253,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         state.batch_item = self._item_key(entry, index)
         self.image_layer.rgb = image.ndim > self.ndim
         self.image_layer.data = image
+        self._set_image_scale(entry)
         self._set_layers(viewer, index)
+        self._select_layers(annotator)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image()
         # Drop the cached features/aux of the previous image.
@@ -267,8 +270,12 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         has_annotations = self._restore_annotations(viewer, entry, index)
         if has_annotations:
             annotator._set_predict_only(False)
-        if has_annotations or self._has_other_training_data(annotator):
+        if self._has_targets(annotator) and (has_annotations or self._has_other_training_data(annotator)):
             annotator._run_train_and_predict()
+
+    def _has_targets(self, annotator):
+        """Whether the current item contains anything to classify."""
+        return True
 
     def _has_other_training_data(self, annotator):
         usable, skipped = annotator._other_training_data()
@@ -290,7 +297,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         # Retrain if the annotations changed since the last run, so the saved classifier and prediction
         # include all annotations.
         has_data = annotations.any() or self._has_other_training_data(annotator)
-        if has_data and annotator.is_prediction_stale():
+        if has_data and self._has_targets(annotator) and annotator.is_prediction_stale():
             # This function saves the result right after, so the training runs in the main thread.
             annotator._run_train_and_predict(background=False)
 
