@@ -183,19 +183,6 @@ DEFAULT_POSTPROCESSING = {
             },
             "dense": {"beta": 0.5, "density_threshold": 3.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5},
         },
-        "hvit_b": {
-            "sparse": {
-                "2d": {
-                    "foreground_threshold": 0.4, "density_threshold": 60.0, "min_size": 50,
-                    "sigma": 0.15, "n_iter": 100, "dt": 1.0, "foreground_weight": 0.65,
-                },
-                "3d": {
-                    "foreground_threshold": 0.5, "density_threshold": 80.0, "min_size": 200,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.9,
-                },
-            },
-            "dense": {"beta": 0.5, "density_threshold": 3.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5},
-        },
         "hvit_l": {
             "sparse": {
                 "2d": {
@@ -266,18 +253,6 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
                 "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (0.5, 5.0), "sigma": 1.0,
                 "min_candidate_size": 4, "score_threshold": 0.6, "max_overlap": 0.3, "min_size": 25,
                 "refinement": None,
-            },
-        },
-        "hvit_b": {
-            "2d": {
-                "foreground_threshold": 0.6, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 1.0,
-                "min_candidate_size": 4, "score_threshold": 0.5, "max_overlap": 0.15, "min_size": 25,
-                "refinement": "boxes",
-            },
-            "3d": {
-                "foreground_threshold": 0.7, "n_iter": 50, "candidate_threshold": (0.5, 5.0), "sigma": 1.0,
-                "min_candidate_size": 4, "score_threshold": 0.6, "max_overlap": 0.3, "min_size": 400,
-                "refinement": "points+boxes",
             },
         },
         "hvit_l": {

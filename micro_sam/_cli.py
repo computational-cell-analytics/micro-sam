@@ -1135,7 +1135,7 @@ def train(
 
 @cli.command("train-generalist")
 @click.option("-i", "--input_path", required=True, help="Root of the generalist training data (dataset subfolders).")
-@click.option("-m", "--model_type", default="hvit_t", help="SAM2 variant: hvit_t, hvit_s, hvit_b, hvit_l.")
+@click.option("-m", "--model_type", default="hvit_t", help="SAM2 variant: hvit_t, hvit_s, hvit_l.")
 @click.option("-s", "--save_root", default=None, help="Directory for checkpoints and logs. Default: current dir.")
 @click.option("--name", default=None, help="Checkpoint/log folder name. Auto-generated if unset.")
 @click.option("--dataset_choice", default="all", help="Data modality to train on: 'lm', 'em', 'hp' or 'all'.")

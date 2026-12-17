@@ -18,7 +18,7 @@ class SAM2PredictorAdaptor(nn.Module):
     a UniSAM2 decoder. The module needs the 'micro_sam' and 'sam2' packages.
 
     Args:
-        model_type: The SAM2 backbone, one of 'hvit_t', 'hvit_s', 'hvit_b' or 'hvit_l'.
+        model_type: The SAM2 backbone, one of 'hvit_t', 'hvit_s' or 'hvit_l'.
     """
     def __init__(self, model_type: str) -> None:
         super().__init__()

@@ -1,5 +1,6 @@
 import os
 import shutil
+from types import SimpleNamespace
 
 import pytest
 import numpy as np
@@ -8,6 +9,36 @@ import imageio.v3 as imageio
 import torch
 
 MODEL_TYPE = "hvit_t_cells"
+
+
+def test_sam2_registry():
+    from micro_sam.v2 import util
+
+    backbones = {"hvit_t", "hvit_s", "hvit_l"}
+    assert set(util.SUPPORTED_MODELS) == set(util.CFG_PATHS) == set(util.URLS) == set(util.HASHES) == backbones
+    finetuned = {f"{name}_cells" for name in backbones} | {"hvit_s_em_mito", "hvit_s_em_nuclei"}
+    assert set(util.get_model_names()) == finetuned
+    files = finetuned | {f"{name}_decoder" for name in finetuned}
+    assert set(util.FINETUNED_URLS) == set(util.FINETUNED_HASHES) == files
+    for name in finetuned:
+        assert util.registry_files(name) == [name, f"{name}_decoder"]
+
+
+@pytest.mark.parametrize("width,depth,expected", [
+    (96, 12, "hvit_t"), (96, 16, "hvit_s"), (144, 48, "hvit_l"), (112, 24, None),
+])
+def test_sam2_backbone_detection(width, depth, expected):
+    from micro_sam.v2.util import detect_sam2_backbone
+
+    state = {
+        "image_encoder.trunk.patch_embed.proj.weight": torch.empty(width, 3, 7, 7),
+        f"image_encoder.trunk.blocks.{depth - 1}.norm1.weight": torch.empty(width),
+    }
+    if expected is None:
+        with pytest.raises(ValueError, match="No SAM2 backbone"):
+            detect_sam2_backbone(state)
+    else:
+        assert detect_sam2_backbone(state) == expected
 
 
 def test_find_decoder_checkpoint(tmp_path):
@@ -119,3 +150,40 @@ def test_annotator_state_takes_a_decoder_path(checkpoints, image):
         assert state.decoder is not None
     finally:
         state.reset_state()
+
+
+def test_load_hiera_u_decoder(tmp_path, monkeypatch):
+    from micro_sam.v2 import util
+    from micro_sam.v2.instance_segmentation import get_decoder, NoDecoderError, SegmentationDecoder
+
+    config = {"decoder": "hiera_u", "decoder_kwargs": {}, "out_channels": 5}
+    weights = SegmentationDecoder(MODEL_TYPE, MODEL_TYPE, config).state_dict()
+    model_path = tmp_path / f"{MODEL_TYPE}.pt"
+    decoder_path = tmp_path / f"{MODEL_TYPE}_decoder.pt"
+    torch.save({"model": {}}, model_path)
+    with pytest.raises(NoDecoderError):
+        get_decoder(MODEL_TYPE, model_path)
+
+    torch.save({"decoder_state": weights, "decoder_config": config, "encoder_model_type": MODEL_TYPE}, decoder_path)
+    registry = {f"{MODEL_TYPE}_decoder": decoder_path}
+    monkeypatch.setattr(util, "models", lambda: SimpleNamespace(fetch=registry.__getitem__))
+    for source in (model_path, decoder_path, None):
+        decoder = get_decoder(MODEL_TYPE, source, device="cpu")
+        assert not decoder.training
+        assert not hasattr(decoder, "encoder")
+        assert decoder.encoder_model_type == MODEL_TYPE
+        torch.testing.assert_close(decoder.state_dict(), weights)
+
+    with pytest.raises(ValueError, match="backbone mismatch"):
+        get_decoder("hvit_s_cells", decoder_path)
+    with pytest.warns(UserWarning, match=MODEL_TYPE):
+        get_decoder("hvit_t", decoder_path)
+
+
+def test_reject_unetr_decoder(tmp_path):
+    from micro_sam.v2.instance_segmentation import get_decoder
+
+    path = tmp_path / "old_decoder.pt"
+    torch.save({"out_conv.weight": torch.empty(5, 64, 1, 1, 1)}, path)
+    with pytest.raises(ValueError, match="UNETR"):
+        get_decoder(MODEL_TYPE, path)

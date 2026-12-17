@@ -970,85 +970,6 @@ def test_unisam2_uses_one_device(monkeypatch):
     assert {parameter.device.type for parameter in model.parameters()} == {"meta"}
 
 
-def test_get_decoder_preserves_the_peft_encoder_architecture(tmp_path, monkeypatch):
-    from micro_sam.v2 import util as v2_util
-    from micro_sam.v2.models import peft_sam2
-    from micro_sam.v2.models import util as models_util
-
-    class FakeUniSAM2:
-        def __init__(self, encoder, output_channels, initial_features=64, device=None):
-            self.encoder = encoder
-
-        def load_state_dict(self, state):
-            self.state = state
-
-        def eval(self):
-            return self
-
-    built_encoder = object()
-    requested_model_types = []
-
-    def get_sam2_model(model_type, **kwargs):
-        requested_model_types.append(model_type)
-        return types.SimpleNamespace(image_encoder=built_encoder)
-
-    monkeypatch.setattr(v2_util, "get_sam2_model", get_sam2_model)
-    monkeypatch.setattr(models_util, "UniSAM2", FakeUniSAM2)
-    monkeypatch.setattr(peft_sam2, "PEFT_Sam2", lambda model, **kwargs: types.SimpleNamespace(sam=model))
-
-    checkpoint = tmp_path / "decoder.pt"
-    model_state = {"out_conv.weight": torch.zeros(5, 64, 1, 1, 1)}
-    torch.save({"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint)
-
-    decoder = get_decoder("hvit_l", checkpoint=checkpoint, encoder=object())
-
-    assert requested_model_types == ["hvit_l"]
-    assert decoder.encoder is built_encoder
-
-
-def test_get_unisam2_model_converts_automatic_qlora_state(tmp_path, monkeypatch):
-    from micro_sam.v2 import util as v2_util
-    from micro_sam.v2.models import peft_sam2
-    from micro_sam.v2.models import util as models_util
-    from micro_sam.v2.instance_segmentation import get_unisam2_model
-
-    class FakeUniSAM2(torch.nn.Module):
-        def __init__(self, encoder, output_channels, initial_features=64, device=None):
-            super().__init__()
-            self.encoder = torch.nn.Module()
-            self.encoder.inner = torch.nn.Module()
-            self.encoder.inner.frozen_weight = torch.nn.Parameter(torch.tensor([1.0, 2.0]), requires_grad=False)
-            self.encoder.inner.adapter_weight = torch.nn.Parameter(torch.tensor([0.0]))
-            self.decoder_weight = torch.nn.Parameter(torch.tensor([0.0]))
-            self.out_conv = torch.nn.Conv3d(initial_features, output_channels, 1)
-
-    monkeypatch.setattr(v2_util, "get_sam2_model", lambda **kwargs: types.SimpleNamespace(image_encoder=object()))
-    monkeypatch.setattr(models_util, "UniSAM2", FakeUniSAM2)
-    monkeypatch.setattr(peft_sam2, "PEFT_Sam2", lambda model, **kwargs: types.SimpleNamespace(sam=model))
-
-    checkpoint = tmp_path / "automatic-qlora.pt"
-    torch.save(
-        {
-            "model_state": {
-                "encoder.inner.frozen_weight": torch.tensor([9], dtype=torch.uint8),
-                "encoder.inner.frozen_weight.quant_state.bitsandbytes__nf4": torch.tensor([8]),
-                "encoder.inner.adapter_weight": torch.tensor([3.0]),
-                "decoder_weight": torch.tensor([4.0]),
-                "out_conv.weight": torch.zeros(5, 64, 1, 1, 1),
-                "out_conv.bias": torch.zeros(5),
-            },
-            "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery", "quantize": True},
-        },
-        checkpoint,
-    )
-
-    model = get_unisam2_model(checkpoint, encoder="hvit_t")
-
-    assert torch.equal(model.encoder.inner.frozen_weight, torch.tensor([1.0, 2.0]))
-    assert torch.equal(model.encoder.inner.adapter_weight, torch.tensor([3.0]))
-    assert torch.equal(model.decoder_weight, torch.tensor([4.0]))
-
-
 class _AttrArray(np.ndarray):
     """A numpy array carrying a zarr-like `.attrs` dict, to mimic a per-tile embedding dataset."""
 
@@ -1148,23 +1069,6 @@ def test_decoder_output_is_moved_to_cpu_before_the_float_cast():
 
     assert out is array
     assert calls == ["detach", "cpu", "float"]
-
-
-def test_decoder_width_mismatch_names_torch_em():
-    """An outdated torch-em builds a fixed-width decoder; say so instead of dumping size mismatches."""
-    from micro_sam.v2.instance_segmentation import CONFIGURABLE_DECODER_WIDTH_VERSION, _check_decoder_width
-
-    # Only 'out_conv.weight.shape[1]' is read, so a bare namespace stands in for the built model.
-    model = types.SimpleNamespace(out_conv=types.SimpleNamespace(weight=torch.zeros(5, 64, 1, 1, 1)))
-
-    _check_decoder_width(model, 64)  # Matching width: no error.
-
-    with pytest.raises(RuntimeError) as excinfo:
-        _check_decoder_width(model, 32)
-    message = str(excinfo.value)
-    assert "torch-em" in message
-    assert CONFIGURABLE_DECODER_WIDTH_VERSION in message
-    assert "64" in message and "32" in message
 
 
 def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):

@@ -30,7 +30,7 @@ Some examples:
 micro_sam inference segmentation -i images/ -o segmentations/ --pattern '*.tif'
 
 # Automatic segmentation with APG and a larger model.
-micro_sam inference segmentation -i image.tif -o segmentation.tif -m hvit_b_cells --engine apg
+micro_sam inference segmentation -i image.tif -o segmentation.tif -m hvit_s_cells --engine apg
 
 # Automatic tracking of a timeseries, saved in the Cell Tracking Challenge format.
 micro_sam inference tracking -i timeseries.tif -o tracking_result/

@@ -160,7 +160,7 @@ def train_sam2(
 
     Args:
         name: Checkpoint/log folder name.
-        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_l".
         train_loader: DataLoader yielding (x, y) tuples with integer instance labels.
             x: (B,C,H,W) for 2D or (B,C,Z,H,W) for 3D in [0, 1].
                 `default_sam2_loader` normalizes the images to this range.
@@ -173,9 +173,9 @@ def train_sam2(
         checkpoint_path: Custom checkpoint path. Downloads default weights if None.
         peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
         device: Training device. Auto-selects if None.
-        lr: Learning rate. SAM2 OG fine-tuning uses 1e-5 (tiny) or 5e-6 (b+).
+        lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
-            SAM2 OG fine-tuning uses 6e-6 (tiny) or 3e-6 (b+), i.e. ~0.6x the base lr.
+            The original SAM2 training uses 6e-6 for the tiny model.
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a separate checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
@@ -497,7 +497,7 @@ def train_sam2_multi_gpu(
 
     Args:
         name: Checkpoint/log folder name.
-        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_l".
         input_path: Root path to the generalist training data.
         batch_size: Batch size per GPU for 3D groups.
         batch_size_2d: Batch size per GPU for 2D groups (falls back to batch_size).
@@ -510,9 +510,9 @@ def train_sam2_multi_gpu(
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
         peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
-        lr: Learning rate. SAM2 OG fine-tuning uses 1e-5 (tiny) or 5e-6 (b+).
+        lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
-            SAM2 OG fine-tuning uses 6e-6 (tiny) or 3e-6 (b+), i.e. ~0.6x the base lr.
+            The original SAM2 training uses 6e-6 for the tiny model.
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
@@ -1338,7 +1338,7 @@ def train_joint_sam2(
 
     Args:
         name: Checkpoint / log folder name.
-        model_type: SAM2 model to start from: a base backbone ("hvit_t", "hvit_s", "hvit_b", "hvit_l")
+        model_type: SAM2 model to start from: a base backbone ("hvit_t", "hvit_s", "hvit_l")
             or a finetuned model, e.g. "hvit_t_cells", whose decoder initializes the automatic branch.
         input_path: Root path to the generalist training data. Pass either this or the loaders.
         train_loader: The training loader for your own data. Pass it together with `val_loader`.
@@ -1730,7 +1730,7 @@ def train_joint_sam2_multi_gpu(
 
     Args:
         name: Checkpoint / log folder name.
-        model_type: SAM2 encoder variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 encoder variant - one of "hvit_t", "hvit_s", "hvit_l".
         input_path: Root path to the generalist training data.
         batch_size: Batch size per GPU for 3D groups (both branches).
         batch_size_2d: Batch size per GPU for 2D groups. Defaults to ``batch_size``.

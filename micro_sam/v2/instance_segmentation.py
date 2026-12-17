@@ -22,6 +22,7 @@ Both engines share the `initialize` / `generate` / `get_state` / `set_state` int
 """
 
 import shutil
+import warnings
 import contextlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -668,78 +669,34 @@ def amg_3d_segmentation(
     return segmentation
 
 
-def _convert_automatic_qlora_state(model, model_state):
-    """Merge trained QLoRA tensors into a full-precision UniSAM2 state."""
-    full_precision_state = model.state_dict()
-    trainable_encoder_keys = {
-        name for name, param in model.named_parameters()
-        if name.startswith("encoder.inner.") and param.requires_grad
-    }
-    finetuned_keys = trainable_encoder_keys | {
-        key for key in full_precision_state if not key.startswith("encoder.inner.")
-    }
+class SegmentationDecoder(torch.nn.Module):
+    """Keep the decoder separate from the SAM2 predictor that supplies its features."""
 
-    missing_keys = sorted(key for key in finetuned_keys if key not in model_state)
-    mismatched_keys = sorted(
-        key for key in finetuned_keys
-        if key in model_state and model_state[key].shape != full_precision_state[key].shape
-    )
-    if missing_keys or mismatched_keys:
-        problems = []
-        if missing_keys:
-            problems.append(f"missing trained keys: {missing_keys}")
-        if mismatched_keys:
-            problems.append(f"incompatible trained keys: {mismatched_keys}")
-        raise RuntimeError(f"Could not convert the automatic QLoRA checkpoint: {'; '.join(problems)}")
+    def __init__(self, model_type, encoder_model_type, decoder_config):
+        from torch_em.model.hybrid_unetr import HYBRID_DECODERS
+        from micro_sam.v2.models.util import CustomActivation
 
-    converted_state = dict(full_precision_state)
-    converted_state.update({key: model_state[key] for key in finetuned_keys})
-    return converted_state
-
-
-# Older torch-em has no 'initial_features' in UNETR3D's signature, so '**kwargs' swallows it.
-CONFIGURABLE_DECODER_WIDTH_VERSION = "0.10.3"
-
-
-def _check_decoder_width(model, initial_features):
-    """Check that the decoder was built at the width the checkpoint was trained with.
-
-    Without this an outdated torch-em surfaces as size mismatches from `load_state_dict`, which do
-    not point at the dependency behind them.
-
-    Args:
-        model: The freshly built UniSAM2 model.
-        initial_features: The decoder width read off the checkpoint.
-
-    Raises:
-        RuntimeError: If the built decoder is not `initial_features` wide.
-    """
-    # A stub or a custom module may have no 'out_conv'; this is a diagnostic, so it is skipped there.
-    out_conv = getattr(model, "out_conv", None)
-    if out_conv is None:
-        return
-
-    built_features = out_conv.weight.shape[1]
-    if built_features == initial_features:
-        return
-
-    import torch_em
-    raise RuntimeError(
-        f"The UniSAM2 decoder was built {built_features} channels wide, but the checkpoint was trained "
-        f"{initial_features} wide. The installed torch-em ({torch_em.__version__}) ignores the decoder "
-        f"width micro-sam requests. Update it to {CONFIGURABLE_DECODER_WIDTH_VERSION} or later."
-    )
+        super().__init__()
+        if model_type[:6] != encoder_model_type[:6]:
+            raise ValueError(f"Decoder backbone mismatch for {model_type}. Expected {encoder_model_type}.")
+        if model_type != encoder_model_type:
+            warnings.warn(f"Using {model_type} with a decoder trained for {encoder_model_type}.", stacklevel=2)
+        if decoder_config["decoder"] != "hiera_u" or decoder_config["out_channels"] != UNISAM2_OUTPUT_CHANNELS:
+            raise ValueError(f"Expected a five-channel Hiera-U decoder. Got {decoder_config}.")
+        self.model_type = model_type
+        self.encoder_model_type = encoder_model_type
+        self.decoder_config = decoder_config
+        self.decoder = HYBRID_DECODERS["hiera_u"](
+            out_channels=decoder_config["out_channels"], **(decoder_config.get("decoder_kwargs") or {})
+        )
+        self.final_activation = CustomActivation()
 
 
 class NoDecoderError(ValueError):
-    """The checkpoint has no decoder, because the model was trained for interactive segmentation only."""
+    """The checkpoint has no segmentation decoder."""
 
     def __init__(self, checkpoint_path):
-        super().__init__(
-            f"The checkpoint '{checkpoint_path}' has no decoder for automatic segmentation, because the model was "
-            "trained for interactive segmentation only. Automatic segmentation is not available with it. "
-            "Train the model with 'train_automatic' or with joint training to get a decoder."
-        )
+        super().__init__(f"The checkpoint '{checkpoint_path}' has no decoder for automatic segmentation.")
 
 
 def find_decoder_checkpoint(checkpoint_path):
@@ -761,131 +718,37 @@ def find_decoder_checkpoint(checkpoint_path):
     return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
 
 
-def get_unisam2_model(
-    checkpoint_path, device=None, encoder=DEFAULT_BASE_MODEL, peft_kwargs=None, encoder_model_type=None
-):
-    """Load a UniSAM2 model for automatic segmentation from a checkpoint.
-
-    Args:
-        checkpoint_path: Path to the UniSAM2 checkpoint.
-        device: The device to load the model onto.
-        encoder: The SAM2 encoder to build the decoder on. Either the backbone name to build from
-            scratch, e.g. 'hvit_t', or a prebuilt SAM2 image-encoder module to reuse (which avoids
-            rebuilding / downloading the base backbone). Its weights are (re)defined by the checkpoint.
-        peft_kwargs: The arguments for `PEFT_Sam2`. The function uses the saved arguments by default.
-        encoder_model_type: The SAM2 model type for a prebuilt PEFT encoder. You must set this argument for modules.
-
-    Returns:
-        The UniSAM2 model in eval mode.
-
-    Raises:
-        NoDecoderError: If the checkpoint has no decoder, because it was trained for interactive segmentation only.
-    """
-    from micro_sam.v2.models.util import UniSAM2, read_unisam2_state
-
-    # Captured before 'encoder' is reassigned to the built PEFT module below.
-    resolved_model_type = encoder if isinstance(encoder, str) else encoder_model_type
-
-    device = "cpu" if device is None else device
-    state = load_checkpoint(checkpoint_path, map_location=device)
-    model_state = read_unisam2_state(state)
-    if model_state is None:
-        raise NoDecoderError(checkpoint_path)
-
-    if peft_kwargs is None and isinstance(state, dict) and state.get("peft_kwargs") is not None:
-        from micro_sam.v2.models.peft_sam2 import PEFT_MODULES
-        from micro_sam.models.peft import deserialize_peft_kwargs
-
-        peft_kwargs = deserialize_peft_kwargs(state["peft_kwargs"], PEFT_MODULES)
-
-    is_qlora = bool(peft_kwargs and peft_kwargs.get("quantize", False))
-    # A prebuilt encoder with the PEFT layers of the checkpoint is reused, so that no base backbone is built.
-    if peft_kwargs and not is_qlora and isinstance(encoder, torch.nn.Module):
-        encoder_keys = {"encoder.inner." + k for k in encoder.state_dict()}
-        if encoder_keys == {k for k in model_state if k.startswith("encoder.inner.")}:
-            peft_kwargs = None
-    if peft_kwargs:
-        from micro_sam.v2.util import get_sam2_model
-        from micro_sam.v2.models.peft_sam2 import PEFT_Sam2
-
-        peft_kwargs = {k: v for k, v in peft_kwargs.items() if k != "quantize"}
-        base_model_type = encoder if isinstance(encoder, str) else encoder_model_type
-        if base_model_type is None:
-            raise ValueError("Set 'encoder_model_type' when you pass a prebuilt PEFT encoder.")
-        sam2_model = get_sam2_model(model_type=base_model_type, input_type="images", device=device)
-        sam2_model = PEFT_Sam2(sam2_model, **peft_kwargs).sam
-        encoder = sam2_model.image_encoder
-
-    # Neither the decoder width nor the channel count is recorded in the checkpoint, so read both off 'out_conv'.
-    output_channels, initial_features = model_state["out_conv.weight"].shape[:2]
-    if output_channels != UNISAM2_OUTPUT_CHANNELS:
-        raise ValueError(
-            f"The decoder predicts {output_channels} channels, but only decoders with {UNISAM2_OUTPUT_CHANNELS} "
-            "output channels (foreground, three directed distances, boundary) are supported."
-        )
-
-    model = UniSAM2(encoder=encoder, output_channels=output_channels, initial_features=initial_features, device=device)
-    _check_decoder_width(model, initial_features)
-    if peft_kwargs and is_qlora:
-        model_state = _convert_automatic_qlora_state(model, model_state)
-    model.load_state_dict(model_state)
-
-    model.eval()
-    model.model_type = resolved_model_type
-    return model
-
-
 def get_decoder(model_type, checkpoint=None, device=None, encoder=None):
-    """Resolve and load the UniSAM2 decoder for a SAM2 model.
-
-    The decoder is provided either by an explicit `checkpoint` or by a finetuned model with a
-    registered decoder (e.g. 'hvit_t_cells'). Mirrors the micro-sam v1 `get_decoder`.
-    If `checkpoint` has no decoder, the decoder file next to it is used, see `find_decoder_checkpoint`.
+    """Load a Hiera-U decoder for a SAM2 predictor.
 
     Args:
-        model_type: The SAM2 model. A finetuned model with a registered decoder, or a base backbone
-            combined with `checkpoint`.
-        checkpoint: Optional path to a decoder checkpoint to build the UniSAM2 decoder from. This can also be
-            a joint checkpoint, or a model file with its decoder file next to it.
-        device: The device to load the decoder onto.
-        encoder: Optional prebuilt SAM2 image-encoder module to build the decoder on, reused instead
-            of rebuilding the base backbone (its weights are redefined by the checkpoint's strict
-            load). By default the base backbone name (first 6 chars of `model_type`) is used.
+        model_type: The SAM2 model name.
+        checkpoint: The decoder file or its adjacent predictor file. Defaults to the registered decoder.
+        device: The target device. Defaults to CPU.
+        encoder: Existing callers can pass an encoder. The decoder owns no encoder weights.
 
     Returns:
-        The UniSAM2 decoder model.
-
-    Raises:
-        NoDecoderError: If `checkpoint` has no decoder and there is no decoder file next to it.
+        The segmentation decoder in evaluation mode.
     """
-    from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, _download_finetuned_sam2_model
+    from micro_sam.v2.util import has_registered_decoder, models, strip_wrapper_prefixes
 
-    # Without a prebuilt encoder, build on the base backbone name, e.g. 'hvit_t_cells' -> 'hvit_t'.
-    if encoder is None:
-        encoder = model_type[:6]
-    if checkpoint is not None:
-        decoder_source = checkpoint
-    elif model_type in FINETUNED_MODELS and has_registered_decoder(model_type):
-        _, _, decoder_source = _download_finetuned_sam2_model(model_type)
+    if checkpoint is None:
+        if not has_registered_decoder(model_type):
+            raise ValueError(f"No registered decoder for '{model_type}'. Supply a Hiera-U decoder checkpoint.")
+        checkpoint = models().fetch(f"{model_type}_decoder")
     else:
-        raise ValueError(
-            f"Automatic segmentation with SAM2 requires a finetuned model with a registered decoder "
-            f"or a decoder checkpoint. '{model_type}' provides neither."
-        )
+        checkpoint = find_decoder_checkpoint(checkpoint) or checkpoint
 
-    def _load(source):
-        return get_unisam2_model(source, device=device, encoder=encoder, encoder_model_type=model_type[:6])
+    state = load_checkpoint(checkpoint)
+    if "decoder_config" not in state:
+        weights = state.get("decoder_state", state.get("unetr_state", state.get("model_state", state)))
+        if "out_conv.weight" in strip_wrapper_prefixes(weights):
+            raise ValueError("SAM2 no longer supports UNETR decoders. Supply a Hiera-U checkpoint.")
+        raise NoDecoderError(checkpoint)
 
-    try:
-        decoder = _load(decoder_source)
-    except NoDecoderError:
-        decoder_source = None if checkpoint is None else find_decoder_checkpoint(checkpoint)
-        if decoder_source is None:
-            raise
-        decoder = _load(decoder_source)
-    # The defaults are looked up by the family of the full name.
-    decoder.model_type = model_type
-    return decoder
+    decoder = SegmentationDecoder(model_type, state["encoder_model_type"], state["decoder_config"])
+    decoder.load_state_dict(state["decoder_state"])
+    return decoder.to(device).eval()
 
 
 def _resize_spatial(x: torch.Tensor, size: tuple) -> torch.Tensor:

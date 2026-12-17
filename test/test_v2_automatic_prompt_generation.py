@@ -28,7 +28,7 @@ def test_factory_rejects_incomplete_apg_arguments():
 
 def test_factory_returns_the_non_tiled_apg_class(monkeypatch):
     predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=8, model_type="hvit_b"),
+        model=types.SimpleNamespace(image_size=8, model_type="hvit_s"),
         mask_threshold=0.0,
         _transforms=types.SimpleNamespace(),
     )
@@ -44,7 +44,7 @@ def test_factory_returns_the_non_tiled_apg_class(monkeypatch):
     assert segmenter._scoring_predictor_pool is None
     assert isinstance(predictor._transforms, ResizeLongestSideTransforms)
     # The embedding cache is keyed on these, which a SAM2 image predictor does not carry by itself.
-    assert predictor.model_type == "hvit_b"
+    assert predictor.model_type == "hvit_s"
 
 
 @pytest.mark.parametrize("is_tiled", [False, True])
@@ -53,7 +53,7 @@ def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
     'micro_sam.sam_annotator._widgets._apg_volume_error'). That restriction is the annotator's
     alone: a script or the CLI can still build and run the volumetric generator on the CPU."""
     video_predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=8, model_type="hvit_b"),
+        model=types.SimpleNamespace(image_size=8, model_type="hvit_s"),
         mask_threshold=0.0,
         _transforms=types.SimpleNamespace(),
     )
@@ -68,7 +68,7 @@ def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
 
 
 def test_factory_returns_the_tiled_apg_class(monkeypatch):
-    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=8, model_type="hvit_b"))
+    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=8, model_type="hvit_s"))
     monkeypatch.setattr("micro_sam.v2.util.get_sam2_image_predictor", lambda model: predictor)
 
     decoder = object()

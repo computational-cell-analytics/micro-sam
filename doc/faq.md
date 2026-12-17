@@ -157,9 +157,9 @@ Yes, you can use the annotator tool for:
 
 
 ### 2. Which model should I use for my data?
-We provide the original SAM2 models (`hvit_t`, `hvit_s`, `hvit_b` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells`, `hvit_b_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
+We provide the original SAM2 models (`hvit_t`, `hvit_s` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
 You should first try the `micro-sam2` model that best fits your segmentation task. If your segmentation problem does not meet these descriptions, or if these models don't work well, you can try one of the original SAM2 models for interactive segmentation, or finetune a model on your data.
-The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small), `b` (base) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
+The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
 You can find more information on model choice [here](#choosing-a-model).
 
 

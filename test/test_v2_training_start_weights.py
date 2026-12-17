@@ -68,7 +68,7 @@ def test_interactive_training_starts_from_checkpoint(checkpoints, registry_state
     from micro_sam.v2.training.util import get_sam2_train_model
 
     # The backbone comes from the checkpoint, not from the model type.
-    model = get_sam2_train_model(model_type="hvit_b", device="cpu", checkpoint_path=checkpoints[name])
+    model = get_sam2_train_model(model_type="hvit_s", device="cpu", checkpoint_path=checkpoints[name])
     _assert_same(model.state_dict(), registry_states[2])
 
 

@@ -615,15 +615,12 @@ class _WidgetBase(QtWidgets.QWidget):
             print("Invalid file selected. Please try again.")
 
     def _get_model_size_options(self):
-        # The available model sizes depend on the selected family: the base SAM2 family supports all
-        # sizes, while finetuned families can be available only for specific sizes (e.g. 'Microscopy'
-        # is an 'hvit_t' model). We store the UI labels mapped to the corresponding model names.
         sizes = self.model_family_config[self.model_family]["sizes"]
         self.model_size_options = [self._model_size_map[k] for k in sizes]
         self.model_size_mapping = {self._model_size_map[k]: f"hvit_{k}" for k in sizes}
 
         # We ensure an assorted order of model sizes ('tiny' to 'large').
-        self.model_size_options.sort(key=lambda x: ["tiny", "small", "base", "large"].index(x))
+        self.model_size_options.sort(key=lambda x: ["tiny", "small", "large"].index(x))
 
     def _update_model_type(self):
         # Sync the selected family. Both the available sizes and the model-type suffix depend on it.
@@ -690,21 +687,16 @@ class _WidgetBase(QtWidgets.QWidget):
             "Nuclei (EM)": "_em_nuclei",
         }
 
-        # Per-family backend config: the model-type suffix appended after 'hvit_{size}' and the
-        # available model sizes. The base SAM2 family supports all sizes. Finetuned families (e.g.
-        # 'Microscopy', the joint SAM2 + UniSAM2 'hvit_*_cells' models) can exist only for some sizes.
         self.model_family_config = {
-            "Natural Images": {"suffix": "", "sizes": ["t", "s", "b", "l"]},
-            "Microscopy": {"suffix": "_cells", "sizes": ["t", "s", "b", "l"]},
+            "Natural Images": {"suffix": "", "sizes": ["t", "s", "l"]},
+            "Microscopy": {"suffix": "_cells", "sizes": ["t", "s", "l"]},
             "Mitochondria (EM)": {"suffix": "_em_mito", "sizes": ["s"]},
             "Nuclei (EM)": {"suffix": "_em_nuclei", "sizes": ["s"]},
         }
 
-        # NOTE: The available SAM2 model sizes are 'tiny', 'small', 'base' and 'large'.
         self._model_size_map = {
             "t": "tiny",
             "s": "small",
-            "b": "base",
             "l": "large",
         }
 
@@ -2374,7 +2366,7 @@ class EmbeddingWidget(_WidgetBase):
         msg = "Computed embeddings for "
         if custom_weights:  # Whether the user provided a filepath to custom finetuned model weights.
             msg += f"the model located at '{os.path.abspath(custom_weights)}' "
-            # The size letter follows the backbone prefix: 'hvit_b...' for SAM2, 'vit_b...' for SAM1.
+            # The size letter follows the backbone prefix: 'hvit_s...' for SAM2, 'vit_b...' for SAM1.
             size_key = _model_type[len("hvit_") if _model_type.startswith("hvit_") else len("vit_"):][:1]
             msg += f"of size '{self._model_size_map.get(size_key, self.model_size)}'."
         else:
