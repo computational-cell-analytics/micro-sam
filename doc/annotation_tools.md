@@ -55,6 +55,8 @@ The tool uses the following napari layers:
 - `auto_segmentation`: label layer with the results of the automatic segmentation.
 - `committed_objects`: label layer with the objects that you have already segmented.
 
+Prompts that lie completely outside of the image, for example from a click next to it, are removed when you run the segmentation.
+
 The tool has the following menus:
 - The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Features`.
     - With tiling, an object that crosses a tile border is continued in the next tile, so the border does not cut it.
