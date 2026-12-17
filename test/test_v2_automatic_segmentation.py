@@ -589,9 +589,10 @@ def test_tiled_apg_reads_its_blocks_from_cached_embeddings_only(
         def _inference_devices(self, devices):
             return devices
 
-        def initialize(self, image, ndim, tile_shape, halo, verbose, image_embeddings):
+        def initialize(self, image, ndim, tile_shape, halo, verbose, image_embeddings, normalization_bounds):
             self.image = image
             self.initialize_args = ndim, tile_shape, halo, verbose, image_embeddings
+            self.normalization_bounds = normalization_bounds
 
         def generate(self, **kwargs):
             self.generate_kwargs = kwargs
@@ -620,10 +621,11 @@ def test_tiled_apg_reads_its_blocks_from_cached_embeddings_only(
     segmenter = TiledAPG()
     result = automatic_instance_segmentation(
         predictor=object(), segmenter=segmenter, input_path=raw, embedding_path=embedding_path,
-        ndim=ndim, tile_shape=tile_shape, halo=halo, devices="cpu", verbose=False,
+        ndim=ndim, tile_shape=tile_shape, halo=halo, devices="cpu", verbose=False, norm_bounds=(0, 1),
     )
 
     assert segmenter.image is raw
+    assert segmenter.normalization_bounds == ((0, 1) if ndim == 3 else None)
     assert segmenter.generate_kwargs == {}
     assert result.shape == shape
     if embedding_path is None:

@@ -2455,6 +2455,7 @@ class TiledAutomaticPromptGenerator:
         self._cache_all_slices = False
         self._image_embeddings = None
         self._i = None
+        self._normalization_bounds = None
 
     def _inference_devices(self, devices: Devices) -> Devices:
         """Resolve the inference devices and discard a pool that uses different devices."""
@@ -2559,6 +2560,7 @@ class TiledAutomaticPromptGenerator:
         cache_all_slices: bool = False,
         image_embeddings: Optional[dict] = None,
         i: Optional[int] = None,
+        normalization_bounds: Optional[tuple] = None,
     ) -> None:
         """Store the input and the tile/block geometry; the actual segmentation happens in `generate`.
 
@@ -2584,6 +2586,8 @@ class TiledAutomaticPromptGenerator:
                 embeddings of the volume that contains the input slice. Their in-plane tile shape
                 and halo must be the ones of `tile_shape` and `halo`.
             i: The index of the input slice in the volume of `image_embeddings`.
+            normalization_bounds: Volumes only. Precomputed (lower, upper) percentile bounds, computed from the
+                input when not given. Pass the bounds of the whole volume when the input is only one block of it.
         """
         if ndim not in (2, 3):
             raise ValueError(f"Tiled prompt generation supports 2d and 3d inputs, got ndim={ndim}.")
@@ -2607,6 +2611,7 @@ class TiledAutomaticPromptGenerator:
         self._cache_all_slices = cache_all_slices
         self._image_embeddings = image_embeddings
         self._i = None if image_embeddings is None else i
+        self._normalization_bounds = normalization_bounds
 
     @torch.no_grad()
     def generate(self, *, pbar_init=None, pbar_update=None, **params) -> np.ndarray:
@@ -2642,7 +2647,9 @@ class TiledAutomaticPromptGenerator:
         # Computed once over the whole image/volume so every tile/block shares one normalization
         # instead of each estimating its own percentiles from its own, smaller, biased crop.
         encodes = self._ndim == 3 and self._image_embeddings is None  # Only the encoder uses the bounds.
-        normalization_bounds = _volume_normalization_bounds(self._image) if encodes else None
+        normalization_bounds = self._normalization_bounds if encodes else None
+        if encodes and normalization_bounds is None:
+            normalization_bounds = _volume_normalization_bounds(self._image)
 
         if self._execution == "process":
             segment_block, num_workers = self._process_dispatch(params, normalization_bounds, protected_margin)
@@ -2768,6 +2775,7 @@ class TiledAutomaticPromptGenerator:
         return {
             "image": self._image, "ndim": self._ndim, "tile_shape": self._tile_shape, "halo": self._halo,
             "image_embeddings": self._image_embeddings, "i": self._i,
+            "normalization_bounds": self._normalization_bounds,
         }
 
     def set_state(self, state: dict) -> None:
@@ -2784,6 +2792,7 @@ class TiledAutomaticPromptGenerator:
         self._halo = state.get("halo")
         self._image_embeddings = state.get("image_embeddings")
         self._i = state.get("i")
+        self._normalization_bounds = state.get("normalization_bounds")
 
     def clear_state(self) -> None:
         """Clear the stored input, tile/block geometry and embeddings. The device pool stays alive."""
@@ -2793,3 +2802,4 @@ class TiledAutomaticPromptGenerator:
         self._halo = None
         self._image_embeddings = None
         self._i = None
+        self._normalization_bounds = None

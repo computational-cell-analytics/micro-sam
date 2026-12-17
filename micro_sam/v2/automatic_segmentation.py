@@ -6,6 +6,7 @@ CLI / front-end entry points and delegates all inference to the backend engines 
 
 - `get_predictor_and_segmenter`: load the SAM2 predictor and the automatic segmentation generator.
 - `automatic_instance_segmentation`: run automatic segmentation for a single 2d image or 3d volume.
+- `blockwise_instance_segmentation`: run automatic segmentation for an image or volume that is larger than memory.
 - `automatic_tracking`: run automatic tracking for a timeseries.
 """
 
@@ -333,7 +334,7 @@ def automatic_instance_segmentation(
                 # The blocks use the tiling of the embeddings, so each block reads its tile.
                 segmenter.initialize(
                     raw, ndim=ndim, tile_shape=tile_shape, halo=halo, verbose=verbose,
-                    image_embeddings=image_embeddings,
+                    image_embeddings=image_embeddings, normalization_bounds=norm_bounds if ndim == 3 else None,
                 )
             if takes_mode:
                 segmentation = segmenter.generate(mode=mode, **generate_kwargs)
@@ -380,6 +381,187 @@ def automatic_instance_segmentation(
         if verbose:
             print(f"The automatic segmentation results are stored at '{os.path.abspath(str(output_path))}'.")
 
+    return segmentation
+
+
+def _match_overlap(labels: np.ndarray, other_labels: np.ndarray, overlap_threshold: float) -> np.ndarray:
+    """Match the objects of two segmentations of the same pixels.
+
+    Args:
+        labels: The first segmentation.
+        other_labels: The second segmentation, with the same shape.
+        overlap_threshold: The IoU above which two objects match. From 0.5 on, each object has at most one match.
+
+    Returns:
+        The pairs of matching ids, shape (n_matches, 2).
+    """
+    ids, inverse, sizes = np.unique(labels, return_inverse=True, return_counts=True)
+    other_ids, other_inverse, other_sizes = np.unique(other_labels, return_inverse=True, return_counts=True)
+    pairs, overlaps = np.unique(
+        inverse.ravel().astype("int64") * len(other_ids) + other_inverse.ravel(), return_counts=True
+    )
+    index, other_index = np.divmod(pairs, len(other_ids))
+    iou = overlaps / (sizes[index] + other_sizes[other_index] - overlaps)
+    matches = (iou > overlap_threshold) & (ids[index] != 0) & (other_ids[other_index] != 0)
+    return np.stack([ids[index[matches]], other_ids[other_index[matches]]], axis=1)
+
+
+def blockwise_instance_segmentation(
+    predictor,
+    segmenter,
+    input_path: Union[str, os.PathLike, np.ndarray],
+    output_path: Union[str, os.PathLike],
+    key: Optional[str] = None,
+    output_key: str = "segmentation",
+    ndim: Optional[int] = None,
+    block_shape: Optional[Tuple[int, ...]] = None,
+    block_halo: Optional[Tuple[int, ...]] = None,
+    overlap_threshold: float = 0.5,
+    verbose: bool = True,
+    **kwargs,
+):
+    """Run automatic instance segmentation for a 2d image or 3d volume that is larger than memory.
+
+    This cuts the input into large blocks, and runs `automatic_instance_segmentation` on one block after the other.
+    A block is tiled like any other input. Objects that cross a block border are matched in the overlap of the
+    blocks. Only the current block and the overlaps with the next blocks are in memory.
+
+    The block shape and the block halo are rounded up to a multiple of the tile shape. Then all blocks use the same
+    tiles as the full input. The predictions depend on the position of the tiles, so a shift changes the result.
+    An input that is not tiled in-plane is not cut in-plane, so a volume is then only cut along z.
+
+    Args:
+        predictor: The SAM2 predictor (see `get_predictor_and_segmenter`).
+        segmenter: The automatic instance segmentation generator (see `get_predictor_and_segmenter`).
+        input_path: The input, shape (Y, X) or (Z, Y, X), optionally with a trailing axis of 2 to 4 channels.
+            Either a filepath or an array. Pass a zarr file with `key`, or a lazy array (e.g. zarr or dask), so
+            that the input is not loaded into memory.
+        output_path: The zarr file to save the segmentation to.
+        key: The key for opening `input_path` with `elf.io.open_file`.
+        output_key: The name of the segmentation in the zarr file. It must not exist yet.
+        ndim: The number of spatial dimensions (2 or 3). By default, a trailing axis of size 2, 3 or 4 is read
+            as channels.
+        block_shape: The shape of the blocks, (y, x) or (z, y, x). Larger blocks are faster, because the overlaps
+            are segmented more than once, but they need more memory. The default is (4096, 4096) for an image
+            and (32, 2048, 2048) for a volume.
+        block_halo: The overlap that is added on each side of a block. It should be larger than half of the
+            maximal radius of the objects. The default is (256, 256) for an image and (8, 256, 256) for a volume.
+        overlap_threshold: The IoU in the overlap of two blocks above which two objects are merged.
+        verbose: Whether to print progress.
+        kwargs: Additional arguments for `automatic_instance_segmentation`, e.g. `tile_shape` or `batch_size`.
+
+    Returns:
+        The instance segmentation, uint32 zarr array.
+    """
+    import zarr
+    from tqdm import tqdm
+    from bioimage_cpp.utils import Blocking
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    from .util import DEFAULT_TILE_Z
+    from .batched_inference import _volume_normalization_bounds
+    from ..util import load_image_data, _channels_to_rgb
+
+    for name in ("embedding_path", "decoder_prediction_path"):
+        if kwargs.get(name) is not None:
+            raise ValueError(f"'{name}' is not supported for blockwise segmentation.")
+    if not 0.5 <= overlap_threshold < 1:
+        raise ValueError(f"'overlap_threshold' must be in [0.5, 1), got {overlap_threshold}.")
+
+    is_path = isinstance(input_path, (str, os.PathLike))
+    raw = load_image_data(input_path, key=key, lazy_loading=True) if is_path else input_path
+    if ndim is None:
+        ndim = raw.ndim - 1 if raw.ndim > 2 and raw.shape[-1] in (2, 3, 4) else raw.ndim
+    has_channels = raw.ndim == ndim + 1 and raw.shape[-1] in (2, 3, 4)
+    if ndim not in (2, 3) or not (raw.ndim == ndim or has_channels):
+        raise ValueError(
+            f"Expected an image (Y, X) or a volume (Z, Y, X), optionally with 2 to 4 trailing channels, "
+            f"got shape {raw.shape} and ndim={ndim}."
+        )
+    shape = tuple(raw.shape[:ndim])
+
+    if block_shape is None:
+        block_shape = (4096, 4096) if ndim == 2 else (32, 2048, 2048)
+    if block_halo is None:
+        block_halo = (256, 256) if ndim == 2 else (8, 256, 256)
+    if len(block_shape) != ndim or len(block_halo) != ndim:
+        raise ValueError(f"'block_shape' and 'block_halo' must have {ndim} entries, got {block_shape}, {block_halo}.")
+
+    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
+    tile_shape, halo, is_tiled = _resolve_tiling(
+        shape, kwargs.get("tile_shape"), kwargs.get("halo"), with_z_axis=ndim == 3 and is_decoder_based,
+    )
+    if is_tiled:
+        # Also tiles the small blocks at the border, which are below the size for default tiling.
+        kwargs.update(tile_shape=tile_shape, halo=halo)
+    grid = tuple(tile_shape[-2:]) if is_tiled else shape[-2:]
+    if ndim == 3:
+        # AMG segments a volume slice by slice, the decoder in chunks along z.
+        grid = ((tile_shape[0] if is_tiled else DEFAULT_TILE_Z) if is_decoder_based else 1, *grid)
+    block_shape = tuple(-(-block // step) * step for block, step in zip(block_shape, grid))
+    block_halo = tuple(-(-overlap // step) * step for overlap, step in zip(block_halo, grid))
+    if any(overlap < 1 and block < size for size, block, overlap in zip(shape, block_shape, block_halo)):
+        raise ValueError(f"The block halo must be positive, got {block_halo}.")
+
+    if ndim == 3 and is_decoder_based and kwargs.get("norm_bounds") is None:
+        bounds = _volume_normalization_bounds(raw)
+        kwargs["norm_bounds"] = tuple(_channels_to_rgb(bound) for bound in bounds) if has_channels else bounds
+
+    chunks = (1024, 1024) if ndim == 2 else (16, 512, 512)
+    segmentation = zarr.open_group(output_path, mode="a").create_array(
+        output_key, shape=shape, chunks=tuple(min(chunk, size) for chunk, size in zip(chunks, shape)), dtype="uint32",
+    )
+
+    blocking = Blocking([0] * ndim, list(shape), list(block_shape))
+    blocks = [blocking.get_block_with_halo(i, list(block_halo)) for i in range(blocking.number_of_blocks)]
+
+    max_id = 0
+    used_ids, matches = [], []
+    overlaps = {}  # The overlap with the next block along each axis, by the axis and the begin of the next block.
+    for block in tqdm(blocks, desc="Segment blocks", disable=not verbose):
+        outer_begin, outer_end = list(block.outer_block.begin), list(block.outer_block.end)
+        inner_begin, inner_end = list(block.inner_block.begin), list(block.inner_block.end)
+
+        crop = np.asarray(raw[tuple(slice(begin, end) for begin, end in zip(outer_begin, outer_end))])
+        labels = automatic_instance_segmentation(
+            predictor, segmenter, crop, ndim=ndim, verbose=False, **kwargs
+        ).astype("uint32")
+        labels[labels != 0] += max_id
+        max_id = max(max_id, int(labels.max()))
+
+        for axis in range(ndim):
+            along_axis = (slice(None),) * axis
+            if inner_begin[axis] > 0:
+                overlap = overlaps.pop((axis, *inner_begin))
+                this_overlap = labels[along_axis + (slice(0, overlap.shape[axis]),)]
+                matches.append(_match_overlap(overlap, this_overlap, overlap_threshold))
+            if inner_end[axis] < shape[axis]:
+                next_begin = [inner_end[ax] if ax == axis else inner_begin[ax] for ax in range(ndim)]
+                start = max(0, inner_end[axis] - block_halo[axis]) - outer_begin[axis]
+                # Copy the overlap, because a view keeps the whole block in memory.
+                overlaps[(axis, *next_begin)] = labels[along_axis + (slice(start, None),)].copy()
+
+        inner = labels[tuple(
+            slice(begin - offset, end - offset) for begin, end, offset in zip(inner_begin, inner_end, outer_begin)
+        )]
+        used_ids.append(np.unique(inner[inner != 0]))
+        segmentation[tuple(slice(begin, end) for begin, end in zip(inner_begin, inner_end))] = inner
+
+    # Merge the matching objects and make the ids consecutive.
+    n_ids = max_id + 1
+    used_ids = np.concatenate(used_ids)
+    matches = np.concatenate(matches) if matches else np.zeros((0, 2), dtype="uint32")
+    graph = coo_matrix((np.ones(len(matches), dtype="uint8"), matches.T), shape=(n_ids, n_ids))
+    components = connected_components(graph, directed=False)[1]
+    new_ids = np.zeros(n_ids, dtype="uint32")
+    new_ids[used_ids] = np.unique(components[used_ids], return_inverse=True)[1] + 1
+    for block in tqdm(blocks, desc="Merge objects", disable=not verbose):
+        bb = tuple(slice(begin, end) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
+        segmentation[bb] = new_ids[segmentation[bb]]
+
+    if verbose:
+        print(f"The automatic segmentation results are stored at '{os.path.abspath(str(output_path))}'.")
     return segmentation
 
 

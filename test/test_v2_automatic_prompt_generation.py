@@ -1497,6 +1497,11 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
     assert calls["margin"] == (1, 1, 2)
     assert calls["params"]["propagation_waves"] == 4
 
+    # Given bounds are used as they are, e.g. if the input is one block of a larger volume.
+    segmenter.initialize(image, ndim=3, tile_shape=(4, 4, 4), halo=(1, 1, 2), normalization_bounds=(0, 1))
+    segmenter.generate()
+    assert calls["initialize_kwargs"]["normalization_bounds"] == (0, 1)
+
 
 @pytest.mark.skipif(
     automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."

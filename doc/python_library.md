@@ -24,6 +24,16 @@ predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", se
 segmentation = automatic_instance_segmentation(predictor, segmenter, input_path="image.tif")
 ```
 
+For a 2d image or a 3d volume that does not fit into memory, for example a whole slide image, use `blockwise_instance_segmentation`. It segments the data in large blocks, merges the objects that cross a block border, and writes the result to a zarr file:
+```python
+from micro_sam.v2.automatic_segmentation import blockwise_instance_segmentation
+
+segmentation = blockwise_instance_segmentation(
+    predictor, segmenter, input_path="slide.zarr", key="raw", output_path="segmentation.zarr"
+)
+```
+The input is only read block by block if it is a zarr file or a lazy array, for example a zarr or dask array.
+
 The functionality of the previous version for SAM1 models is in the `micro_sam.v1` subpackage, for example `micro_sam.v1.instance_segmentation` and `micro_sam.v1.training`.
 For a multi-GPU training example using this API, see the [LIVECell multi-GPU finetuning script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v1/specialists/training/light_microscopy/livecell_multi_gpu_finetuning.py).
 
