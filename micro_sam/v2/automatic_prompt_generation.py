@@ -915,7 +915,7 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
     The decoder and the video predictor read the same 3d embeddings, so the volume is encoded once.
 
     Args:
-        model: The UniSAM2 model (see `get_unisam2_model` / `get_decoder`).
+        model: The segmentation decoder (see `micro_sam.v2.instance_segmentation.get_decoder`).
         predictor: The SAM2 image predictor for the interactive branch of the same model, or its
             video predictor, which is what a volume is prompted with.
         device: The device the model lives on (used for the non-tiled 2d decoder).
@@ -925,6 +925,9 @@ class AutomaticPromptGenerator(UniSAM2InstanceSegmentation):
 
     # Read by `automatic_instance_segmentation` to decide whether to pass the AIS 'mode' argument.
     _has_postprocessing_mode = False
+    # The front end computes the embeddings, and tiled inference has its own class.
+    _encodes_input = False
+    _handles_tiling = False
     _model_type = DEFAULT_MODEL
 
     def __init__(
@@ -2369,7 +2372,7 @@ class TiledAutomaticPromptGenerator:
     a different tile/block concurrently rather than rebuilding the model per tile.
 
     Args:
-        model: The UniSAM2 model (see `get_unisam2_model` / `get_decoder`).
+        model: The segmentation decoder (see `micro_sam.v2.instance_segmentation.get_decoder`).
         predictor: The SAM2 image predictor for the interactive branch of the same model, or its
             video predictor for a volume.
         device: The device the model lives on, used to resolve `inference_device=None`.

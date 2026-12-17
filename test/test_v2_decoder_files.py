@@ -75,12 +75,8 @@ def checkpoints(tmp_path_factory):
     shutil.copyfile(model_path, os.path.join(pair, "hvit_t_cells.pt"))
     shutil.copyfile(decoder_path, os.path.join(pair, "hvit_t_cells_decoder.pt"))
 
-    decoder_state = load_checkpoint(decoder_path)
     joint = os.path.join(folder, "best.pt")
-    torch.save({
-        "model_state": load_checkpoint(model_path)["model"],
-        "decoder_state": {k: v for k, v in decoder_state.items() if not k.startswith("encoder.inner.")},
-    }, joint)
+    torch.save({"model_state": load_checkpoint(model_path)["model"], **load_checkpoint(decoder_path)}, joint)
 
     alone = os.path.join(folder, "alone")
     os.makedirs(alone)
@@ -108,6 +104,27 @@ def test_automatic_segmentation_with_decoder_files(checkpoints, image):
         predictor, segmenter = get_predictor_and_segmenter("hvit_t", checkpoint=checkpoints[source], device="cpu")
         segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
         assert np.array_equal(segmentation, expected), source
+
+
+@pytest.mark.slow
+def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
+    from micro_sam.precompute_state import open_decoder_predictions
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+
+    # Two tiles and two Z blocks, so that the decoder reads the context slices of the other block.
+    raw = np.stack([image[:128]] * 4)
+    kwargs = {"ndim": 3, "tile_shape": (2, 128, 128), "halo": (1, 16, 16), "verbose": False}
+    kwargs["decoder_prediction_path"] = str(tmp_path / "predictions.zarr")
+
+    predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, device="cpu")
+    segmentation = automatic_instance_segmentation(predictor, segmenter, raw, **kwargs)
+    assert segmentation.shape == raw.shape
+    assert len(np.unique(segmentation)) > 2
+    assert open_decoder_predictions(kwargs["decoder_prediction_path"]).shape == (5, *raw.shape)
+
+    # The second call reads the stored predictions and runs no model.
+    monkeypatch.setattr(segmenter, "initialize", lambda *args, **kwargs: pytest.fail("The inference ran again."))
+    assert np.array_equal(automatic_instance_segmentation(predictor, segmenter, raw, **kwargs), segmentation)
 
 
 @pytest.mark.slow

@@ -8,21 +8,12 @@ from unittest import mock
 import numpy as np
 
 import torch
-import torch.nn.functional as F
 
 from bioimage_cpp.utils import Blocking
 
 import micro_sam.v2.batched_inference as batched_inference
 from micro_sam.v2.prompt_based_segmentation import TiledPromptableSegmentation3D
-from micro_sam.v2.batched_inference import (
-    _compute_auto_batch_sizes,
-    _decode_tiled_3d_embeddings,
-    _decode_tiled_3d_slice,
-    _decode_volume_embeddings,
-    _run_batched_pipeline,
-    _run_decoder_jobs,
-    _select_throughput_batch_size,
-)
+from micro_sam.v2.batched_inference import _run_batched_pipeline
 
 
 class ArrayWithAttrs:
@@ -42,27 +33,6 @@ class Group(dict):
     def __init__(self, *args, **attrs):
         super().__init__(*args)
         self.attrs = attrs
-
-
-class FakeEncoder(torch.nn.Module):
-    def __init__(self, img_size=8):
-        super().__init__()
-        self.img_size = img_size
-
-
-class FakeUNETR(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.encoder = FakeEncoder()
-        self.scale = torch.nn.Parameter(torch.ones(1))
-        self.batch_sizes = []
-
-    def forward(self, x):
-        self.batch_sizes.append(int(x.shape[0]))
-        features = torch.stack([self.encoder(x[:, :, index])[0] for index in range(x.shape[2])], dim=2)
-        prediction = features.mean(dim=1, keepdim=True)
-        prediction = F.interpolate(prediction, size=(x.shape[2], *x.shape[-2:]), mode="trilinear", align_corners=False)
-        return prediction.repeat(1, 5, 1, 1, 1) * self.scale
 
 
 class FakeVideoBackbone(torch.nn.Module):
@@ -339,30 +309,6 @@ class TestBatchedPipeline(unittest.TestCase):
         self.assertEqual(attempts, 2)
 
 
-class TestAutomaticBatchSizing(unittest.TestCase):
-    def test_requires_material_throughput_improvement(self):
-        self.assertEqual(_select_throughput_batch_size([(1, 10.0), (2, 10.5)]), 1)
-        self.assertEqual(_select_throughput_batch_size([(1, 10.0), (2, 11.5)]), 2)
-
-    @mock.patch(
-        "micro_sam.v2.batched_inference._measure_batch_throughput",
-        side_effect=[10.0, 10.5, 10.6],
-    )
-    def test_stops_after_two_non_improving_candidates(self, measure):
-        model = torch.nn.Linear(1, 1)
-
-        batch_sizes = _compute_auto_batch_sizes(
-            model_devices=[(model, torch.device("cuda:0"))],
-            n_jobs=64,
-            patch_shape=(8, 8),
-            in_channels=3,
-            prediction_function=lambda this_model, inputs: this_model(inputs),
-        )
-
-        self.assertEqual(batch_sizes, [1])
-        self.assertEqual([call.kwargs["batch_size"] for call in measure.call_args_list], [1, 2, 4])
-
-
 class TestEncoderBatchSizes(unittest.TestCase):
     """The encoder batch size is looked up per device, capped by that device's share of the work."""
 
@@ -509,109 +455,6 @@ class TestPrepareModels(unittest.TestCase):
         self.assertIn(("to", "cuda:0"), events)
 
 
-class TestBatchedDecoder(unittest.TestCase):
-    def test_volume_decoder_batches_z_blocks(self):
-        features = np.arange(8 * 2 * 2 * 2, dtype="float32").reshape(8, 2, 2, 2)
-        model = FakeUNETR()
-        progress = []
-
-        output = _decode_volume_embeddings(
-            model,
-            {"features": features, "original_size": (8, 8)},
-            z_block=2,
-            z_halo=0,
-            batch_size=2,
-            num_prefetch_workers=2,
-            pbar_update=progress.append,
-        )
-
-        self.assertEqual(output.shape, (5, 8, 8, 8))
-        self.assertEqual(model.batch_sizes, [2, 2])
-        self.assertEqual(sum(progress), 8)
-
-    def test_tiled_volume_decoder_batches_tiles_and_z_blocks(self):
-        features = Group(
-            {
-                str(tile_id): ArrayWithAttrs(
-                    np.full((4, 1, 2, 2, 2), tile_id + 1, dtype="float32"),
-                    original_size=(4, 4),
-                )
-                for tile_id in range(4)
-            },
-            shape=(4, 8, 8),
-            tile_shape=(4, 4),
-            halo=(0, 0),
-        )
-        model = FakeUNETR()
-        progress = []
-
-        output = _decode_tiled_3d_embeddings(
-            model,
-            {"features": features},
-            z_block=2,
-            z_halo=0,
-            batch_size=2,
-            num_prefetch_workers=2,
-            pbar_update=progress.append,
-        )
-
-        self.assertEqual(output.shape, (5, 4, 8, 8))
-        self.assertTrue(np.allclose(output[:, :, :4, :4], 1))
-        self.assertTrue(np.allclose(output[:, :, :4, 4:], 2))
-        self.assertTrue(np.allclose(output[:, :, 4:, :4], 3))
-        self.assertTrue(np.allclose(output[:, :, 4:, 4:], 4))
-        self.assertEqual(model.batch_sizes, [2, 2, 2, 2])
-        self.assertEqual(sum(progress), 16)
-
-    def test_largest_decoder_shape_runs_first(self):
-        jobs = [
-            {"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8), "name": "small"},
-            {"source": np.ones((4, 2, 2, 2), dtype="float32"), "original_size": (8, 8), "name": "large"},
-        ]
-        write_order = []
-
-        _run_decoder_jobs(
-            FakeUNETR(), jobs, lambda job, prediction: write_order.append(job["name"]),
-            batch_size=1, devices="cpu", num_prefetch_workers=1,
-        )
-
-        self.assertEqual(write_order, ["large", "small"])
-
-
-class TestDecoderEncoderRestoration(unittest.TestCase):
-    def test_encoder_is_restored_when_job_inspection_fails(self):
-        # Regression: the encoder was swapped for the decoder-only replica before the job shapes were
-        # inspected, so a malformed job left the caller's model with the placeholder encoder.
-        model = FakeUNETR()
-        encoder = model.encoder
-        malformed = [{"source": np.ones((2,) * 6, dtype="float32"), "original_size": (8, 8)}]
-
-        with self.assertRaises(ValueError):
-            _run_decoder_jobs(model, malformed, lambda job, prediction: None, batch_size=1, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-    def test_encoder_is_restored_when_batch_size_is_invalid(self):
-        model = FakeUNETR()
-        encoder = model.encoder
-        jobs = [{"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}]
-
-        with self.assertRaisesRegex(ValueError, "batch_size must be positive"):
-            _run_decoder_jobs(model, jobs, lambda job, prediction: None, batch_size=0, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-    def test_encoder_is_restored_when_a_write_fails(self):
-        model = FakeUNETR()
-        encoder = model.encoder
-        jobs = [{"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}]
-
-        def write(job, prediction):
-            raise RuntimeError("synthetic write failure")
-
-        with self.assertRaisesRegex(RuntimeError, "synthetic write failure"):
-            _run_decoder_jobs(model, jobs, write, batch_size=1, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-
 class FakeInteractiveTile:
     def __init__(self, value):
         self.value = value
@@ -651,45 +494,6 @@ class TestInteractiveTileScheduling(unittest.TestCase):
         self.assertTrue(np.all(output[:, 4:, 4:] == 4))
         self.assertEqual(sum(progress), 8)
         self.assertEqual(set(progress_threads), {threading.get_ident()})
-
-
-class TestZBlockValidation(unittest.TestCase):
-    def _tiled_embeddings(self):
-        features = Group(
-            {
-                "0": ArrayWithAttrs(np.zeros((4, 1, 2, 2, 2), dtype="float32"), original_size=(4, 4)),
-            },
-            shape=(4, 4, 4),
-            tile_shape=(4, 4),
-            halo=(0, 0),
-        )
-        return {"features": features}
-
-    def test_tiled_decoder_rejects_invalid_z_blocking(self):
-        # Regression: a negative z_block made the job range empty, so an all-zero prediction was
-        # returned without ever running the decoder.
-        model = FakeUNETR()
-        for z_block, z_halo in [(-1, 0), (0, 0), (2, -1)]:
-            with self.assertRaisesRegex(ValueError, "z_block must be positive"):
-                _decode_tiled_3d_embeddings(
-                    model, self._tiled_embeddings(), z_block=z_block, z_halo=z_halo, batch_size=1,
-                )
-
-    def test_volume_decoder_rejects_invalid_z_blocking(self):
-        model = FakeUNETR()
-        embeddings = {"features": np.zeros((4, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}
-        for z_block, z_halo in [(-1, 0), (0, 0), (2, -1)]:
-            with self.assertRaisesRegex(ValueError, "z_block must be positive"):
-                _decode_volume_embeddings(model, embeddings, z_block=z_block, z_halo=z_halo, batch_size=1)
-
-    def test_tiled_slice_decoder_rejects_out_of_range_index(self):
-        # A negative index would decode from the end, an index past the volume nothing at all.
-        model = FakeUNETR()
-        for index in (-1, 4, 10):
-            with self.assertRaisesRegex(ValueError, "slice index must be in"):
-                _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=index, batch_size=1)
-        output = _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=3, batch_size=1)
-        self.assertEqual(output.shape, (5, 4, 4))
 
 
 class TestTileDeviceAffinity(unittest.TestCase):

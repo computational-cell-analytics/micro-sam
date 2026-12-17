@@ -419,7 +419,7 @@ class TestUtil(unittest.TestCase):
 
     def test_resolve_inference_tiling(self):
         from micro_sam.v2.automatic_segmentation import _resolve_tiling
-        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z
+        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO, DECODER_Z_BLOCK, DECODER_Z_HALO
 
         # 2d (and 3d AMG, which segments a volume slice by slice) stays in-plane.
         self.assertEqual(
@@ -429,12 +429,12 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(_resolve_tiling((512, 512), None, None, with_z_axis=False), (None, None, False))
         self.assertEqual(_resolve_tiling((2048, 2048), (0, 0), (0, 0), with_z_axis=False), (None, None, False))
 
-        # Decoder-based inference on a volume takes the full (z, y, x); the z entry is the chunk the
-        # untiled path would have picked for itself.
+        # Decoder-based inference on a volume takes the full (z, y, x); the z entry is the Z block of
+        # the decoder.
         n_slices = 32
         self.assertEqual(
             _resolve_tiling((n_slices, 2048, 2048), None, None, with_z_axis=True),
-            ((DEFAULT_TILE_Z, *DEFAULT_TILE_SHAPE), (DEFAULT_HALO_Z, *DEFAULT_HALO), True),
+            ((DECODER_Z_BLOCK, *DEFAULT_TILE_SHAPE), (DECODER_Z_HALO, *DEFAULT_HALO), True),
         )
         # A volume shorter than the default z chunk is one block, so it needs no z halo.
         self.assertEqual(

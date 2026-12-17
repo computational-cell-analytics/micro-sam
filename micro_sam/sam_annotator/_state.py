@@ -189,11 +189,8 @@ class AnnotatorState(metaclass=Singleton):
 
             decoder_source = decoder_path if decoder_path is not None else checkpoint_path
 
-            # Reuse the image encoder of the interactive predictor, so that no base backbone is downloaded
-            # or built. The strict load in 'get_unisam2_model' still redefines its weights from the checkpoint.
             # The 2d image predictor holds the SAM2 model under '.model', the 3d video predictor is one.
             sam2_model = getattr(self.predictor, "model", self.predictor)
-            encoder = getattr(sam2_model, "image_encoder", sam2_model.model_type[:6])
 
             if decoder_source is not None or (model_type in FINETUNED_MODELS and has_registered_decoder(model_type)):
                 try:
@@ -201,7 +198,6 @@ class AnnotatorState(metaclass=Singleton):
                     # the same device as the predictor (torch.load does not accept 'auto').
                     self.decoder = get_decoder(
                         sam2_model.model_type, checkpoint=decoder_source, device=util.get_device(device),
-                        encoder=encoder,
                     )
                 except NoDecoderError as e:
                     # Trained for interactive segmentation only: there is no automatic segmentation, and the

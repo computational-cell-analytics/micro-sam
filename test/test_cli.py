@@ -122,17 +122,10 @@ class TestCLI(unittest.TestCase):
 
         out_path = os.path.join(self.tmp_folder, "seg.tif")
 
-        emb_path = os.path.join(self.tmp_folder, "seg-embeddings.zarr")
-
-        # The first run writes the embeddings and the second run reads them. The parameters of the
-        # postprocessing are passed through in both forms, '--key=value' and '--key value'.
+        # The parameters of the postprocessing are passed through in both forms, '--key=value' and '--key value'.
         for args in (["--mode", "sparse", "--foreground_threshold=0.5"], ["--mode", "dense", "--beta", "0.6"]):
-            _cli(
-                "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-                "-n", "2", "-e", emb_path, *args
-            )
+            _cli("inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells", "-n", "2", *args)
             self.assertTrue(os.path.exists(out_path))
-            self.assertTrue(os.path.exists(emb_path))
             os.remove(out_path)
 
 

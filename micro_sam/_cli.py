@@ -522,7 +522,11 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
     help="The filepath to store the results. For multiple inputs use a folder. "
     "For a single image use a tif file."
 )
-@click.option("-e", "--embedding_path", default=None, help="Optional path where the embeddings will be cached.")
+@click.option(
+    "-e", "--embedding_path", default=None,
+    help="Optional path where the embeddings will be cached. Not allowed for the engine 'ais', "
+    "which does not use embeddings."
+)
 @click.option(
     "--pattern", default=None,
     help="Glob pattern to select files in a folder, e.g. '*.tif'. Quote it so the shell does not expand it first."
@@ -642,6 +646,10 @@ def inference_segmentation(
         )
     except NoDecoderError as e:
         raise click.ClickException(str(e))
+    if embedding_path is not None and getattr(segmenter, "_encodes_input", False):
+        raise click.UsageError(
+            "The engine 'ais' does not use image embeddings, so '--embedding_path' cannot be used with it."
+        )
 
     has_one_input = len(input_paths) == 1
     output_paths = _resolve_output_paths(input_paths, output_path)

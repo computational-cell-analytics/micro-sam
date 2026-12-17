@@ -9,12 +9,12 @@ micro-sam v1 `instance_segmentation` module (which holds AMG / AIS / APG). Two e
   images and, via `amg_3d_segmentation`, for 3d volumes (run slice-by-slice and stitched
   across z with `micro_sam.v1.multi_dimensional_segmentation.merge_instance_segmentation_3d`).
 
-- AIS (`UniSAM2InstanceSegmentation`, `TiledUniSAM2InstanceSegmentation`): decoder-based instance
-  segmentation with the UniSAM2 model (a UNETR decoder on top of the SAM2 image encoder, see
-  `micro_sam.v2.models.util.UniSAM2`). The decoder predicts a foreground probability map and three
-  directed distance channels, which `generate` converts into an instance segmentation via
-  `micro_sam.v2.postprocessing` ('sparse' -> flow following for LM data, 'dense' -> multicut for EM
-  data). All UniSAM2 inference is encapsulated in these classes.
+- AIS (`UniSAM2InstanceSegmentation`): decoder-based instance segmentation with the Hiera-U segmentation
+  decoder (see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`). The decoder runs on the
+  features of the SAM2 image encoder, in the same pass as the encoder. It predicts a foreground probability
+  map, three directed distance channels and the object boundaries, which `generate` converts into an
+  instance segmentation via `micro_sam.v2.postprocessing` ('sparse' -> flow following for LM data,
+  'dense' -> multicut for EM data).
 
 Both engines share the `initialize` / `generate` / `get_state` / `set_state` interface of
 `micro_sam.util.AutoSegBase`, support in-plane (xy) tiling with a halo, and are selected via
@@ -22,8 +22,6 @@ Both engines share the `initialize` / `generate` / `get_state` / `set_state` int
 """
 
 import shutil
-import warnings
-import contextlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -35,11 +33,12 @@ from bioimage_cpp.utils import Blocking
 
 from micro_sam.v1.inference import _merge_segmentations
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
 from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_boundary_map, run_multicut
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.util import (
-    autocast, precompute_image_embeddings, set_precomputed, to_float32, _load_list_datasets,
-    DEFAULT_BASE_MODEL, DEFAULT_TILE_Z, DEFAULT_HALO_Z, Devices, UNISAM2_OUTPUT_CHANNELS,
+    get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, _load_list_datasets,
+    DEFAULT_BASE_MODEL, Devices, UNISAM2_OUTPUT_CHANNELS,
 )
 
 DEFAULT_SEGMENTATION_MODE_WITH_DECODER = "ais"
@@ -669,29 +668,6 @@ def amg_3d_segmentation(
     return segmentation
 
 
-class SegmentationDecoder(torch.nn.Module):
-    """Keep the decoder separate from the SAM2 predictor that supplies its features."""
-
-    def __init__(self, model_type, encoder_model_type, decoder_config):
-        from torch_em.model.hybrid_unetr import HYBRID_DECODERS
-        from micro_sam.v2.models.util import CustomActivation
-
-        super().__init__()
-        if model_type[:6] != encoder_model_type[:6]:
-            raise ValueError(f"Decoder backbone mismatch for {model_type}. Expected {encoder_model_type}.")
-        if model_type != encoder_model_type:
-            warnings.warn(f"Using {model_type} with a decoder trained for {encoder_model_type}.", stacklevel=2)
-        if decoder_config["decoder"] != "hiera_u" or decoder_config["out_channels"] != UNISAM2_OUTPUT_CHANNELS:
-            raise ValueError(f"Expected a five-channel Hiera-U decoder. Got {decoder_config}.")
-        self.model_type = model_type
-        self.encoder_model_type = encoder_model_type
-        self.decoder_config = decoder_config
-        self.decoder = HYBRID_DECODERS["hiera_u"](
-            out_channels=decoder_config["out_channels"], **(decoder_config.get("decoder_kwargs") or {})
-        )
-        self.final_activation = CustomActivation()
-
-
 class NoDecoderError(ValueError):
     """The checkpoint has no segmentation decoder."""
 
@@ -718,18 +694,18 @@ def find_decoder_checkpoint(checkpoint_path):
     return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
 
 
-def get_decoder(model_type, checkpoint=None, device=None, encoder=None):
+def get_decoder(model_type, checkpoint=None, device=None):
     """Load a Hiera-U decoder for a SAM2 predictor.
 
     Args:
         model_type: The SAM2 model name.
         checkpoint: The decoder file or its adjacent predictor file. Defaults to the registered decoder.
         device: The target device. Defaults to CPU.
-        encoder: Existing callers can pass an encoder. The decoder owns no encoder weights.
 
     Returns:
-        The segmentation decoder in evaluation mode.
+        The segmentation decoder in evaluation mode. Its attribute 'checkpoint_hash' identifies the decoder file.
     """
+    from micro_sam.util import _compute_hash
     from micro_sam.v2.util import has_registered_decoder, models, strip_wrapper_prefixes
 
     if checkpoint is None:
@@ -748,188 +724,8 @@ def get_decoder(model_type, checkpoint=None, device=None, encoder=None):
 
     decoder = SegmentationDecoder(model_type, state["encoder_model_type"], state["decoder_config"])
     decoder.load_state_dict(state["decoder_state"])
+    decoder.checkpoint_hash = _compute_hash(checkpoint)
     return decoder.to(device).eval()
-
-
-def _resize_spatial(x: torch.Tensor, size: tuple) -> torch.Tensor:
-    """Resize the trailing (Y, X) of a (B, C, Z, Y, X) tensor to `size`, leaving Z unchanged."""
-    b, c, z, y, x_dim = x.shape
-    x = x.permute(0, 2, 1, 3, 4).reshape(b * z, c, y, x_dim)
-    x = torch.nn.functional.interpolate(x, size=tuple(size), mode="bilinear", align_corners=False)
-    return x.reshape(b, z, c, size[0], size[1]).permute(0, 2, 1, 3, 4)
-
-
-class ResizeLongestSideWrapper(torch.nn.Module):
-    """Run UniSAM2 with resize-longest and bottom/right padding."""
-
-    def __init__(self, model: torch.nn.Module, img_size: int) -> None:
-        super().__init__()
-        self.model = model
-        self.img_size = img_size
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from micro_sam.v2.transforms.resize import resize_longest_side_and_pad_tensor
-
-        spatial = x.shape[-2:]
-        x, resized = resize_longest_side_and_pad_tensor(x, self.img_size)
-        out = self.model(x)
-        out = out[..., :resized[0], :resized[1]]
-        return _resize_spatial(out, spatial)
-
-
-@contextlib.contextmanager
-def _bridge_halo_progress(pbar_update):
-    """Bridge `predict_with_halo`'s internal per-block tqdm to an external `pbar_update` callback.
-
-    `predict_with_halo` wraps its thread-pool map in a tqdm (a napari progress bar inside napari)
-    that micro-sam cannot otherwise drive, so 3d/tiled auto-segmentation showed no real progress.
-    This temporarily swaps that module-level tqdm for a thin iterator that fires `pbar_update` once
-    per completed block. It is a no-op fallback if `pbar_update` is None.
-    """
-    if pbar_update is None:
-        yield
-        return
-
-    import torch_em.util.prediction as prediction_module
-    original_tqdm = prediction_module.tqdm
-
-    class _ProgressBridge:
-        def __init__(self, iterable=None, *args, **kwargs):
-            self._iterable = iterable
-
-        def __iter__(self):
-            for item in self._iterable:
-                yield item
-                pbar_update(1)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def update(self, n=1):
-            pbar_update(n)
-
-        def set_description(self, *args, **kwargs):
-            pass
-
-        def close(self):
-            pass
-
-    prediction_module.tqdm = _ProgressBridge
-    try:
-        yield
-    finally:
-        prediction_module.tqdm = original_tqdm
-
-
-def _n_blocks(spatial_shape, ndim, block_shape):
-    """Number of blocks `predict_with_halo` iterates over, for a determinate progress total."""
-    blocked = spatial_shape if ndim == 3 else (1, *spatial_shape)
-    return int(np.prod([int(np.ceil(s / b)) for s, b in zip(blocked, block_shape)]))
-
-
-def _block_shape_and_halo(spatial_shape, ndim, tile_shape, halo):
-    """Compute the (z, y, x) block shape and halo for `predict_with_halo`.
-
-    For 3d data a volume is always chunked along z - the default z block when `tile_shape` is None,
-    or its own z entry when tiling is given, since a 3d `tile_shape` is always the full (z, y, x),
-    never in-plane only. The model is trained on small z crops, so running every slice at once is
-    both out-of-distribution and a memory blow-up (the cause of the 3d 'killed' reports). 2d data is
-    a single (1, y, x) block.
-
-    Args:
-        spatial_shape: The spatial image shape, (Y, X) for 2d or (Z, Y, X) for 3d.
-        ndim: The number of spatial dimensions (2 or 3).
-        tile_shape: The tile shape, or None for no tiling. Always the full (z, y, x) for 3d data.
-        halo: The tile halo, or None for no overlap.
-
-    Returns:
-        The (block_shape, block_halo) tuples in (z, y, x) order for `predict_with_halo`.
-    """
-    is_3d = ndim == 3
-    if tile_shape is None and is_3d:
-        n_slices = spatial_shape[0]
-        z_block = min(DEFAULT_TILE_Z, n_slices)
-        block_shape = (z_block, spatial_shape[1], spatial_shape[2])
-        block_halo = (DEFAULT_HALO_Z if z_block < n_slices else 0, 0, 0)
-    elif tile_shape is None:
-        block_shape = (1, *spatial_shape)
-        block_halo = (0, 0, 0)
-    elif is_3d:
-        if len(tile_shape) != 3:
-            raise ValueError(f"A 3d tile_shape must have 3 entries (z, y, x), got {len(tile_shape)}.")
-        block_shape = tuple(int(v) for v in tile_shape)
-        block_halo = (0, 0, 0) if halo is None else tuple(int(v) for v in halo)
-    else:
-        block_shape = (1, *tile_shape)  # (1, y, x)
-        block_halo = (0, *((0, 0) if halo is None else halo))
-    return block_shape, block_halo
-
-
-def _resolve_z_chunk(tile_shape, halo, n_slices: int) -> Tuple[int, int]:
-    """Derive the (z_block, z_halo) a 3d decoder-from-embeddings job chunks z with.
-
-    `tile_shape`/`halo` are None (fully automatic) or the full (z, y, x) / (z_halo, y_halo, x_halo);
-    only the z entry matters here - the y, x entries are either not tiled, or the tiling already
-    lives in the embeddings the job decodes from, so they cannot be changed at decode time.
-    """
-    if tile_shape is None:
-        z_block = min(DEFAULT_TILE_Z, n_slices)
-        return z_block, (DEFAULT_HALO_Z if z_block < n_slices else 0)
-    if len(tile_shape) != 3:
-        raise ValueError(f"A 3d tile_shape must have 3 entries (z, y, x), got {len(tile_shape)}.")
-    return int(tile_shape[0]), (0 if halo is None else int(halo[0]))
-
-
-class _StubEncoder(torch.nn.Module):
-    """Encoder replacement that returns precomputed per-slice features in call order.
-
-    For a single feature volume, `features` has shape (Z, C, H, W). Batched decoder inference uses
-    (B, Z, C, H, W), in which case each encoder call returns the corresponding slice for all batch
-    elements. This reproduces the encoder outputs expected by `UNETR3D.forward` without re-encoding.
-    """
-
-    def __init__(self, features: torch.Tensor, img_size: int = 1024) -> None:
-        super().__init__()
-        self.features = features
-        self.img_size = img_size
-        self._idx = 0
-
-    def forward(self, x):  # noqa
-        if self.features.ndim == 5:
-            feature = self.features[:, self._idx]
-        else:
-            feature = self.features[self._idx:self._idx + 1]
-        self._idx += 1
-        return [feature]
-
-
-def _decode_3d_feature_batch(model, features, original_size, device):
-    """Decode precomputed feature volumes with shape (B, Z, C, H, W).
-
-    Runs in the device precision (see `micro_sam.v2.util.autocast_dtype`). Predictions stay float32.
-    """
-    if features.ndim != 5:
-        raise ValueError(f"Expected batched features with shape (B, Z, C, H, W), got {features.shape}.")
-    device = features.device if device is None else torch.device(device)
-    img_size = getattr(model.encoder, "img_size", 1024)
-    real_encoder = model.encoder
-    model.encoder = _StubEncoder(features, img_size)
-    try:
-        dummy = torch.zeros((features.shape[0], 3, features.shape[1], *original_size), device=device)
-        with autocast(device):
-            output = model(dummy)
-    finally:
-        model.encoder = real_encoder
-    # Moved before casting: an fp32 copy on the device would cancel out what fp16 inference saves.
-    return output.detach().cpu().float().numpy()
-
-
-def _decode_3d_feature_block(model, feature, original_size, device):
-    """Decode one precomputed feature volume with shape (Z, C, H, W)."""
-    return _decode_3d_feature_batch(model, feature.unsqueeze(0), original_size, device)[0]
 
 
 def _segment_from_predictions(prediction: np.ndarray, mode: str = "sparse", **kwargs) -> np.ndarray:
@@ -970,34 +766,42 @@ def _segment_from_predictions(prediction: np.ndarray, mode: str = "sparse", **kw
 
 
 class UniSAM2InstanceSegmentation(AutoSegBase):
-    """Generates an instance segmentation with the UniSAM2 decoder (AIS).
+    """Generates an instance segmentation with the segmentation decoder (AIS).
 
-    A concrete `AutoSegBase` (like `AutomaticMaskGenerationSegmenter`), but predicts the segmentation
-    with the UniSAM2 decoder instead of grid prompts. All UniSAM2 inference is encapsulated here (the
-    only way to run it). Use it as follows:
+    `initialize` runs the SAM2 image encoder and the decoder in one pass. The decoder needs encoder features
+    that the image embeddings do not hold, so it cannot run on precomputed embeddings.
+    `generate` converts the prediction of the decoder into an instance segmentation.
+    Use the class as follows:
     ```python
-    segmenter = UniSAM2InstanceSegmentation(model)
-    segmenter.initialize(image, ndim=2)  # Run the UniSAM2 inference.
+    segmenter = UniSAM2InstanceSegmentation(decoder, sam_model)
+    segmenter.initialize(image, ndim=2)  # Run the encoder and the decoder.
     masks = segmenter.generate(mode="sparse", foreground_threshold=0.6)  # Post-process.
     ```
 
     Args:
-        model: The UniSAM2 model (see `get_unisam2_model` / `get_decoder`).
-        device: The device the model lives on (used for the non-tiled 2d decoder).
+        model: The segmentation decoder, see `get_decoder`.
+        sam_model: The SAM2 model, see `micro_sam.v2.util.get_sam2_model`. `initialize` requires it.
+        device: The device of the models.
         inference_device: The device intent used as the `devices=None` fallback. Defaults to the
             model device (single GPU); pass None to fan out over all visible GPUs, or a device / list.
     """
 
     _is_decoder_based = True
-    _precompute_embeddings_in_frontend = True
+    # The segmenter runs the image encoder. A front end must not precompute embeddings for it.
+    _encodes_input = True
+    # Tiling is an argument of `initialize`. There is no separate class for tiled inference.
+    _handles_tiling = True
 
     def __init__(
         self,
         model: torch.nn.Module,
+        sam_model: Optional[torch.nn.Module] = None,
         device: Optional[Union[str, torch.device]] = None,
         inference_device: Devices = USE_MODEL_DEVICE,
     ) -> None:
         self._model = model
+        self._sam_model = sam_model
+        self._image_predictor = None
         # 'model_type' can be unset on a manually assembled module; the postprocessing defaults need
         # a concrete backbone to look up, so fall back to the single-source default rather than None.
         self._model_type = getattr(model, "model_type", None) or DEFAULT_BASE_MODEL
@@ -1010,226 +814,83 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         """Resolve the inference devices, falling back to the configured device intent."""
         return devices if devices is not None else self._inference_device
 
-    def _run_full_inference(
-        self, raw, ndim, tile_shape=None, halo=None, pbar_init=None, pbar_update=None,
-        batch_size=None, devices: Devices = None, num_prefetch_workers=4, num_write_workers=2,
-        normalization=None,
-    ):
-        """Run queued, batched UniSAM2 encoder and decoder inference.
-
-        Tiled reads and preprocessing, GPU inference, and output writes overlap through the torch-em
-        prediction pipeline. If `batch_size` is None, candidate sizes are benchmarked and a
-        throughput-efficient batch is selected independently on every CUDA device. `normalization`
-        overrides the per-block input normalization, which defaults to the 2nd / 98th percentile.
-
-        `raw` is grayscale, (Y, X) or (Z, Y, X), or has a trailing axis of 3 channels, (Y, X, 3) or (Z, Y, X, 3).
-        A grayscale input is repeated into the 3 encoder channels. The channels of a 3-channel input are passed on
-        as they are, each normalized on its own, as in training (e.g. TissueNet: membrane, nucleus, zeros).
-        """
-        from torch_em.util.prediction import predict_with_halo_pipelined
-        from micro_sam.v2.normalization import normalize_raw
-        from micro_sam.v2.batched_inference import (
-            _compute_auto_batch_sizes, _prepare_models, _release_model_replicas, _resolve_devices,
-        )
-
-        def _normalize(crop):
-            if normalization is None:
-                return normalize_raw(crop, axis=(-2, -1))
-            return normalization(crop)
-
-        def _preprocess(crop):
-            # The crop is channels-first: one grayscale channel, repeated for the encoder, or three channels.
-            normalized = _normalize(crop)
-            return normalized if normalized.shape[0] == 3 else np.concatenate([normalized] * 3, axis=0)
-
-        def _predict(this_model, inputs):
-            # The pipeline writes numpy blocks, which have no bfloat16.
-            with autocast(inputs.device):
-                return to_float32(this_model(inputs))
-
-        def _predict_probe(this_model, inputs):
-            return _predict(this_model, inputs.clamp(0.0, 1.0))
-
-        is_3d = ndim == 3
-        if raw.ndim == ndim + 1:
-            if raw.shape[-1] != 3:
-                raise ValueError(
-                    f"Expected a trailing axis of 3 channels for a {ndim}d input with channels, got shape {raw.shape}."
-                )
-            input_ = np.moveaxis(raw, -1, 0).astype("float32")
-        elif raw.ndim == ndim:
-            input_ = raw[np.newaxis].astype("float32")
-        else:
-            raise ValueError(f"Expected a {ndim}d input with an optional trailing channel axis, got shape {raw.shape}.")
-        spatial_shape = tuple(input_.shape[1:])
-        block_shape, block_halo = _block_shape_and_halo(spatial_shape, ndim, tile_shape, halo)
-        n_blocks = _n_blocks(spatial_shape, ndim, block_shape)
-        if pbar_init is not None:
-            desc = "Automatic segmentation (volume)" if is_3d else "Automatic segmentation"
-            pbar_init(n_blocks, desc)
-
-        if is_3d:
-            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, *spatial_shape), dtype="float32")
-        else:
-            input_ = input_[:, np.newaxis]
-            output = np.zeros((UNISAM2_OUTPUT_CHANNELS, 1, *spatial_shape), dtype="float32")
-
-        img_size = getattr(getattr(self._model, "encoder", None), "img_size", 1024)
-        resize_model = ResizeLongestSideWrapper(self._model, img_size)
-        resolved_devices = _resolve_devices(resize_model, self._inference_devices(devices))
-
-        if batch_size is None:
-            model_devices = _prepare_models(resize_model, resolved_devices)
-            patch_shape = tuple(block + 2 * overlap for block, overlap in zip(block_shape, block_halo))
-            try:
-                batch_sizes = _compute_auto_batch_sizes(
-                    model_devices=model_devices,
-                    n_jobs=n_blocks,
-                    patch_shape=patch_shape,
-                    in_channels=3,
-                    # The synthetic input bypasses `_preprocess`, so clamp it into the asserted range.
-                    prediction_function=_predict_probe,
-                )
-                batch_size = min(batch_sizes)
-            finally:
-                _release_model_replicas(model_devices)
-        elif int(batch_size) < 1:
-            raise ValueError(f"batch_size must be positive or None, got {batch_size}.")
-
-        with _bridge_halo_progress(pbar_update):
-            output = predict_with_halo_pipelined(
-                input_=input_,
-                model=resize_model,
-                block_shape=block_shape,
-                halo=block_halo,
-                preprocess=_preprocess,
-                prediction_function=_predict,
-                gpu_ids=resolved_devices,
-                output=output,
-                with_channels=True,
-                batch_size=int(batch_size),
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
-                disable_tqdm=pbar_update is not None,
-            )
-        if not is_3d:
-            output = output[:, 0]
-        return output
-
-    @torch.no_grad()
-    def _run_decoder_2d(self, image_embeddings):
-        """Run only the UniSAM2 decoder on precomputed 2d image embeddings (no encoder pass).
-
-        Reuses resize-longest 2d embeddings produced by `precompute_image_embeddings`. Returns the
-        predictions stacked along the channel axis, shape (5, Y, X).
-        """
-        features = np.asarray(image_embeddings["features"])
-        # A slice of 3d embeddings keeps a singleton batch axis: (1, 1, C, h, w) rather than (1, C, h, w).
-        if features.ndim == 5 and features.shape[1] == 1:
-            features = features[:, 0]
-        if features.ndim != 4:
-            raise ValueError(
-                f"Decoder-from-embeddings requires 2d image embeddings (features with ndim 4), got {features.ndim}."
-            )
-        feature = torch.as_tensor(features, device=self._device).float()
-        original_size = tuple(int(s) for s in np.array(image_embeddings["original_size"]).reshape(-1)[:2])
-
-        output = _decode_3d_feature_batch(self._model, feature.unsqueeze(1), original_size, self._device)
-        return output[0, :, 0]
-
-    @torch.no_grad()
-    def _run_decoder_3d(
-        self, image_embeddings, z_block=None, z_halo=None, pbar_init=None, pbar_update=None,
-        batch_size=None, devices: Devices = None, num_prefetch_workers=4, num_write_workers=2,
-    ):
-        """Decode queued z blocks from precomputed 3d embeddings."""
-        from micro_sam.v2.batched_inference import _decode_volume_embeddings
-
-        return _decode_volume_embeddings(
-            model=self._model,
-            image_embeddings=image_embeddings,
-            z_block=z_block,
-            z_halo=z_halo,
-            pbar_init=pbar_init,
-            pbar_update=pbar_update,
-            batch_size=batch_size,
-            devices=self._inference_devices(devices),
-            num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
-        )
-
     @torch.no_grad()
     def initialize(
         self,
         image: np.ndarray,
         ndim: int,
-        image_embeddings: Optional[dict] = None,
-        i: Optional[int] = None,
-        tile_shape: Optional[tuple] = None,
-        halo: Optional[tuple] = None,
-        pbar_init: Optional[callable] = None,
-        pbar_update: Optional[callable] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
+        halo: Optional[Tuple[int, int]] = None,
+        z_block: Optional[int] = None,
+        z_halo: Optional[int] = None,
+        prediction=None,
+        norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
         batch_size: Optional[int] = 1,
         devices: Devices = None,
         num_prefetch_workers: int = 4,
         num_write_workers: int = 2,
-        normalization: Optional[callable] = None,
+        verbose: bool = False,
+        pbar_init: Optional[callable] = None,
+        pbar_update: Optional[callable] = None,
     ) -> None:
-        """Run the UniSAM2 inference and store foreground and distance predictions.
+        """Run the image encoder and the decoder, and keep the prediction of the decoder.
 
         Args:
-            image: The input image, shape (Y, X) for 2d or (Z, Y, X) for 3d, optionally with a trailing axis of
-                3 channels that are passed to the encoder as they are (see `_run_full_inference`).
+            image: The input image with shape (Y, X) or the volume with shape (Z, Y, X),
+                optionally with a trailing axis of 3 channels.
             ndim: The number of spatial dimensions (2 or 3).
-            image_embeddings: Optional precomputed image embeddings. If given, only the decoder runs.
-            i: Index for the image data. Unused here, kept for interface compatibility.
-            tile_shape: Unused for a 2d segmenter. For a 3d one, this segmenter is not itself tiled,
-                but a volume is still chunked along z for memory - None for the default z chunk, or
-                the full (z, y, x) to set it explicitly (the y, x entries are ignored: there is no
-                in-plane tiling here).
-            halo: Unused for a 2d segmenter; for a 3d one, matches `tile_shape` - only its z entry is
-                used, as the halo of the z chunk above.
-            normalization: Overrides the input normalization, which defaults to the 2nd / 98th percentile.
-            pbar_init: Callback to initialize an external progress bar.
-            pbar_update: Callback to update an external progress bar.
-            batch_size: The batch size used when running inference for multiple z-blocks and / or tiles.
-                Defaults to one; pass None for throughput-based automatic selection.
-            devices: Inference device or devices. None uses all visible GPUs when the model is on CUDA.
+            tile_shape: The in-plane tile shape (y, x). None runs each plane in one piece.
+            halo: The in-plane overlap of the tiles (y, x).
+            z_block: The number of slices that the decoder processes together for a volume,
+                see `micro_sam.v2.batched_inference.resolve_z_blocking`.
+            z_halo: The number of context slices on each side of a Z block.
+            prediction: The container for the prediction with shape (5, [Z,] Y, X) in float32. It is a numpy
+                array, a zarr array or a z5py dataset. By default a numpy array is allocated.
+            norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
+                By default they are computed from the volume.
+            batch_size: The number of tiles or slices per encoder call. Defaults to one.
+                None selects it from the free VRAM of each CUDA device.
+            devices: Inference device or devices. None uses the configured device intent.
             num_prefetch_workers: Number of input reading and preprocessing threads.
             num_write_workers: Number of output writing threads.
+            verbose: Whether to show a progress bar.
+            pbar_init: Callback to initialize an external progress bar.
+            pbar_update: Callback to update an external progress bar.
         """
-        if image_embeddings is not None and ndim == 3:
-            n_slices = int(image_embeddings["features"].shape[0])
-            z_block, z_halo = _resolve_z_chunk(tile_shape, halo, n_slices)
-            self._prediction = self._run_decoder_3d(
-                image_embeddings,
-                z_block=z_block,
-                z_halo=z_halo,
-                pbar_init=pbar_init,
-                pbar_update=pbar_update,
-                batch_size=batch_size,
-                devices=devices,
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
+        from micro_sam.v2.batched_inference import encode_and_decode
+
+        if self._sam_model is None:
+            raise RuntimeError(
+                "The segmenter needs the SAM2 model to encode the input. "
+                "Pass it as 'sam_model', or build the segmenter with 'get_instance_segmentation_generator'."
             )
-        elif image_embeddings is not None:
-            if pbar_init is not None:
-                pbar_init(1, "Automatic segmentation")
-            self._prediction = self._run_decoder_2d(image_embeddings)
-            if pbar_update is not None:
-                pbar_update(1)
+        if ndim == 2:
+            if self._image_predictor is None:
+                self._image_predictor = get_sam2_image_predictor(self._sam_model)
+            predictor = self._image_predictor
         else:
-            self._prediction = self._run_full_inference(
-                image,
-                ndim,
-                pbar_init=pbar_init,
-                pbar_update=pbar_update,
-                batch_size=batch_size,
-                devices=devices,
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
-                normalization=normalization,
-            )
+            predictor = self._sam_model
+
+        self._is_initialized = False
+        self._prediction = encode_and_decode(
+            predictor,
+            self._model,
+            image,
+            ndim,
+            tile_shape=tile_shape,
+            halo=halo,
+            z_block=z_block,
+            z_halo=z_halo,
+            prediction=prediction,
+            norm_bounds=norm_bounds,
+            batch_size=batch_size,
+            devices=self._inference_devices(devices),
+            num_prefetch_workers=num_prefetch_workers,
+            num_write_workers=num_write_workers,
+            verbose=verbose,
+            pbar_init=pbar_init,
+            pbar_update=pbar_update,
+        )
         self._is_initialized = True
 
     def generate(self, mode: str = "sparse", **kwargs) -> np.ndarray:
@@ -1245,13 +906,15 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         if not self._is_initialized:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
         kwargs.setdefault("model_type", self._model_type)
-        return _segment_from_predictions(self._prediction, mode=mode, **kwargs)
+        # The post-processing runs in memory, so a prediction on disk is read in full.
+        prediction = self._prediction if isinstance(self._prediction, np.ndarray) else self._prediction[:]
+        return _segment_from_predictions(prediction, mode=mode, **kwargs)
 
     def get_state(self) -> dict:
         """Return the cached decoder predictions so they can be serialized and later restored.
 
         The state holds the (5, *spatial) foreground, directed-distance and boundary predictions. Restore it
-        with `set_state` to skip the expensive decoder inference in `initialize`. It is independent
+        with `set_state` to skip the expensive inference in `initialize`. It is independent
         of the post-processing parameters (those are applied in `generate`), so it is always reusable.
         """
         if not self._is_initialized:
@@ -1259,8 +922,11 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         return {"prediction": self._prediction}
 
     def set_state(self, state: dict) -> None:
-        """Restore the state produced by `get_state`, marking the segmenter initialized."""
-        self._prediction = np.asarray(state["prediction"])
+        """Restore the state produced by `get_state`, marking the segmenter initialized.
+
+        The prediction can be an array on disk (a zarr array or a z5py dataset). It is not loaded here.
+        """
+        self._prediction = state["prediction"]
         self._is_initialized = True
 
     def clear_state(self) -> None:
@@ -1269,163 +935,26 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         self._is_initialized = False
 
 
-class TiledUniSAM2InstanceSegmentation(UniSAM2InstanceSegmentation):
-    """Generates a tiled instance segmentation with the UniSAM2 decoder (AIS).
-
-    Like `UniSAM2InstanceSegmentation`, but the model inference is tiled in-plane (xy) with a halo,
-    and for a volume also chunked along z (see `initialize`).
-
-    Args:
-        model: The UniSAM2 model (see `get_unisam2_model` / `get_decoder`).
-        device: The device to run inference on.
-    """
-
-    @torch.no_grad()
-    def _run_decoder_tiled_2d(
-        self, image_embeddings, pbar_init=None, pbar_update=None,
-        batch_size=None, devices: Devices = None, num_prefetch_workers=4, num_write_workers=2,
-    ):
-        """Decode and stitch queued 2d embedding tiles."""
-        from micro_sam.v2.batched_inference import _decode_tiled_2d_embeddings
-
-        return _decode_tiled_2d_embeddings(
-            model=self._model,
-            image_embeddings=image_embeddings,
-            pbar_init=pbar_init,
-            pbar_update=pbar_update,
-            batch_size=batch_size,
-            devices=self._inference_devices(devices),
-            num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
-        )
-
-    @torch.no_grad()
-    def _run_decoder_tiled_3d(
-        self, image_embeddings, pbar_init=None, pbar_update=None, z_block=None, z_halo=None,
-        batch_size=None, devices: Devices = None, num_prefetch_workers=4, num_write_workers=2,
-    ):
-        """Decode batches spanning tile columns and z blocks, then stitch them."""
-        from micro_sam.v2.batched_inference import _decode_tiled_3d_embeddings
-
-        return _decode_tiled_3d_embeddings(
-            model=self._model,
-            image_embeddings=image_embeddings,
-            pbar_init=pbar_init,
-            pbar_update=pbar_update,
-            z_block=z_block,
-            z_halo=z_halo,
-            batch_size=batch_size,
-            devices=self._inference_devices(devices),
-            num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
-        )
-
-    @torch.no_grad()
-    def _run_decoder_tiled_3d_slice(
-        self, image_embeddings, i, pbar_init=None, pbar_update=None,
-        batch_size=None, devices: Devices = None, num_prefetch_workers=4, num_write_workers=2,
-    ):
-        """Decode one volume slice across all embedding tiles in batches."""
-        from micro_sam.v2.batched_inference import _decode_tiled_3d_slice
-
-        return _decode_tiled_3d_slice(
-            model=self._model,
-            image_embeddings=image_embeddings,
-            index=i,
-            pbar_init=pbar_init,
-            pbar_update=pbar_update,
-            batch_size=batch_size,
-            devices=self._inference_devices(devices),
-            num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
-        )
-
-    @torch.no_grad()
-    def initialize(
-        self,
-        image: np.ndarray,
-        ndim: int,
-        tile_shape: Optional[tuple] = None,
-        halo: Optional[tuple] = None,
-        image_embeddings: Optional[dict] = None,
-        i: Optional[int] = None,
-        pbar_init: Optional[callable] = None,
-        pbar_update: Optional[callable] = None,
-        batch_size: Optional[int] = 1,
-        devices: Devices = None,
-        num_prefetch_workers: int = 4,
-        num_write_workers: int = 2,
-        normalization: Optional[callable] = None,
-    ) -> None:
-        """Run tiled UniSAM2 inference and store foreground and distance predictions.
-
-        `tile_shape`/`halo` are in-plane (y, x) for an image. For a volume they are always the full
-        (z, y, x) / (z_halo, y_halo, x_halo): a volume is tiled in-plane and chunked along z, and
-        `tile_shape`'s z entry sets that chunk (None keeps the library default). When precomputed
-        `image_embeddings` are given, only the z entry is used - the in-plane tiling was fixed when
-        the embeddings were computed and cannot change at decode time.
-
-        `batch_size=None` benchmarks candidate sizes and selects a throughput-efficient batch
-        independently on each selected CUDA device.
-        Reads and preprocessing are queued through `num_prefetch_workers`, output writes through
-        `num_write_workers`. `normalization` overrides the per-tile input normalization, which
-        defaults to the 2nd / 98th percentile.
-        """
-        decoder_kwargs = {
-            "pbar_init": pbar_init,
-            "pbar_update": pbar_update,
-            "batch_size": batch_size,
-            "devices": devices,
-            "num_prefetch_workers": num_prefetch_workers,
-            "num_write_workers": num_write_workers,
-        }
-        if image_embeddings is not None and ndim == 2 and "fpn" in image_embeddings and i is not None:
-            self._prediction = self._run_decoder_tiled_3d_slice(image_embeddings, i, **decoder_kwargs)
-        elif image_embeddings is not None and ndim == 3:
-            n_slices = int(np.asarray(image_embeddings["features"].attrs["shape"])[0])
-            z_block, z_halo = _resolve_z_chunk(tile_shape, halo, n_slices)
-            self._prediction = self._run_decoder_tiled_3d(
-                image_embeddings, z_block=z_block, z_halo=z_halo, **decoder_kwargs,
-            )
-        elif image_embeddings is not None and ndim == 2:
-            self._prediction = self._run_decoder_tiled_2d(image_embeddings, **decoder_kwargs)
-        else:
-            self._prediction = self._run_full_inference(
-                image,
-                ndim,
-                tile_shape=tile_shape,
-                halo=halo,
-                pbar_init=pbar_init,
-                pbar_update=pbar_update,
-                batch_size=batch_size,
-                devices=devices,
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
-                normalization=normalization,
-            )
-        self._is_initialized = True
-
-
 def get_unisam2_segmentation_generator(
     model: torch.nn.Module,
     is_tiled: bool = False,
     device: Optional[Union[str, torch.device]] = None,
     inference_device: Devices = USE_MODEL_DEVICE,
+    sam_model: Optional[torch.nn.Module] = None,
 ) -> UniSAM2InstanceSegmentation:
-    """Get the UniSAM2 decoder-based (AIS) instance segmentation generator.
+    """Get the decoder-based (AIS) instance segmentation generator.
 
     Args:
-        model: The UniSAM2 model.
-        is_tiled: Whether to use tiled inference.
+        model: The segmentation decoder.
+        is_tiled: Without effect. Tiling is an argument of `UniSAM2InstanceSegmentation.initialize`.
         device: The device the model lives on.
         inference_device: The `devices=None` fallback (see `UniSAM2InstanceSegmentation`).
+        sam_model: The SAM2 model. The generator needs it to run the inference.
 
     Returns:
-        The instance segmentation generator, either `TiledUniSAM2InstanceSegmentation` (if tiled)
-        or `UniSAM2InstanceSegmentation`.
+        The instance segmentation generator.
     """
-    cls = TiledUniSAM2InstanceSegmentation if is_tiled else UniSAM2InstanceSegmentation
-    return cls(model, device=device, inference_device=inference_device)
+    return UniSAM2InstanceSegmentation(model, sam_model=sam_model, device=device, inference_device=inference_device)
 
 
 def get_instance_segmentation_generator(
@@ -1443,8 +972,9 @@ def get_instance_segmentation_generator(
     Args:
         model: The SAM2 model, required for the 'amg' and 'apg' modes. For volumetric APG this must
             be the SAM2 video predictor, which propagates the derived prompts through the volume.
-        decoder: The UniSAM2 decoder model, required for the 'ais' and 'apg' modes.
-        is_tiled: Whether to use the tiled segmenter.
+        decoder: The segmentation decoder, required for the 'ais' and 'apg' modes. See `get_decoder`.
+        is_tiled: Whether to use the tiled segmenter. Without effect for 'ais', which takes the tiling
+            as an argument of `initialize`.
         segmentation_mode: One of 'amg', 'ais' or 'apg'. By default 'ais' is used if a decoder is
             given, otherwise 'amg'.
         device: The device the model lives on ('ais' and 'apg' only).
@@ -1493,6 +1023,8 @@ def retile_instance_segmentation_generator(segmenter: AutoSegBase, is_tiled: boo
     Returns:
         The generator matching `is_tiled`.
     """
+    if getattr(segmenter, "_handles_tiling", False):
+        return segmenter
     config = getattr(segmenter, "_generator_config", None)
     if config is None or bool(config["is_tiled"]) == bool(is_tiled):
         return segmenter
@@ -1515,9 +1047,9 @@ def _build_instance_segmentation_generator(
         return get_amg_segmenter(model, is_tiled=is_tiled, **kwargs)
     elif segmentation_mode.lower() == "ais":
         if decoder is None:
-            raise ValueError("The 'ais' segmentation mode requires a UniSAM2 'decoder'.")
+            raise ValueError("The 'ais' segmentation mode requires a segmentation 'decoder'.")
         return get_unisam2_segmentation_generator(
-            decoder, is_tiled=is_tiled, device=device, inference_device=inference_device,
+            decoder, device=device, inference_device=inference_device, sam_model=model,
         )
     elif segmentation_mode.lower() == "apg":
         # Imported here because the APG module builds on this one.
@@ -1527,7 +1059,7 @@ def _build_instance_segmentation_generator(
         from micro_sam.v2.util import get_sam2_image_predictor
 
         if decoder is None:
-            raise ValueError("The 'apg' segmentation mode requires a UniSAM2 'decoder'.")
+            raise ValueError("The 'apg' segmentation mode requires a segmentation 'decoder'.")
         if model is None:
             raise ValueError(
                 "The 'apg' segmentation mode requires a SAM2 'model', which it prompts to turn the "

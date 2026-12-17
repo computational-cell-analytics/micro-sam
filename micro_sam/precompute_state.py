@@ -301,7 +301,105 @@ def _load_ais_state_v2(save_path, key):
     }
 
 
-def open_decoder_predictions(save_path, state_index=None):
+def decoder_prediction_signature(
+    input_, sam_model, decoder, ndim, tile_shape=None, halo=None, z_block=None, z_halo=None, norm_bounds=None,
+):
+    """Get the signature that identifies the decoder predictions for an input.
+
+    Args:
+        input_: The image or volume.
+        sam_model: The SAM2 model that provides the image encoder.
+        decoder: The segmentation decoder.
+        ndim: The number of spatial dimensions (2 or 3).
+        tile_shape: The in-plane tile shape, or None without tiling.
+        halo: The in-plane overlap of the tiles.
+        z_block: The number of slices per decoder block for a volume.
+        z_halo: The number of context slices on each side of a decoder block.
+        norm_bounds: The percentile bounds for the normalization of a volume.
+
+    Returns:
+        The signature as a dictionary that can be stored in Zarr attributes.
+    """
+    from .v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING
+    from .v2.util import _normalization_bounds_digest
+
+    def as_list(value):
+        return None if value is None else [int(v) for v in value]
+
+    return {
+        "data_signature": util._compute_data_signature(input_),
+        "model_name": getattr(sam_model, "model_name", None),
+        "model_hash": getattr(sam_model, "_hash", None),
+        "decoder": getattr(decoder, "checkpoint_hash", None),
+        "tile_shape": as_list(tile_shape),
+        "halo": as_list(halo),
+        "z_block": None if z_block is None else int(z_block),
+        "z_halo": None if z_halo is None else int(z_halo),
+        "normalization": IMAGE_PREPROCESSING if ndim == 2 else VIDEO_PREPROCESSING,
+        "normalization_bounds_digest": _normalization_bounds_digest(norm_bounds) if ndim == 3 else None,
+    }
+
+
+def _prediction_chunks(shape, tile_shape):
+    """Get the chunks for a prediction dataset, with one chunk per channel and per slice.
+
+    Each tile must cover full chunks, so that two writers of the inference pipeline never share a chunk.
+    """
+    def in_plane_chunk(size, tile):
+        if tile is None or tile >= size:
+            return min(size, 512)
+        if tile <= 512:
+            return tile
+        return max(divisor for divisor in range(1, 513) if tile % divisor == 0)
+
+    tiles = (None, None) if tile_shape is None else tile_shape
+    in_plane = tuple(in_plane_chunk(int(size), tile) for size, tile in zip(shape[-2:], tiles))
+    return (1,) * (len(shape) - 2) + in_plane
+
+
+def create_decoder_predictions(save_path, shape, signature, tile_shape=None, state_index=None):
+    """Create the dataset for the decoder predictions in the embedding Zarr.
+
+    The state is not complete until `finish_decoder_predictions` is called.
+
+    Args:
+        save_path: The Zarr path for the predictions.
+        shape: The shape of the predictions, (5, *spatial).
+        signature: The signature of the predictions, see `decoder_prediction_signature`.
+        tile_shape: The in-plane tile shape of the inference, or None without tiling.
+        state_index: The slice index of a per-slice state, or None for the whole image / volume.
+
+    Returns:
+        The empty prediction dataset in float32.
+    """
+    embeddings = util._open_embeddings(save_path, mode="a")
+    group = _get_autoseg_state_group(embeddings, "ais", create=True)
+    key = _autoseg_state_key(state_index)
+    if key in group:
+        del group[key]
+    state_group = group.create_group(key)
+    state_group.attrs["complete"] = False
+    state_group.attrs["signature"] = signature
+    return util._create_dataset_without_data(
+        state_group, "prediction", shape=tuple(int(s) for s in shape), dtype="float32",
+        chunks=_prediction_chunks(shape, tile_shape),
+    )
+
+
+def finish_decoder_predictions(save_path, state_index=None):
+    """Mark the decoder predictions in the embedding Zarr as complete.
+
+    Args:
+        save_path: The Zarr path that holds the predictions.
+        state_index: The slice index of a per-slice state, or None for the whole image / volume.
+    """
+    embeddings = util._open_embeddings(save_path, mode="a")
+    group = _get_autoseg_state_group(embeddings, "ais")
+    group[_autoseg_state_key(state_index)].attrs["complete"] = True
+    _record_autoseg_state(embeddings, "ais", group)
+
+
+def open_decoder_predictions(save_path, state_index=None, signature=None):
     """Open the stored decoder predictions from the embedding Zarr.
 
     The function does not load the predictions into memory.
@@ -309,16 +407,27 @@ def open_decoder_predictions(save_path, state_index=None):
     Args:
         save_path: The Zarr path that holds the predictions.
         state_index: The slice index of a per-slice state, or None for the whole image / volume.
+        signature: The expected signature, see `decoder_prediction_signature`. If it is given, the function
+            returns the predictions only if they are complete and each entry of the signature matches.
 
     Returns:
         The on-disk prediction dataset, shape (5, *spatial), or None if there are no predictions.
     """
+    if not os.path.exists(save_path):
+        return None
     embeddings = util._open_embeddings(save_path, mode="r")
     group = _get_autoseg_state_group(embeddings, "ais")
     key = _autoseg_state_key(state_index)
     if group is None or key not in group:
         return None
-    return group[key]["prediction"]
+    state_group = group[key]
+    if signature is not None:
+        stored = state_group.attrs.get("signature", None)
+        if stored is None or not state_group.attrs.get("complete", False):
+            return None
+        if any(stored.get(name) != value for name, value in signature.items()):
+            return None
+    return state_group["prediction"]
 
 
 def _has_autoseg_state(save_path, mode, state_count=1):
@@ -587,7 +696,7 @@ def _cache_ais_state_v2(
     'save_path=None' to skip caching.
 
     Args:
-        decoder: The UniSAM2 model, loaded via `micro_sam.v2.instance_segmentation.get_unisam2_model`.
+        decoder: The segmentation decoder, loaded via `micro_sam.v2.instance_segmentation.get_decoder`.
         raw: The image data.
         image_embeddings: The (optionally precomputed) image embeddings. When given only the decoder
             is run on them (no encoder pass).
@@ -650,8 +759,8 @@ def _resolve_unisam2_decoder(predictor, checkpoint_path, device):
 
     Uses `micro_sam.v2.instance_segmentation.get_decoder`: a decoder from a custom `checkpoint_path`
     (a joint checkpoint, or a model file with its '<name>_decoder' file next to it), or the registered
-    decoder of a finetuned model (e.g. 'hvit_t_cells'). The decoder reuses the image encoder of the
-    predictor. Thus the function does not download or build the base backbone. Any failure (e.g. an
+    decoder of a finetuned model (e.g. 'hvit_t_cells'). The decoder has no image encoder.
+    Thus the function does not download or build the base backbone. Any failure (e.g. an
     interactive-only checkpoint without a decoder) returns None.
     """
     from .v2.util import FINETUNED_MODELS, has_registered_decoder
@@ -664,9 +773,7 @@ def _resolve_unisam2_decoder(predictor, checkpoint_path, device):
     if checkpoint_path is None and not (model_type in FINETUNED_MODELS and has_registered_decoder(model_type)):
         return None
     try:
-        return get_decoder(
-            model_type, checkpoint=checkpoint_path, device=util.get_device(device), encoder=sam2_model.image_encoder
-        )
+        return get_decoder(model_type, checkpoint=checkpoint_path, device=util.get_device(device))
     except Exception as e:
         print(f"Could not load a UniSAM2 decoder for '{model_type}': {e}")
         return None

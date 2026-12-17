@@ -258,6 +258,11 @@ DEFAULT_HALO = (128, 128)
 DEFAULT_TILE_Z = 4
 DEFAULT_HALO_Z = 2
 
+# Z block and Z halo of the segmentation decoder for volumes. A decoder pass spans the block plus the
+# halo on each side, 10 + 2 * 2 = 14 slices, the number of slices of the decoder training.
+DECODER_Z_BLOCK = 10
+DECODER_Z_HALO = 2
+
 # Encoder batch size per free-VRAM band in GiB, then per backbone, measured end to end. A device
 # uses the largest band it reaches, see BAND_TOLERANCE.
 VRAM_BATCH_SIZES = {
@@ -310,7 +315,7 @@ def _free_vram_gib(device):
     return torch.cuda.mem_get_info(device)[0] / 1024 ** 3
 
 
-def recommend_batch_size(model_type, device, n_jobs=None):
+def recommend_batch_size(model_type, device, n_jobs=None, reserved_gib=0.0):
     """Look up the encoder batch size for a model on a device.
 
     Args:
@@ -319,6 +324,8 @@ def recommend_batch_size(model_type, device, n_jobs=None):
         device: The device the encoder runs on. Non-CUDA devices always get a batch size of one, as
             does a device with less free VRAM than the smallest tabulated band.
         n_jobs: The total number of tiles / slices, to avoid a batch larger than the work.
+        reserved_gib: The VRAM in GiB that the encoder must leave free, for example for the
+            segmentation decoder that runs in the same pass.
 
     Returns:
         The batch size to use, at least one.
@@ -327,7 +334,7 @@ def recommend_batch_size(model_type, device, n_jobs=None):
     if free_gib is None:
         return 1
 
-    band = _band_for(free_gib)
+    band = _band_for(free_gib - reserved_gib)
     if band is None:
         # The smallest entry is calibrated for the smallest band, not below it, so a device that
         # reaches no band stays at one instead of relying on the OOM backoff to recover.
@@ -1006,9 +1013,17 @@ def _write_embedding_signature(
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
 
-def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update):
+def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None):
+    """Compute the embeddings of an image.
+
+    With a `target`, the segmentation decoder runs in the same pass as the encoder and its prediction
+    is written to the target, see `micro_sam.v2.batched_inference._PredictionTarget`.
+    """
     # Check if the embeddings are already cached.
     if save_path is not None and "original_size" in f.attrs:
+        # The decoder needs encoder features that the cache does not hold, so the encoder runs again.
+        if target is not None:
+            _compute_2d(input_, predictor, None, None, pbar_init, pbar_update, target=target)
         # In this case we load the embeddings.
         features = f["features"][:]
         original_size = f.attrs["original_size"]
@@ -1029,7 +1044,17 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update):
     # Otherwise we have to compute the embeddings.
     predictor.reset_predictor()
 
-    encode_image(predictor, to_image(input_))
+    if target is None:
+        encode_image(predictor, to_image(input_))
+    else:
+        from micro_sam.v2.batched_inference import _capture_encoder_output, _model_device
+
+        device = _model_device(predictor.model)
+        with target.on_devices([device]):
+            with _capture_encoder_output(predictor.model) as captured:
+                encode_image(predictor, to_image(input_))
+            prediction = target.decode(device, captured["levels"], captured["image"], predictor._orig_hw[0])
+        target.prediction[:] = prediction[0]
     features = predictor.get_image_embedding().cpu().numpy()
     high_res_features = predictor._features.get("high_res_feats")
     original_size = predictor._orig_hw
@@ -1090,10 +1115,17 @@ def precompute_image_embeddings(
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     pbar_init: Optional[callable] = None,
     pbar_update: Optional[callable] = None,
+    decoder: Optional[torch.nn.Module] = None,
+    prediction=None,
+    z_block: Optional[int] = None,
+    z_halo: Optional[int] = None,
 ):
     """Compute the image embeddings (output of the encoder) for the input.
 
     If 'save_path' is given the embeddings will be loaded/saved in a zarr container.
+
+    With a `decoder`, the segmentation decoder runs in the same encoder pass and writes its prediction to
+    `prediction`. If the embeddings are loaded from `save_path`, the encoder runs again for the prediction.
 
     Args:
         predictor: The SAM2 image or video predictor.
@@ -1122,11 +1154,19 @@ def precompute_image_embeddings(
             share the same bounds, never estimate its own from its own, smaller, biased crop.
         pbar_init: Optional callback to initialize external progress.
         pbar_update: Optional callback to update external progress.
+        decoder: The segmentation decoder, see `micro_sam.v2.instance_segmentation.get_decoder`.
+        prediction: The container for the decoder prediction with shape (5, [Z,] Y, X) in float32.
+            It is a numpy array, a zarr array or a z5py dataset. It is required with a `decoder`.
+        z_block: The number of slices that the decoder processes together for a volume,
+            see `micro_sam.v2.batched_inference.resolve_z_blocking`.
+        z_halo: The number of context slices on each side of a Z block.
 
     Returns:
         An `ImageEmbeddings` resource. Call `close()` when finished or use it as a context manager.
     """
     ndim = input_.ndim if ndim is None else ndim
+    if (decoder is None) != (prediction is None):
+        raise ValueError("Pass both 'decoder' and 'prediction', or neither of them.")
     if tile_shape is not None:
         if halo is None:
             raise ValueError("The 'halo' parameter is required when 'tile_shape' is set.")
@@ -1183,30 +1223,35 @@ def precompute_image_embeddings(
             f.attrs["normalization_bounds_digest"] = _normalization_bounds_digest(norm_bounds)
 
     from micro_sam.util import handle_pbar
-    from micro_sam.v2.batched_inference import _compute_3d, _compute_tiled_2d, _compute_tiled_3d
+    from micro_sam.v2.batched_inference import _compute_3d, _compute_tiled_2d, _compute_tiled_3d, _PredictionTarget
 
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
 
+    target = None
+    if decoder is not None:
+        image_size = int(getattr(predictor, "model", predictor).image_size)
+        target = _PredictionTarget(decoder, prediction, image_size, z_block=z_block, z_halo=z_halo)
+
     resource = ImageEmbeddings({}, store=f, temporary_path=temporary_path, path=save_path)
     if ndim == 2 and tile_shape is None:
-        embeddings = _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update)
+        embeddings = _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=target)
     elif ndim == 2 and tile_shape is not None:
         embeddings = _compute_tiled_2d(
             input_, predictor, in_plane_tile_shape, in_plane_halo, f, save_path, pbar_init, pbar_update,
             batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
+            num_write_workers=num_write_workers, target=target,
         )
     elif ndim == 3 and tile_shape is None:
         embeddings = _compute_3d(
             input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_update,
             batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers, norm_bounds=norm_bounds,
+            num_write_workers=num_write_workers, norm_bounds=norm_bounds, target=target,
         )
     elif ndim == 3 and tile_shape is not None:
         embeddings = _compute_tiled_3d(
             input_, predictor, in_plane_tile_shape, in_plane_halo, f, save_path, pbar_init, pbar_update,
             batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers, norm_bounds=norm_bounds,
+            num_write_workers=num_write_workers, norm_bounds=norm_bounds, target=target,
         )
     else:
         raise ValueError(f"Invalid dimensionality {input_.ndim}, expect 2 or 3 dim data.")
