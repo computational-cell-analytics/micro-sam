@@ -844,7 +844,7 @@ def _rectangle(z, y0, x0, y1, x1):
 
 
 def test_remove_prompts_outside_image():
-    """Only the prompts completely outside of the (4, 16, 24) volume are removed, the others keep their properties."""
+    """The function removes only prompts completely outside of the volume. The other prompts keep their properties."""
     points = point_layer_3d(
         [[1.0, -5.0, 4.0], [1.0, 15.0, 23.0], [1.0, 16.0, 4.0], [1.0, 0.0, 0.0], [4.0, 5.0, 5.0], [-1.0, 5.0, 5.0]],
         ["positive", "negative", "positive", "positive", "positive", "negative"],
@@ -905,5 +905,5 @@ def test_layer_validation_drops_prompts_outside_image(monkeypatch):
 
     assert _widgets._validate_layers(viewer)
     assert len(viewer.layers["point_prompts"].data) == 0
-    assert "Removed 1 prompt(s)" in infos[0]
+    assert "removed 1 prompt(s)" in infos[0]
     assert "No prompts were given" in errors[0]

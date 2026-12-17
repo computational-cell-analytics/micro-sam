@@ -277,7 +277,7 @@ def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
 def remove_prompts_outside_image(viewer: napari.Viewer) -> int:
     """Remove the prompts that lie completely outside of the image, for example from a click next to it.
 
-    A shape that only partly lies outside is kept. The conversion to prompts clips it to the image.
+    The function keeps a shape that is only partly outside. The conversion to prompts clips it to the image.
 
     Args:
         viewer: The napari viewer.

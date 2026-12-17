@@ -1951,7 +1951,7 @@ def _remove_prompts_outside_image(viewer: "napari.viewer.Viewer") -> None:
     """Remove the prompts outside of the image and tell the user about it."""
     n_removed = vutil.remove_prompts_outside_image(viewer)
     if n_removed > 0:
-        show_info(f"Removed {n_removed} prompt(s) outside of the image.")
+        show_info(f"The annotator removed {n_removed} prompt(s) outside of the image.")
 
 
 def _validate_layers(
