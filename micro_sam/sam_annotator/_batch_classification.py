@@ -52,6 +52,10 @@ class ClassificationBatchTask(BatchAnnotatorTask):
     def _set_layers(self, viewer, index):
         """Hook: add or update task-specific layers (e.g. the segmentation layer) for this item."""
 
+    def _select_layers(self, annotator):
+        """Select the layers of the batch in the annotator."""
+        annotator._embedding_widget.fix_image_layer(self.image_layer)
+
     def _compute_legacy_samples(self, index, image, annotations, embeddings, upsampler, classical_features):
         raise NotImplementedError
 
@@ -197,10 +201,11 @@ class ClassificationBatchTask(BatchAnnotatorTask):
     def start(self, viewer, entry, image, embedding_path, index):
         AnnotatorState().batch_item = self._item_key(entry, index)
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
-        viewer.add_image(image, name="image", rgb=image.ndim > self.ndim)
+        self._add_image_layer(viewer, image)
         self._set_layers(viewer, index)
 
         annotator = self.classifier_class(viewer)
+        self._select_layers(annotator)
         annotator._update_image()
 
         state = AnnotatorState()
@@ -245,9 +250,8 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         tile_shape, halo = prepared
         state = AnnotatorState()
         state.batch_item = self._item_key(entry, index)
-        image_layer = viewer.layers["image"]
-        image_layer.rgb = image.ndim > self.ndim
-        image_layer.data = image
+        self.image_layer.rgb = image.ndim > self.ndim
+        self.image_layer.data = image
         self._set_layers(viewer, index)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image()

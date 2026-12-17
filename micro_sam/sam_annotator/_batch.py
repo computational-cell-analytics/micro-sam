@@ -22,6 +22,7 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
+from .util import _add_image_layer
 from ._titles import get_dock_title
 from ..util import prepare_annotation_image, read_cached_tiling
 
@@ -152,6 +153,13 @@ class BatchAnnotatorTask:
 
     #: The spatial dimensionality (2 or 3) that every item is loaded with.
     ndim = None
+
+    #: The napari layer that shows the image of the current item.
+    image_layer = None
+
+    def _add_image_layer(self, viewer, image):
+        """Add the image layer of the batch. The viewer can already contain other image layers."""
+        self.image_layer = _add_image_layer(viewer, image, rgb=image.ndim > self.ndim)
 
     def result_filename(self, entry, index: int) -> str:
         """Return the filename (relative to `output_folder`) of this item's saved result.

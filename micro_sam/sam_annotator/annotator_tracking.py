@@ -496,8 +496,9 @@ def annotator_tracking(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
+    image_layer = vutil._add_image_layer(viewer, image, rgb)
     annotator = AnnotatorTracking(viewer, reset_state=False, ndim=ndim)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
@@ -594,10 +595,11 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
     def start(self, viewer, entry, image, embedding_path, index):
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
-        viewer.add_image(image, name="image", rgb=image.ndim > 3)
-        AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
+        self._add_image_layer(viewer, image)
+        AnnotatorState().image_scale = tuple(self.image_layer.scale)
 
         annotator = AnnotatorTracking(viewer, reset_state=False)
+        annotator._embedding_widget.fix_image_layer(self.image_layer)
         annotator._update_image()
 
         state = AnnotatorState()
@@ -612,9 +614,9 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
         tile_shape, halo = prepared
-        viewer.layers["image"].data = image
+        self.image_layer.data = image
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
-        AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
+        AnnotatorState().image_scale = tuple(self.image_layer.scale)
         annotator._update_image()
         # Restore the result and the lineages if this session saved the video before.
         if index in self.lineages:

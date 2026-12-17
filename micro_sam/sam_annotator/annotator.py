@@ -126,6 +126,7 @@ class Annotator(_AnnotatorBase):
         viewer: "napari.viewer.Viewer",
         ndim: Optional[int] = None,
         reset_state: bool = True,
+        image_layer: Optional["napari.layers.Image"] = None,
     ) -> None:
         """Create the annotator GUI.
 
@@ -133,6 +134,7 @@ class Annotator(_AnnotatorBase):
             viewer: The napari viewer.
             ndim: The number of spatial dimensions (2 or 3). If None, auto-detected from the image.
             reset_state: Whether to reset the annotator state.
+            image_layer: The image layer to select. If None, the first image layer of the viewer is selected.
 
         Raises:
             ValueError: If ndim is invalid or doesn't match the image shape.
@@ -160,6 +162,9 @@ class Annotator(_AnnotatorBase):
 
         # The names of the image handlers that wait for the running background job.
         self._deferred_image_handlers = set()
+
+        if image_layer is not None:
+            self._embedding_widget.select_image_layer(viewer, image_layer)
 
         # Rebuild the annotator if an image with a different dimensionality is selected as input.
         # This handles loading e.g. a 3D image after the widget was opened from the Plugins menu.
@@ -417,8 +422,8 @@ def annotator(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
-    annotator_instance = Annotator(viewer, ndim=ndim, reset_state=False)
+    image_layer = vutil._add_image_layer(viewer, image, rgb)
+    annotator_instance = Annotator(viewer, ndim=ndim, reset_state=False, image_layer=image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     # And initialize the 'committed_objects' with the segmentation result if it was given.
@@ -445,7 +450,7 @@ def annotator(
         from ..visualization import add_decoder_predictions
         layers = add_decoder_predictions(viewer, decoder_predictions)
         sources = [viewer.layers.index(layer) for layer in layers]
-        viewer.layers.move_multiple(sources, viewer.layers.index("image") + 1)
+        viewer.layers.move_multiple(sources, viewer.layers.index(image_layer.name) + 1)
 
     if return_viewer:
         return viewer

@@ -22,7 +22,7 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _sync_embedding_widget
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
@@ -287,10 +287,12 @@ def object_classifier(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
-    viewer.add_labels(util.match_image_shape(segmentation, state.image_shape), name="segmentation")
+    image_layer = _add_image_layer(viewer, image, rgb)
+    segmentation_layer = viewer.add_labels(util.match_image_shape(segmentation, state.image_shape), name="segmentation")
 
     annotator = ObjectClassifier(viewer)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
+    annotator.segmentation_selection.value = segmentation_layer
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
@@ -325,11 +327,12 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
     def __init__(self, *, segmentations, **kwargs):
         super().__init__(**kwargs)
         self.segmentations = segmentations
+        self.segmentation_layer = None
         self.visited_segmentations = {}
 
     def on_leave_item(self, viewer, entry, index):
         # Keep the segmentation, which may be edited or produced in-tool, for going back to this item.
-        self.visited_segmentations[index] = viewer.layers["segmentation"].data.copy()
+        self.visited_segmentations[index] = self.segmentation_layer.data.copy()
         super().on_leave_item(viewer, entry, index)
 
     def _load_segmentation(self, index, shape):
@@ -356,10 +359,14 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
         # Without a segmentation, an empty one, so the objects of the previous item are not carried over.
         if seg is None:
             seg = np.zeros(shape, dtype="uint32")
-        if "segmentation" in viewer.layers:
-            viewer.layers["segmentation"].data = seg
+        if self.segmentation_layer in viewer.layers:
+            self.segmentation_layer.data = seg
         else:
-            viewer.add_labels(seg, name="segmentation")
+            self.segmentation_layer = viewer.add_labels(seg, name="segmentation")
+
+    def _select_layers(self, annotator):
+        super()._select_layers(annotator)
+        annotator.segmentation_selection.value = self.segmentation_layer
 
 
 def batch_object_classifier(

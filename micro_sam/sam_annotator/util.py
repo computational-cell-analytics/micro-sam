@@ -9,6 +9,7 @@ from skimage import draw
 import napari
 
 from .. import util
+from ._state import AnnotatorState
 
 # Green and Red
 LABEL_COLOR_CYCLE = ["#00FF00", "#FF0000"]
@@ -47,6 +48,23 @@ def _validate_sam2_model_type(model_type: str, tool: str) -> None:
         raise ValueError(
             f"The {tool} annotator does not support the model '{model_type}'. Use a (µ)SAM2 model ('hvit_*')."
         )
+
+
+def _add_image_layer(viewer, image, rgb):
+    """Add the image that the tool works on. The viewer can already contain other image layers.
+
+    Args:
+        viewer: The napari viewer.
+        image: The image data.
+        rgb: Whether the last axis of the image is a color axis.
+
+    Returns:
+        The image layer.
+    """
+    layer = viewer.add_image(image, name="image", rgb=rgb)
+    # napari changes the name if the viewer already contains a layer with this name.
+    AnnotatorState().image_name = layer.name
+    return layer
 
 
 def _set_current_property(layer, name, value):

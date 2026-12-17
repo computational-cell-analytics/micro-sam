@@ -2334,6 +2334,18 @@ class EmbeddingWidget(_WidgetBase):
 
         return image_section
 
+    def select_image_layer(self, viewer, image_layer):
+        """Select this layer. The user can change the selection to any other image layer of the viewer."""
+        # By default, the widget offers the layers of the current viewer until it is docked.
+        self.image_selection.choices = lambda widget: [
+            layer for layer in viewer.layers if isinstance(layer, napari.layers.Image)
+        ]
+        self.image_selection.value = image_layer
+
+    def fix_image_layer(self, image_layer):
+        """Offer only this layer in the image selection, also after the layers of the viewer change."""
+        self.image_selection.choices = lambda widget: [image_layer]
+
     def _update_model(self, state, model_type, custom_weights):
         """Show the model of the computed embeddings in the widgets.
 

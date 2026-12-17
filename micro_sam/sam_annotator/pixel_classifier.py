@@ -11,7 +11,7 @@ from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _sync_embedding_widget
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
 from ..classical_features import PIXEL_FEATURES
 from ._batch_classification import ClassificationBatchTask
@@ -127,9 +127,10 @@ def pixel_classifier(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
+    image_layer = _add_image_layer(viewer, image, rgb)
 
     annotator = PixelClassifier(viewer)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
