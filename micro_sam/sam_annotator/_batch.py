@@ -32,7 +32,7 @@ from ..util import prepare_annotation_image, read_cached_tiling
 
 @dataclass(frozen=True)
 class BatchLayer:
-    """A napari image layer as batch entry.
+    """A napari image layer as an entry of a batch.
 
     The name is fixed, so the names of the result files do not change if the user renames the layer.
     """
@@ -42,15 +42,13 @@ class BatchLayer:
 
     @classmethod
     def from_layer(cls, layer):
-        """Create the batch entry for an image layer. The name is also valid as a file name."""
+        """Create the batch entry for an image layer. The name of the entry is a valid file name."""
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", layer.name)
-        return cls(
-            name=name, data=layer.data[0] if layer.multiscale else layer.data, scale=tuple(layer.scale),
-        )
+        return cls(name=name, data=layer.data[0] if layer.multiscale else layer.data, scale=tuple(layer.scale))
 
 
 def get_entry_name(entry):
-    """Return the name of a batch entry for its result files: the layer name or the file name without extension."""
+    """Return the layer name or the file name without extension. The names of the result files contain it."""
     if isinstance(entry, BatchLayer):
         return entry.name
     return os.path.splitext(os.path.basename(entry))[0]
@@ -177,7 +175,7 @@ class BatchAnnotatorTask:
     #: Folder where per-item results are written. Set by the harness before the session starts.
     output_folder = None
 
-    #: Whether the batch inputs are arrays (True) or named entries: files or layers (False). Set by the harness.
+    #: Whether the batch inputs are arrays (True) or file paths and layers (False). The harness sets this.
     have_inputs_as_arrays = False
 
     #: Whether the task supports going back to the previous item.
@@ -284,7 +282,7 @@ def run_batch(
         images: The batch entries (in-memory arrays, file paths or `BatchLayer` objects).
         output_folder: The folder where per-item results are saved.
         task: The task adapter that encodes the task-specific behavior.
-        have_inputs_as_arrays: Whether `images` holds arrays (True) or named entries (False).
+        have_inputs_as_arrays: Whether `images` holds arrays (True) or file paths and layers (False).
         viewer: An optional pre-initialized napari viewer.
         return_viewer: Whether to return the viewer instead of starting the napari event loop.
         skip_done: Whether to skip items whose result already exists in `output_folder`.

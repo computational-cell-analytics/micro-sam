@@ -107,7 +107,7 @@ def test_selected_layers_per_task(make_napari_viewer_proxy, monkeypatch, tmp_pat
 
 @pytest.mark.parametrize("shapes, task, message", [
     ({}, "Segmentation", "No image layer is selected"),
-    ({"a": (64, 64), "b": (4, 64, 64)}, "Segmentation", "not both"),
+    ({"a": (64, 64), "b": (4, 64, 64)}, "Segmentation", "different dimensions"),
     ({"a/b": (64, 64), "A_b": (64, 64)}, "Segmentation", "same result file"),
     ({"a": (64, 64)}, "Tracking", "not supported"),
 ])

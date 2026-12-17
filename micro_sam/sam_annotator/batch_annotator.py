@@ -18,10 +18,10 @@ from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
-from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..util import prepare_annotation_image
-from ._batch import BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch
+from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
+from ._batch import BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
@@ -289,7 +289,7 @@ def _hide_layout_widgets(item):
 
 
 def _get_entry_ndim(entry, ndim):
-    """Get the spatial dimensionality of a `BatchLayer` from its shape, without loading its data."""
+    """Get the spatial dimensionality of a `BatchLayer` from its shape. This does not load the data."""
     image = np.broadcast_to(np.zeros(1, dtype="uint8"), entry.data.shape)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -351,7 +351,7 @@ class BatchAnnotator(widgets._WidgetBase):
         self.input_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         self._content.layout().addLayout(layout)
 
-        # The summary of the selected image layers. The input selector shows either this or the folder options.
+        # The input selector shows either this summary of the selected layers or the folder options.
         self._layers_label = QtWidgets.QLabel()
         self._layers_label.setToolTip(get_tooltip("batch_annotator", "layers"))
         self._layers_label.setWordWrap(True)
@@ -501,14 +501,12 @@ class BatchAnnotator(widgets._WidgetBase):
         return self.input == "Selected Layers"
 
     def _get_selected_layers(self):
-        # In the order of the layer list, from bottom to top, since the selection has no order.
+        # The selection has no order, so use the order of the layer list.
         selection = self._viewer.layers.selection
-        return [
-            layer for layer in self._viewer.layers if isinstance(layer, napari.layers.Image) and layer in selection
-        ]
+        return [layer for layer in self._viewer.layers if isinstance(layer, napari.layers.Image) and layer in selection]
 
     def _update_segmentation_folder_visibility(self):
-        # The order of the layers does not match the segmentations in a folder.
+        # The tool cannot match the layers to the segmentations in a folder.
         self._seg_folder_container.setVisible(self.task in SEGMENTATION_FOLDER_TASKS and not self._use_layers())
 
     def _on_input_changed(self, *args):
@@ -519,7 +517,7 @@ class BatchAnnotator(widgets._WidgetBase):
         self._on_layer_selection_changed()
 
     def _on_layer_selection_changed(self, *args):
-        # Qt raises a RuntimeError if the launcher was closed. The viewer still sends its events.
+        # The viewer still sends events after the user closes the launcher. Then Qt raises a RuntimeError.
         try:
             if not self._use_layers():
                 return
@@ -567,19 +565,19 @@ class BatchAnnotator(widgets._WidgetBase):
         layers = self._get_selected_layers()
         msg = ""
         if not layers:
-            msg += "No image layer is selected in the layer list. "
+            msg += "No image layer is selected. Select the images in the layer list. "
         if self.output_folder is None:
             msg += "The output folder is missing."
         if msg:
             return widgets._generate_message("error", msg)
 
-        # The results are named after the layers. Some file systems ignore the case.
+        # The result files use the names of the layers. Some file systems ignore the case.
         entries = [BatchLayer.from_layer(layer) for layer in layers]
         names = [entry.name.lower() for entry in entries]
         duplicates = [layer.name for layer, name in zip(layers, names) if names.count(name) > 1]
         if duplicates:
             return widgets._generate_message(
-                "error", f"These layers would have the same result file: {', '.join(duplicates)}. Rename them."
+                "error", f"The layers {', '.join(duplicates)} have the same result file. Rename these layers."
             )
 
         # A batch uses one dimensionality for all images.
@@ -593,7 +591,7 @@ class BatchAnnotator(widgets._WidgetBase):
         if len(set(ndims.values())) > 1:
             description = ", ".join(f"{name} ({value}d)" for name, value in ndims.items())
             return widgets._generate_message(
-                "error", f"Select either 2d or 3d images, not both. The selected layers are: {description}."
+                "error", f"The layers have different dimensions: {description}. Select only 2d or only 3d images."
             )
         return False
 
@@ -708,7 +706,7 @@ class BatchAnnotator(widgets._WidgetBase):
             widgets._generate_message("info", message)
             return
 
-        # The batch shows each image in its own layer, so the selected layers would only cover it.
+        # The batch shows the images in its own layer, so hide the selected layers.
         for layer in layers:
             layer.visible = False
 

@@ -22,8 +22,8 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _add_image_layer, _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES

@@ -6,8 +6,8 @@ from skimage.data import binary_blobs
 
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
-from micro_sam.sam_annotator import annotator, annotator_tracking, batch_annotator
 from micro_sam.sam_annotator.annotator_tracking import batch_tracking_annotator
+from micro_sam.sam_annotator import annotator, annotator_tracking, batch_annotator
 from micro_sam.sam_annotator.pixel_classifier import batch_pixel_classifier, pixel_classifier
 from micro_sam.sam_annotator.object_classifier import batch_object_classifier, object_classifier
 
