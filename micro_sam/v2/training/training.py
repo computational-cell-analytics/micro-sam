@@ -1071,13 +1071,22 @@ def _init_sam2_decoder(model, model_type, skip_output_head=False, checkpoint_pat
     from micro_sam.v2.instance_segmentation import find_decoder_checkpoint
     from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, _download_finetuned_sam2_model
 
+    def read_state(path, source):
+        state = load_checkpoint(path)
+        if isinstance(state, dict) and "decoder_config" in state:
+            raise ValueError(
+                f"The decoder of '{source}' is a Hiera-U decoder. The training supports only UNETR decoders. "
+                "Start the training from a base model, for example 'hvit_t', or from a checkpoint with a UNETR decoder."
+            )
+        return read_unisam2_state(state)
+
     if checkpoint_path is not None:
         source = checkpoint_path
-        state = read_unisam2_state(load_checkpoint(checkpoint_path))
+        state = read_state(checkpoint_path, source)
         decoder_path = find_decoder_checkpoint(checkpoint_path) if state is None else None
         if decoder_path is not None:
             source = decoder_path
-            state = read_unisam2_state(load_checkpoint(decoder_path))
+            state = read_state(decoder_path, source)
         if state is None:
             print(f"'{checkpoint_path}' has no decoder, so the decoder starts from random weights.")
             return
@@ -1086,7 +1095,7 @@ def _init_sam2_decoder(model, model_type, skip_output_head=False, checkpoint_pat
             raise ValueError(f"'{model_type}' has no registered decoder to initialize the decoder from.")
         _, _, decoder_path = _download_finetuned_sam2_model(model_type)
         source = model_type
-        state = read_unisam2_state(load_checkpoint(decoder_path))
+        state = read_state(decoder_path, source)
         if state is None:
             raise ValueError(f"The registered decoder of '{model_type}' holds no decoder weights.")
 

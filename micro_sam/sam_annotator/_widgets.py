@@ -71,6 +71,9 @@ LABEL_NAMES = {
 MINOR_LABEL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "per", "the", "to", "with"}
 UPPER_LABEL_WORDS = {"id", "xy"}
 
+# The encoder sizes of all SAM1 and SAM2 backbones. Custom weights can have a size that the dropdown does not offer.
+BACKBONE_SIZE_NAMES = {"t": "tiny", "s": "small", "b": "base", "l": "large", "h": "huge"}
+
 # Margins of the bordered section boxes. All layouts inside a section have no margins.
 GROUP_MARGINS = (8, 8, 8, 8)
 
@@ -2367,8 +2370,8 @@ class EmbeddingWidget(_WidgetBase):
         if custom_weights:  # Whether the user provided a filepath to custom finetuned model weights.
             msg += f"the model located at '{os.path.abspath(custom_weights)}' "
             # The size letter follows the backbone prefix: 'hvit_s...' for SAM2, 'vit_b...' for SAM1.
-            size_key = _model_type[len("hvit_") if _model_type.startswith("hvit_") else len("vit_"):][:1]
-            msg += f"of size '{self._model_size_map.get(size_key, self.model_size)}'."
+            size_key = _model_type.partition("_")[2][:1]
+            msg += f"of size '{BACKBONE_SIZE_NAMES.get(size_key, _model_type)}'."
         else:
             msg += f"the '{self.model_family}' model of size '{self.model_size}'."
         show_info(msg)
