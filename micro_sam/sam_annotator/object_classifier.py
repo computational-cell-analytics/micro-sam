@@ -22,8 +22,8 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _add_image_layer, _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES
@@ -332,7 +332,11 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
 
     def on_leave_item(self, viewer, entry, index):
         # Keep the segmentation, which may be edited or produced in-tool, for going back to this item.
-        self.visited_segmentations[index] = self.segmentation_layer.data.copy()
+        # The user can also select another layer with the segmentation of this item.
+        layer = AnnotatorState().segmentation_selection.value
+        if layer is None or layer.data.shape != self.segmentation_layer.data.shape:
+            layer = self.segmentation_layer
+        self.visited_segmentations[index] = np.array(layer.data)
         super().on_leave_item(viewer, entry, index)
 
     def _load_segmentation(self, index, shape):
@@ -363,6 +367,11 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
             self.segmentation_layer.data = seg
         else:
             self.segmentation_layer = viewer.add_labels(seg, name="segmentation")
+        self.segmentation_layer.scale = AnnotatorState().image_scale
+
+    def _has_targets(self, annotator):
+        segmentation_layer = annotator.segmentation_selection.value
+        return segmentation_layer is not None and bool(segmentation_layer.data.any())
 
     def _select_layers(self, annotator):
         super()._select_layers(annotator)

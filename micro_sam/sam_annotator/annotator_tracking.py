@@ -17,8 +17,8 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..util import prepare_annotation_image
-from ._batch import BatchAnnotatorTask, run_batch
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ._batch import BatchAnnotatorTask, get_entry_name, run_batch
 
 # Cyan (track) and Magenta (division)
 STATE_COLOR_CYCLE = [
@@ -555,7 +555,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
             return f"tracks_{index:05}.tif"
-        return os.path.splitext(os.path.basename(entry))[0] + "_tracks.tif"
+        return get_entry_name(entry) + "_tracks.tif"
 
     def precompute(self, images):
         # The SAM2 video embeddings are computed lazily per video in start/advance. When an embedding
@@ -565,9 +565,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
         os.makedirs(self.embedding_path, exist_ok=True)
         if self.have_inputs_as_arrays:
             return [os.path.join(self.embedding_path, f"tracking_{i:05}.zarr") for i in range(len(images))]
-        return [
-            os.path.join(self.embedding_path, os.path.splitext(os.path.basename(p))[0] + ".zarr") for p in images
-        ]
+        return [os.path.join(self.embedding_path, get_entry_name(entry) + ".zarr") for entry in images]
 
     def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
@@ -596,7 +594,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
     def start(self, viewer, entry, image, embedding_path, index):
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
         self._add_image_layer(viewer, image)
-        AnnotatorState().image_scale = tuple(self.image_layer.scale)
+        self._set_image_scale(entry)
 
         annotator = AnnotatorTracking(viewer, reset_state=False)
         annotator._embedding_widget.fix_image_layer(self.image_layer)
@@ -616,7 +614,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
         tile_shape, halo = prepared
         self.image_layer.data = image
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
-        AnnotatorState().image_scale = tuple(self.image_layer.scale)
+        self._set_image_scale(entry)
         annotator._update_image()
         # Restore the result and the lineages if this session saved the video before.
         if index in self.lineages:
