@@ -12,10 +12,10 @@ The result:
   checkpoint of epoch 57 (HIERA_U_CHECKPOINT) with the 3d parameters of the search on epoch 29 (HIERA_U_PARAMS). In z
   the blocks span the 14 slices of the decoder training (HIERA_U_Z_TILE + 2 * HIERA_U_Z_HALO). The input is
   normalized with the 2nd / 99.9th percentile of the whole volume and segmented in a single in-plane tile, the
-  central one (HIERA_U_SETTINGS). The nuclei are < 1 % of the voxels, so the library default, the 2nd / 98th
-  percentile of every tile and z-slice, has its upper bound in the diffuse signal of some cells. These cells then
-  saturate like a nucleus: they were segmented as one large object, the chromosomes of a dividing nucleus in them
-  were missed, and the bounds differed between the tiles, whose border runs through the center of the embryo.
+  central one (HIERA_U_SETTINGS). The nuclei are < 1 % of the voxels, so the library default at that time, the
+  2nd / 98th percentile of every tile and z-slice, has its upper bound in the diffuse signal of some cells. These
+  cells then saturate like a nucleus: they were segmented as one large object, the chromosomes of a dividing nucleus
+  in them were missed, and the bounds differed between the tiles, whose border runs through the center of the embryo.
 - Post-processing of these nuclei for the dividing cells ('postprocess_nuclei', POSTPROCESSING): after the breakdown
   of the nuclear envelope the stain fills the cell, and the model segments this diffuse signal, with or without the
   chromosomes in it (33 of 8,252 objects), or it misses a compact chromatin mass (18 in 86 time points). An object on
@@ -38,6 +38,15 @@ The choices were made in pilots on TL50, TL250, TL275 and TL475: 'nuclei_pilot' 
 OUTPUT_DIR for the nuclei ('view_huisken_nuclei_pilot.py'), 'cells_pilot' with its README for the cells
 ('pilot_huisken_cells_2p5min.py', 'view_huisken_cells_pilot.py').
 
+The results in OUTPUT_DIR were computed with the library before the integration of the Hiera-U decoder (commit
+38ab4042 on the branch 'new-tracking-analysis'). The script now uses the interface of the library after it. What
+differs from the stored results:
+- The library normalizes a volume with the 2nd / 98th percentile of the whole volume, before with the percentiles of
+  every tile and z-slice. The nuclei use their own percentiles of the volume and 'predict_membrane' normalizes every
+  z-slice itself, as before; the baselines use the default of the library and change with it.
+- The library pads the tiles at the image border by reflection; this affects the tiled baselines.
+- 'hvit_l_cells' now has a Hiera-U decoder, so its baselines are from another decoder than the stored ones.
+
 Usage:
     python segment_huisken_timelapse_2p5min.py --runs nuclei_hiera_u_hvit_t  # the nuclei, one tif per time point
     python segment_huisken_timelapse_2p5min.py --postprocess  # the post-processing of these nuclei (CPU)
@@ -49,12 +58,9 @@ Usage:
 """
 
 import os
-import sys
 import json
 import time
-import shutil
 import argparse
-import tempfile
 
 # Without expandable segments, the Hiera-U blocks of 14 slices do not fit into 10 GB of GPU memory (fragmentation).
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -82,13 +88,8 @@ HIERA_U_PARAMS = os.path.join(
 HIERA_U_Z_TILE, HIERA_U_Z_HALO = 10, 2
 # The settings of the Hiera-U runs per input; an input that is not listed is segmented with the library defaults.
 # 'norm_percentiles': the input is normalized with these percentiles of the whole volume, instead of the 2nd / 98th
-# percentile of every tile and z-slice. 'center_tile': only the central tile is segmented, see 'center_crop'.
+# percentile of the library. 'center_tile': only the central tile is segmented, see 'center_crop'.
 HIERA_U_SETTINGS = {"nuclei": {"norm_percentiles": (2, 99.9), "center_tile": True}}
-# The folder of 'evaluate_decoder.py', which loads the Hiera-U checkpoint ('load_hiera_u'). A job sets it to its
-# frozen copy.
-DECODER_CODE = os.environ.get("HIERA_U_CODE", os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "finetuning", "v2", "decoders"
-))
 
 MODELS = ("hvit_l_cells", "hiera_u_hvit_t")
 INPUTS = ("nuclei", "cells_membrane", "cells_both")
@@ -173,24 +174,32 @@ def center_crop(spatial_shape, tile_shape, halo):
     return tuple(slice((size - n) // 2, (size - n) // 2 + n) for size, n in zip(spatial_shape[1:], sizes))
 
 
-def volume_normalization(volume, percentiles):
-    """The normalization of a tile, channels first, with the percentiles of every channel of the whole volume."""
+def volume_bounds(volume, percentiles):
+    """The percentiles of every channel of the whole volume, as the 'norm_bounds' of the segmenter."""
     channels = volume[..., np.newaxis] if volume.ndim == 3 else volume
     lower, upper = (bound.astype("float32") for bound in np.percentile(channels, percentiles, axis=(0, 1, 2)))
+    return lower, upper
 
-    def normalize(tile):
-        low, high = lower.reshape(-1, 1, 1, 1), upper.reshape(-1, 1, 1, 1)
-        return np.clip((tile - low) / (high - low + 1e-7), 0, 1).astype("float32")
 
-    return normalize, (lower.tolist(), upper.tolist())
+def normalize_slices(volume, percentiles=(2, 98)):
+    """Normalize every z-slice of the volume, (..., Y, X), with its own percentiles."""
+    volume = volume.astype("float32")
+    lower, upper = np.percentile(volume, percentiles, axis=(-2, -1), keepdims=True).astype("float32")
+    return np.clip((volume - lower) / (upper - lower + 1e-7), 0, 1).astype("float32")
+
+
+# The 'norm_bounds' for an input that is already normalized to [0, 1], e.g. with 'normalize_slices'.
+NORMALIZED = (np.float32(0), np.float32(1))
 
 
 def load_hiera_u(device):
-    sys.path.insert(0, os.path.abspath(DECODER_CODE))
-    from evaluate_decoder import load_training_checkpoint, load_decoder_model
-    checkpoint = load_training_checkpoint(HIERA_U_CHECKPOINT)
-    print(f"Hiera-U: {HIERA_U_CHECKPOINT}, epoch {checkpoint['epoch'] + 1}, encoder {checkpoint['encoder_model_type']}")
-    return load_decoder_model(checkpoint, device)
+    """The segmenter with the SAM2 model and the Hiera-U decoder of HIERA_U_CHECKPOINT."""
+    from micro_sam.v2.util import get_sam2_model
+    from micro_sam.v2.instance_segmentation import get_decoder, get_unisam2_segmentation_generator
+    decoder = get_decoder("hvit_t_cells", checkpoint=HIERA_U_CHECKPOINT, device=device)
+    print(f"Hiera-U: {HIERA_U_CHECKPOINT}, encoder {decoder.encoder_model_type}")
+    model = get_sam2_model(decoder.encoder_model_type, device=device)
+    return get_unisam2_segmentation_generator(decoder, model=model, device=device)
 
 
 def load_hiera_u_params():
@@ -225,35 +234,32 @@ class Segmenter:
         """Segment the volume of the input 'inp'. Returns the segmentation, the tiling and the normalization."""
         spatial_shape = volume.shape[:3]
         tile_shape, halo, is_tiled = self.tiling(spatial_shape)
-        norm = "2 / 98 pct per tile and slice"
+        norm = "2 / 98 pct of the volume"
         if self.model == "hvit_l_cells":
             from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
-            embedding_dir = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", tempfile.gettempdir()))
-            try:
-                # No tile_shape / halo: the library resolves its default tiling itself (the same as 'tiling').
-                segmentation = automatic_instance_segmentation(
-                    self.predictor, self.segmenter, input_path=volume,
-                    embedding_path=os.path.join(embedding_dir, "embeddings.zarr"), ndim=3, batch_size=None,
-                    verbose=False,
-                )
-            finally:
-                shutil.rmtree(embedding_dir, ignore_errors=True)
+            # No tile_shape / halo: the library resolves its default tiling itself (the same as 'tiling').
+            segmentation = automatic_instance_segmentation(
+                self.predictor, self.segmenter, input_path=volume, ndim=3, batch_size=None, verbose=False,
+            )
         else:
-            from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
             settings = HIERA_U_SETTINGS.get(inp, {})
-            normalization, crop = None, None
+            norm_bounds, crop = None, None
             if settings.get("norm_percentiles"):
-                normalization, bounds = volume_normalization(volume, settings["norm_percentiles"])
-                norm = f"{settings['norm_percentiles']} pct of the volume = {bounds}"
+                norm_bounds = volume_bounds(volume, settings["norm_percentiles"])
+                norm = (f"{settings['norm_percentiles']} pct of the volume = "
+                        f"{[bound.tolist() for bound in norm_bounds]}")
             if settings.get("center_tile") and is_tiled:
                 crop = (slice(None), *center_crop(spatial_shape, tile_shape, halo))
                 volume = volume[crop]
                 tile_shape, halo = (tile_shape[0], *volume.shape[1:3]), (halo[0], 0, 0)
-            segmenter = get_unisam2_segmentation_generator(self.network, is_tiled=is_tiled, device=self.device)
-            segmenter.initialize(
-                volume, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None, normalization=normalization,
+            # The segmenter takes the in-plane tiling and the z blocks apart; a crop is a single in-plane tile.
+            in_plane = dict(tile_shape=tile_shape[1:], halo=halo[1:]) if is_tiled and crop is None else {}
+            z_blocks = dict(z_block=tile_shape[0], z_halo=halo[0]) if is_tiled else {}
+            self.network.initialize(
+                volume, ndim=3, batch_size=None, norm_bounds=norm_bounds, **in_plane, **z_blocks,
             )
-            segmentation = segmenter.generate(mode="sparse", **self.params)
+            segmentation = self.network.generate(mode="sparse", **self.params)
+            self.network.clear_state()
             if crop is not None:
                 full = np.zeros(spatial_shape, dtype=segmentation.dtype)
                 full[crop] = segmentation
@@ -500,20 +506,22 @@ def run_postprocessing(runs, timepoints):
               f"diffuse objects: {outcomes}, added chromatin: {sum(len(r['added_chromatin']) for r in reports)}")
 
 
-def predict_membrane(network, membrane, device):
-    """The Hiera-U predictions for the membrane channel of the central tile.
+def predict_membrane(network, membrane):
+    """The Hiera-U predictions for the membrane channel of the central tile, as a single in-plane tile.
+
+    Every z-slice is normalized with its own 2nd / 98th percentile: the normalization that CELLS was set with.
 
     Returns:
         The foreground, the three distances and the boundary, (5, Z, Y, X).
     """
     import torch
-    from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
-    tile_shape, halo = (HIERA_U_Z_TILE, *membrane.shape[1:]), (HIERA_U_Z_HALO, 0, 0)
-    segmenter = get_unisam2_segmentation_generator(network, is_tiled=True, device=device)
-    segmenter.initialize(membrane, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None)
+    network.initialize(
+        normalize_slices(membrane), ndim=3, z_block=HIERA_U_Z_TILE, z_halo=HIERA_U_Z_HALO, batch_size=None,
+        norm_bounds=NORMALIZED,
+    )
     # Rounded to float16, as the predictions were stored in the pilot that set CELLS.
-    prediction = segmenter._prediction.astype("float16").astype("float32")
-    del segmenter
+    prediction = network.get_state()["prediction"].astype("float16").astype("float32")
+    network.clear_state()
     torch.cuda.empty_cache()
     return prediction
 
@@ -728,7 +736,7 @@ def run_cell_segmentation(timepoints):
         seeds = nuclei[crop]
         if any(shift):  # The embryo is far from the border of the tile, so nothing wraps around.
             seeds = np.roll(seeds, shift, axis=(1, 2))
-        cells, report = segment_cells(predict_membrane(network, membrane[crop], device), membrane[crop], seeds, params)
+        cells, report = segment_cells(predict_membrane(network, membrane[crop]), membrane[crop], seeds, params)
         segmentation = np.zeros(membrane.shape, dtype="uint32")
         segmentation[crop] = cells
         report = {"timepoint": t, "nuclei_shift_yx": list(shift), **report, "seconds": round(time.time() - start, 1)}

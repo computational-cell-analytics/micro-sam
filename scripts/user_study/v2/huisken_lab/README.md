@@ -63,6 +63,13 @@ python segment_huisken_timelapse_2p5min.py --runs cells_nucleus_watershed_cut_hi
 python track_huisken_timelapse_2p5min.py
 ```
 
+The results were computed with the library before the integration of the Hiera-U decoder (commit 38ab4042 on the
+branch `new-tracking-analysis`). The scripts now use the interface of the library after it, with the same decoder,
+normalization, single tile and z blocks. A run of TL250 with it (2026-12-18) gave the same objects as the stored
+result, with small differences at the object borders: 89 of 89 nuclei and 86 of 86 cells matched at IoU 0.5. The
+baselines are not reproduced: `hvit_l_cells` has another decoder now, and the default normalization and the padding
+of the tiles changed (see the docstring of `segment_huisken_timelapse_2p5min.py`).
+
 ### Viewing
 
 ```
