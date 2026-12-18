@@ -212,7 +212,7 @@ def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkey
 
 
 @pytest.mark.slow
-def test_apg_segmentation(image, tmp_path):
+def test_apg_segmentation(image):
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
     predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, device="cpu", segmentation_mode="apg")
@@ -222,19 +222,6 @@ def test_apg_segmentation(image, tmp_path):
     segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
     assert len(np.unique(segmentation)) > 2
     assert len(encoder_calls) == 1
-
-    # One encoder pass over the four tiles gives the embeddings and the decoder prediction for each block.
-    kwargs = {"ndim": 2, "tile_shape": (128, 128), "halo": (32, 32), "verbose": False}
-    kwargs["decoder_prediction_path"] = str(tmp_path / "predictions.zarr")
-    encoder_calls.clear()
-    tiled = automatic_instance_segmentation(predictor, segmenter, image, **kwargs)
-    assert len(np.unique(tiled)) > 2
-    assert len(encoder_calls) == 4
-
-    # The second call reads the stored embeddings and predictions and runs no encoder.
-    encoder_calls.clear()
-    assert np.array_equal(automatic_instance_segmentation(predictor, segmenter, image, **kwargs), tiled)
-    assert len(encoder_calls) == 0
 
 
 @pytest.mark.slow

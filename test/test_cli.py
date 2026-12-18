@@ -21,7 +21,6 @@ def _cli(*args):
 
 class TestCLI(unittest.TestCase):
     model_type = "vit_t_lm" if util.VIT_T_SUPPORT else "vit_b_lm"
-    default_model_type = "vit_t" if util.VIT_T_SUPPORT else "vit_b"
     tmp_folder = "tmp-files"
 
     def setUp(self):
@@ -96,11 +95,10 @@ class TestCLI(unittest.TestCase):
         # Path to save automatic segmentation outputs.
         out_path = "output.tif"
 
-        # The default mode is AMG for the default model, and AIS for the 'micro-sam' model with a decoder.
-        for args in (["-m", self.default_model_type, "--points_per_side", "4"], ["-m", self.model_type]):
-            _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, *args)
-            self.assertTrue(os.path.exists(out_path))
-            os.remove(out_path)
+        # The default mode is AIS for the 'micro-sam' model with a decoder.
+        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type)
+        self.assertTrue(os.path.exists(out_path))
+        os.remove(out_path)
 
     @pytest.mark.skipif(platform.system() == "Windows", reason="CLI test is not working on windows.")
     def test_parse_shape_turns_tiling_off(self):

@@ -5,7 +5,6 @@ import pytest
 import numpy as np
 from skimage.data import binary_blobs
 
-import torch
 
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import check_layer_initialization
@@ -688,7 +687,7 @@ class TestAutoSegVolumeDispatch:
     off -> only the current slice (2d); on -> the whole volume (3d), segmented slice by slice.
     This is what makes the state caching happen per-slice, on demand."""
 
-    def _dispatch(self, monkeypatch, *, apply_to_volume, current_slice=2, device="cuda"):
+    def _dispatch(self, monkeypatch, *, apply_to_volume, current_slice=2):
         from types import SimpleNamespace
         from micro_sam.sam_annotator import _widgets
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget
@@ -706,18 +705,18 @@ class TestAutoSegVolumeDispatch:
         calls = {}
         progress_events = []
 
-        def fake_run_apg(state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        def fake_run(state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
             calls.update(raw_shape=tuple(raw.shape), ndim=ndim, z=z)
-            for total, description in [(2, "Prompt batches"), (1, "Merge masks")]:
+            for total, description in [(2, "Predict"), (1, "Segment")]:
                 pbar_init(total, description)
                 pbar_update(total)
             return np.zeros(raw.shape if ndim == 3 else raw.shape[-2:], dtype="uint32")
 
         # Duck-typed stand-in so we exercise the '__call__' dispatch without instantiating a QWidget.
         widget = SimpleNamespace(
-            _viewer=viewer, mode="apg", volumetric=True, apply_to_volume=apply_to_volume,
-            with_decoder=True, _is_tracking=False, _run_apg=fake_run_apg,
-            _run_settings=lambda ndim: {"mode": "apg"},
+            _viewer=viewer, mode="sparse", volumetric=True, apply_to_volume=apply_to_volume,
+            with_decoder=True, _is_tracking=False, _run_unisam2=fake_run,
+            _run_settings=lambda ndim: {"mode": "sparse"},
             segmentation_finished=SimpleNamespace(emit=lambda: calls.update(finished=True)),
         )
         widget._show_segmentation = lambda seg, z: AutoSegmentWidget._show_segmentation(widget, seg, z)
@@ -730,11 +729,11 @@ class TestAutoSegVolumeDispatch:
             )
             return SimpleNamespace(), signals
 
-        # A decoder on 'device'; APG on a whole volume is only offered on an accelerator.
-        decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
         monkeypatch.setattr(
             _widgets, "AnnotatorState",
-            lambda: SimpleNamespace(get_image_name=lambda v: "image", decoder=decoder, image_embeddings=None, job=None),
+            lambda: SimpleNamespace(
+                get_image_name=lambda v: "image", decoder=SimpleNamespace(), image_embeddings=None, job=None,
+            ),
         )
         monkeypatch.setattr(_widgets, "_validate_layers", lambda *a, **k: False)
         monkeypatch.setattr(_widgets, "_validate_embeddings", lambda *a, **k: False)
@@ -742,12 +741,11 @@ class TestAutoSegVolumeDispatch:
         monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", fake_pbar)
 
         AutoSegmentWidget.__call__(widget)
-        if calls:
-            assert calls.pop("finished") is True
-            assert [event for event in progress_events if event[0] != "description"] == [
-                ("reset", ()), ("total", (2,)), ("update", (2,)),
-                ("reset", ()), ("total", (1,)), ("update", (1,)), ("stop", ()),
-            ]
+        assert calls.pop("finished") is True
+        assert [event for event in progress_events if event[0] != "description"] == [
+            ("reset", ()), ("total", (2,)), ("update", (2,)),
+            ("reset", ()), ("total", (1,)), ("update", (1,)), ("stop", ()),
+        ]
         return calls
 
     def test_apply_to_volume_off_runs_current_slice_only(self, monkeypatch):
@@ -763,107 +761,6 @@ class TestAutoSegVolumeDispatch:
         assert calls["z"] is None
         assert calls["raw_shape"] == (5, 16, 16)
 
-    @pytest.mark.parametrize("apply_to_volume", [False, True])
-    def test_apg_on_a_volume_is_refused_on_the_cpu(self, monkeypatch, apply_to_volume):
-        """Volumetric data rules APG out on the CPU as a whole - the current slice included, since
-        it is the data kind and not the individual run that decides."""
-        from micro_sam.sam_annotator import _widgets
-
-        messages = []
-        monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: messages.append((kind, msg)))
-        calls = self._dispatch(monkeypatch, apply_to_volume=apply_to_volume, device="cpu")
-
-        assert calls == {}  # the run never starts
-        assert len(messages) == 1
-        kind, msg = messages[0]
-        assert kind == "error"
-        assert "CPU" in msg
-
-
-class TestApgAvailability:
-    """APG prompts the video predictor, so the annotator offers it for volumetric data and for
-    tracking only on an accelerator. A plain 2d image runs it anywhere. The restriction is the
-    annotator's; the backend runs wherever it is pointed (see test_v2_automatic_prompt_generation)."""
-
-    def _state(self, device, embeddings=None):
-        from types import SimpleNamespace
-
-        decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
-        return SimpleNamespace(decoder=decoder, image_embeddings=embeddings or {"input_size": (8, 8)})
-
-    @pytest.mark.parametrize("device, volumetric, is_tracking, is_tiled, reasons", [
-        ("cpu", False, False, False, None),  # a plain 2d image runs anywhere
-        # An indexed device ('cuda:1') must be recognized just like the bare one.
-        ("cuda:1", True, False, False, None),
-        ("mps", True, True, False, None),
-        ("cuda", True, False, True, None),
-        # The error says what to use instead.
-        ("cpu", True, False, False, ("CPU", "volumetric data", "'sparse' or 'dense'")),
-        ("cpu", True, True, False, ("CPU", "tracking")),
-        ("cpu", True, False, True, ("CPU",)),
-    ])
-    def test_apg_error(self, device, volumetric, is_tracking, is_tiled, reasons):
-        from micro_sam.sam_annotator._widgets import _apg_error
-
-        # Tiled embeddings have no top-level 'input_size'.
-        state = self._state(device, embeddings={"input_size": None} if is_tiled else None)
-        error = _apg_error(state, volumetric=volumetric, is_tracking=is_tracking)
-        if reasons is None:
-            assert error is None
-        else:
-            assert all(reason in error for reason in reasons)
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-class TestApgModeIsHiddenOnCpu:
-    """A mode that cannot run is not offered: on the CPU the dropdown drops APG for volumetric data
-    and for tracking. The device is only known once the model is loaded, so the list is rebuilt by
-    the sync that runs after 'Compute Embeddings'."""
-
-    def _load_decoder(self, device):
-        """Put a decoder on 'device' into the state, as computing the embeddings would."""
-        from types import SimpleNamespace
-        from micro_sam.sam_annotator._state import AnnotatorState
-
-        state = AnnotatorState()
-        state.decoder = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]))
-        return state
-
-    def _choices(self, widget):
-        return [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
-
-    def test_the_tracking_widget_drops_apg_on_the_cpu(self, qtbot):
-        from micro_sam.sam_annotator._widgets import AutoTrackWidget
-
-        widget = AutoTrackWidget(viewer=None, with_decoder=True, volumetric=True)
-        qtbot.addWidget(widget)
-        self._load_decoder("cpu")
-        widget._reset_segmentation_mode(True)
-
-        assert self._choices(widget) == ["sparse", "dense"]
-        assert widget.mode == "sparse"
-
-    def test_switching_the_device_puts_apg_back(self, make_napari_viewer_proxy):
-        """Recomputing on a GPU after a CPU run must offer APG again, even though the decoder
-        availability did not change."""
-        viewer = make_napari_viewer_proxy()
-        autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
-        # Before the model is loaded the device is unknown, so APG is still offered.
-        assert "apg" in self._choices(autoseg)
-
-        self._load_decoder("cpu")
-        autoseg._reset_segmentation_mode(True)
-        assert self._choices(autoseg) == ["sparse", "dense"]
-        assert autoseg.mode == "sparse"  # the default falls back to the first mode that can run
-        assert autoseg.run_button.isEnabled() is True  # sparse and dense still work on the CPU
-
-        self._load_decoder("cuda")
-        autoseg._reset_segmentation_mode(True)
-        assert self._choices(autoseg) == ["apg", "sparse", "dense"]
-        assert autoseg.mode == "apg"
-        viewer.close()
-
 
 class _Decoder:
     model_type = "hvit_t"
@@ -873,17 +770,13 @@ class _Decoder:
         yield SimpleNamespace(device="cpu")
 
 
-def _autoseg_widget_stand_in(*method_names):
-    """A stand-in for the automatic segmentation widget, with the given methods of the widget bound to it."""
+def _autoseg_widget_stand_in():
+    """A stand-in for the automatic segmentation widget, with the prediction cache of the widget."""
     from types import MethodType, SimpleNamespace
     from micro_sam.sam_annotator._widgets import AutoSegmentWidget
 
-    widget = SimpleNamespace(
-        volumetric=False, _segmenter=None, _segmenter_key=None, _proposals=None, _proposals_key=None,
-        _prediction=None, _prediction_key=None,
-    )
-    for name in ("_release_segmenter", "_get_prediction", *method_names):
-        setattr(widget, name, MethodType(getattr(AutoSegmentWidget, name), widget))
+    widget = SimpleNamespace(volumetric=False, _prediction=None, _prediction_key=None)
+    widget._get_prediction = MethodType(AutoSegmentWidget._get_prediction, widget)
     return widget
 
 
@@ -953,247 +846,52 @@ class TestAutoSegStatePersistence:
         assert [int(result.max()) for result in results] == [1, 1, 0]  # The size filter removes the object.
 
 
-@pytest.mark.parametrize("z", [None, 3])
-def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
-    from types import SimpleNamespace
-
-    import micro_sam.precompute_state as precompute_state
-    import micro_sam.v2.instance_segmentation as instance_segmentation
-    from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-
-    calls = {"factory": 0}
-    prediction = np.ones((5, 8, 8), dtype="float32")
-
-    class PromptGenerator:
-        def __init__(self):
-            self.propose_calls = 0
-            self.set_state_calls = 0
-
-        def set_state(self, state):
-            self.set_state_calls += 1
-            self.state = state
-
-        def propose(self, **kwargs):
-            self.propose_calls += 1
-            self.propose_kwargs = kwargs
-            return ["proposal"]
-
-        def select(self, proposals, **kwargs):
-            self.proposals = proposals
-            self.select_kwargs = kwargs
-            return np.ones((8, 8), dtype="uint32")
-
-        def clear_state(self):
-            pass
-
-    prompt_generator = PromptGenerator()
-
-    def stored_predictions(predictor, decoder, raw, ndim, save_path, state_index=None, **kwargs):
-        # A slice of a volume has its own prediction, which uses the preprocessing of the volume.
-        assert (ndim, state_index) == ((2, None) if z is None else (3, z))
-        return (prediction if z is None else {z: prediction}), None
-
-    def fake_factory(**kwargs):
-        calls["factory"] += 1
-        assert kwargs["segmentation_mode"] == "apg" and kwargs["is_tiled"] is False
-        return prompt_generator
-
-    monkeypatch.setattr(precompute_state, "get_decoder_predictions", stored_predictions)
-    monkeypatch.setattr(instance_segmentation, "get_instance_segmentation_generator", fake_factory)
-
-    image_embeddings = {
-        "features": np.zeros((1, 4, 8, 8), dtype="float32"),
-        "input_size": 1024,
-        "original_size": (8, 8),
-    }
-    state = SimpleNamespace(
-        predictor=SimpleNamespace(model=object(), model_type="hvit_t_cells"),
-        decoder=_Decoder(), image_embeddings=image_embeddings, inference_devices=None,
-        data_signature="image", widgets={}, embedding_path=None,
-    )
-    widget = _autoseg_widget_stand_in()
-    settings = {
-        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "tile_shape": None, "halo": None, "norm_bounds": None,
-        "apg": {}, "apg_propose": {"candidate_threshold": 1.5}, "apg_select": {"score_threshold": 0.6},
-    }
-
-    stages, updates = [], []
-
-    def pbar_init(total, description):
-        stages.append((total, description))
-
-    raw = np.zeros((8, 8)) if z is None else np.zeros((5, 8, 8))
-    result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
-    )
-    second_result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
-    )
-
-    # The generator gets the stored prediction and the embeddings of the tool, and no model runs.
-    assert calls == {"factory": 1}
-    assert prompt_generator.set_state_calls == 1
-    assert prompt_generator.state["prediction"] is prediction
-    assert prompt_generator.state["image_embeddings"] is image_embeddings
-    assert prompt_generator.state.get("i") == z
-    assert prompt_generator.propose_calls == 1
-    assert prompt_generator.propose_kwargs["pbar_init"] is pbar_init
-    assert prompt_generator.propose_kwargs["pbar_update"] == updates.append
-    assert stages == [(1, "APG: merging masks")] * 2
-    assert updates == [1, 1]
-    assert prompt_generator.select_kwargs == {"score_threshold": 0.6}
-    assert np.array_equal(result, second_result)
-
-    # Rebuilding APG after a mode switch regenerates the prompts.
-    widget._release_segmenter()
-    third_result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
-    )
-
-    assert calls == {"factory": 2}
-    assert prompt_generator.propose_calls == 2
-    assert np.array_equal(result, third_result)
-
-
-@pytest.mark.parametrize("ndim, z", [(2, None), (2, 3), (3, None)])
-def test_tiled_apg_widget_hands_the_stored_state_to_the_generator(monkeypatch, ndim, z):
-    from types import SimpleNamespace
-
-    import micro_sam.precompute_state as precompute_state
-    import micro_sam.v2.instance_segmentation as instance_segmentation
-    from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-
-    calls = {"factory": 0, "set_state": 0, "generate": 0}
-    prediction = object()
-
-    class TiledPromptGenerator:
-        def set_state(self, state):
-            calls["set_state"] += 1
-            self.state = state
-
-        def generate(self, **kwargs):
-            calls["generate"] += 1
-            self.generate_kwargs = kwargs
-            return np.ones((8, 8), dtype="uint32")
-
-        def clear_state(self):
-            pass
-
-    prompt_generator = TiledPromptGenerator()
-
-    def fake_factory(**kwargs):
-        calls["factory"] += 1
-        assert kwargs["is_tiled"] is True and kwargs["ndim"] == ndim
-        assert kwargs["segmentation_mode"] == "apg"
-        return prompt_generator
-
-    monkeypatch.setattr(
-        precompute_state, "get_decoder_predictions",
-        lambda *args, state_index=None, **kwargs: ((prediction if z is None else {z: prediction}), None),
-    )
-    monkeypatch.setattr(instance_segmentation, "get_instance_segmentation_generator", fake_factory)
-
-    image_embeddings = {"features": SimpleNamespace(attrs={"tile_shape": (4, 4), "halo": (1, 1)}), "input_size": None}
-    state = SimpleNamespace(
-        predictor=SimpleNamespace(model=object(), model_type="hvit_t_cells"),
-        decoder=_Decoder(), image_embeddings=image_embeddings, inference_devices=None,
-        data_signature="image", widgets={}, embedding_path=None,
-    )
-    widget = _autoseg_widget_stand_in()
-    settings = {
-        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "tile_shape": (4, 4), "halo": (1, 1), "norm_bounds": None,
-        "apg": {"candidate_threshold": 1.5, "score_threshold": 0.6},
-    }
-
-    def pbar_init(total, desc):
-        pass
-
-    def pbar_update(n):
-        pass
-
-    # A volume of 12 slices is stitched from blocks with the default depth of 10 slices and a halo of 2 slices.
-    raw = np.zeros((8, 8), dtype="uint8") if (ndim == 2 and z is None) else np.zeros((12, 8, 8), dtype="uint8")
-    for _ in range(2):
-        AutoSegmentWidget._run_apg(
-            widget, state, raw, ndim=ndim, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
-        )
-
-    assert calls == {"factory": 1, "set_state": 1, "generate": 2}
-    # The blocks read the embeddings and the prediction. A slice of a volume passes its index.
-    generator_state = dict(prompt_generator.state)
-    image = generator_state.pop("image")
-    assert image is raw if z is None else np.shares_memory(image, raw) and image.shape == (8, 8)
-    tiling = {"tile_shape": (10, 4, 4), "halo": (2, 1, 1)} if ndim == 3 else {"tile_shape": (4, 4), "halo": (1, 1)}
-    assert generator_state == {
-        "ndim": ndim, **tiling, "image_embeddings": image_embeddings, "prediction": prediction, "i": z,
-    }
-    assert prompt_generator.generate_kwargs == {
-        "candidate_threshold": 1.5, "score_threshold": 0.6,
-        "pbar_init": pbar_init, "pbar_update": pbar_update,
-    }
-
-
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 class TestAutoSegDefaultMode:
     """The default automatic-segmentation mode reflects the default model's decoder availability."""
 
-    @pytest.mark.parametrize("device, expected", [("cpu", "sparse"), ("cuda", "apg")])
-    def test_autoseg_default_for_decoder_model(self, make_napari_viewer_proxy, monkeypatch, device, expected):
-        from micro_sam.sam_annotator import _widgets
-        monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or device)
-        # Before embeddings are computed, choose the default for the available hardware.
+    def test_autoseg_default_for_decoder_model(self, make_napari_viewer_proxy):
         viewer = make_napari_viewer_proxy()
         widget = Annotator(viewer, ndim=2)
         autoseg = widget._widgets["autosegment"]
         assert autoseg.with_decoder is True
-        assert autoseg.mode == expected
-        assert autoseg.mode_dropdown.currentText() == expected
+        assert autoseg.mode == "sparse"
+        assert autoseg.mode_dropdown.currentText() == "sparse"
         choices = [autoseg.mode_dropdown.itemText(i) for i in range(autoseg.mode_dropdown.count())]
-        assert choices == (["sparse", "apg", "dense"] if device == "cpu" else ["apg", "sparse", "dense"])
-        parameter = "density_threshold_param" if expected == "sparse" else "candidate_threshold_param"
-        assert hasattr(autoseg, parameter)
+        assert choices == ["sparse", "dense"]
+        assert hasattr(autoseg, "density_threshold_param")
         viewer.close()
 
-    def test_autoseg_is_disabled_without_a_decoder(self, make_napari_viewer_proxy, monkeypatch):
-        # Every mode runs off the decoder predictions - AMG is not offered in the annotator - so a
-        # model without a decoder disables the run button instead of falling back to another mode.
+    def test_autoseg_is_disabled_without_a_decoder(self, make_napari_viewer_proxy):
+        # Every mode runs off the decoder predictions - AMG and APG are not offered in the annotator - so
+        # a model without a decoder disables the run button instead of falling back to another mode.
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-        from micro_sam.sam_annotator import _widgets
-        monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or "cuda")
 
         viewer = make_napari_viewer_proxy()
         autoseg = AutoSegmentWidget(viewer, with_decoder=False, volumetric=False)
         choices = [autoseg.mode_dropdown.itemText(i) for i in range(autoseg.mode_dropdown.count())]
-        assert choices == ["apg", "sparse", "dense"]  # never 'amg'
-        assert autoseg.mode == "apg"
+        assert choices == ["sparse", "dense"]  # never 'amg' or 'apg'
+        assert autoseg.mode == "sparse"
         assert autoseg.run_button.isEnabled() is False
 
         autoseg._reset_segmentation_mode(True)
-        assert autoseg.mode == "apg"
+        assert autoseg.mode == "sparse"
         assert autoseg.run_button.isEnabled() is True
 
         autoseg._reset_segmentation_mode(False)
         assert autoseg.run_button.isEnabled() is False
         viewer.close()
 
-    def test_loaded_model_selects_the_default_parameters(self, make_napari_viewer_proxy, monkeypatch):
+    def test_loaded_model_selects_the_default_parameters(self, make_napari_viewer_proxy):
         # The defaults differ per backbone, so loading another model has to rebuild the settings with its values.
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-        from micro_sam.sam_annotator import _widgets
-        from micro_sam.v2.automatic_prompt_generation import default_prompt_generation
         from micro_sam.v2.postprocessing import default_postprocessing
-        monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or "cuda")
 
         viewer = make_napari_viewer_proxy()
         autoseg = AutoSegmentWidget(viewer, with_decoder=True, volumetric=False)
         autoseg._reset_segmentation_mode(True, model_type="hvit_l_cells")
-        assert autoseg.mode == "apg"
-        defaults = default_prompt_generation("hvit_l_cells", is_volume=False)
-        assert autoseg.min_object_size_param.value() == defaults["min_size"]
-        assert autoseg.score_threshold_param.value() == pytest.approx(defaults["score_threshold"])
-
-        autoseg.mode_dropdown.setCurrentText("sparse")
+        assert autoseg.mode == "sparse"
         defaults = default_postprocessing("hvit_l_cells", "sparse")
         assert autoseg.min_object_size == defaults["min_size"]
         for name in ("foreground_threshold", "density_threshold", "sigma", "n_iter", "dt"):
@@ -1207,7 +905,7 @@ class TestAutoSegDefaultMode:
 
     def test_running_without_a_decoder_reports_the_reason(self, make_napari_viewer_proxy, monkeypatch):
         # Clicking run anyway (the button can be enabled from a stale decoder state) explains why
-        # nothing happens rather than falling back to AMG.
+        # nothing happens rather than falling back to another method.
         from micro_sam.sam_annotator import _widgets
         from micro_sam.sam_annotator._state import AnnotatorState
 
@@ -1226,69 +924,25 @@ class TestAutoSegDefaultMode:
         assert "decoder" in msg
         viewer.close()
 
-    def test_apg_controls_use_backend_defaults(self, make_napari_viewer_proxy):
-        from micro_sam.v2.automatic_prompt_generation import DEFAULT_PROMPT_GENERATION, default_prompt_generation
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        autoseg = widget._widgets["autosegment"]
-        autoseg.mode_dropdown.setCurrentText("apg")
-
-        defaults = default_prompt_generation(DEFAULT_MODEL, is_volume=False)
-        assert autoseg.mode == "apg"
-        assert autoseg.candidate_threshold_param.value() == defaults["candidate_threshold"]
-        assert autoseg.foreground_threshold_param.value() == defaults["foreground_threshold"]
-        assert autoseg.min_candidate_size_param.value() == defaults["min_candidate_size"]
-        assert autoseg.score_threshold_param.value() == defaults["score_threshold"]
-        assert autoseg.max_overlap_param.value() == defaults["max_overlap"]
-        assert autoseg.min_object_size_param.value() == defaults["min_size"]
-        assert autoseg.multimasking_checkbox.isChecked() == DEFAULT_PROMPT_GENERATION["multimasking"]
-        assert autoseg.refine_with_box_prompts_checkbox.isChecked() == (defaults["refinement"] == "boxes")
-        viewer.close()
-
-    def test_volumetric_apg_controls_build_generate_kwargs(self, make_napari_viewer_proxy):
-        from micro_sam.v2.automatic_prompt_generation import DEFAULT_PROMPT_GENERATION, default_prompt_generation
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=3)
-        autoseg = widget._widgets["autosegment"]
-        autoseg.mode_dropdown.setCurrentText("apg")
-
-        # A volume run uses the 3d defaults, like the automatic segmentation CLI and API.
-        autoseg.apply_to_volume_checkbox.setChecked(True)
-        defaults_3d = default_prompt_generation(DEFAULT_MODEL, is_volume=True)
-        kwargs = autoseg._apg_kwargs(ndim=3)
-        for key in (
-            "candidate_threshold", "foreground_threshold", "min_candidate_size", "score_threshold", "max_overlap",
-            "min_size", "sigma",
-        ):
-            assert kwargs[key] == pytest.approx(defaults_3d[key]), key
-        assert kwargs["refinement"] == defaults_3d["refinement"]
-        assert kwargs["n_objects_per_pass"] == DEFAULT_PROMPT_GENERATION["n_objects_per_pass"]
-        assert kwargs["early_stop_patience"] == DEFAULT_PROMPT_GENERATION["early_stop_patience"]
-
-        autoseg.early_stop_patience_param.setValue(3)
-        assert autoseg._apg_kwargs(ndim=3)["early_stop_patience"] == 3
-        viewer.close()
-
-    def test_apply_to_volume_switches_between_slice_and_volume_apg_parameters(self, make_napari_viewer_proxy):
+    def test_apply_to_volume_switches_between_slice_and_volume_parameters(self, make_napari_viewer_proxy):
         """A slice run and a volume run start from their own defaults and keep their own edits."""
-        from micro_sam.v2.automatic_prompt_generation import default_prompt_generation
+        from micro_sam.v2.postprocessing import default_postprocessing
 
         viewer = make_napari_viewer_proxy()
         autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
-        autoseg.mode_dropdown.setCurrentText("apg")
-        defaults_2d = default_prompt_generation(DEFAULT_MODEL, is_volume=False)
-        defaults_3d = default_prompt_generation(DEFAULT_MODEL, is_volume=True)
+        assert autoseg.mode == "sparse"
+        defaults_2d = default_postprocessing(DEFAULT_MODEL, "sparse", is_volume=False)
+        defaults_3d = default_postprocessing(DEFAULT_MODEL, "sparse", is_volume=True)
+        assert defaults_2d["min_size"] != defaults_3d["min_size"]
 
         def shown():
             return (
-                autoseg.candidate_threshold_param.value(), autoseg.min_object_size_param.value(),
-                autoseg.sigma_param.value(), autoseg.candidate_threshold_high_row.isVisibleTo(autoseg),
+                autoseg.density_threshold_param.value(), autoseg.min_object_size_param.value(),
+                autoseg.sigma_param.value(),
             )
 
-        slice_defaults = (defaults_2d["candidate_threshold"], defaults_2d["min_size"], defaults_2d["sigma"], False)
-        volume_defaults = (defaults_3d["candidate_threshold"][0], defaults_3d["min_size"], defaults_3d["sigma"], True)
+        slice_defaults = (defaults_2d["density_threshold"], defaults_2d["min_size"], defaults_2d["sigma"])
+        volume_defaults = (defaults_3d["density_threshold"], defaults_3d["min_size"], defaults_3d["sigma"])
         assert shown() == pytest.approx(slice_defaults)
 
         autoseg.apply_to_volume_checkbox.setChecked(True)
@@ -1297,35 +951,11 @@ class TestAutoSegDefaultMode:
 
         autoseg.apply_to_volume_checkbox.setChecked(False)
         assert shown() == pytest.approx(slice_defaults)
-        assert autoseg._apg_kwargs(ndim=2)["min_size"] == defaults_2d["min_size"]
+        assert autoseg._postproc_kwargs()["min_size"] == defaults_2d["min_size"]
 
         autoseg.apply_to_volume_checkbox.setChecked(True)  # the volume edit is still there
-        assert shown() == pytest.approx((volume_defaults[0], 77, volume_defaults[2], True))
-        assert autoseg._apg_kwargs(ndim=3)["min_size"] == 77
-        viewer.close()
-
-    def test_apg_kwargs_split_matches_propose_and_select(self, make_napari_viewer_proxy):
-        """The 2d run calls 'propose' and 'select' separately, so each must get exactly its own
-        arguments and the two together must still cover everything 'generate' was given."""
-        import inspect
-
-        from micro_sam.v2.automatic_prompt_generation import AutomaticPromptGenerator
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        autoseg = widget._widgets["autosegment"]
-        autoseg.mode_dropdown.setCurrentText("apg")
-
-        propose_kwargs = autoseg._apg_propose_kwargs()
-        select_kwargs = autoseg._apg_select_kwargs()
-
-        propose_params = set(inspect.signature(AutomaticPromptGenerator.propose).parameters) - {"self"}
-        select_params = set(inspect.signature(AutomaticPromptGenerator.select).parameters) - {"self", "proposals"}
-        assert set(propose_kwargs) <= propose_params
-        assert set(select_kwargs) == select_params
-
-        # Together they are what the single-call form would have passed.
-        assert set(propose_kwargs) | set(select_kwargs) == set(autoseg._apg_kwargs(ndim=2))
+        assert shown() == pytest.approx((volume_defaults[0], 77, volume_defaults[2]))
+        assert autoseg._postproc_kwargs()["min_size"] == 77
         viewer.close()
 
     def test_commit_settings_cover_every_mode(self, make_napari_viewer_proxy):
@@ -1341,7 +971,7 @@ class TestAutoSegDefaultMode:
         autoseg = widget._widgets["autosegment"]
         state = AnnotatorState()
 
-        for mode in ("apg", "sparse", "dense"):
+        for mode in ("sparse", "dense"):
             autoseg.mode_dropdown.setCurrentText(mode)
             for apply_to_volume in (False, True):
                 autoseg.apply_to_volume = apply_to_volume
@@ -1357,28 +987,20 @@ class TestAutoSegDefaultMode:
     def test_embedding_recompute_clears_cached_prediction(self):
         from types import SimpleNamespace
 
-        from micro_sam.sam_annotator._widgets import EmbeddingWidget
-
         from types import MethodType
 
-        from micro_sam.sam_annotator._widgets import AutoSegmentWidget
+        from micro_sam.sam_annotator._widgets import AutoSegmentWidget, EmbeddingWidget
 
-        autosegment = SimpleNamespace(
-            _segmenter=None, _segmenter_key=object(), _prediction=object(), _prediction_key=object(),
-        )
-        autosegment._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, autosegment)
+        autosegment = SimpleNamespace(_prediction=object(), _prediction_key=object())
         autosegment._drop_prediction = MethodType(AutoSegmentWidget._drop_prediction, autosegment)
         state = SimpleNamespace(widgets={"autosegment": autosegment})
         EmbeddingWidget._clear_autosegment_cache(state)
-        assert autosegment._segmenter is None
-        assert autosegment._segmenter_key is None
         # The prediction belongs to the embeddings that were just replaced.
         assert autosegment._prediction is None
         assert autosegment._prediction_key is None
 
 
-@pytest.mark.parametrize("mode", ["apg", "sparse"])
-def test_tracking_progress_handles_apg_stages(monkeypatch, run_jobs_inline, mode):
+def test_tracking_progress_counts_the_frames(monkeypatch, run_jobs_inline):
     from types import SimpleNamespace
     from micro_sam.sam_annotator import _widgets
 
@@ -1412,56 +1034,17 @@ def test_tracking_progress_handles_apg_stages(monkeypatch, run_jobs_inline, mode
         for _ in z:
             pbar_update(1)
 
-    def segment(state, raw, ndim, frame_id, settings, pbar_init=None, pbar_update=None):
+    def segment(state, raw, ndim, frame_id, settings):
         assert predicted_frames == [0, 1] and ndim == 2
-        # Only APG reports stages for a frame.
-        assert (pbar_init is not None) == (mode == "apg")
-        for total, description in [(3, "APG: prompting batches"), (1, "APG: merging masks")] if mode == "apg" else []:
-            pbar_init(total, description)
-            for _ in range(total):
-                pbar_update(1)
         return np.zeros(raw.shape[1:], dtype="uint32")
 
     widget = SimpleNamespace(
-        mode=mode, _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
-        _get_prediction=predict, _run_apg=segment, _run_unisam2=segment,
-        _run_settings=lambda ndim: {"mode": mode},
+        mode="sparse", _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
+        _get_prediction=predict, _run_unisam2=segment,
+        _run_settings=lambda ndim: {"mode": "sparse"},
         _empty_tracking_warning=lambda: None,
     )
     _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)
     assert bar.closed
-    if mode == "apg":
-        assert "Frame 2/2 - APG: prompting batches" in descriptions
-        assert bar.n == bar.total == 1
-    else:
-        assert bar.n == bar.total == 2
-
-
-@pytest.mark.parametrize("accelerator", ["cuda", "mps"])
-def test_2d_autoseg_default_follows_loaded_device(qtbot, monkeypatch, accelerator):
-    from types import SimpleNamespace
-    from micro_sam.sam_annotator import _widgets
-    from micro_sam.sam_annotator._state import AnnotatorState
-
-    # An accelerator is available, but the user can explicitly load the model on CPU.
-    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or accelerator)
-    widget = _widgets.AutoSegmentWidget(viewer=None, with_decoder=True, volumetric=False)
-    qtbot.addWidget(widget)
-    assert widget.mode == "apg"
-
-    for device, expected in [("cpu", "sparse"), (accelerator, "apg"), ("cpu", "sparse")]:
-        AnnotatorState().decoder = SimpleNamespace(
-            parameters=lambda: iter([SimpleNamespace(device=torch.device(device))]),
-        )
-        widget._reset_segmentation_mode(True)
-        assert widget.mode == widget.mode_dropdown.currentText() == expected
-        assert widget.run_button.isEnabled()
-        assert "apg" in widget._mode_choices()
-
-        # Re-syncing the same device must preserve an explicit user choice.
-        widget.mode_dropdown.setCurrentText("apg" if device == "cpu" else "dense")
-        chosen = widget.mode
-        settings = widget.settings
-        widget._reset_segmentation_mode(True)
-        assert widget.mode == chosen
-        assert widget.settings is settings
+    assert "Automatic segmentation (sparse): frame 2/2" in descriptions
+    assert bar.n == bar.total == 2

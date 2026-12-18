@@ -338,8 +338,8 @@ def annotator_object_classification(
 @click.option(
     "--precompute_autoseg_state",
     "precompute_autoseg_state", is_flag=True, default=False,
-    help="Whether to precompute the automatic segmentation state (AMG masks, or decoder predictions "
-    "if the model has a decoder)."
+    help="Whether to precompute the automatic segmentation state (the decoder predictions). "
+    "This needs a model with a decoder."
 )
 @click.option(
     "--prefer_decoder", is_flag=True, default=True, flag_value=False,
