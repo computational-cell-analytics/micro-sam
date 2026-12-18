@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: the 'embedding_path' argument of 'automatic_instance_segmentation'. Update the script before
-# you run it.
 """Explore the volume EM spheroid of the Beghin lab (PF_Dish_C_pin3new_Spheroid3, 869 x 3068 x 2864 uint8).
 
 convert: write the tif as an OME-Zarr (zarr v3, OME-NGFF 0.5) with sharded, chunked and compressed arrays and a mean
@@ -100,6 +97,12 @@ render: render candidate 3d views of 'labels/nuclei_clean' off screen with pyvis
 
 render_section: find an xy plane where every nucleus is segmented (2d micro-sam2 nuclei against the 3d labels), render
 the nuclei in the studio with the plane and the nuclei of the plane standing on its raw, and plot them side by side.
+
+The stored results were computed with the library before the integration of the Hiera-U decoder (commit 50f164e7 on
+the branch 'vEM-use-case-update'). The model calls now use the interface of the library after it. Running them again
+does not reproduce the stored predictions: the models in MODELS now have Hiera-U decoders, a volume is normalized
+with the percentiles of the whole volume (before: of every tile and z-slice), and the tiles at the border are padded
+by reflection.
 """
 import os
 import csv
@@ -108,7 +111,6 @@ import time
 import shutil
 import zipfile
 import argparse
-import tempfile
 from itertools import product
 from concurrent.futures import ThreadPoolExecutor
 
@@ -465,14 +467,10 @@ def segment_image(image, model_type, engine, ndim=2, tile_shape=None, halo=None)
     predictor, segmenter = get_predictor_and_segmenter(
         model_type=model_type, segmentation_mode=engine, ndim=ndim, is_tiled=tile_shape is not None,
     )
-    embedding_dir = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
-    try:
-        segmentation = automatic_instance_segmentation(
-            predictor, segmenter, input_path=image, embedding_path=os.path.join(embedding_dir, "embeddings.zarr"),
-            ndim=ndim, batch_size=None, verbose=False, tile_shape=tile_shape, halo=halo,
-        )
-    finally:
-        shutil.rmtree(embedding_dir, ignore_errors=True)
+    segmentation = automatic_instance_segmentation(
+        predictor, segmenter, input_path=image, ndim=ndim, batch_size=None, verbose=False,
+        tile_shape=tile_shape, halo=halo,
+    )
     return segmentation.astype("uint32")
 
 
@@ -587,10 +585,16 @@ def predict_volume(
     memory as float32, so it is predicted in slabs of slab_size slices. Each slab is read with the z halo of the tile
     grid on both sides and starts on the z grid, so its tiles are the tiles of the whole volume and the result is the
     same. A slab that is written is recorded in the attributes, so a run that stops can be continued. Only the
-    channels are saved (e.g. foreground and boundary for the cells of s0, see segment_cells_volume).
+    channels are saved (e.g. foreground and boundary for the cells of s0, see segment_cells_volume). All slabs are
+    normalized with the percentiles of the whole volume.
     """
+    from micro_sam.v2.batched_inference import _volume_normalization_bounds
+
     raw = zarr.open_array(os.path.join(zarr_path, f"s{level}"), mode="r")
     shape = raw.shape
+    # The bounds of the inverted volume: its 2nd / 98th percentile is 255 - the 98th / 2nd percentile of the raw.
+    lower, upper = _volume_normalization_bounds(raw)
+    norm_bounds = (255 - upper, 255 - lower)
     z_tile, z_halo = VOLUME_TILE_SHAPE[0], VOLUME_HALO[0]
     assert slab_size % z_tile == 0
     # The context of a slab: whole z tiles that cover the halo of its first and last tile.
@@ -621,7 +625,8 @@ def predict_volume(
         t0 = time.time()
         r0, r1 = max(z0 - context, 0), min(z1 + context, shape[0])
         segmenter.initialize(
-            255 - raw[r0:r1], ndim=3, tile_shape=VOLUME_TILE_SHAPE, halo=VOLUME_HALO, batch_size=batch_size,
+            255 - raw[r0:r1], ndim=3, tile_shape=VOLUME_TILE_SHAPE[1:], halo=VOLUME_HALO[1:],
+            z_block=VOLUME_TILE_SHAPE[0], z_halo=VOLUME_HALO[0], batch_size=batch_size, norm_bounds=norm_bounds,
         )
         prediction = segmenter.get_state()["prediction"][:, z0 - r0:z1 - r0]
         t_predict = time.time() - t0
@@ -730,7 +735,10 @@ def segment_ais_3d(raw, target):
     _, segmenter = get_predictor_and_segmenter(
         model_type=MODELS[target], segmentation_mode="ais", ndim=3, is_tiled=True,
     )
-    segmenter.initialize(raw, ndim=3, tile_shape=VOLUME_TILE_SHAPE, halo=VOLUME_HALO, batch_size=1)
+    segmenter.initialize(
+        raw, ndim=3, tile_shape=VOLUME_TILE_SHAPE[1:], halo=VOLUME_HALO[1:],
+        z_block=VOLUME_TILE_SHAPE[0], z_halo=VOLUME_HALO[0], batch_size=1,
+    )
     prediction = segmenter.get_state()["prediction"]
     t_predict = time.time() - t0
     segmentation = segmenter.generate().astype("uint32")
@@ -2423,8 +2431,7 @@ def seed_cell_crop(levels):
         params = dict(CELL_OVERSEGMENTATION)
         params["min_size"] = int(params["min_size"] * np.prod(get_level_voxel_size(1)) / np.prod(voxel_size))
         oversegmentation = flow_instance_segmentation(
-            foreground, prediction[1:4], model_type=MODELS["cells"], boundary=boundary,
-            foreground_threshold=CELL_FOREGROUND_THRESHOLD, **params,
+            prediction, model_type=MODELS["cells"], foreground_threshold=CELL_FOREGROUND_THRESHOLD, **params,
         )
         graph_segmentation, oversegmentation, stats = graph_watershed(oversegmentation, boundary, nuclei)
         t_graph = time.time() - t0

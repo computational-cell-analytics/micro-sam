@@ -24,6 +24,10 @@ Stages (each skips the outputs that exist):
 The variant chosen from the pilot is 'ws_mix_mem_crop_emb_merge_cut'. 'segment_huisken_timelapse_2p5min.py' applies it
 to all time points, as the run 'cells_nucleus_watershed_cut_hiera_u_hvit_t' ('segment_cells').
 
+The pilot was run with the library before the integration of the Hiera-U decoder (commit 38ab4042 on the branch
+'new-tracking-analysis'). The model calls now use the interface of the library after it, see the note in
+'segment_huisken_timelapse_2p5min.py'. No stage of the pilot was run again with it.
+
 Usage:
     python pilot_huisken_cells_2p5min.py predict -t 50 --variants mem_crop both_crop
     python pilot_huisken_cells_2p5min.py seeded
@@ -225,25 +229,25 @@ def enhance_membrane(membrane, ridge, clahe):
     return np.stack([equalize_adapthist(z, clip_limit=clahe) for z in volume]).astype("float32")
 
 
-def channel_normalization(bounds):
-    """The normalization of a tile (C, z, y, x): fixed bounds for a channel, or the library default if None."""
-    from micro_sam.v2.normalization import normalize_raw
+def normalize_channels(volume, bounds):
+    """Normalize the volume, (z, y, x) or (z, y, x, C): fixed bounds for a channel, or its z-slices if None.
 
-    def normalize(tile):
-        normalized = np.empty(tile.shape, dtype="float32")
-        for channel, bound in enumerate(bounds):
-            if bound is None:  # The 2nd / 98th percentile of every z-slice of the tile.
-                normalized[channel] = normalize_raw(tile[channel:channel + 1], axis=(-2, -1))[0]
-            else:
-                lower, upper = bound
-                normalized[channel] = np.clip((tile[channel] - lower) / (upper - lower + 1e-7), 0, 1)
-        return normalized
-
-    return normalize
+    The pilot ran with a library that normalized every tile; a volume without a crop was normalized per tile there.
+    """
+    channels = volume[..., np.newaxis] if volume.ndim == 3 else volume
+    normalized = np.empty(channels.shape, dtype="float32")
+    for channel, bound in enumerate(bounds):
+        if bound is None:  # The 2nd / 98th percentile of every z-slice.
+            normalized[..., channel] = base.normalize_slices(channels[..., channel])
+        else:
+            lower, upper = bound
+            values = channels[..., channel].astype("float32")
+            normalized[..., channel] = np.clip((values - lower) / (upper - lower + 1e-7), 0, 1)
+    return normalized[..., 0] if volume.ndim == 3 else normalized
 
 
 def model_input(t, settings):
-    """The input volume of the model and its normalization (None for the library default) for the settings."""
+    """The normalized input volume of the model and the bounds of its channels (None: per z-slice)."""
     crop = CROP if settings.get("crop", True) else (slice(None),) * 3
     membrane_full = base.load_channel(t, base.MEMBRANE_CHANNEL)
     membrane = membrane_full[crop]
@@ -264,13 +268,11 @@ def model_input(t, settings):
         if z_scale > 1:
             nuclei = upsample_z(nuclei, z_scale)
         volume = np.stack([membrane, nuclei, np.zeros_like(membrane)], axis=-1)
-    normalization = None if all(bound is None for bound in bounds) else channel_normalization(bounds)
-    return volume, normalization, bounds
+    return normalize_channels(volume, bounds), bounds
 
 
 def run_predict(variants, timepoints):
     import torch
-    from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
 
     todo = [(name, t) for t in timepoints for name in variants if not is_done(name, t)]
     if not todo:
@@ -279,17 +281,17 @@ def run_predict(variants, timepoints):
     for name, t in todo:
         settings = INPUTS[name]
         start = time.time()
-        volume, normalization, bounds = model_input(t, settings)
-        if settings.get("crop", True):
+        volume, bounds = model_input(t, settings)
+        if settings.get("crop", True):  # The crop is a single in-plane tile.
             tile_shape, halo = (base.HIERA_U_Z_TILE, *volume.shape[1:3]), (base.HIERA_U_Z_HALO, 0, 0)
+            in_plane = {}
         else:
             tile_shape, halo = (base.HIERA_U_Z_TILE, 512, 512), (base.HIERA_U_Z_HALO, 128, 128)
-        # Always the tiled segmenter: the other one ignores the tiling and uses z blocks of 4 + 2 * 2 slices.
-        segmenter = get_unisam2_segmentation_generator(network, is_tiled=True, device="cuda")
-        segmenter.initialize(volume, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None,
-                             normalization=normalization)
-        segmentation = segmenter.generate(mode="sparse", **params).astype("uint32")
-        prediction = segmenter._prediction
+            in_plane = dict(tile_shape=tile_shape[1:], halo=halo[1:])
+        network.initialize(volume, ndim=3, z_block=tile_shape[0], z_halo=halo[0], batch_size=None,
+                           norm_bounds=base.NORMALIZED, **in_plane)
+        segmentation = network.generate(mode="sparse", **params).astype("uint32")
+        prediction = network.get_state()["prediction"]
         z_scale = settings.get("z_scale", 1)
         if z_scale > 1:
             segmentation = segmentation[z_indices(FRAME_SHAPE[0], z_scale)[0]]
@@ -303,7 +305,8 @@ def run_predict(variants, timepoints):
             os.makedirs(os.path.dirname(variant_path(name, t)), exist_ok=True)
             tifffile.imwrite(variant_path(name, t), segmentation, compression="zlib")
         print(f"predict {name} TL{t}: {info['n_objects']} objects in {info['seconds']} s, bounds {bounds}", flush=True)
-        del segmenter, prediction
+        del prediction
+        network.clear_state()
         torch.cuda.empty_cache()
 
 
@@ -1254,8 +1257,6 @@ APG = {"apg_l_z2": {"model": "hvit_l_cells", "z_scale": 2}, "apg_l": {"model": "
 
 
 def run_apg(variants, timepoints):
-    import shutil
-    import tempfile
     import torch
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
@@ -1272,15 +1273,10 @@ def run_apg(variants, timepoints):
             volume = load_membrane(t)
             if settings["z_scale"] > 1:
                 volume = upsample_z(volume, settings["z_scale"])
-            embedding_dir = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", tempfile.gettempdir()))
             torch.cuda.reset_peak_memory_stats()
-            try:
-                segmentation = automatic_instance_segmentation(
-                    predictor, segmenter, input_path=volume, ndim=3, batch_size=None, verbose=False,
-                    embedding_path=os.path.join(embedding_dir, "embeddings.zarr"),
-                )
-            finally:
-                shutil.rmtree(embedding_dir, ignore_errors=True)
+            segmentation = automatic_instance_segmentation(
+                predictor, segmenter, input_path=volume, ndim=3, batch_size=None, verbose=False,
+            )
             if settings["z_scale"] > 1:
                 segmentation = segmentation[z_indices(FRAME_SHAPE[0], settings["z_scale"])[0]]
             segmentation = segmentation.astype("uint32")

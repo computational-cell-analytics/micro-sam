@@ -32,6 +32,10 @@ The settings were chosen in pilots on the three stacks. Nuclei: other normalizat
 z upsampling. Cells: E-cadherin alone or with beta-tubulin added, the 99.9th percentile, and a watershed from the
 nuclei.
 
+The results in OUTPUT_DIR were computed with the library before the integration of the Hiera-U decoder (commit
+c5b17ee4 on the branch 'beghin-LM-analysis'). The script now uses the interface of the library after it, with the
+same decoder, normalization, single tile and z blocks.
+
 Usage:
     python segment_mcf7_spheroids.py  # nuclei and cells of all stacks; existing results are skipped
     python segment_mcf7_spheroids.py --runs cells --stacks 21 --force
@@ -103,13 +107,13 @@ def remove_detached(segmentation):
 
 def run_decoder(network, params, volume):
     """AIS of the normalized volume, (Z, Y, X) or (Z, Y, X, 3). Returns the segmentation and the settings."""
-    from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
     tile_shape, halo = (huisken.HIERA_U_Z_TILE, *volume.shape[1:3]), (huisken.HIERA_U_Z_HALO, 0, 0)
-    segmenter = get_unisam2_segmentation_generator(network, is_tiled=True, device="cuda")
-    segmenter.initialize(
-        volume, ndim=3, tile_shape=tile_shape, halo=halo, batch_size=None, normalization=lambda tile: tile,
+    # The frame is a single in-plane tile. The volume is normalized already, so the bounds keep it as it is.
+    network.initialize(
+        volume, ndim=3, z_block=tile_shape[0], z_halo=halo[0], batch_size=None, norm_bounds=huisken.NORMALIZED,
     )
-    segmentation = segmenter.generate(mode="sparse", **params).astype("uint32")
+    segmentation = network.generate(mode="sparse", **params).astype("uint32")
+    network.clear_state()
     settings = {"checkpoint": huisken.HIERA_U_CHECKPOINT, "parameters": params, "tile_shape": tile_shape, "halo": halo}
     return segmentation, settings
 
