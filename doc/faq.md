@@ -181,7 +181,7 @@ In interactive segmentation, `micro_sam` continues an object that crosses a tile
 
 
 ### 5. Can I use `micro_sam` on a CPU?
-Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series needs a GPU.
+Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series is slow without a GPU.
 
 
 ### 6. I generated some segmentations from another tool, can I use it as a starting point in `micro_sam`?
@@ -297,7 +297,7 @@ A model that you trained in the `interactive` mode has no decoder, so you can us
 
 
 ### 6. What is the background of the new APG (Automatic Prompt Generation) feature in `micro_sam`?
-APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg`, with `segmentation_mode="apg"` in python, and in the annotation tools. See [APG](#apg) for details.
+APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg` and with `segmentation_mode="apg"` in python. The annotation tools do not offer it. See [APG](#apg) for details.
 
 
 ### 7. I want to finetune only the Segment Anything model without the additional instance decoder.

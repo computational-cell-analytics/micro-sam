@@ -2881,7 +2881,6 @@ class EmbeddingWidget(_WidgetBase):
         """Discard predictions derived from the embeddings that were just replaced."""
         widget = state.widgets.get("autosegment")
         if widget is not None:
-            widget._release_segmenter()
             widget._drop_prediction()
 
     def _n_tiles(self, tile_shape, shape):
@@ -4800,62 +4799,16 @@ NO_DECODER_MESSAGE = (
     "only has no decoder."
 )
 
-# APG prompts the SAM2 video predictor with every candidate, which needs an accelerator to finish in
-# a reasonable time. This applies to a whole volume and to tracking (which prompts per frame); plain
-# 2d APG on an image or a single slice has no such restriction and runs on the CPU like the other
-# modes. This is an annotator-level restriction only - 'micro_sam.v2.automatic_prompt_generation' and
-# the CLI still run wherever they are pointed.
-APG_ACCELERATORS = ("cuda", "mps")
-
-
-def _apg_runs_on_this_device(state):
-    """Whether APG's video-predictor path can run on the device the model is loaded on.
-
-    Args:
-        state: The annotator state, holding the loaded decoder.
-
-    Returns:
-        Whether the device is one APG's volume / tracking path supports.
-    """
-    return util.device_type(next(state.decoder.parameters()).device) in APG_ACCELERATORS
-
-
-def _apg_error(state, volumetric, is_tracking=False):
-    """Why APG cannot run in the annotator for this data, if it cannot.
-
-    The device rule is per data kind, not per run: volumetric data and a timeseries go through the
-    video predictor, so APG is unavailable for the whole widget on the CPU - a single slice or frame
-    of them included. A plain 2d image prompts the image predictor and runs anywhere. Tiled embeddings
-    are no restriction, because `TiledAutomaticPromptGenerator` segments a tiled volume block by block.
-
-    Args:
-        state: The annotator state, holding the loaded decoder.
-        volumetric: Whether the widget's data is volumetric (a volume or a timeseries).
-        is_tracking: Whether this is the automatic tracking widget.
-
-    Returns:
-        The error message, or None if the APG run is supported.
-    """
-    if (volumetric or is_tracking) and not _apg_runs_on_this_device(state):
-        data_kind = "tracking" if is_tracking else "volumetric data"
-        return (
-            f"APG is not available for {data_kind} on the CPU, since it prompts the video predictor "
-            "for every candidate. Use the 'sparse' or 'dense' mode instead."
-        )
-    return None
-
 
 class AutoSegmentWidget(_WidgetBase):
-    """Automatic segmentation widget for SAM2 with the APG, sparse and dense modes.
+    """Automatic segmentation widget for SAM2 with the sparse and dense modes.
 
     Subclasses set `_is_tracking = True` to hide the z-tiling controls (tracking segments per frame
     in 2d, so z-tiling does not apply).
 
-    All modes need a segmentation decoder. Automatic prompt generation (APG) derives point prompts from
-    the decoder predictions and applies them to the interactive branch; it is the default on CUDA
-    and MPS. The sparse mode (AIS) is the CPU default. Sparse and dense modes post-process the
-    decoder predictions directly. Without a decoder there is no automatic segmentation: the run
-    button is disabled until a model that has one is loaded.
+    Both modes post-process the predictions of the segmentation decoder (AIS). The sparse mode is
+    the default. Without a decoder there is no automatic segmentation: the run button is disabled
+    until a model that has one is loaded.
 
     Disk-backed caching of the state is opted into via the 'cache automatic segmentation state'
     checkbox in the embedding settings (read here through the embedding widget); when off, the state
@@ -4871,7 +4824,7 @@ class AutoSegmentWidget(_WidgetBase):
     segmentation_finished = Signal()
 
     _is_tracking = False
-    MODES = ("apg", "sparse", "dense")
+    MODES = ("sparse", "dense")
     # The (section, name) of the run button's tooltip; the tracking subclass has its own.
     _RUN_TOOLTIP = ("autosegment", "run_button")
 
@@ -4880,34 +4833,16 @@ class AutoSegmentWidget(_WidgetBase):
         self._viewer = viewer
         self.with_decoder = with_decoder
         self.volumetric = volumetric
-        # Every mode needs a decoder. APG additionally needs an accelerator for volumetric data and
-        # for tracking, so it is dropped from the list there - see '_available_modes'.
         self.mode = self._default_mode()
         self.settings = None
-        # The APG generator with its state, so that a parameter change does not set the state again.
-        self._segmenter = None
-        self._segmenter_key = None
         # The decoder prediction of an image without tiling, which is kept in memory. A volume, a time
         # series and a tiled image keep their predictions in a Zarr, see '_get_prediction'.
         self._prediction = None
         self._prediction_key = None
-        # The APG proposals, so that changing only the merge parameters skips the prompting.
-        self._proposals = None
-        self._proposals_key = None
         self._create_widget()
 
-    def _apg_is_available(self):
-        # A plain 2d image prompts the image predictor and runs anywhere. Volumetric data and a
-        # timeseries go through the video predictor, which needs an accelerator. Before the model is
-        # loaded ('Compute Embeddings') the device is not known yet, so APG is offered and the sync
-        # afterwards ('_reset_segmentation_mode') settles it.
-        if not (self.volumetric or self._is_tracking):
-            return True
-        state = AnnotatorState()
-        return state.decoder is None or _apg_runs_on_this_device(state)
-
     def _available_modes(self):
-        """The modes offered for this widget's data on the loaded device.
+        """The modes offered for the loaded model.
 
         Returns:
             The mode names, in dropdown order. The first is the default.
@@ -4918,19 +4853,7 @@ class AutoSegmentWidget(_WidgetBase):
         # Only a model with dense defaults segments neurites, e.g. not the EM organelle models.
         model_type = getattr(self, "model_type", None) or DEFAULT_MODEL
         has_dense = "dense" in DEFAULT_POSTPROCESSING.get(parameter_family(model_type), {}).get(model_type[:6], {})
-        modes = self.MODES if has_dense else tuple(mode for mode in self.MODES if mode != "dense")
-        if not self._apg_is_available():
-            return tuple(mode for mode in modes if mode != "apg")
-
-        # Tiled APG can take hours on CPU. Prefer the direct decoder post-processing there,
-        # while retaining APG as an explicit choice for 2d images. Before model loading, use
-        # the available hardware; afterwards the decoder's device is authoritative, including
-        # when the user explicitly chose CPU on a machine with an accelerator.
-        state = AnnotatorState()
-        device = util.get_device() if state.decoder is None else next(state.decoder.parameters()).device
-        if util.device_type(device) not in APG_ACCELERATORS:
-            return ("sparse", *(mode for mode in modes if mode != "sparse"))
-        return modes
+        return self.MODES if has_dense else tuple(mode for mode in self.MODES if mode != "dense")
 
     def _default_mode(self):
         return self._available_modes()[0]
@@ -4979,9 +4902,8 @@ class AutoSegmentWidget(_WidgetBase):
 
     def _reset_segmentation_mode(self, with_decoder, model_type=None):
         # If neither the decoder availability, the offered modes nor the model changed there is nothing
-        # to rebuild. The device can change the offered modes (volumes/tracking) or their order
-        # (the CPU default is sparse, even for 2d), triggering a reset to the new default. The model
-        # selects the default parameters, see 'default_postprocessing' and 'default_prompt_generation'.
+        # to rebuild. The model selects the offered modes and the default parameters, see
+        # 'default_postprocessing'.
         modes = self._available_modes()
         model_changed = model_type is not None and model_type != getattr(self, "model_type", None)
         if with_decoder == self.with_decoder and modes == self._mode_choices() and not model_changed:
@@ -4999,9 +4921,8 @@ class AutoSegmentWidget(_WidgetBase):
         self.mode_dropdown.setCurrentText(self._default_mode())
         self.mode_dropdown.blockSignals(False)
 
-        # Drop the cached segmenter and the decoder prediction, since the loaded model (and so its
-        # predictions) changed, and refresh the settings panel to match the new default mode.
-        self._release_segmenter()
+        # Drop the decoder prediction, since the loaded model (and so its predictions) changed, and
+        # refresh the settings panel to match the new default mode.
         self._drop_prediction()
         self._on_mode_changed()
 
@@ -5019,9 +4940,7 @@ class AutoSegmentWidget(_WidgetBase):
         advanced = QtWidgets.QWidget()
         advanced.setLayout(QtWidgets.QVBoxLayout())
         advanced.layout().setContentsMargins(0, 0, 0, 0)
-        if self.mode == "apg":
-            self._apg_settings(advanced)
-        elif self.mode == "dense":
+        if self.mode == "dense":
             self._dense_settings(advanced)
         else:
             self._sparse_settings(advanced)
@@ -5067,13 +4986,45 @@ class AutoSegmentWidget(_WidgetBase):
         )
         settings.layout().addLayout(layout)
 
-    def _sparse_settings(self, settings):
-        # Flow-based instance segmentation parameters (LM data).
+    # The sparse parameters with other defaults for a volume, as (widget attribute, key of the defaults).
+    _SPARSE_DIMENSION_PARAMS = (
+        ("foreground_threshold", "foreground_threshold"), ("density_threshold", "density_threshold"),
+        ("min_object_size", "min_size"), ("n_iter", "n_iter"), ("dt", "dt"), ("sigma", "sigma"),
+    )
+
+    def _sparse_default_values(self, is_volume):
+        """The defaults of the sparse parameters, which depend on the dimensionality of the run.
+
+        Args:
+            is_volume: Whether the run segments a whole volume rather than an image or a slice.
+
+        Returns:
+            The default values, keyed by the widget attribute.
+        """
         from micro_sam.v2.postprocessing import default_postprocessing
         from micro_sam.v2.util import DEFAULT_MODEL
-        defaults = default_postprocessing(
-            getattr(self, "model_type", None) or DEFAULT_MODEL, "sparse", is_volume=self._run_ndim() == 3,
-        )
+        model_type = getattr(self, "model_type", None) or DEFAULT_MODEL
+        defaults = default_postprocessing(model_type, "sparse", is_volume=is_volume)
+        return {attribute: defaults[key] for attribute, key in self._SPARSE_DIMENSION_PARAMS}
+
+    def _on_apply_to_volume_changed(self, state=None):
+        # Show the parameters of the next run. A slice run and a volume run keep their own values.
+        if self.mode != "sparse" or len(self._sparse_values) < 2:
+            return
+        is_volume = self._run_ndim() == 3
+        previous = self._sparse_values[not is_volume]
+        for attribute in previous:
+            previous[attribute] = getattr(self, attribute)
+        for attribute, value in self._sparse_values[is_volume].items():
+            getattr(self, f"{attribute}_param").setValue(value)  # also updates the attribute
+
+    def _sparse_settings(self, settings):
+        # Flow-based instance segmentation parameters (LM data).
+        # The parameters of a slice run (False) and of a volume run (True).
+        self._sparse_values = {False: self._sparse_default_values(is_volume=False)}
+        if self.volumetric and not self._is_tracking:
+            self._sparse_values[True] = self._sparse_default_values(is_volume=True)
+        defaults = self._sparse_values[self._run_ndim() == 3]
 
         self.foreground_threshold = defaults["foreground_threshold"]
         self.foreground_threshold_param, layout = self._add_float_param(
@@ -5085,7 +5036,7 @@ class AutoSegmentWidget(_WidgetBase):
         self.density_threshold = defaults["density_threshold"]
         self._add_density_threshold(settings)
 
-        self.min_object_size = defaults["min_size"]
+        self.min_object_size = defaults["min_object_size"]
         self.min_object_size_param, layout = self._add_int_param(
             "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
             tooltip=get_tooltip("autosegment", "min_object_size"),
@@ -5122,163 +5073,6 @@ class AutoSegmentWidget(_WidgetBase):
             sigma=defaults["sigma"],
         )
 
-    # The APG parameters with other defaults for a volume, as (widget attribute, key of the defaults).
-    _APG_DIMENSION_PARAMS = (
-        ("candidate_threshold", "candidate_threshold"), ("min_candidate_size", "min_candidate_size"),
-        ("score_threshold", "score_threshold"), ("max_overlap", "max_overlap"),
-        ("min_object_size", "min_size"), ("sigma", "sigma"), ("foreground_threshold", "foreground_threshold"),
-    )
-
-    def _apg_default_values(self, is_volume):
-        """The defaults of the APG parameters that depend on the dimensionality of the run.
-
-        Args:
-            is_volume: Whether the run segments a whole volume rather than an image or a slice.
-
-        Returns:
-            The default values, keyed by the widget attribute.
-        """
-        from micro_sam.v2.util import DEFAULT_MODEL
-        from micro_sam.v2.automatic_prompt_generation import default_prompt_generation
-        model_type = getattr(self, "model_type", None) or DEFAULT_MODEL
-        defaults = default_prompt_generation(model_type, is_volume=is_volume)
-        values = {attribute: defaults[key] for attribute, key in self._APG_DIMENSION_PARAMS}
-        if is_volume:  # A volume has a (low, high) pair of candidate thresholds.
-            values["candidate_threshold"], values["candidate_threshold_high"] = defaults["candidate_threshold"]
-        values["refine_with_box_prompts"] = defaults["refinement"] == "boxes"
-        return values
-
-    def _on_apply_to_volume_changed(self, state=None):
-        # Show the parameters of the next run. A slice run and a volume run keep their own values.
-        if self.mode != "apg" or len(self._apg_values) < 2:
-            return
-        is_volume = self._run_ndim() == 3
-        previous = self._apg_values[not is_volume]
-        for attribute in previous:
-            previous[attribute] = getattr(self, attribute)
-        for attribute, value in self._apg_values[is_volume].items():
-            if attribute == "refine_with_box_prompts":
-                self.refine_with_box_prompts_checkbox.setChecked(bool(value))  # also updates the attribute
-            else:
-                getattr(self, f"{attribute}_param").setValue(value)  # also updates the attribute
-        self.candidate_threshold_high_row.setVisible(is_volume)
-
-    def _apg_settings(self, settings):
-        from micro_sam.v2.automatic_prompt_generation import (
-            DEFAULT_PROMPT_GENERATION, DEFAULT_REFINEMENT, default_prompt_generation,
-        )
-        from micro_sam.v2.util import DEFAULT_MODEL
-        model_type = getattr(self, "model_type", None) or DEFAULT_MODEL
-        defaults = default_prompt_generation(model_type, is_volume=False)
-
-        # The parameters of a slice run (False) and of a volume run (True).
-        self._apg_values = {False: self._apg_default_values(is_volume=False)}
-        if self.volumetric and not self._is_tracking:
-            self._apg_values[True] = self._apg_default_values(is_volume=True)
-        is_volume = self._run_ndim() == 3
-        values = self._apg_values[is_volume]
-
-        self.candidate_threshold = values["candidate_threshold"]
-        self.candidate_threshold_param, layout = self._add_float_param(
-            "candidate_threshold", self.candidate_threshold, min_val=0.0, max_val=100.0, step=0.1,
-            tooltip=get_tooltip("autosegment", "candidate_threshold"),
-        )
-        settings.layout().addLayout(layout)
-
-        if self.volumetric and not self._is_tracking:
-            # Only a volume run uses the second threshold.
-            self.candidate_threshold_high = self._apg_values[True]["candidate_threshold_high"]
-            self.candidate_threshold_high_param, layout = self._add_float_param(
-                "candidate_threshold_high", self.candidate_threshold_high, min_val=0.0, max_val=100.0, step=0.1,
-                tooltip=get_tooltip("autosegment", "candidate_threshold_high"),
-            )
-            layout.setContentsMargins(0, 0, 0, 0)
-            self.candidate_threshold_high_row = QtWidgets.QWidget()
-            self.candidate_threshold_high_row.setLayout(layout)
-            self.candidate_threshold_high_row.setVisible(is_volume)
-            settings.layout().addWidget(self.candidate_threshold_high_row)
-
-        self.foreground_threshold = values["foreground_threshold"]
-        self.foreground_threshold_param, layout = self._add_float_param(
-            "foreground_threshold", self.foreground_threshold, min_val=0.0, max_val=1.0, step=0.05,
-            tooltip=get_tooltip("autosegment", "foreground_threshold"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.min_candidate_size = values["min_candidate_size"]
-        self.min_candidate_size_param, layout = self._add_int_param(
-            "min_candidate_size", self.min_candidate_size, min_val=0, max_val=int(1e4),
-            tooltip=get_tooltip("autosegment", "min_candidate_size"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.score_threshold = values["score_threshold"]
-        self.score_threshold_param, layout = self._add_float_param(
-            "score_threshold", self.score_threshold, min_val=0.0, max_val=1.0, step=0.05,
-            tooltip=get_tooltip("autosegment", "score_threshold"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.max_overlap = values["max_overlap"]
-        self.max_overlap_param, layout = self._add_float_param(
-            "max_overlap", self.max_overlap, min_val=0.0, max_val=1.0, step=0.05,
-            tooltip=get_tooltip("autosegment", "max_overlap"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.min_object_size = values["min_object_size"]
-        self.min_object_size_param, layout = self._add_int_param(
-            "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
-            tooltip=get_tooltip("autosegment", "min_object_size"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.multimasking = DEFAULT_PROMPT_GENERATION["multimasking"]
-        self.multimasking_checkbox = self._add_boolean_param(
-            "multimasking", self.multimasking, tooltip=get_tooltip("autosegment", "multimasking"),
-        )
-        settings.layout().addWidget(self.multimasking_checkbox)
-
-        self.refine_with_box_prompts = values["refine_with_box_prompts"]
-        self.refine_with_box_prompts_checkbox = self._add_boolean_param(
-            "refine_with_box_prompts", self.refine_with_box_prompts,
-            tooltip=get_tooltip("autosegment", "refine_with_box_prompts"),
-        )
-        settings.layout().addWidget(self.refine_with_box_prompts_checkbox)
-
-        self.box_extension = DEFAULT_REFINEMENT["box_extension"]
-        self.box_extension_param, layout = self._add_int_param(
-            "box_extension", self.box_extension, min_val=0, max_val=100,
-            tooltip=get_tooltip("autosegment", "box_extension"),
-        )
-        settings.layout().addLayout(layout)
-
-        self.prompt_batch_size = DEFAULT_PROMPT_GENERATION["batch_size"]
-        self.prompt_batch_size_param, layout = self._add_int_param(
-            "prompt_batch_size", self.prompt_batch_size, min_val=1, max_val=1024,
-            tooltip=get_tooltip("autosegment", "prompt_batch_size"),
-        )
-        settings.layout().addLayout(layout)
-
-        if self.volumetric and not self._is_tracking:
-            self.n_objects_per_pass = DEFAULT_PROMPT_GENERATION["n_objects_per_pass"]
-            self.n_objects_per_pass_param, layout = self._add_int_param(
-                "n_objects_per_pass", self.n_objects_per_pass, min_val=1, max_val=1024,
-                tooltip=get_tooltip("autosegment", "n_objects_per_pass"),
-            )
-            settings.layout().addLayout(layout)
-
-            self.early_stop_patience = DEFAULT_PROMPT_GENERATION["early_stop_patience"]
-            self.early_stop_patience_param, layout = self._add_int_param(
-                "early_stop_patience", self.early_stop_patience, min_val=0, max_val=1024,
-                tooltip=get_tooltip("autosegment", "early_stop_patience"),
-            )
-            settings.layout().addLayout(layout)
-
-        self._add_flow_integration_params(
-            settings, n_iter=defaults["n_iter"], dt=DEFAULT_PROMPT_GENERATION["dt"], sigma=values["sigma"],
-        )
-
     def _postproc_kwargs(self):
         if self.mode == "dense":
             return dict(
@@ -5289,44 +5083,6 @@ class AutoSegmentWidget(_WidgetBase):
             foreground_threshold=self.foreground_threshold, density_threshold=self.density_threshold,
             min_size=self.min_object_size, n_iter=self.n_iter, dt=self.dt, sigma=self.sigma,
             num_workers=self.n_threads,
-        )
-
-    def _apg_kwargs(self, ndim):
-        candidate_threshold = self.candidate_threshold
-        if ndim == 3:
-            candidate_threshold = (candidate_threshold, self.candidate_threshold_high)
-        refinement = "boxes" if self.refine_with_box_prompts else None
-        refinement_kwargs = {"box_extension": self.box_extension} if refinement is not None else None
-
-        kwargs = dict(
-            candidate_threshold=candidate_threshold, foreground_threshold=self.foreground_threshold,
-            min_candidate_size=self.min_candidate_size, score_threshold=self.score_threshold,
-            max_overlap=self.max_overlap, min_size=self.min_object_size,
-            refinement=refinement, refinement_kwargs=refinement_kwargs,
-            multimasking=bool(self.multimasking), batch_size=self.prompt_batch_size,
-            n_iter=self.n_iter, dt=self.dt, sigma=self.sigma, n_threads=self.n_threads,
-        )
-        if ndim == 3:
-            kwargs["n_objects_per_pass"] = self.n_objects_per_pass
-            kwargs["early_stop_patience"] = self.early_stop_patience or None
-        return kwargs
-
-    def _apg_propose_kwargs(self):
-        # The prompting stage: everything that decides which candidates are prompted, and how.
-        return dict(
-            candidate_threshold=self.candidate_threshold, foreground_threshold=self.foreground_threshold,
-            n_iter=self.n_iter, dt=self.dt, sigma=self.sigma, min_candidate_size=self.min_candidate_size,
-            multimasking=bool(self.multimasking), batch_size=self.prompt_batch_size, n_threads=self.n_threads,
-        )
-
-    def _apg_select_kwargs(self):
-        # The merge stage: post-processing of the proposals, cheap next to the prompting.
-        refinement = "boxes" if self.refine_with_box_prompts else None
-        refinement_kwargs = {"box_extension": self.box_extension} if refinement is not None else None
-        return dict(
-            score_threshold=self.score_threshold, max_overlap=self.max_overlap, min_size=self.min_object_size,
-            refinement=refinement, refinement_kwargs=refinement_kwargs,
-            batch_size=self.prompt_batch_size,
         )
 
     def _run_ndim(self):
@@ -5342,11 +5098,7 @@ class AutoSegmentWidget(_WidgetBase):
         Returns:
             A json-serializable dict with the mode and the parameters that mode runs with.
         """
-        settings = {"mode": self.mode}
-        if self.mode == "apg":
-            settings.update(self._apg_kwargs(self._run_ndim()))
-        else:
-            settings.update(self._postproc_kwargs())
+        settings = {"mode": self.mode, **self._postproc_kwargs()}
 
         if self.volumetric:
             settings["apply_to_volume"] = bool(getattr(self, "apply_to_volume", False))
@@ -5360,7 +5112,7 @@ class AutoSegmentWidget(_WidgetBase):
             ndim: The dimensionality of the run.
 
         Returns:
-            The settings that `_run_unisam2` and `_run_apg` read.
+            The settings that `_run_unisam2` reads.
         """
         from micro_sam.v2.util import load_normalization_bounds
 
@@ -5376,23 +5128,8 @@ class AutoSegmentWidget(_WidgetBase):
             # A new encoder pass must use the normalization of the embeddings.
             "norm_bounds": load_normalization_bounds(state.embedding_path) if self.volumetric else None,
         }
-        if self.mode == "apg":
-            settings.update(
-                apg=self._apg_kwargs(ndim), apg_propose=self._apg_propose_kwargs(), apg_select=self._apg_select_kwargs()
-            )
-        else:
-            settings["postproc"] = self._postproc_kwargs()
+        settings["postproc"] = self._postproc_kwargs()
         return settings
-
-    def _release_segmenter(self):
-        # Dropping the reference is not enough: the volumetric prompt generator holds a SAM2 video
-        # inference state, which only 'clear_state' releases.
-        if self._segmenter is not None:
-            self._segmenter.clear_state()
-        self._segmenter = None
-        self._segmenter_key = None
-        self._proposals = None
-        self._proposals_key = None
 
     def _drop_prediction(self):
         # Only for a new input or a new model: the prediction is derived from both.
@@ -5459,59 +5196,6 @@ class AutoSegmentWidget(_WidgetBase):
         with temporary_intermediates(save_path) as intermediates:
             return segmenter.generate(output=output, block_shape=block_shape, intermediates=intermediates, **kwargs)
 
-    def _run_apg(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-        from micro_sam.v2.automatic_prompt_generation import stitching_z_blocks
-        from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
-
-        prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
-        model = getattr(state.predictor, "model", state.predictor)
-        device = next(state.decoder.parameters()).device
-        image_embeddings = state.image_embeddings
-        tile_shape, halo = settings["tile_shape"], settings["halo"]
-        is_tiled = tile_shape is not None
-
-        cache_key = (state.data_signature, "apg", ndim, z, tile_shape, halo, settings["save_path"])
-        if self._segmenter is None or self._segmenter_key != cache_key:
-            self._release_segmenter()
-            self._segmenter = get_instance_segmentation_generator(
-                model=model, decoder=state.decoder, is_tiled=is_tiled, segmentation_mode="apg",
-                device=device, inference_device=state.inference_devices, ndim=ndim,
-            )
-            # The generator prompts with the embeddings of the tool and the stored prediction. No model runs.
-            if is_tiled:
-                if ndim == 3:
-                    z_block, z_halo = stitching_z_blocks(raw.shape[0])
-                    tile_shape, halo = (z_block, *tile_shape), (z_halo, *halo)
-                self._segmenter.set_state({
-                    "image": raw if z is None else raw[z], "ndim": ndim, "tile_shape": tile_shape, "halo": halo,
-                    "image_embeddings": image_embeddings, "prediction": prediction, "i": z,
-                })
-            else:
-                apg_state = {"prediction": prediction, "image_embeddings": image_embeddings}
-                if z is not None:
-                    apg_state["i"] = z
-                if ndim == 3:
-                    apg_state["volume"] = raw
-                self._segmenter.set_state(apg_state)
-            self._segmenter_key = cache_key
-
-        if is_tiled or ndim == 3:  # One pass: the volumetric stages are not separable the way the 2d ones are.
-            return self._segmenter.generate(**settings["apg"], pbar_init=pbar_init, pbar_update=pbar_update)
-
-        # 'propose' does the prompting and 'select' only merges, so re-running with a different
-        # score / overlap / size replays the merge instead of prompting the model again.
-        propose_kwargs = settings["apg_propose"]
-        proposals_key = (cache_key, tuple(sorted(propose_kwargs.items())))
-        if self._proposals is None or self._proposals_key != proposals_key:
-            self._proposals = self._segmenter.propose(**propose_kwargs, pbar_init=pbar_init, pbar_update=pbar_update)
-            self._proposals_key = proposals_key
-        if pbar_init is not None:
-            pbar_init(1, "APG: merging masks")
-        segmentation = self._segmenter.select(self._proposals, **settings["apg_select"])
-        if pbar_update is not None:
-            pbar_update(1)
-        return segmentation
-
     def __call__(self):
         if _job_running():
             return None
@@ -5520,9 +5204,9 @@ class AutoSegmentWidget(_WidgetBase):
             return _generate_message("error", NO_DECODER_MESSAGE)
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return
-        # Every mode uses the model and the tiling of the precomputed image embeddings, and APG prompts with
-        # them, so they must exist and match the current image. If embeddings were reset (e.g. after an image
-        # change) this prompts the user to recompute them instead of segmenting with stale embeddings.
+        # Every mode uses the model and the tiling of the precomputed image embeddings, so they must exist
+        # and match the current image. If embeddings were reset (e.g. after an image change) this prompts
+        # the user to recompute them instead of segmenting with stale embeddings.
         if _validate_embeddings(self._viewer):
             return
 
@@ -5538,21 +5222,15 @@ class AutoSegmentWidget(_WidgetBase):
         elif self.volumetric:  # segment only the current slice
             z = vutil.current_slice(self._viewer, self._viewer.layers[image_name])
 
-        if self.mode == "apg":
-            apg_error = _apg_error(state, self.volumetric, is_tracking=self._is_tracking)
-            if apg_error is not None:
-                return _generate_message("error", apg_error)
-
         # Show the progress in the napari activity dock. Each stage resets the count and the total.
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Running automatic segmentation ({self.mode})")
 
         pbar_init, pbar_update = _progress_init(pbar_signals), _progress_update(pbar_signals)
         settings = self._run_settings(ndim)
-        run = self._run_apg if settings["mode"] == "apg" else self._run_unisam2
 
         def segment():
             try:
-                return run(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+                return self._run_unisam2(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
             finally:
                 pbar_signals.pbar_stop.emit()
 
@@ -5647,7 +5325,6 @@ class AutoTrackWidget(AutoSegmentWidget):
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
         settings = self._run_settings(ndim=2)
         mode = settings["mode"]
-        run = self._run_apg if mode == "apg" else self._run_unisam2
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Automatic segmentation ({mode})")
 
         def tracking_pbar_init(total, description):
@@ -5660,30 +5337,21 @@ class AutoTrackWidget(AutoSegmentWidget):
                 pbar_signals.pbar_reset.emit()
                 tracking_pbar_init(total, description)
 
-            # APG reports several stages per frame, whose totals depend on its candidates.
-            def frame_pbar_init(total, description):
-                stage_pbar_init(total, f"Frame {frame_id + 1}/{len(raw)} - {description}")
-
-            frame_progress = {}
-            if mode == "apg":
-                frame_progress = dict(pbar_init=frame_pbar_init, pbar_update=_progress_update(pbar_signals))
-
             try:
                 # One pass predicts all frames that have no stored prediction. The frame runs then read them.
                 self._get_prediction(
                     state, raw, 2, range(len(raw)), settings, pbar_init=stage_pbar_init,
                     pbar_update=_progress_update(pbar_signals),
                 )
-                # The post-processing advances once per frame. APG replaces this total with its stages.
+                # The post-processing advances once per frame.
                 stage_pbar_init(len(raw), f"Automatic segmentation ({mode})")
                 offset = 0
                 for frame_id in range(len(raw)):
                     pbar_signals.pbar_description.emit(
                         f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
                     )
-                    seg = run(state, raw, 2, frame_id, settings, **frame_progress)
-                    if mode != "apg":
-                        _progress_update(pbar_signals)(1)
+                    seg = self._run_unisam2(state, raw, 2, frame_id, settings)
+                    _progress_update(pbar_signals)(1)
                     seg_max = int(seg.max())
                     if seg_max != 0:
                         seg[seg != 0] += offset
@@ -5721,14 +5389,6 @@ class AutoTrackWidget(AutoSegmentWidget):
             return _generate_message("error", "Automatic tracking is not available for a 3d timeseries.")
         if not self.with_decoder or state.decoder is None:
             return _generate_message("error", NO_DECODER_MESSAGE)
-        # Tracking prompts the video predictor per frame, so APG needs an accelerator here for a
-        # single frame just as much as for the whole timeseries. Checked before the single-frame
-        # delegation below so both paths are covered.
-        if self.mode == "apg":
-            apg_error = _apg_error(state, self.volumetric, is_tracking=True)
-            if apg_error is not None:
-                return _generate_message("error", apg_error)
-
         track = self.volumetric and self.apply_to_volume
         if not (track or (self.volumetric and self.all_frames)):
             return super().__call__()
