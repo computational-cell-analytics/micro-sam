@@ -1983,7 +1983,7 @@ def _bound_z_range_by_stops(prompted_slices, stop_slices, n_slices, z_range=None
     """Bound the propagation range by the stop annotations (a lone negative point) of a volume.
 
     A stop below all prompted slices ends the object below, a stop above all prompted slices ends it
-    above. The stop slice itself stays empty. A stop between prompted slices is ignored.
+    above. The stop slice itself stays empty. A stop between prompted slices does not bound the range.
 
     Args:
         prompted_slices: The slices carrying a segmentation prompt.
@@ -1993,7 +1993,7 @@ def _bound_z_range_by_stops(prompted_slices, stop_slices, n_slices, z_range=None
 
     Returns:
         The inclusive (z_min, z_max) propagation range, or None for the full volume.
-        The stop slices that were ignored.
+        The stop slices between the prompted slices.
     """
     if not stop_slices or not prompted_slices:
         return z_range, []
@@ -2001,16 +2001,16 @@ def _bound_z_range_by_stops(prompted_slices, stop_slices, n_slices, z_range=None
     z_first, z_last = min(prompted_slices), max(prompted_slices)
     lower = [z for z in stop_slices if z < z_first]
     upper = [z for z in stop_slices if z > z_last]
-    ignored = sorted(z for z in stop_slices if z_first <= z <= z_last)
+    between = sorted(z for z in stop_slices if z_first <= z <= z_last)
     if not lower and not upper:
-        return z_range, ignored
+        return z_range, between
 
     z_min, z_max = (0, n_slices - 1) if z_range is None else z_range
     if lower:
         z_min = max(z_min, max(lower) + 1)
     if upper:
         z_max = min(z_max, min(upper) - 1)
-    return (z_min, z_max), ignored
+    return (z_min, z_max), between
 
 
 def _mask_to_box(mask):
@@ -3836,6 +3836,20 @@ class UnifiedSegmentWidget(_WidgetBase):
             _generate_message("error", "Batched segmentation needs a positive point, box or mask prompt.")
             return None
 
+        prompted_slices = set(merged_prompts) | set(shape_prompts)
+        z_range, inner_stops = _bound_z_range_by_stops(prompted_slices, stop_slices, shape[0], self.z_range)
+        if inner_stops and is_batched:
+            show_info(
+                f"Batched mode ignores the single negative point in slice(s) {inner_stops}. "
+                "Turn off 'Batched' to use the point as a correction."
+            )
+        elif inner_stops:  # The object cannot end between two prompted slices, so the point is a correction.
+            for curr_z in inner_stops:
+                prompts = vutil.collect_frame_prompts(
+                    point_prompts, box_prompts, shape_yx, i=curr_z, with_stop_annotation=False
+                )
+                merged_prompts[curr_z] = (prompts.points, prompts.labels)
+
         # Plan the whole round before touching the state: the object each prompt is routed to
         # depends on the prompt set as a whole, and the sync below needs that routing.
         view_shape = _get_segmenter_view_shape(state.interactive_segmenter, shape_yx)
@@ -3844,13 +3858,6 @@ class UnifiedSegmentWidget(_WidgetBase):
 
         # A patience of 0 disables early stopping (propagate through the whole volume).
         early_stop_patience = self.early_stop_patience if self.early_stop_patience > 0 else None
-        prompted_slices = set(merged_prompts) | set(shape_prompts)
-        z_range, ignored_stops = _bound_z_range_by_stops(prompted_slices, stop_slices, shape[0], self.z_range)
-        if ignored_stops:
-            show_info(
-                f"Ignoring the stop annotation (single negative point) in slice(s) {ignored_stops}: "
-                "a stop must lie below or above all prompted slices."
-            )
 
         # Propagating the same prompts again costs a full pass and drifts from the first result.
         run_key = (id(state.interactive_segmenter), is_batched, frozenset(signatures), z_range, early_stop_patience)

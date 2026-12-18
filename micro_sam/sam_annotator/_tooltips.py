@@ -31,7 +31,10 @@ tooltips = {
         "settings": "Early stop and slice range for the volume segmentation.",
     },
     "unified_segment": {
-        "apply_to_volume": "Segment the current slice or the full volume.",
+        "apply_to_volume": (
+            "Segment the current slice or the full volume. In a volume, a single negative point beyond the prompted "
+            "slices ends the object. To correct the mask there, add a positive point in the same slice."
+        ),
         "batched": "Segment one object per positive point and per box. A negative point corrects the near objects.",
         "batched_scribble_disabled": "Not available with scribble prompts. Remove the scribbles to use it.",
         "segment_button": "Segment the object from the prompts. Shortcut: S.",

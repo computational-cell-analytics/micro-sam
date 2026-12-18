@@ -729,6 +729,127 @@ def test_grouped_propagation_restores_all_prompts_before_a_deletion(monkeypatch)
     assert segmenter.predictor.active_objects == {1}
 
 
+class MemoryPredictor(RecordingPredictor):
+    """A stand-in predictor with the tracking state of SAM2, for an object on the slices 'present'.
+
+    As in SAM2, a slice that was not tracked yet is segmented from its own points, without memory. So negative
+    points alone give an empty mask there. On a tracked slice, they correct the mask and the object stays.
+    """
+
+    def __init__(self, state, present=range(8)):
+        super().__init__()
+        self.state = state
+        self.present = set(present)
+        self.empty = set()
+        self.events = []
+        self.reset_state(state)
+
+    def reset_state(self, inference_state):
+        super().reset_state(inference_state)
+        self.empty.clear()
+        inference_state.update(obj_id_to_idx={}, frames_tracked_per_obj={})
+
+    def add_new_points_or_box(self, inference_state, frame_idx, obj_id, **kwargs):
+        super().add_new_points_or_box(inference_state, frame_idx, obj_id, **kwargs)
+        index = inference_state["obj_id_to_idx"].setdefault(obj_id, len(inference_state["obj_id_to_idx"]))
+        tracked = inference_state["frames_tracked_per_obj"].setdefault(index, {})
+        if frame_idx not in tracked and not np.any(kwargs["labels"]):
+            self.empty.add((obj_id, frame_idx))
+        self.events.append((obj_id, frame_idx))
+
+    def propagate_in_video(self, inference_state, reverse=False, release_stale_mask_memory=False, verbose=True):
+        if reverse:
+            return
+        self.events.append("propagate")
+        object_ids = list(inference_state["obj_id_to_idx"])
+        for frame_idx in range(8):
+            logits = torch.full((len(object_ids), 1, 32, 32), -1.0)
+            for index, obj_id in enumerate(object_ids):
+                inference_state["frames_tracked_per_obj"][index][frame_idx] = {"reverse": False}
+                if frame_idx in self.present and (obj_id, frame_idx) not in self.empty:
+                    logits[index] = 1.0
+            yield frame_idx, object_ids, logits
+
+
+def make_memory_segmenter(**kwargs):
+    segmenter = make_recording_segmenter()
+    segmenter.predictor = MemoryPredictor(segmenter.inference_state, **kwargs)
+    return segmenter
+
+
+def add_points(segmenter, frame_labels, object_id=1):
+    for frame_id, label in frame_labels:
+        segmenter.add_point_prompts(
+            frame_ids=frame_id, points=np.array([[10, 12]]), point_labels=np.array([label]), object_id=object_id,
+        )
+
+
+def test_negative_only_slice_is_corrected_after_a_first_propagation():
+    segmenter = make_memory_segmenter()
+    signatures = {"signature"}
+    segmenter.sync_prompt_state(signatures)
+    add_points(segmenter, [(2, 1), (4, 0), (6, 1)])
+    assert segmenter.get_progress_total() == 16
+
+    segmenter.predictor.events.clear()
+    seg = segmenter.predict()
+
+    # The segmenter adds the correction to the tracked object, so the object stays on the corrected slice.
+    assert segmenter.predictor.events == [(1, 2), (1, 6), "propagate", (1, 4), "propagate"]
+    assert seg.any(axis=(1, 2)).all()
+    assert set(segmenter._pushed_points) == {(1, 2), (1, 4), (1, 6)}
+    assert segmenter._prompt_signatures == signatures
+
+
+def test_correction_of_a_tracked_slice_propagates_once():
+    segmenter = make_memory_segmenter()
+    add_points(segmenter, [(2, 1), (6, 1)])
+    segmenter.predict()
+
+    segmenter.predictor.events.clear()
+    add_points(segmenter, [(4, 0)])
+    assert segmenter.get_progress_total() == 8
+    seg = segmenter.predict()
+
+    assert segmenter.predictor.events == [(1, 4), "propagate"]
+    assert seg[4].any()
+
+
+def test_correction_is_skipped_on_a_slice_that_is_not_reached():
+    segmenter = make_memory_segmenter(present=range(1, 4))
+    add_points(segmenter, [(2, 1), (7, 0)])
+
+    segmenter.predictor.events.clear()
+    seg = segmenter.predict(early_stop_patience=2)
+
+    assert segmenter.predictor.events == [(1, 2), "propagate"]
+    assert np.flatnonzero(seg.any(axis=(1, 2))).tolist() == [1, 2, 3]
+
+
+def test_correction_applies_to_its_object_in_grouped_propagation():
+    segmenter = make_memory_segmenter()
+    add_points(segmenter, [(1, 1), (3, 0)], object_id=1)
+    add_points(segmenter, [(2, 1)], object_id=2)
+    assert segmenter.get_progress_total() == 24
+
+    segmenter.predictor.events.clear()
+    segments = segmenter.propagate_prompts()
+
+    # The last three events restore all prompts for the next round.
+    assert segmenter.predictor.events == [
+        (1, 1), "propagate", (1, 3), "propagate", (2, 2), "propagate", (1, 1), (1, 3), (2, 2),
+    ]
+    assert all(segments[frame_id][object_id].any() for frame_id in range(8) for object_id in (1, 2))
+
+
+def test_negative_points_without_a_positive_prompt_are_propagated_once():
+    segmenter = make_memory_segmenter()
+    add_points(segmenter, [(4, 0)])
+    segmenter.predictor.events.clear()
+    segmenter.predict()
+    assert segmenter.predictor.events == ["propagate"]
+
+
 def test_replaying_masks_restores_their_bookkeeping():
     segmenter = make_recording_segmenter()
     mask = np.ones((32, 32), dtype=bool)
@@ -856,6 +977,7 @@ def test_propagation_passes_verbose_to_the_predictor():
 def test_propagation_shows_a_terminal_bar_only_without_a_progress_callback(monkeypatch):
     # A caller with a progress callback, e.g. the napari annotator, shows its own progress bar.
     segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
+    segmenter._clear_pushed_prompts()
     verbose_per_call = []
 
     def propagate_both_directions(**kwargs):
@@ -939,6 +1061,7 @@ def _logit_segmenter(logits, shape):
     segmenter.predictor = LogitPropagationPredictor(logits)
     segmenter.inference_state = {}
     segmenter.volume = np.zeros(shape, dtype="uint8")
+    segmenter._clear_pushed_prompts()
     segmenter._anchor_per_object = lambda: {1: 0, 2: 0}
     return segmenter
 
