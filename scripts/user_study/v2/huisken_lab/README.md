@@ -172,6 +172,27 @@ python export_huisken_timelapse_2p5min.py --zip
 Opening the files in Fiji and Mastodon was not tested on the cluster. The MaMuT XML was compared with the source
 code of the importer of Mastodon.
 
+### Image data for Mastodon
+
+The partners asked for the image data next to the results. `export_huisken_timelapse_2p5min_images.py` writes it;
+the script is standalone (no imports from this folder) so that it can be shared, and takes the folder of the tifs
+and the output folder as arguments. With the folder `mastodon/` of the results archive as output folder it also
+writes the combined files, with the tracks copied from the MaMuT XML there. `export_readme/README_images.txt`
+describes the files for the partners.
+
+| File | Content |
+|---|---|
+| `platynereis_timelapse_2.5min_raw.xml` / `.h5` | Ch1 and Ch2 of the 86 time points as BigDataViewer XML / HDF5, voxel size and frames as the labels |
+| `platynereis_timelapse_2.5min_raw_and_segmentation.xml` / `.h5` | raw and labels as one data set with four sources; the HDF5 only has external links to the raw HDF5 and to `mastodon/platynereis_timelapse_2.5min_segmentation.h5` of the results archive |
+| `platynereis_timelapse_2.5min_raw_and_segmentation_mamut.xml` | the tracks for this data set, for the import in Mastodon |
+
+```
+python export_huisken_timelapse_2p5min_images.py -i <DATA>/classic_lsm/timelapse_2.5min -o <folder>/mastodon
+```
+
+The raw HDF5 is about 0.21 GB per time point (gzip, 3 levels), 18 GB for all 86. A test for TL50 to TL60 is in
+`<OUT>/export_images_test/`, together with the label files of the results archive.
+
 ## Scripts of the 2.5 min time-lapse
 
 | Script | Purpose |
@@ -181,6 +202,7 @@ code of the importer of Mastodon.
 | `view_huisken_tracks_projected.py` | viewer for the tracking on z projections |
 | `analyze_huisken_nc_ratio_2p5min.py`, `plot_huisken_lineage_nc_ratio_2p5min.py` | the N/C ratio over time and on the lineage |
 | `export_huisken_timelapse_2p5min.py`, `export_readme/` | the export as OME-Zarr, tables, BigDataViewer / Mastodon files and tifs |
+| `export_huisken_timelapse_2p5min_images.py` | the raw data as BigDataViewer file, with the labels and tracks for Mastodon |
 | `pilot_huisken_cells_2p5min.py`, `view_huisken_cells_pilot.py`, `view_huisken_nuclei_pilot.py` | the pilots on TL50, TL250, TL275 and TL475 |
 
 ## Earlier data
