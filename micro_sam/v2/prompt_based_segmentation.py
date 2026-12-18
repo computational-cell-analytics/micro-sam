@@ -17,7 +17,9 @@ import torch
 from micro_sam.v2.util import Devices
 from micro_sam.util import device_type
 from micro_sam.v1.prompt_based_segmentation import _process_box, _compute_logits_from_mask
-from micro_sam.v2.transforms.resize import resize_longest_side_and_pad_spatial_numpy, ResizeLongestSideTransforms
+from micro_sam.v2.transforms.resize import (
+    resize_longest_side_and_pad_spatial_numpy, ResizeLongestSideTransforms, TileSize,
+)
 
 
 @dataclass(frozen=True)
@@ -211,7 +213,8 @@ def _get_view_shape(shape, tile_shape=None, halo=None):
     """Return the in-plane shape that the model sees at once: the image, or a tile with its halo."""
     if tile_shape is None:
         return tuple(shape)
-    return tuple(min(s, t + 2 * h) for s, t, h in zip(shape, tile_shape, halo))
+    # Each tile is padded to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
+    return tuple(t + 2 * h for t, h in zip(tile_shape, halo))
 
 
 def assign_negative_points(negatives, positives, boxes, view_shape, relative_radius=0.1) -> List[np.ndarray]:
@@ -484,6 +487,19 @@ def promptable_segmentation_2d(
     return out
 
 
+def _mask_prompt(predictor, mask):
+    """Compute the low-res logit prompt of a mask for the image that is set on the predictor.
+
+    The embeddings of a tile come from the tile padded to its full size, see
+    `micro_sam.v2.transforms.resize.TileSize`. The mask of a tile covers the tile inside of the image,
+    so it is put into the padded tile first.
+    """
+    size = predictor._orig_hw[0]
+    if isinstance(size, TileSize):
+        mask = np.pad(np.asarray(mask), size.padding)
+    return _compute_logits_from_mask(mask)
+
+
 def _promptable_segmentation_2d_with_masks(predictor, points, labels, boxes, masks):
     """Single-image promptable segmentation that uses polygon/ellipse mask prompts.
 
@@ -501,7 +517,7 @@ def _promptable_segmentation_2d_with_masks(predictor, points, labels, boxes, mas
         if box is not None:
             kwargs["box"] = np.array([_process_box(box, shape)])
         if mask is not None:
-            kwargs["mask_input"] = _compute_logits_from_mask(mask)
+            kwargs["mask_input"] = _mask_prompt(predictor, mask)
         if extra_points is not None and len(extra_points) > 0:
             kwargs["point_coords"] = extra_points[:, ::-1].copy()
             kwargs["point_labels"] = extra_labels
@@ -547,7 +563,7 @@ def _batched_promptable_segmentation_2d(predictor, positives, negatives, boxes, 
         if is_box:
             kwargs["box"] = np.array([_process_box(boxes[i - n_points], shape) for i in indices])
             if mask_index is not None:
-                kwargs["mask_input"] = _compute_logits_from_mask(np.asarray(masks[mask_index - n_points]))
+                kwargs["mask_input"] = _mask_prompt(predictor, np.asarray(masks[mask_index - n_points]))
         else:
             point_coords = np.concatenate([np.stack([positives[i] for i in indices])[:, None], point_coords], axis=1)
             point_labels = np.concatenate([np.ones((len(indices), 1), dtype=int), point_labels], axis=1)
@@ -1494,6 +1510,89 @@ class PromptableSegmentation3D:
         return segmentation
 
 
+class _PaddedTileSegmenter:
+    """A `PromptableSegmentation3D` for one tile, in the coordinates of the tile inside of the image.
+
+    The embeddings of a tile come from the tile padded to its full size, see
+    `micro_sam.v2.transforms.resize.TileSize`. The wrapped segmenter works on the padded tile. This class shifts
+    the prompts to the padded tile and crops the results to the tile inside of the image. The code that uses the
+    segmenter of a tile then needs no padding.
+
+    Args:
+        segmenter: The segmenter of the padded tile.
+        size: The size of the tile inside of the image, with its padding.
+    """
+
+    def __init__(self, segmenter, size: TileSize):
+        self._segmenter = segmenter
+        self._size = size
+        self._crop = tuple(slice(offset, offset + extent) for offset, extent in zip(size.offset, size))
+
+    def __getattr__(self, name):
+        return getattr(self._segmenter, name)
+
+    def _shift(self, coordinates, order):
+        """Shift points or boxes to the padded tile. 'order' is 'yx' or 'xy'."""
+        if coordinates is None or len(coordinates) == 0:
+            return coordinates
+        offset = self._size.offset if order == "yx" else self._size.offset[::-1]
+        coordinates = np.asarray(coordinates, dtype="float32")
+        return coordinates + np.tile(np.asarray(offset, dtype="float32"), coordinates.shape[-1] // 2)
+
+    def _shift_boxes(self, boxes, order):
+        return None if boxes is None else [self._shift(box, order) for box in boxes]
+
+    def _pad(self, mask):
+        return None if mask is None else np.pad(np.asarray(mask), self._size.padding)
+
+    def _pad_masks(self, masks):
+        return None if masks is None else [self._pad(mask) for mask in masks]
+
+    def _cropped(self, array):
+        """Crop a result of the padded tile, with the in-plane axes last, to the tile inside of the image."""
+        return None if array is None else array[(Ellipsis,) + self._crop]
+
+    def add_point_prompts(self, frame_ids, points, point_labels, object_id=None, multiple_objects=False):
+        return self._segmenter.add_point_prompts(
+            frame_ids, self._shift(points, "yx"), point_labels, object_id=object_id, multiple_objects=multiple_objects,
+        )
+
+    def add_prompt_set(self, frame_id, points=None, point_labels=None, box=None, **kwargs):
+        return self._segmenter.add_prompt_set(
+            frame_id, points=self._shift(points, "yx"), point_labels=point_labels, box=self._shift(box, "yx"), **kwargs,
+        )
+
+    def add_box_prompts(self, frame_ids, boxes=None, object_id=None):
+        return self._segmenter.add_box_prompts(frame_ids, boxes=self._shift_boxes(boxes, "yx"), object_id=object_id)
+
+    def add_mask_prompts(self, frame_ids, masks=None, object_id=None, refine=True):
+        return self._segmenter.add_mask_prompts(
+            frame_ids, masks=self._pad_masks(masks), object_id=object_id, refine=refine,
+        )
+
+    def propagate_prompts(self, *args, **kwargs):
+        video_segments = self._segmenter.propagate_prompts(*args, **kwargs)
+        return {
+            frame: {object_id: self._cropped(mask) for object_id, mask in per_object.items()}
+            for frame, per_object in video_segments.items()
+        }
+
+    def _image_style_predict(self, frame_idx, box=None, mask=None, points=None, labels=None):
+        return self._cropped(self._segmenter._image_style_predict(
+            frame_idx, box=self._shift(box, "xy"), mask=self._pad(mask), points=self._shift(points, "xy"),
+            labels=labels,
+        ))
+
+    def segment_slice(self, frame_idx, points=None, labels=None, boxes=None, masks=None, object_id=1):
+        return self._cropped(self._segmenter.segment_slice(
+            frame_idx, points=self._shift(points, "xy"), labels=labels, boxes=self._shift_boxes(boxes, "xy"),
+            masks=self._pad_masks(masks), object_id=object_id,
+        ))
+
+    def predict(self, *args, **kwargs):
+        return self._cropped(self._segmenter.predict(*args, **kwargs))
+
+
 class ReplicatedPromptableSegmentation3D:
     """One `PromptableSegmentation3D` per inference device over the same volume, for independent passes.
 
@@ -1685,25 +1784,26 @@ class TiledPromptableSegmentation3D:
 
     def _build_segmenter(self, tile_id, worker_id):
         """Create a `PromptableSegmentation3D` for one tile column on the device of one worker."""
-        from micro_sam.v2.util import _load_list_datasets
-
-        bb = _outer_block_slices(self.tiling, self.halo, tile_id)
-        # The segmenter reads the shape of its volume only, so this array holds no data.
-        tile_shape = (self.volume.shape[0], bb[0].stop - bb[0].start, bb[1].stop - bb[1].start)
-        sub_volume = np.broadcast_to(np.uint8(0), tile_shape + tuple(self.volume.shape[3:]))
+        from micro_sam.v2.util import _load_list_datasets, tile_size
 
         feats = self.volume_embeddings["features"]
         tile_dataset = feats[str(tile_id)]
+        # The embeddings come from the padded tile, so the segmenter works on the padded tile.
+        # It reads the shape of its volume only, so this array holds no data.
+        size = tile_size(tile_dataset)
+        tile_shape = (self.volume.shape[0], *size.padded)
+        sub_volume = np.broadcast_to(np.uint8(0), tile_shape + tuple(self.volume.shape[3:]))
         # Lazy, so the tile-column is streamed a frame at a time rather than materialised.
         tile_embeddings = {
             "features": tile_dataset,
             "pos_enc": _load_list_datasets(self.volume_embeddings["pos_enc"], str(tile_id), lazy_loading=True),
             "fpn": _load_list_datasets(self.volume_embeddings["fpn"], str(tile_id), lazy_loading=True),
             "input_size": tile_dataset.attrs["input_size"],
-            "original_size": tile_dataset.attrs["original_size"],
+            "original_size": list(size.padded),
         }
         predictor, device = self._predictor_devices[worker_id]
-        return PromptableSegmentation3D(predictor, sub_volume, tile_embeddings, device=device, **self._kwargs)
+        segmenter = PromptableSegmentation3D(predictor, sub_volume, tile_embeddings, device=device, **self._kwargs)
+        return _PaddedTileSegmenter(segmenter, size)
 
     def _get_segmenter(self, tile_id):
         key = (tile_id, self._worker_id(tile_id))

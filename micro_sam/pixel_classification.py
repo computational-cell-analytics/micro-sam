@@ -106,6 +106,8 @@ def _compute_tiled_feature_image(
     For 3d data 'z' selects the slice of each tile's embedding. For 2d data 'z' is None.
     With `upsampler`, each tile is upsampled using the matching image crop.
     """
+    from micro_sam.v2.util import tile_features_in_image, tile_size
+
     tile_shape, halo, shape = features.attrs["tile_shape"], features.attrs["halo"], features.attrs["shape"]
     # A 3d volume stores (z, y, x), but the tiling is in-plane.
     tiling = Blocking([0, 0], list(shape)[-2:], list(tile_shape))
@@ -117,6 +119,8 @@ def _compute_tiled_feature_image(
     for block_id in range(tiling.number_of_blocks):
         tile_embeds = features[str(block_id)]
         embeds = np.asarray(tile_embeds[:] if z is None else tile_embeds[z]).squeeze()
+        # The embeddings cover the padded tile, so the part inside of the image is selected.
+        embeds = tile_features_in_image(embeds, tile_size(tile_embeds))
         if feature_image is None:
             feature_image = np.zeros(grid + (embeds.shape[0],), dtype="float32")
 

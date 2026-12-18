@@ -334,6 +334,12 @@ class TestEncoderBatchSizes(unittest.TestCase):
         # An explicit batch size is used on every device.
         self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=2, batch_size=3), [3, 3])
 
+    def test_the_batch_size_is_capped(self):
+        # The image encoder fails on CUDA for 64 or more images of the full input size in half precision.
+        limit = batched_inference.MAX_ENCODER_BATCH
+        self.assertEqual(self._batch_sizes(n_jobs=1000, n_devices=2, batch_size=64), [limit, limit])
+        self.assertEqual(self._batch_sizes(n_jobs=1000, n_devices=1), [limit])
+
     def test_an_invalid_batch_size_is_rejected_before_any_replica_is_created(self):
         model = torch.nn.Linear(1, 1)
         with mock.patch.object(batched_inference, "_prepare_models") as prepare:
@@ -354,6 +360,77 @@ class TestEncoderBatchSizes(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 batched_inference._prepare_encoder_pipeline(model, 16, None, None)
         release.assert_called_once_with(pairs)
+
+
+class TestPaddedTiles(unittest.TestCase):
+    """The image encoder gets each tile in its full size. Prompts and masks refer to the tile inside of the image."""
+
+    def test_each_tile_is_padded_to_the_full_size(self):
+        shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
+        tiling = Blocking([0, 0], list(shape), list(tile_shape))
+        image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
+        covered = np.zeros(shape, dtype=int)
+        for tile_id in range(tiling.number_of_blocks):
+            outer, padding, inner, local = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
+            tile = batched_inference.pad_tile(image[outer], padding)
+            self.assertEqual(tile.shape, (320, 320))
+            # The inner block of the padded tile is the inner block of the image.
+            np.testing.assert_array_equal(tile[local], image[inner])
+            covered[inner] += 1
+        self.assertTrue((covered == 1).all())
+
+        # The first tile has its halo padded before the image, the last tile is padded after the image.
+        _, padding, _, _ = batched_inference.padded_tile(tiling, tile_shape, halo, 0)
+        self.assertEqual(padding, ((32, 0), (32, 0)))
+        outer, padding, _, local = batched_inference.padded_tile(tiling, tile_shape, halo, tiling.number_of_blocks - 1)
+        self.assertEqual(outer, (slice(224, 300), slice(224, 500)))
+        self.assertEqual(padding, ((0, 244), (0, 44)))
+        self.assertEqual(local, (slice(32, 76), slice(32, 276)))
+
+        # An RGB tile is padded in y and x only, and a tile without padding is returned as it is.
+        rgb = np.zeros((76, 276, 3), dtype="uint8")
+        self.assertEqual(batched_inference.pad_tile(rgb, padding).shape, (320, 320, 3))
+        self.assertIs(batched_inference.pad_tile(rgb, ((0, 0), (0, 0))), rgb)
+
+    def test_transforms_map_prompts_and_masks_to_the_padded_tile(self):
+        from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms, TileSize, padded_frame
+
+        size = TileSize((76, 276), ((32, 212), (32, 12)))
+        self.assertEqual(tuple(size), (76, 276))
+        self.assertEqual((size.padded, size.offset), ((320, 320), (32, 32)))
+        self.assertEqual(padded_frame(size), ((320, 320), (32, 32)))
+        self.assertEqual(padded_frame((76, 276)), ((76, 276), (0, 0)))
+
+        transforms = ResizeLongestSideTransforms(resolution=640, mask_threshold=0.0)
+        # A point (x, y) of the tile inside of the image is shifted by the padding, then scaled.
+        points = transforms.transform_coords(torch.tensor([[[10.0, 20.0]]]), normalize=True, orig_hw=size)
+        torch.testing.assert_close(points, torch.tensor([[[84.0, 104.0]]]))
+        boxes = transforms.transform_boxes(torch.tensor([[0.0, 0.0, 276.0, 76.0]]), normalize=True, orig_hw=size)
+        torch.testing.assert_close(boxes, torch.tensor([[[64.0, 64.0], [616.0, 216.0]]]))
+
+        # A mask of the padded tile is cropped to the tile inside of the image.
+        low_res = torch.full((1, 1, 160, 160), -1.0)
+        low_res[..., 16:54, 16:154] = 1.0   # The tile inside of the image, at a quarter of the resolution.
+        masks = transforms.postprocess_masks(low_res, size)
+        self.assertEqual(tuple(masks.shape), (1, 1, 76, 276))
+        self.assertGreater(float((masks > 0).float().mean()), 0.95)
+
+    def test_tile_features_in_image(self):
+        from micro_sam.v2.transforms.resize import TileSize
+        from micro_sam.v2.util import tile_features_in_image
+
+        # A feature map of a 512 x 512 tile that holds the position of each cell.
+        n = 64
+        y, x = np.meshgrid((np.arange(n) + 0.5) * 8, (np.arange(n) + 0.5) * 8, indexing="ij")
+        features = np.stack([y, x]).astype("float32")
+        size = TileSize((448, 320), ((64, 0), (0, 192)))
+        selected = tile_features_in_image(features, size)
+        # The result is square, with the content at the top left: 448 x 320 pixels are 56 x 40 cells.
+        self.assertEqual(selected.shape, (2, 56, 56))
+        np.testing.assert_allclose(selected[0, :, 0], 64 + (np.arange(56) + 0.5) * 8, atol=1e-3)
+        np.testing.assert_allclose(selected[1, 0, :40], (np.arange(40) + 0.5) * 8, atol=1e-3)
+        self.assertTrue((selected[:, :, 40:] == 0).all())
+        self.assertIs(tile_features_in_image(features, TileSize((512, 512), ((0, 0), (0, 0)))), features)
 
 
 class TestResolveDevices(unittest.TestCase):

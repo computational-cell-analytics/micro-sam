@@ -544,13 +544,14 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 @click.option(
     "--tile_shape", default=None,
     help="The tile shape for tiled prediction, comma-separated, e.g. '384,384' (2D) or '4,384,384' (3D). "
-    "By default the tiling of already cached embeddings is reused, else images larger than 768 pixels "
-    "in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled."
+    "By default the tiling of the predictions at '--decoder_prediction_path' is reused, else images larger than "
+    "768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled."
 )
 @click.option(
     "--overlap", "halo", default=None,
     help="The tile overlap for tiled prediction, comma-separated, e.g. '64,64' (2D) or '2,64,64' (3D). "
-    "By default the overlap of already cached embeddings is reused, else the default overlap is used. "
+    "By default the overlap of the predictions at '--decoder_prediction_path' is reused, else the default "
+    "overlap is used. "
     "Pass 'none' together with '--tile_shape none' to run untiled."
 )
 @click.option(

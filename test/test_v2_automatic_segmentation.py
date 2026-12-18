@@ -98,7 +98,7 @@ class _FakeEmbeddingFile:
 
 def _make_tiled_amg_segmenter():
     segmenter = object.__new__(TiledAutomaticMaskGenerationSegmenter)
-    segmenter._mask_generator = types.SimpleNamespace(predictor=object())
+    segmenter._mask_generator = types.SimpleNamespace(predictor=types.SimpleNamespace())
 
     def no_masks(shape):
         return []
@@ -134,7 +134,13 @@ def _mock_tiled_amg_embeddings(monkeypatch, tmp_path, fail_precompute=False):
 
     monkeypatch.setattr("micro_sam.v2.instance_segmentation.make_temp_embedding_path", make_temp_path)
     monkeypatch.setattr("micro_sam.v2.instance_segmentation.precompute_image_embeddings", fake_precompute)
-    monkeypatch.setattr("micro_sam.v2.instance_segmentation.set_precomputed", lambda *args, **kwargs: None)
+
+    def fake_set_precomputed(predictor, image_embeddings, tile_id=None):
+        # The size of a tile holds its padding, see `micro_sam.v2.util.tile_size`.
+        from micro_sam.v2.transforms.resize import TileSize
+        predictor._orig_hw = [TileSize((4, 4), ((0, 0), (0, 0)))]
+
+    monkeypatch.setattr("micro_sam.v2.instance_segmentation.set_precomputed", fake_set_precomputed)
     return temporary_paths, embedding_files, save_paths
 
 

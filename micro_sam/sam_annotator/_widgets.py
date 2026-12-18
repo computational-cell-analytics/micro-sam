@@ -4795,7 +4795,7 @@ class InteractiveTrackingWidget(_WidgetBase):
 # Every automatic segmentation mode runs off the predictions of the segmentation decoder, so a model without a
 # decoder has no automatic segmentation at all.
 NO_DECODER_MESSAGE = (
-    "Automatic segmentation requires a UniSAM2 model with a decoder. Load one via the model dropdown "
+    "Automatic segmentation requires a model with a segmentation decoder. Load one via the model dropdown "
     "or the 'custom weights' path in the embedding widget. A model trained for interactive segmentation "
     "only has no decoder."
 )

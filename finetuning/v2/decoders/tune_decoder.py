@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: it predicts through 'evaluate_decoder.py', which is outdated. Update the script before you
-# run it.
 """Search the AIS post-processing parameters for a decoder trained on a frozen uSAM2 encoder.
 
 The search is the one of 'finetuning/v2/evaluation/parameter_search.py' (`search`): the broad grid on the tuning data
@@ -152,9 +149,7 @@ def predict_command(args):
             print(f"{dataset}: predictions are complete.")
             continue
         if model is None:
-            model = evaluate_decoder.load_decoder_model(
-                torch.load(staged, map_location="cpu", weights_only=True), device
-            )
+            model = evaluate_decoder.load_decoder_model(staged, device)
         search_common.check_data_download(dataset, search_common.DATA_ROOT, download=False, split="val")
         options = search.sample_options(context, args.data, dataset)
         t0 = time.time()

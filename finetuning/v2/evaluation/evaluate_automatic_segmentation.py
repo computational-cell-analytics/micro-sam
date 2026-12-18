@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
-# Update the script before you run it.
 """Evaluation of micro-sam2 automatic segmentation, for 2d and 3d, LM and EM.
 
 Two modes share one pipeline:

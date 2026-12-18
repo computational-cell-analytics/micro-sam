@@ -149,26 +149,30 @@ ND_SEGMENT_SETTINGS = {
 }
 
 
-# Defaults per model family and backbone from the 2026-10 parameter searches, see
-# `micro_sam.v2.postprocessing.default_postprocessing`.
-# 'dense' is for neurite EM volumes, so only the cells models have it. The dense defaults of 'hvit_t' are from a
-# later search whose CREMI score leaves out the voxels without annotation (label zero); on the test data they score
-# a mean CREMI of 0.450 (in-domain) and 0.532 (out-of-domain neurites), the defaults before 0.488 and 0.562. The
-# dense defaults of the other backbones are from the 2026-10 search, which scored label zero as an object.
+# Defaults per model family and backbone, see `micro_sam.v2.postprocessing.default_postprocessing`.
+# 'dense' is for neurite EM volumes, so only the cells models have it.
+# The defaults of 'cells' / 'hvit_t' are from the parameter search for the Hiera-U decoder (2026-11, on the
+# checkpoint of epoch 29). They use the boundary prediction of the decoder ('boundary_weight' and
+# 'boundary_mask_threshold'). The defaults of the other models are from the 2026-10 searches for the UNETR decoder
+# and are not tuned for the Hiera-U decoder yet. Their dense search scored label zero as an object.
 DEFAULT_POSTPROCESSING = {
     "cells": {
         "hvit_t": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.5, "density_threshold": 30.0, "min_size": 50,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.9,
+                    "foreground_threshold": 0.5, "density_threshold": 50.0, "min_size": 50,
+                    "sigma": 0.25, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
+                    "boundary_weight": 0.0, "boundary_mask_threshold": 0.5,
                 },
                 "3d": {
                     "foreground_threshold": 0.5, "density_threshold": 80.0, "min_size": 500,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.9,
+                    "sigma": 0.5, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
+                    "boundary_weight": 1.0,
                 },
             },
-            "dense": {"beta": 0.4, "density_threshold": 3.0, "sigma": 0.25, "n_iter": 100, "dt": 0.5},
+            "dense": {
+                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 25, "dt": 0.5, "boundary_weight": 0.25,
+            },
         },
         "hvit_s": {
             "sparse": {

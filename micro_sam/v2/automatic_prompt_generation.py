@@ -2304,8 +2304,12 @@ def _block_embeddings(image_embeddings: dict, shape: tuple, tile_shape: tuple, h
         i: The index of the slice the input is in the embedded volume, or None.
 
     Returns:
-        The block's embeddings, and the slice index to initialize its generator with.
+        The embeddings of the block, for the tile padded to its full size.
+        The slice index to initialize its generator with.
+        The in-plane padding (before, after) of the tile, see `micro_sam.v2.batched_inference.padded_tile`.
     """
+    from micro_sam.v2.util import tile_size
+
     blocking = Blocking([0] * len(shape), list(shape), list(tile_shape))
     block = blocking.get_block_with_halo(block_id, list(halo))
     tiling = Blocking([0, 0], list(shape[-2:]), list(tile_shape[-2:]))
@@ -2316,10 +2320,13 @@ def _block_embeddings(image_embeddings: dict, shape: tuple, tile_shape: tuple, h
 
     name = str(tile_id)
     features = image_embeddings["features"][name]
-    sizes = {"input_size": features.attrs["input_size"], "original_size": features.attrs["original_size"]}
+    # The embeddings come from the padded tile, so the generator of the block works on the padded tile.
+    size = tile_size(features)
+    sizes = {"input_size": features.attrs["input_size"]}
     if "fpn" not in image_embeddings:  # A 2d image.
         high_res_feats = _load_list_datasets(image_embeddings["high_res_feats"], name, lazy_loading=False)
-        return {"features": features[:], "high_res_feats": high_res_feats, **sizes}, None
+        embeddings = {"features": features[:], "high_res_feats": high_res_feats, "original_size": [size.padded]}
+        return {**embeddings, **sizes}, None, size.padding
 
     # A volume block reads its slices, a slice of a volume only that one.
     z = slice(block.outer_block.begin[0], block.outer_block.end[0]) if len(shape) == 3 else slice(i, i + 1)
@@ -2328,9 +2335,10 @@ def _block_embeddings(image_embeddings: dict, shape: tuple, tile_shape: tuple, h
         "features": features[z],
         "fpn": [level[z] for level in fpn],
         "pos_enc": _load_list_datasets(image_embeddings["pos_enc"], name, lazy_loading=False),
+        "original_size": list(size.padded),
         **sizes,
     }
-    return embeddings, (None if len(shape) == 3 else 0)
+    return embeddings, (None if len(shape) == 3 else 0), size.padding
 
 
 def _process_worker(model_builder: Callable[[str], tuple], device: str, task_queue) -> None:
@@ -2703,24 +2711,35 @@ class TiledAutomaticPromptGenerator:
         output = _run_with_progress(stitch, pbar_update)
         return np.asarray(output).astype("uint32")
 
-    def _block_state(self, block: np.ndarray, block_id: int) -> dict:
+    def _block_state(self, block: np.ndarray, block_id: int) -> Tuple[dict, tuple]:
         """Get the state for the generator of one block: its prediction and its embeddings, in memory.
 
-        The state holds numpy arrays only, so that a worker process can receive it.
+        The embeddings of a block come from its tile padded to the full size, see
+        `micro_sam.v2.batched_inference.padded_tile`. The generator of the block therefore works on the padded
+        block: the prediction and the volume are padded with zeros, so the padding gives no prompts.
+
+        Returns:
+            The state. It holds numpy arrays only, so that a worker process can receive it.
+            The slices that crop the segmentation of the padded block to the block.
         """
         shape = self._image.shape[:self._ndim]
-        embeddings, i = _block_embeddings(
+        embeddings, i, padding = _block_embeddings(
             self._image_embeddings, shape, self._tile_shape, self._halo, block_id, self._i,
         )
         blocking = Blocking([0] * self._ndim, list(shape), list(self._tile_shape))
         outer = blocking.get_block_with_halo(block_id, list(self._halo)).outer_block
         roi = tuple(slice(begin, end) for begin, end in zip(outer.begin, outer.end))
-        state = {"prediction": np.asarray(self._prediction[(slice(None),) + roi]), "image_embeddings": embeddings}
+        pad = ((0, 0),) * (self._ndim - 2) + tuple(padding)
+        prediction = np.pad(np.asarray(self._prediction[(slice(None),) + roi]), ((0, 0),) + pad)
+        state = {"prediction": prediction, "image_embeddings": embeddings}
         if i is not None:
             state["i"] = i
         if self._ndim == 3:
-            state["volume"] = block
-        return state
+            state["volume"] = np.pad(block, pad + ((0, 0),) * (block.ndim - self._ndim))
+        crop = (slice(None),) * (self._ndim - 2) + tuple(
+            slice(before, before + bb.stop - bb.start) for (before, _), bb in zip(padding, roi[-2:])
+        )
+        return state, crop
 
     def _thread_dispatch(self, params: dict, protected_margin: tuple):
         """Build the `segment_block` closure for `execution='thread'` (the default)."""
@@ -2731,7 +2750,7 @@ class TiledAutomaticPromptGenerator:
             available.put(generator)
 
         def segment_block(block: np.ndarray, block_id: int) -> np.ndarray:
-            state = self._block_state(np.asarray(block), block_id)
+            state, crop = self._block_state(np.asarray(block), block_id)
             generator = available.get()
             # None (a worker alone on its device) skips the stream context entirely, keeping the
             # default stream - torch.cuda.stream(None) resolves the current device even when there
@@ -2749,7 +2768,7 @@ class TiledAutomaticPromptGenerator:
                         # Block until this tile's queued GPU work is done before it is handed off:
                         # the caller reads 'result' outside the stream context, on another thread.
                         stream.synchronize()
-                return result
+                return np.ascontiguousarray(result[crop])
             finally:
                 generator.clear_state()
                 available.put(generator)
@@ -2771,7 +2790,7 @@ class TiledAutomaticPromptGenerator:
             available.put(worker_id)
 
         def segment_block(block: np.ndarray, block_id: int) -> np.ndarray:
-            state = self._block_state(np.asarray(block), block_id)
+            state, crop = self._block_state(np.asarray(block), block_id)
             worker_id = available.get()
             if not self._processes[worker_id].is_alive():
                 raise RuntimeError(f"process worker {worker_id} died before block {block_id} was dispatched.")
@@ -2791,7 +2810,7 @@ class TiledAutomaticPromptGenerator:
                     )
                 if status == "err":
                     raise RuntimeError(f"process worker {worker_id} failed on block {block_id}: {payload}")
-                return payload
+                return np.ascontiguousarray(payload[crop])
             finally:
                 available.put(worker_id)
 

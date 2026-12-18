@@ -1345,6 +1345,65 @@ def _to_device_tensor(data, device):
     return torch.as_tensor(np.asarray(data), device=device).float()
 
 
+def tile_size(tile_embeddings):
+    """Get the size of a tile from the attributes of its image embeddings.
+
+    Args:
+        tile_embeddings: The dataset with the embeddings of the tile.
+
+    Returns:
+        The size (height, width) of the tile inside of the image, with the padding that the image encoder got,
+        see `micro_sam.v2.transforms.resize.TileSize`.
+    """
+    from micro_sam.v2.transforms.resize import TileSize
+
+    size = np.asarray(tile_embeddings.attrs["original_size"]).reshape(-1)[-2:]
+    return TileSize(size, tile_embeddings.attrs["padding"])
+
+
+def tile_features_in_image(features: np.ndarray, size) -> np.ndarray:
+    """Get the feature map of a tile for the part of the tile inside of the image.
+
+    The feature map of a tile covers the tile padded to its full size, see `tile_size`. This function samples
+    the part inside of the image. The result has the layout of the feature map of an image: it is square, and
+    the content is at the top left with the aspect ratio of the tile inside of the image.
+
+    Args:
+        features: The feature map of the tile with shape (C, H, W).
+        size: The size of the tile, see `tile_size`.
+
+    Returns:
+        The feature map for the tile inside of the image with shape (C, S, S).
+    """
+    from micro_sam.v2.transforms.resize import padded_frame
+
+    padded, offset = padded_frame(size)
+    if padded == tuple(int(value) for value in size):
+        return features
+
+    features = np.asarray(features)
+    # The encoder resizes the longest side of the padded tile to its input size, so a pixel has the same
+    # number of feature cells in y and x.
+    cells_per_pixel = features.shape[-1] / max(padded)
+    # The cells of the longest side, and the cells of the other side from the aspect ratio. This is the layout
+    # that the feature map of an image has, see `micro_sam.pixel_classification._aspect_crop`.
+    n_long = max(1, int(round(max(size) * cells_per_pixel)))
+    out_shape = [n_long if extent == max(size) else max(1, int(round(extent / max(size) * n_long))) for extent in size]
+    grid = []
+    for extent, begin, n_out, n_cells in zip(size, offset, out_shape, features.shape[-2:]):
+        # The centers of the output cells, in feature cells of the padded tile and then in [-1, 1].
+        centers = (begin + (np.arange(n_out) + 0.5) * extent / n_out) * cells_per_pixel
+        grid.append(torch.from_numpy(centers / n_cells * 2 - 1).float())
+    grid = torch.stack(torch.meshgrid(grid[1], grid[0], indexing="xy"), dim=-1)[None]
+    sampled = torch.nn.functional.grid_sample(
+        torch.from_numpy(np.ascontiguousarray(features, dtype="float32"))[None], grid,
+        mode="bilinear", padding_mode="border", align_corners=False,
+    )[0].numpy()
+    result = np.zeros((features.shape[0],) + (max(out_shape),) * 2, dtype=features.dtype)
+    result[:, :out_shape[0], :out_shape[1]] = sampled
+    return result
+
+
 def set_precomputed(predictor, image_embeddings, i: Optional[int] = None, tile_id: Optional[int] = None):
     """Set precomputed image embeddings on a SAM2 image predictor.
 
@@ -1371,7 +1430,8 @@ def set_precomputed(predictor, image_embeddings, i: Optional[int] = None, tile_i
             "features": tile_features,
             "high_res_feats": high_res_feats,
             "input_size": tile_features.attrs["input_size"],
-            "original_size": tile_features.attrs["original_size"],
+            # The embeddings come from the padded tile. Prompts and masks refer to the tile inside of the image.
+            "original_size": [tile_size(tile_features)],
         }
         return set_precomputed(predictor, tile_image_embeddings, i=i)
 

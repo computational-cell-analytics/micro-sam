@@ -39,8 +39,9 @@ from micro_sam.v2.postprocessing import (
     create_intermediates, flow_instance_segmentation, multicut_segmentation,
 )
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
+from micro_sam.v2.batched_inference import padded_tile
 from micro_sam.v2.util import (
-    get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, _load_list_datasets,
+    get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, tile_size, _load_list_datasets,
     DEFAULT_BASE_MODEL, Devices,
 )
 
@@ -434,10 +435,12 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         pbar_init(n_tiles, "Automatic segmentation (tiles)")
         try:
             for tile_id in range(n_tiles):
-                block = self._tiling.get_block_with_halo(tile_id, list(self._halo)).outer_block
                 set_precomputed(predictor, image_embeddings, tile_id=tile_id)
-                tile_size = tuple(end - begin for begin, end in zip(block.begin, block.end))
-                self._masks.append(self._generate_masks_for_shape(tile_size))
+                # The mask generator does not know the padding of a tile, so it runs on the padded tile.
+                # `generate` crops the masks to the tile inside of the image.
+                padded_size = predictor._orig_hw[0].padded
+                predictor._orig_hw = [padded_size]
+                self._masks.append(self._generate_masks_for_shape(padded_size))
                 pbar_update(1)
         finally:
             pbar_close()
@@ -463,14 +466,13 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
 
         self._masks = []
         for tile_id in range(self._tiling.number_of_blocks):
-            block = self._tiling.get_block_with_halo(tile_id, list(self._halo)).outer_block
             # Lazy, so only slice 'i' is read rather than the tile's whole z-stack on every slice.
             fpn_tile = _load_list_datasets(image_embeddings["fpn"], str(tile_id), lazy_loading=True)
             pos_tile = _load_list_datasets(image_embeddings["pos_enc"], str(tile_id), lazy_loading=True)
-            original_size = feats[str(tile_id)].attrs["original_size"]
-            _set_image_predictor_from_backbone(predictor, fpn_tile, pos_tile, feats[str(tile_id)], original_size, i)
-            tile_size = tuple(end - begin for begin, end in zip(block.begin, block.end))
-            self._masks.append(self._generate_masks_for_shape(tile_size))
+            # The mask generator runs on the padded tile, see `_initialize_from_tiled_embeddings`.
+            padded_size = tile_size(feats[str(tile_id)]).padded
+            _set_image_predictor_from_backbone(predictor, fpn_tile, pos_tile, feats[str(tile_id)], padded_size, i)
+            self._masks.append(self._generate_masks_for_shape(padded_size))
 
         self._is_initialized = True
 
@@ -503,20 +505,25 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         segmentation = np.zeros(self._original_size, dtype="uint32")
         offset = 0
         for tile_id, masks in enumerate(self._masks):
-            block = self._tiling.get_block_with_halo(tile_id, list(self._halo)).outer_block
-            bb = tuple(slice(begin, end) for begin, end in zip(block.begin, block.end))
-            tile_shape = tuple(end - begin for begin, end in zip(block.begin, block.end))
+            # The masks of a tile cover the padded tile, see `_initialize_from_tiled_embeddings`.
+            bb, padding, _, _ = padded_tile(self._tiling, self._tile_shape, self._halo, tile_id)
+            padded_shape = tuple(
+                clipped.stop - clipped.start + before + after for clipped, (before, after) in zip(bb, padding)
+            )
+            in_image = tuple(
+                slice(before, before + clipped.stop - clipped.start) for clipped, (before, _) in zip(bb, padding)
+            )
 
             if len(masks) == 0:
                 continue
             this_seg = mask_data_to_segmentation(
                 masks=masks,
-                shape=tile_shape,
+                shape=padded_shape,
                 min_object_size=min_object_size,
                 max_object_size=max_object_size,
                 with_background=with_background,
                 merge_exclusively=False,
-            )
+            )[in_image]
 
             # Offset the per-tile instance ids so that they stay unique across tiles.
             max_id = int(this_seg.max())

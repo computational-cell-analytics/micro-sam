@@ -141,6 +141,40 @@ def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
+def test_tiles_are_padded_to_the_full_size(image):
+    # The image encoder gets each tile with its halo in the full size, so that each tile has the same magnification.
+    # The embeddings and the prediction of a tile at the image border are those of the padded tile on its own.
+    from bioimage_cpp.utils import Blocking
+    from micro_sam.util import _get_sam_model
+    from micro_sam.v2.batched_inference import encode_and_decode, pad_tile, padded_tile
+    from micro_sam.v2.instance_segmentation import get_decoder
+    from micro_sam.v2.util import precompute_image_embeddings, tile_size
+
+    raw, tile_shape, halo = image[:160, :200], (128, 128), (16, 16)
+    predictor, _ = _get_sam_model(MODEL_TYPE, 2, "cpu", None, None, True)
+    decoder = get_decoder(MODEL_TYPE, device="cpu")
+    prediction = np.zeros((5, *raw.shape), dtype="float32")
+    embeddings = precompute_image_embeddings(
+        predictor, raw, ndim=2, tile_shape=tile_shape, halo=halo, verbose=False, decoder=decoder, prediction=prediction,
+    )
+
+    tiling = Blocking([0, 0], list(raw.shape), list(tile_shape))
+    tile_id = tiling.number_of_blocks - 1
+    outer, padding, inner, local = padded_tile(tiling, tile_shape, halo, tile_id)
+    size = tile_size(embeddings["features"][str(tile_id)])
+    assert tuple(size) == (48, 88) and size.padding == ((0, 112), (0, 72)) and size.padded == (160, 160)
+
+    padded = pad_tile(raw[outer], padding)
+    assert padded.shape == (160, 160)
+    expected = encode_and_decode(predictor, decoder, padded, 2)
+    np.testing.assert_allclose(prediction[(slice(None),) + inner], expected[(slice(None),) + local], atol=1e-4)
+    expected_embeddings = precompute_image_embeddings(predictor, padded, ndim=2, verbose=False)
+    np.testing.assert_allclose(
+        embeddings["features"][str(tile_id)][:], expected_embeddings["features"], atol=1e-4,
+    )
+
+
+@pytest.mark.slow
 def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkeypatch):
     from micro_sam.precompute_state import get_decoder_predictions, open_decoder_predictions, precompute_state
     from micro_sam.util import _get_sam_model, _open_embeddings

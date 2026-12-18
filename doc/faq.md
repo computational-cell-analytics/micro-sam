@@ -171,6 +171,8 @@ Tiling is turned on by default for images that are larger than 768 pixels, with 
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
 
+The model sees each tile with its overlap in the same size, here 512 + 2 x 128 = 768 pixels, so each tile is magnified by the same factor. A tile at the image border is filled up to this size by reflecting the image.
+
 In interactive segmentation, `micro_sam` continues an object that crosses a tile border in the next tile: the next tile segments the object again from a point. Then the border does not cut the object. A part of an object in the next tile that is smaller than 50 pixels is not continued. In python, set `extend_over_tiles=False` to cut the objects at the tile borders, and `min_hand_off_size` to change the minimal size.
 
 

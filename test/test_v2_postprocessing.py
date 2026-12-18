@@ -40,7 +40,9 @@ def _store(tmp_path, prediction, mode, block_shape):
 ])
 def test_blockwise_sparse_segmentation(tmp_path, shape, block_shape, n_objects, radius):
     prediction = _prediction(shape, n_objects, radius)
-    parameters = {"model_type": "hvit_t", "n_iter": 20, "min_size": 30}
+    # The step size is set here. With a step size of 1.5 or more, the flow density of a pixel depends on the
+    # origin of the array, so a block does not give the seeds of the full image (the default of 'hvit_t' is 2.0).
+    parameters = {"model_type": "hvit_t", "n_iter": 20, "min_size": 30, "dt": 1.0}
     expected = flow_instance_segmentation(prediction, **parameters)
     assert expected.max() > n_objects // 2
 
@@ -63,3 +65,25 @@ def test_blockwise_dense_segmentation(tmp_path, shape, block_shape):
         stored, output, model_type="hvit_t", block_shape=block_shape, num_workers=2, verbose=False, **intermediates,
     )
     assert np.array_equal(output[:], expected)
+
+
+@pytest.mark.parametrize("mode", ["sparse", "dense"])
+def test_blockwise_segmentation_with_a_block_larger_than_the_volume(tmp_path, mode):
+    # The default block shape has 64 slices. A volume with fewer slices must not get chunks that the container clips.
+    shape, block_shape = (12, 160, 160), (64, 80, 80)
+    prediction = _prediction(shape, n_objects=100, radius=10)
+    segment = flow_instance_segmentation if mode == "sparse" else multicut_segmentation
+    parameters = {"model_type": "hvit_t", "verbose": False}
+    if mode == "sparse":
+        parameters.update(n_iter=20, min_size=30, dt=1.0)
+    expected = segment(prediction, **parameters)
+
+    f = z5py.ZarrFile(str(tmp_path / "data.zarr"), mode="a", zarr_format=3)
+    intermediates = create_intermediates(f.create_group("intermediates"), mode, shape, block_shape)
+    for container in intermediates.values():
+        assert all(block % chunk == 0 for block, chunk in zip(block_shape, container.chunks))
+    result = segment(prediction, block_shape=block_shape, num_workers=2, **intermediates, **parameters)
+    if mode == "sparse":
+        assert matching(result, expected, threshold=0.75)["f1"] >= 0.99
+    else:
+        assert np.array_equal(result, expected)

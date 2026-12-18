@@ -1,6 +1,7 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: 'get_unisam2_model', 'ResizeLongestSideWrapper' and decoder inference on precomputed
-# embeddings. Update the script before you run it.
+# NOTE: The AIS functions of this module use the Hiera-U segmentation decoder through the library
+# ('load_unisam2_model', 'predict_unisam2'). The joint checkpoints hold a UNETR decoder, which the library does not
+# load any more. So 'build_model' and the APG builders need a Hiera-U decoder file ('checkpoint_path' /
+# 'decoder_path'), and 'build_ais_model_from_checkpoint' / 'build_apg_model_from_checkpoint' do not work.
 import os
 import ast
 import csv
@@ -2952,26 +2953,54 @@ def _alias_micro_sam2_modules():
     setattr(transforms, "raw", transforms_raw)
 
 
-def load_unisam2_model(checkpoint_path, device, encoder="hvit_t", encoder_model_type=None):
-    """Load a UniSAM2 model for automatic segmentation.
-
-    Handles the standalone UniSAM2 checkpoints ('model_state'), the joint checkpoints
-    ('decoder_state' next to 'model_state', 'unetr_state' before v6) and exported decoder weights.
+def load_segmentation_decoder(checkpoint_path, device, model_type="hvit_t"):
+    """Load the Hiera-U segmentation decoder of a checkpoint.
 
     Args:
-        checkpoint_path: The filepath to the checkpoint.
+        checkpoint_path: The filepath of the decoder checkpoint, with the entries 'decoder_state', 'decoder_config'
+            and 'encoder_model_type' (see `micro_sam.v2.training.decoder_training.DecoderTrainer`).
+            A training checkpoint also holds the datasets of the training, so pass a staged copy
+            (`finetuning/v2/decoders/evaluate_decoder.stage_checkpoint`) to load it fast.
         device: The torch device.
-        encoder: The SAM2 backbone the decoder was trained on, e.g. 'hvit_b', or a prebuilt encoder
-            module to reuse.
-        encoder_model_type: The SAM2 backbone, when 'encoder' is a prebuilt module rather than a
-            name. Sets 'model.model_type', which the postprocessing defaults are looked up by.
+        model_type: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'.
+            Its backbone must be the backbone of the decoder.
 
     Returns:
-        The UniSAM2 model in eval mode.
+        The decoder in eval mode. Its 'encoder_model_type' names the SAM2 model that it was trained with.
     """
-    from micro_sam.v2.instance_segmentation import get_unisam2_model
-    _alias_micro_sam2_modules()
-    return get_unisam2_model(checkpoint_path, device=device, encoder=encoder, encoder_model_type=encoder_model_type)
+    from micro_sam.v2.instance_segmentation import get_decoder
+
+    with warnings.catch_warnings():
+        # The evaluation names the model by its backbone, so the name differs from the name in the checkpoint.
+        warnings.filterwarnings("ignore", message="Using .* with a decoder trained for", category=UserWarning)
+        return get_decoder(model_type, checkpoint=checkpoint_path, device=device)
+
+
+def load_unisam2_model(checkpoint_path, device, encoder="hvit_t", devices=None):
+    """Load the model for automatic instance segmentation (AIS) with the Hiera-U decoder of a checkpoint.
+
+    The decoder runs on the features of the SAM2 image encoder that it was trained with ('encoder_model_type' in
+    the checkpoint). The function loads this SAM2 model from the model registry.
+
+    Args:
+        checkpoint_path: The filepath of the decoder checkpoint, see `load_segmentation_decoder`.
+        device: The torch device.
+        encoder: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'.
+        devices: The devices inference spreads over. By default the device of the model.
+
+    Returns:
+        The segmenter (`micro_sam.v2.instance_segmentation.UniSAM2InstanceSegmentation`) with the SAM2 model
+        and the decoder. `predict_unisam2` runs it. Its attribute 'model_type' is `encoder`.
+    """
+    from micro_sam.v2.util import get_sam2_model
+    from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
+
+    decoder = load_segmentation_decoder(checkpoint_path, device, model_type=encoder)
+    model = get_sam2_model(decoder.encoder_model_type, device=device)
+    kwargs = {} if devices is None else {"inference_device": devices}
+    segmenter = UniSAM2InstanceSegmentation(decoder, model, device=device, **kwargs)
+    segmenter.model_type = encoder
+    return segmenter
 
 
 def build_apg_segmenter(
@@ -3016,10 +3045,7 @@ def build_apg_segmenter(
         model_type=model_type[:6], device=device, checkpoint_path=interactive_path,
         **({"input_type": "videos"} if ndim == 3 else {}),
     )
-    decoder = load_unisam2_model(
-        decoder_path or exported_decoder, device, encoder=model.image_encoder, encoder_model_type=model_type[:6],
-    )
-    decoder.model_type = model_type
+    decoder = load_segmentation_decoder(decoder_path or exported_decoder, device, model_type=model_type)
     return get_instance_segmentation_generator(
         model=model, decoder=decoder, segmentation_mode="apg", device=device, ndim=ndim,
         inference_device=devices,
@@ -3070,7 +3096,7 @@ def build_model(
         devices: The devices inference spreads over. All visible GPUs by default.
 
     Returns:
-        The UniSAM2 decoder for 'ais', or the prompt generator for 'apg'.
+        The segmenter for 'ais' (see `load_unisam2_model`), or the prompt generator for 'apg'.
     """
     if mode == "apg":
         return build_apg_segmenter(
@@ -3082,9 +3108,7 @@ def build_model(
     decoder_path = checkpoint_path or export_joint_checkpoint(
         model_type[:6], joint_checkpoint, source_checksum=joint_checksum
     )[1]
-    decoder = load_unisam2_model(decoder_path, device, encoder=model_type[:6])
-    decoder.model_type = model_type
-    return decoder
+    return load_unisam2_model(decoder_path, device, encoder=model_type, devices=devices)
 
 
 def build_ais_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", ndim=2, cache_dir=None):
@@ -3159,7 +3183,7 @@ def build_apg_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", 
         model_type=model_type, device=device, checkpoint_path=interactive_path,
         **({"input_type": "videos"} if ndim == 3 else {}),
     )
-    decoder = load_unisam2_model(decoder_path, device, encoder=model.image_encoder, encoder_model_type=model_type)
+    decoder = load_segmentation_decoder(decoder_path, device, model_type=model_type)
     return get_instance_segmentation_generator(
         model=model, decoder=decoder, segmentation_mode="apg", device=device, ndim=ndim,
     )
@@ -3170,65 +3194,53 @@ AIS_TILE_SHAPE_2D, AIS_HALO_2D = (384, 384), (64, 64)
 AIS_TILE_SHAPE_3D, AIS_HALO_3D = (4, 384, 384), (2, 64, 64)
 
 
-def predict_unisam2(model, raw, ndim, device, normalization=None, devices=None, tile_shape_3d=None, halo_3d=None):
+def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, halo_3d=None, batch_size=None):
     """Predict the five AIS channels for an image or a volume.
 
+    The function runs the image encoder and the decoder through the library
+    (`micro_sam.v2.instance_segmentation.UniSAM2InstanceSegmentation.initialize`), with the tiling of the evaluation:
+    an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
+    always tiled. This differs from the defaults of the library (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
+
     Args:
-        model: The UniSAM2 model, or a model with the same input and output convention.
+        model: The segmenter with the SAM2 model and the decoder, from `load_unisam2_model`.
         raw: The image or volume, with an optional trailing channel axis.
         ndim: The number of spatial dimensions, 2 or 3.
-        device: The torch device.
-        normalization: Optional normalization of the input, see `UniSAM2InstanceSegmentation`.
-        devices: The devices inference spreads over.
-        tile_shape_3d: The tile shape of volumes. Defaults to AIS_TILE_SHAPE_3D.
-        halo_3d: The halo of volumes. Defaults to AIS_HALO_3D.
+        device: The torch device. The models of the segmenter are already on it.
+        devices: The devices inference spreads over. By default the device intent of the segmenter.
+        tile_shape_3d: The tile shape (z, y, x) of volumes. The z entry is the Z block of the decoder.
+            Defaults to AIS_TILE_SHAPE_3D.
+        halo_3d: The halo (z, y, x) of volumes. Defaults to AIS_HALO_3D.
+        batch_size: The number of tiles or slices per encoder call. By default selected from the free VRAM.
 
     Returns:
         The prediction with shape (5, *spatial).
     """
-    from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
-
     is_3d = (ndim == 3)
-    has_channels = raw.ndim > ndim
+    # The library takes a trailing axis of three channels for volumes, and of one to three channels for images.
+    # Other channel numbers are averaged.
+    if raw.ndim > ndim:
+        n_channels = raw.shape[-1]
+        if n_channels == 1:
+            raw = raw[..., 0]
+        elif n_channels > 3 or (is_3d and n_channels != 3):
+            raw = raw.mean(axis=-1)
     # Tiling an image that fits the training patch changes the encoder's scale and the normalization.
     is_tiled = is_3d or any(size > TRAINING_PATCH_SHAPE[-1] for size in raw.shape[:2])
 
-    if has_channels and raw.shape[-1] > 1 and not is_tiled:
-        # Real multi-channel data (e.g. RGB histopathology): keep the distinct channels, matching
-        # training's raw_transform. `_run_full_inference`'s tiling machinery is single-channel only
-        # (it averages a trailing channel axis to grayscale, then triplicates that single value into
-        # 3 identical channels), which discards exactly the color signal H&E staining encodes and the
-        # model was trained on. A non-tiled image is small enough to run directly instead, bypassing
-        # that machinery. Tiled (large or 3d) multi-channel inputs still take the grayscale path below.
-        from micro_sam.v2.util import to_float32
-        from micro_sam.v2.instance_segmentation import ResizeLongestSideWrapper
-
-        chw = np.moveaxis(raw, -1, 0).astype("float32")  # (H, W, C) -> (C, H, W)
-        norm = normalize_raw(chw, axis=(-2, -1)) if normalization is None else normalization(chw)
-        inp = torch.from_numpy(norm)[None, :, None].to(device)  # (1, C, 1, H, W)
-        img_size = getattr(getattr(model, "encoder", None), "img_size", 1024)
-        resize_model = ResizeLongestSideWrapper(model, img_size).to(device)
-        with torch.no_grad():
-            out = to_float32(resize_model(inp))
-        return out[0, :, 0].cpu().numpy()
-
-    # UniSAM2 takes single-channel input, so a trailing channel axis is averaged away.
-    if has_channels:
-        raw = raw.mean(axis=-1)
-
-    segmenter = get_unisam2_segmentation_generator(
-        model, is_tiled=is_tiled, device=device, inference_device=devices
-    )
-    if is_tiled:
-        if is_3d:
-            tile_shape = AIS_TILE_SHAPE_3D if tile_shape_3d is None else tuple(tile_shape_3d)
-            halo = AIS_HALO_3D if halo_3d is None else tuple(halo_3d)
-        else:
-            tile_shape, halo = AIS_TILE_SHAPE_2D, AIS_HALO_2D
-        segmenter.initialize(raw, ndim=ndim, tile_shape=tile_shape, halo=halo, normalization=normalization)
-    else:
-        segmenter.initialize(raw, ndim=ndim, normalization=normalization)
-    return segmenter.get_state()["prediction"]
+    kwargs = {"batch_size": batch_size}
+    if devices is not None:
+        kwargs["devices"] = devices
+    if is_3d:
+        tile_shape = AIS_TILE_SHAPE_3D if tile_shape_3d is None else tuple(tile_shape_3d)
+        halo = AIS_HALO_3D if halo_3d is None else tuple(halo_3d)
+        kwargs.update(tile_shape=tile_shape[1:], halo=halo[1:], z_block=tile_shape[0], z_halo=halo[0])
+    elif is_tiled:
+        kwargs.update(tile_shape=AIS_TILE_SHAPE_2D, halo=AIS_HALO_2D)
+    model.initialize(raw, ndim=ndim, **kwargs)
+    prediction = np.asarray(model.get_state()["prediction"])
+    model.clear_state()
+    return prediction
 
 
 def postprocess_unisam2(out, dataset_name, model_type, params=None):

@@ -1452,7 +1452,8 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
     segmenter._ndim = 3
     segmenter._tile_shape = (4, 4, 4)
     segmenter._halo = (1, 1, 2)
-    monkeypatch.setattr(segmenter, "_block_state", lambda block, block_id: {"block_id": block_id})
+    # The state of a block, and the crop of its result to the block inside of the image.
+    monkeypatch.setattr(segmenter, "_block_state", lambda block, block_id: ({"block_id": block_id}, (slice(None),) * 3))
 
     segmenter.generate(propagation_waves=4)
 
@@ -1498,7 +1499,7 @@ def _fake_tiled_embeddings(shape, tile_shape, halo, video):
     from bioimage_cpp.utils import Blocking
 
     from micro_sam.util import _create_dataset_without_data
-    from micro_sam.v2.batched_inference import _create_feature_dataset, _create_feature_levels
+    from micro_sam.v2.batched_inference import _create_feature_dataset, _create_feature_levels, padded_tile
 
     root = zarr.group()
     features = root.require_group("features")
@@ -1530,6 +1531,8 @@ def _fake_tiled_embeddings(shape, tile_shape, halo, video):
             _create_dataset_without_data(high_res, "0", shape=(1, 2, 4, 4), dtype="float32", chunks=(1, 2, 4, 4))[:] = 0
         dataset.attrs["input_size"] = 8
         dataset.attrs["original_size"] = [int(e - b) for b, e in zip(outer.begin, outer.end)]
+        # The embeddings of a tile come from the tile padded to its full size.
+        dataset.attrs["padding"] = [list(axis) for axis in padded_tile(tiling, tile_shape, halo, tile_id)[1]]
 
     embeddings = {"features": features, "input_size": None, "original_size": None}
     for key in ("fpn", "pos_enc", "high_res_feats"):
@@ -1573,10 +1576,12 @@ def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddin
 
 
 def _tile_crop(shape, tile_shape, halo, tile_id):
+    """Get the crop of a tile in the image and its padding to the full size, with which the encoder saw it."""
     from bioimage_cpp.utils import Blocking
+    from micro_sam.v2.batched_inference import padded_tile
 
-    outer = Blocking([0, 0], list(shape), list(tile_shape)).get_block_with_halo(tile_id, list(halo)).outer_block
-    return tuple(slice(b, e) for b, e in zip(outer.begin, outer.end))
+    outer, padding, _, _ = padded_tile(Blocking([0, 0], list(shape), list(tile_shape)), tile_shape, halo, tile_id)
+    return outer, padding
 
 
 @pytest.mark.skipif(
@@ -1601,10 +1606,13 @@ def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings
         for level in block_embeddings["fpn"]:
             np.testing.assert_array_equal(np.asarray(level)[:, 0, 0, 0, 0].astype(int), values)
         assert int(np.asarray(block_embeddings["pos_enc"][0]).flat[0]) == 100 * tile_id
-        # The block and its crop of the prediction must be the crop of the tile that the encoder saw.
-        crop = _tile_crop(shape[1:], in_plane_tile, in_plane_halo, tile_id)
-        np.testing.assert_array_equal(block, volume[(slice(z_start, z_start + block.shape[0]), *crop)])
+        # The block and its crop of the prediction must be the tile that the encoder saw: the crop of the tile
+        # in the image, padded to the full size of the tile. The padding is zero, so it gives no prompts.
+        crop, padding = _tile_crop(shape[1:], in_plane_tile, in_plane_halo, tile_id)
+        expected = np.pad(volume[(slice(z_start, z_start + block.shape[0]), *crop)], ((0, 0), *padding))
+        np.testing.assert_array_equal(block, expected)
         np.testing.assert_array_equal(state["prediction"][0], block)
+        assert block.shape[1:] == (12, 12)
         assert list(block_embeddings["original_size"]) == list(block.shape[1:])
         blocks.add((tile_id, z_start))
     assert blocks == {(0, 0), (1, 0), (0, 3), (1, 3)}
@@ -1626,8 +1634,8 @@ def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings(
         assert "volume" not in state
         values = np.asarray(state["image_embeddings"]["features"])[:, 0, 0, 0, 0].astype(int)
         assert len(values) == 1 and values[0] % 100 == 1
-        crop = _tile_crop(shape[1:], tile_shape, halo, values[0] // 100)
-        np.testing.assert_array_equal(state["prediction"][0], volume[1][crop])
+        crop, padding = _tile_crop(shape[1:], tile_shape, halo, values[0] // 100)
+        np.testing.assert_array_equal(state["prediction"][0], np.pad(volume[1][crop], padding))
 
 
 @pytest.mark.skipif(
@@ -1645,7 +1653,9 @@ def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings():
         block_embeddings = state["image_embeddings"]
         assert "i" not in state and "high_res_feats" in block_embeddings
         tile_id = int(np.asarray(block_embeddings["features"]).flat[0]) // 100
-        np.testing.assert_array_equal(state["prediction"][0], image[_tile_crop(shape, tile_shape, halo, tile_id)])
+        crop, padding = _tile_crop(shape, tile_shape, halo, tile_id)
+        np.testing.assert_array_equal(state["prediction"][0], np.pad(image[crop], padding))
+        assert [tuple(size) for size in block_embeddings["original_size"]] == [(12, 12)]
 
 
 @pytest.mark.parametrize("tile_shape, halo, image_shape, i, match", [

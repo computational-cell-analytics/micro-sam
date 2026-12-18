@@ -15,7 +15,7 @@ The subcommands are:
     - `micro_sam inference segmentation`: Automatic instance segmentation. Select the method with `--engine`: `ais` (the default), `apg` or `amg`, see [APG](#apg).
     - `micro_sam inference tracking`: Automatic tracking for a timeseries.
     - `micro_sam inference object-classification` and `micro_sam inference pixel-classification`: Apply a trained classifier.
-- `micro_sam precompute-embeddings`: Compute the image embeddings in advance and save them, so that the annotation tools can reuse them. With `--precompute_autoseg_state`, it also saves the predictions for the automatic segmentation in the annotation tools. Add `--slice_wise` for a timeseries.
+- `micro_sam precompute-embeddings`: Compute the image embeddings in advance and save them, so that the annotation tools can reuse them. With `--precompute_autoseg_state`, it also saves the predictions for the automatic segmentation in the annotation tools. Add `--slice_wise` for a timeseries. For a volume, the segmentation decoder processes `--z_block` slices together, with `--z_halo` context slices on each side. By default it uses 10 and 2, or fewer slices on a GPU with little free memory.
 - `micro_sam train`: Train a model on your own data, see [training your own model](#training-your-own-model).
 - `micro_sam train-generalist`: Train a generalist model on the collection of datasets we use for the `micro-sam2` models.
 - `micro_sam v1`: The commands of the previous version for SAM1 models, for example `micro_sam v1 automatic_segmentation` and `micro_sam v1 evaluate`.

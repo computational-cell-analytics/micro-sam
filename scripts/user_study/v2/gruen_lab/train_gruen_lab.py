@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the training interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: it starts the UNETR decoder from the decoder of 'hvit_l_cells', which is a Hiera-U
+# decoder now. Update the script before you run it.
 """Finetune the joint micro-sam2 model 'hvit_l_cells' on the Gruen lab crops.
 
 The three labeled crops are (16, 512, 512) stacks with three channels and 3d instance labels. The crop with the

@@ -87,6 +87,8 @@ def _compute_object_features_impl(
 
 
 def _create_seg_and_embed_generator(segmentation, image_embeddings, is_tiled, is_3d, image=None):
+    from micro_sam.v2.util import tile_features_in_image, tile_size
+
     assert is_tiled or is_3d
 
     if is_tiled:
@@ -110,7 +112,9 @@ def _create_seg_and_embed_generator(segmentation, image_embeddings, is_tiled, is
                     block = tiling.get_block_with_halo(block_id, halo)
 
                     # Get the embeddings and segmentation for this block and slice.
-                    embeds = tile_embeds[str(block_id)][z].squeeze()
+                    # The embeddings cover the padded tile, so the part inside of the image is selected.
+                    tile = tile_embeds[str(block_id)]
+                    embeds = tile_features_in_image(tile[z].squeeze(), tile_size(tile))
 
                     bb = tuple(slice(beg, end) for beg, end in zip(block.outer_block.begin, block.outer_block.end))
                     seg = seg_z[bb]
@@ -132,7 +136,9 @@ def _create_seg_and_embed_generator(segmentation, image_embeddings, is_tiled, is
                 block = tiling.get_block_with_halo(block_id, halo)
 
                 # Get the embeddings and segmentation for this block.
-                embeds = tile_embeds[str(block_id)][:].squeeze()
+                # The embeddings cover the padded tile, so the part inside of the image is selected.
+                tile = tile_embeds[str(block_id)]
+                embeds = tile_features_in_image(tile[:].squeeze(), tile_size(tile))
                 bb = tuple(slice(beg, end) for beg, end in zip(block.outer_block.begin, block.outer_block.end))
                 seg = segmentation[bb]
                 image_region = None if image is None else image[bb]

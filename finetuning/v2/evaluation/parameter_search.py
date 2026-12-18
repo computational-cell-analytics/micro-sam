@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
-# Update the script before you run it.
 """Parameter search for micro-sam2 automatic segmentation: AIS (sparse and dense post-processing) and APG.
 
 'run' searches the parameters that work best over a set of datasets, and writes them to

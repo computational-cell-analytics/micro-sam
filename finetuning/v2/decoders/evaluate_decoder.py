@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
-# Update the script before you run it.
 """Automatic instance segmentation (AIS) evaluation of a decoder trained on a frozen uSAM2 encoder.
 
 The decoder is scored on the test data of the automatic segmentation panels of Figures 2 and 3 of the micro-sam2 paper
@@ -275,26 +272,21 @@ def stage_checkpoint(checkpoint_path, experiment_folder):
     return staged, checksum, checkpoint
 
 
-def load_decoder_model(checkpoint, device):
-    """Build the model with the frozen encoder and the trained decoder of a checkpoint.
+def load_decoder_model(checkpoint_path, device):
+    """Load the SAM2 model and the trained decoder of a staged checkpoint for the evaluation.
+
+    The prediction runs through the library, see `common.load_unisam2_model` and `common.predict_unisam2` in
+    'finetuning/v2/evaluation'.
 
     Args:
-        checkpoint: The loaded checkpoint of the decoder training, see `DecoderTrainer`.
-        device: The device for the model.
+        checkpoint_path: The staged copy of a checkpoint of the decoder training, see `stage_checkpoint`.
+        device: The device for the models.
 
     Returns:
-        The model in evaluation mode.
+        The segmenter with the SAM2 model of the checkpoint ('encoder_model_type') and the decoder.
     """
-    from micro_sam.v2.training.decoder_training import FrozenEncoderHybridUNETR
-
-    config = checkpoint["decoder_config"]
-    model = FrozenEncoderHybridUNETR(
-        model_type=checkpoint["encoder_model_type"], decoder=config["decoder"],
-        decoder_kwargs=config.get("decoder_kwargs"), out_channels=config["out_channels"],
-    )
-    model.load_decoder_state(checkpoint["decoder_state"])
-    model.model_type = DEFAULT_MODEL_TYPE
-    return model.to(device).eval()
+    _, evaluation_common = import_evaluation()
+    return evaluation_common.load_unisam2_model(checkpoint_path, device, encoder=DEFAULT_MODEL_TYPE)
 
 
 def default_experiment_folder(checkpoint_path):
@@ -325,8 +317,8 @@ def run(args):
         tuned = load_tuned_parameters(args.params, checksum, allow_check=args.n_samples is not None)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
-    model = load_decoder_model(checkpoint, device)
     del checkpoint
+    model = load_decoder_model(staged, device)
 
     shard = None if args.n_shards is None else (args.shard_index, args.n_shards)
     failed_path = os.path.join(experiment_folder, "failed.json")

@@ -205,6 +205,7 @@ def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_s
         mode: The segmentation mode, 'sparse' or 'dense'.
         spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
         block_shape: The block shape of the post-processing. It is a multiple of the chunk shape of each container.
+            It can be larger than the image or the volume.
 
     Returns:
         The containers, as keyword arguments for `flow_instance_segmentation` ('sparse')
@@ -214,9 +215,11 @@ def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_s
 
     ndim = len(spatial_shape)
     limits = (64,) * (ndim - 2) + (512, 512)
+    # A chunk is not larger than the container. Otherwise the container clips it, and the block shape is no
+    # multiple of the clipped chunk.
     chunks = tuple(
-        max(divisor for divisor in range(1, limit + 1) if block % divisor == 0)
-        for block, limit in zip(block_shape, limits)
+        max(divisor for divisor in range(1, min(limit, int(size)) + 1) if block % divisor == 0)
+        for block, limit, size in zip(block_shape, limits, spatial_shape)
     )
     if mode == "dense":
         # Each block of the over-segmentation covers full planes, see `_multicut`.

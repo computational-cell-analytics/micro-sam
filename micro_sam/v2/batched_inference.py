@@ -26,7 +26,7 @@ import torch
 from micro_sam.util import _create_dataset_without_data
 from .transforms.resize import get_preprocess_shape
 from .util import (
-    DECODER_Z_BLOCK, DECODER_Z_HALO, UNISAM2_OUTPUT_CHANNELS, VRAM_BATCH_SIZES,
+    DECODER_Z_BLOCK, DECODER_Z_HALO, UNISAM2_OUTPUT_CHANNELS,
     Devices, autocast, recommend_batch_size, to_float32, _free_vram_gib,
 )
 from .normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, to_image
@@ -534,11 +534,15 @@ def _capture_encoder_output(model: torch.nn.Module):
         handle.remove()
 
 
-# The values below are estimates and are not calibrated yet. They follow from the 9.1 GiB that the decoder
-# needs for a block of 14 slices, see 'finetuning/v2/decoders/README.md'.
-DECODER_GIB_PER_SLICE = 0.65
-# The encoder features and the image of one slice in the window, and their copy for a decoder call.
-WINDOW_GIB_PER_SLICE = 0.2
+# The device memory of the decoder, measured on an A100 in bf16 for slices that fill the encoder input of
+# 1024 x 1024 pixels. The decoder is the same for each backbone. A slice with a shorter side needs less,
+# for example 0.41 GiB for 640 x 1024 pixels.
+# One slice in a decoder call, with the copy of its encoder features and of its image for this call.
+DECODER_GIB_PER_SLICE = 0.63
+# The encoder features and the image of one slice in the window.
+WINDOW_GIB_PER_SLICE = 0.06
+# The memory that the decoder leaves free for one encoder batch, when the function selects the Z block.
+ENCODER_GIB = 2.0
 # The Z block and the Z halo for a device with too little free memory for the default Z block.
 SMALL_Z_BLOCK = 4
 SMALL_Z_HALO = 2
@@ -586,7 +590,7 @@ def resolve_z_blocking(
         raise ValueError(f"z_block must be positive and z_halo must not be negative, got {z_block}, {z_halo}.")
 
     if select_block and n_slices > SMALL_Z_BLOCK:
-        required = _decoder_reservation_gib(min(z_block, n_slices) + 2 * z_halo) + min(VRAM_BATCH_SIZES)
+        required = _decoder_reservation_gib(min(z_block, n_slices) + 2 * z_halo) + ENCODER_GIB
         free = [_free_vram_gib(device) for device in _resolve_devices(model, devices)]
         if any(value is not None and value < required for value in free):
             warnings.warn(
@@ -688,25 +692,28 @@ class _PredictionTarget:
         _release_fragmented_cuda_cache(device)
         return prediction
 
-    def decode_images(self, device: torch.device, captured: Dict, results: List[Dict]) -> None:
+    def decode_images(self, device: torch.device, results: List[Dict]) -> None:
         """Decode the images of one encoder batch and add the 'prediction' to each result.
 
         Args:
             device: The device of the encoder batch.
-            captured: The encoder output of the batch, see `_capture_encoder_output`.
-            results: One dictionary per image. Each holds the 'original_size' of its image.
+            results: One dictionary per image, from `_encode_for_decoder`. The function removes the encoder
+                output ('levels' and 'image') from each of them.
         """
         groups = collections.defaultdict(list)
         for index, result in enumerate(results):
-            groups[tuple(int(size) for size in result["original_size"])].append(index)
+            groups[tuple(int(size) for size in result["decoder_size"])].append(index)
         # One decoder call needs one output size, so images of different sizes are decoded in groups.
-        for original_size, indices in groups.items():
+        for decoder_size, indices in groups.items():
             for start in range(0, len(indices), MAX_DECODER_IMAGES):
                 index = indices[start:start + MAX_DECODER_IMAGES]
-                levels = [level[index] for level in captured["levels"]]
-                prediction = self.decode(device, levels, captured["image"][index], original_size)
+                levels = [torch.stack([results[i]["levels"][level] for i in index]) for level in range(3)]
+                image = torch.stack([results[i]["image"] for i in index])
+                prediction = self.decode(device, levels, image, decoder_size)
                 for position, value in zip(index, prediction):
                     results[position]["prediction"] = value
+        for result in results:
+            del result["levels"], result["image"]
 
     def slices(self, n_slices: int, with_embeddings: bool) -> List[int]:
         """Get the slices of a volume that the slice-wise pass encodes and decodes.
@@ -723,20 +730,96 @@ class _PredictionTarget:
 
     def predict_slices(self, model: torch.nn.Module, items: List[Dict], device: torch.device, with_features: bool):
         """Encode a batch of slices and decode each slice on its own."""
-        with _capture_encoder_output(model) as captured:
-            results = _forward_video_batch(model, items, device, with_features=with_features)
-        self.decode_images(device, captured, results)
+        results = _encode_for_decoder(_forward_video_batch, model, items, device, with_features)
+        self.decode_images(device, results)
         return results
 
 
-def _inner_tile(tiling, halo: Sequence[int], tile_id: int) -> Tuple[Tuple[slice, ...], Tuple[slice, ...]]:
-    """Get the inner block of a tile in the image and in the coordinates of the tile with halo."""
+def padded_tile(
+    tiling, tile_shape: Sequence[int], halo: Sequence[int], tile_id: int,
+) -> Tuple[Tuple[slice, ...], Tuple[Tuple[int, int], ...], Tuple[slice, ...], Tuple[slice, ...]]:
+    """Get the geometry of a tile that the image encoder gets in its full size.
+
+    The image encoder resizes its input to a fixed size. A tile that is clipped at the image border is smaller
+    than the other tiles, so it would be magnified more, and the models depend on the magnification.
+    The encoder therefore gets each tile with its halo in the full size `tile_shape + 2 * halo`: the part
+    outside of the image is padded by reflection, see `pad_tile`. The image embeddings and the prediction of
+    the segmentation decoder both come from this padded tile.
+
+    Args:
+        tiling: The tiling of the image.
+        tile_shape: The in-plane tile shape.
+        halo: The in-plane overlap of the tiles.
+        tile_id: The id of the tile.
+
+    Returns:
+        The tile with its halo in the image, clipped to the image.
+        The padding (before, after) per axis that brings this clipped tile to the full size.
+        The inner block of the tile in the image.
+        The inner block of the tile in the coordinates of the padded tile.
+    """
     block = tiling.get_block_with_halo(tile_id, list(halo))
-    inner = tuple(slice(begin, end) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
-    local = tuple(
-        slice(begin, end) for begin, end in zip(block.inner_block_local.begin, block.inner_block_local.end)
+    outer = tuple(slice(int(begin), int(end)) for begin, end in zip(block.outer_block.begin, block.outer_block.end))
+    inner = tuple(slice(int(begin), int(end)) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
+    padding = tuple(
+        (clipped.start - (tile.start - int(overlap)), tile.start + int(size) + int(overlap) - clipped.stop)
+        for clipped, tile, size, overlap in zip(outer, inner, tile_shape, halo)
     )
-    return inner, local
+    local = tuple(slice(int(overlap), int(overlap) + tile.stop - tile.start) for tile, overlap in zip(inner, halo))
+    return outer, padding, inner, local
+
+
+def pad_tile(tile: np.ndarray, padding: Sequence[Tuple[int, int]]) -> np.ndarray:
+    """Pad a tile (Y, X) or (Y, X, C) by reflection to its full size, see `padded_tile`."""
+    if not any(before or after for before, after in padding):
+        return tile
+    return np.pad(tile, tuple(padding) + ((0, 0),) * (tile.ndim - 2), mode="reflect")
+
+
+def _tile_item(tile: np.ndarray, padding: Sequence[Tuple[int, int]], prepare: Callable) -> Dict:
+    """Build the pipeline item of a tile.
+
+    Args:
+        tile: The tile with its halo, clipped to the image, with shape (Y, X) or (Y, X, C).
+        padding: The padding of the tile, see `padded_tile`.
+        prepare: The function that maps the padded tile to the input tensor of the image encoder.
+
+    Returns:
+        The item with the 'tensor', the 'original_size' of the tile inside of the image and the 'decoder_size'
+        of the padded tile.
+    """
+    padded = pad_tile(tile, padding)
+    return {
+        "tensor": prepare(padded),
+        "original_size": tuple(int(size) for size in tile.shape[:2]),
+        "decoder_size": tuple(int(size) for size in padded.shape[:2]),
+    }
+
+
+def _encode_for_decoder(
+    forward: Callable, model: torch.nn.Module, items: List[Dict], device: torch.device, with_features: bool,
+) -> List[Dict]:
+    """Run the image encoder for a batch and keep the encoder output that the decoder needs.
+
+    Args:
+        forward: `_forward_image_batch` (with the feature sizes bound) or `_forward_video_batch`.
+        model: The SAM2 model.
+        items: The items of the batch. Each holds the 'tensor' and the 'original_size'. The item of a tile also
+            holds the 'decoder_size', the size of the padded tile, see `_tile_item`.
+        device: The device of the model.
+        with_features: Whether the results hold the image embeddings.
+
+    Returns:
+        One dictionary per item: the result of `forward`, the encoder output for the decoder ('levels' and 'image',
+        on the device) and the 'decoder_size' of the encoder input before the resize.
+    """
+    with _capture_encoder_output(model) as captured:
+        results = forward(model, items, device, with_features=with_features)
+    for index, (item, result) in enumerate(zip(items, results)):
+        result["levels"] = [level[index] for level in captured["levels"]]
+        result["image"] = captured["image"][index]
+        result["decoder_size"] = tuple(int(size) for size in item.get("decoder_size", item["original_size"]))
+    return results
 
 
 @dataclass
@@ -803,9 +886,10 @@ def _run_stream_pipeline(
         load_fn: Called as `load_fn(stream, z)` to read and preprocess one slice.
         encode_fn: Called as `encode_fn(model, items, device)` with the loaded slices of one batch.
             It returns one dictionary per slice with the 'levels' and the 'image' on the device and the
-            'original_size'. A batch that runs out of memory is encoded again in halves.
+            'decoder_size', see `_encode_for_decoder`. A batch that runs out of memory is encoded again in halves.
         write_embedding_fn: Called as `write_embedding_fn(stream, z, result)` to store the embeddings of a slice.
-            The result is the dictionary from `encode_fn` without 'levels' and 'image'. None stores no embeddings.
+            The result is the dictionary from `encode_fn` without 'levels', 'image' and 'decoder_size'.
+            None stores no embeddings.
         write_prediction_fn: Called as `write_prediction_fn(stream, z_begin, z_end, prediction)` to store
             the prediction with shape (5, z_end - z_begin, Y, X).
         num_prefetch_workers: The number of threads that read and preprocess slices.
@@ -883,7 +967,7 @@ def _run_stream_pipeline(
             batch_size[0] = min(batch_size[0], safe_batch_size)
             for z, result in zip(z_values, results):
                 window[z] = (result.pop("levels"), result.pop("image"))
-                original_size = result["original_size"]
+                original_size = result.pop("decoder_size")
                 if write_embedding_fn is not None and stream.begin <= z < stream.end:
                     emit(write_embedding_fn, stream, z, result)
 
@@ -895,8 +979,13 @@ def _run_stream_pipeline(
                 context = [window[z] for z in range(context_begin, context_end)]
                 levels = [torch.stack([entry[0][level] for entry in context]) for level in range(len(context[0][0]))]
                 image = torch.stack([entry[1] for entry in context])
-                prediction = target.decode(device, levels, image, original_size, n_z=len(context))[0]
-                del context, levels, image
+                del context
+                # The stacked tensors are copies. The window keeps only the slices that the next block needs,
+                # so that the decoder call has their memory.
+                for z in [z for z in window if z < block_end - z_halo]:
+                    del window[z]
+                prediction = target.decode(device, levels, image, original_size, n_z=context_end - context_begin)[0]
+                del levels, image
 
                 inner = slice(block_begin - context_begin, block_end - context_begin)
                 emit(
@@ -904,8 +993,6 @@ def _run_stream_pipeline(
                     steps=block_end - block_begin,
                 )
                 block_begin = block_end
-                for z in [z for z in window if z < block_begin - z_halo]:
-                    del window[z]
 
     def consumer(worker_id):
         model, device = model_devices[worker_id]
@@ -970,6 +1057,11 @@ def _embedding_cache_complete(features, root) -> bool:
     return bool(features.attrs.get("complete", "input_size" in root.attrs))
 
 
+# The largest encoder batch. In half precision on CUDA, the image encoder fails with
+# 'CUDA error: invalid configuration argument' for 64 or more images of 1024 x 1024 pixels.
+MAX_ENCODER_BATCH = 32
+
+
 def _prepare_encoder_pipeline(
     predictor, n_jobs: int, batch_size: Optional[int], devices: Devices, reserved_gib: float = 0.0,
 ) -> Tuple[torch.nn.Module, List[Tuple[torch.nn.Module, torch.device]], List[int]]:
@@ -995,6 +1087,7 @@ def _prepare_encoder_pipeline(
             ]
         else:
             batch_sizes = [int(batch_size)] * len(model_devices)
+        batch_sizes = [min(size, MAX_ENCODER_BATCH) for size in batch_sizes]
     except Exception:
         _release_model_replicas(model_devices)
         raise
@@ -1115,17 +1208,17 @@ def _compute_tiled_2d(
     feature_sizes = predictor._bb_feat_sizes
 
     def load_tile(tile_id):
-        block = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
-        bb = tuple(slice(begin, end) for begin, end in zip(block.begin, block.end))
-        image = to_image(np.asarray(input_[bb]))
-        return {"tensor": predictor._transforms(image), "original_size": tuple(image.shape[:2])}
+        # The encoder gets the tile in its full size. Each tile is normalized with its own percentiles.
+        outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
+        return _tile_item(np.asarray(input_[outer]), padding, lambda tile: predictor._transforms(to_image(tile)))
+
+    forward = partial(_forward_image_batch, feature_sizes=feature_sizes)
 
     def predict_tiles(this_model, items, device):
         if target is None:
-            return _forward_image_batch(this_model, items, device, feature_sizes)
-        with _capture_encoder_output(this_model) as captured:
-            results = _forward_image_batch(this_model, items, device, feature_sizes, with_features=store)
-        target.decode_images(device, captured, results)
+            return forward(this_model, items, device)
+        results = _encode_for_decoder(forward, this_model, items, device, with_features=store)
+        target.decode_images(device, results)
         return results
 
     # Creating a dataset mutates the shared group, so it is serialized. The data (and with it the
@@ -1141,7 +1234,9 @@ def _compute_tiled_2d(
                 features, name, shape=tile_features.shape, dtype=tile_features.dtype, chunks=tile_features.shape,
             )
             dataset.attrs["input_size"] = model.image_size
+            # The size of the tile inside of the image and its padding, see `micro_sam.v2.util.tile_size`.
             dataset.attrs["original_size"] = [list(result["original_size"])]
+            dataset.attrs["padding"] = [list(axis) for axis in padded_tile(tiling, tile_shape, halo, tile_id)[1]]
             tile_high_res = high_res_group.require_group(name)
             high_res_datasets = [
                 _create_dataset_without_data(
@@ -1157,7 +1252,7 @@ def _compute_tiled_2d(
         if store:
             write_embeddings(tile_id, result)
         if target is not None:
-            inner, local = _inner_tile(tiling, halo, tile_id)
+            _, _, inner, local = padded_tile(tiling, tile_shape, halo, tile_id)
             target.prediction[(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
 
     try:
@@ -1224,12 +1319,11 @@ def _encode_video_batch(
     model: torch.nn.Module, items: List[Dict], device: torch.device, with_features: bool,
 ) -> List[Dict]:
     """Encode slices for the stream pipeline. Each result keeps the encoder output of its slice on the device."""
-    with _capture_encoder_output(model) as captured:
-        results = _forward_video_batch(model, items, device, with_features=with_features)
-    for index, result in enumerate(results):
+    results = _encode_for_decoder(_forward_video_batch, model, items, device, with_features)
+    for result in results:
         # The copies release the tensors of the batch, so the window holds only the slices that it needs.
-        result["levels"] = [level[index].clone() for level in captured["levels"]]
-        result["image"] = captured["image"][index].clone()
+        result["levels"] = [level.clone() for level in result["levels"]]
+        result["image"] = result["image"].clone()
     return results
 
 
@@ -1595,10 +1689,8 @@ def _compute_tiled_3d(
         features.attrs["complete"] = False
     pbar_init(len(jobs), "Compute Image Embeddings 3D tiled" if store else "Predict volume tiles")
 
-    tile_bounds = {}
-    for tile_id in range(n_tiles):
-        block = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
-        tile_bounds[tile_id] = tuple(slice(begin, end) for begin, end in zip(block.begin, block.end))
+    # The encoder gets each tile in its full size, see `padded_tile`.
+    tiles = {tile_id: padded_tile(tiling, tile_shape, halo, tile_id) for tile_id in range(n_tiles)}
 
     # Computed once over the whole volume, so every tile normalizes against the same statistics
     # instead of each one estimating its own percentiles from its own, smaller crop.
@@ -1617,12 +1709,11 @@ def _compute_tiled_3d(
 
     def load_tile_slice(job):
         tile_id, z = job
-        bb = tile_bounds[tile_id]
-        raw = np.asarray(input_[z, bb[0], bb[1]])
-        return {
-            "tensor": _prepare_video_frame(raw, image_size, bounds=norm_bounds),
-            "original_size": tuple(int(value) for value in raw.shape[:2]),
-        }
+        outer, padding, _, _ = tiles[tile_id]
+        return _tile_item(
+            np.asarray(input_[z, outer[0], outer[1]]), padding,
+            lambda tile: _prepare_video_frame(tile, image_size, bounds=norm_bounds),
+        )
 
     # The tool creates a tile's datasets from its first slice, so only their creation is serialized. The
     # per-slice writes run in parallel (they go to separate chunks).
@@ -1635,7 +1726,9 @@ def _compute_tiled_3d(
                 name = str(tile_id)
                 feature_dataset = _create_feature_dataset(features, name, n_slices, result["features"])
                 feature_dataset.attrs["input_size"] = image_size
+                # The size of the tile inside of the image and its padding, see `micro_sam.v2.util.tile_size`.
                 feature_dataset.attrs["original_size"] = list(result["original_size"])
+                feature_dataset.attrs["padding"] = [list(axis) for axis in tiles[tile_id][1]]
                 # One entry per tile rather than one per slice, see `write_slice` in `_compute_3d`.
                 pos_datasets = _create_feature_levels(pos_enc_group.require_group(name), 1, result["pos_enc"])
                 for dataset, value in zip(pos_datasets, result["pos_enc"]):
@@ -1650,14 +1743,14 @@ def _compute_tiled_3d(
             dataset[z] = value
 
     def write_prediction(stream, z_begin, z_end, prediction):
-        inner, local = _inner_tile(tiling, halo, stream.tile_id)
+        _, _, inner, local = tiles[stream.tile_id]
         target.prediction[(slice(None), slice(z_begin, z_end)) + inner] = prediction[(slice(None), slice(None)) + local]
 
     def write_tile_slice_with_prediction(job, result):
         if store:
             write_tile_slice(job, result)
         tile_id, z = job
-        inner, local = _inner_tile(tiling, halo, tile_id)
+        _, _, inner, local = tiles[tile_id]
         target.prediction[z][(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
 
     try:
