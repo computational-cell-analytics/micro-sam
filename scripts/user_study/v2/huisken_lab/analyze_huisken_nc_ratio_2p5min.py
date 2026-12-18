@@ -176,15 +176,15 @@ def measure(timepoints, force=False):
     return cells, nuclei
 
 
-def load_cell_table():
-    if not os.path.exists(CELL_TABLE_PATH):
-        raise FileNotFoundError(f"{CELL_TABLE_PATH} does not exist, run 'python analyze_huisken_nc_ratio_2p5min.py'.")
-    return pd.read_csv(CELL_TABLE_PATH, sep="\t", keep_default_na=False, na_values=["nan"], dtype={"track_ids": str})
+def load_cell_table(path=CELL_TABLE_PATH):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} does not exist, run 'python analyze_huisken_nc_ratio_2p5min.py'.")
+    return pd.read_csv(path, sep="\t", keep_default_na=False, na_values=["nan"], dtype={"track_ids": str})
 
 
-def load_lineage():
+def load_lineage(path=TRACKS_PATH):
     """The lineage of the tracks, with the track id as index and whether the track divides."""
-    with h5py.File(TRACKS_PATH, "r") as f:
+    with h5py.File(path, "r") as f:
         lineage = pd.DataFrame(f["lineage"][:], columns=LINEAGE_COLUMNS).set_index("track_id")
     lineage["divides"] = lineage.index.isin(lineage["parent_id"])
     return lineage

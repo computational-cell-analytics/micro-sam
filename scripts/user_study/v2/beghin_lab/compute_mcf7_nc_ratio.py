@@ -11,15 +11,17 @@ A cell is not used for the plots and the summary if, in this order (column 'excl
 - 'border': it touches the border of the volume (the spheroids s21 and s23 are cut by the first z-slice), so its
   volume is incomplete.
 
-Outputs, in NC_RATIO_DIR:
-- nc_ratio.csv: one row per cell of the three stacks, with the columns of compute_nc_ratio, 'stack',
-  'cell_label_voxels' and 'excluded'.
-- nc_ratio_histogram.png: the histogram of the N/C ratio of the used cells, per stack.
-- nuclei_per_cell.png: the number of nuclei per used cell, per stack.
+Outputs:
+- nc_ratio.csv in --result_dir (by default NC_RATIO_DIR): one row per cell of the three stacks, with the columns of
+  compute_nc_ratio, 'stack', 'cell_label_voxels' and 'excluded'.
+- In --plot_dir (by default the folder 'plots' in --result_dir):
+  - nc_ratio_histogram.png: the histogram of the N/C ratio of the used cells, per stack.
+  - nuclei_per_cell.png: the number of nuclei per used cell, per stack.
 
 Example:
     python compute_mcf7_nc_ratio.py  # the table and the plots
     python compute_mcf7_nc_ratio.py --plot  # only the plots, from the saved table
+    python compute_mcf7_nc_ratio.py --plot --result_dir ../results/spheroids-lm  # the plots of a copy of the table
 """
 import os
 import sys
@@ -154,11 +156,14 @@ def print_summary(table):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--plot", action="store_true", help="Only plot, from the saved table.")
-    parser.add_argument("--output_dir", default=NC_RATIO_DIR)
+    parser.add_argument("--result_dir", default=NC_RATIO_DIR, help="The folder of the table.")
+    parser.add_argument("--plot_dir", help="The folder for the plots, by default 'plots' in --result_dir.")
     args = parser.parse_args()
 
-    os.makedirs(args.output_dir, exist_ok=True)
-    table_path = os.path.join(args.output_dir, TABLE_NAME)
+    plot_dir = args.plot_dir or os.path.join(args.result_dir, "plots")
+    os.makedirs(args.result_dir, exist_ok=True)
+    os.makedirs(plot_dir, exist_ok=True)
+    table_path = os.path.join(args.result_dir, TABLE_NAME)
     if args.plot:
         table = pd.read_csv(table_path)
         table["excluded"] = table["excluded"].fillna("")
@@ -167,8 +172,8 @@ def main():
         table.to_csv(table_path, index=False)
         print(f"Table: {table_path}")
     print_summary(table)
-    plot_histogram(table, os.path.join(args.output_dir, HISTOGRAM_NAME))
-    plot_nuclei_per_cell(table, os.path.join(args.output_dir, NUCLEI_NAME))
+    plot_histogram(table, os.path.join(plot_dir, HISTOGRAM_NAME))
+    plot_nuclei_per_cell(table, os.path.join(plot_dir, NUCLEI_NAME))
 
 
 if __name__ == "__main__":
