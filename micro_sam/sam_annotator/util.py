@@ -1,4 +1,3 @@
-import os
 import warnings
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -1083,16 +1082,3 @@ def _sync_autosegment_widget(widget, model_type, checkpoint_path, update_decoder
     # here are which model is loaded and whether it can drive the widget at all.
     if update_decoder is not None:
         widget._reset_segmentation_mode(update_decoder, model_type=model_type)
-
-
-def _autoseg_state_descriptor(embedding_path, mode):
-    """Descriptor of the SAM2 automatic-segmentation state cache in the embedding Zarr.
-
-    Returns the embedding path and mode (the annotator only caches the 'ais' decoder predictions);
-    the state itself is loaded on demand by
-    `micro_sam.precompute_state.cache_autoseg_state`. The SAM2 automatic segmentation widget
-    reads/writes the cache directly, so this only records where it lives.
-    """
-    if embedding_path is None or not os.path.exists(embedding_path):
-        return {"embedding_path": None, "mode": mode}
-    return {"embedding_path": embedding_path, "mode": mode}

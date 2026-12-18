@@ -9,20 +9,28 @@ into instance segmentation maps. Two strategies are provided:
   with large, densely-packed objects (2D and 3D).
 """
 
-from concurrent import futures
-from typing import Callable, Optional, Tuple
+import math
+from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
+import bioimage_py as bp
 from bioimage_cpp.flow import compute_flow_density
-from bioimage_cpp.graph import project_node_labels_to_pixels, region_adjacency_graph
-from bioimage_cpp.graph.features import edge_map_features
 from bioimage_cpp.segmentation import label, watershed
-from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition
-from bioimage_py.wrapper import RoiSource
+from bioimage_py.graph import distributed_edge_features
+from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition, relabel
+from bioimage_py.wrapper import MultiTransformationSource, RoiSource
 
 from .util import DEFAULT_MODEL, UNISAM2_OUTPUT_CHANNELS, parameter_family
 from .._model_settings import DEFAULT_POSTPROCESSING
+
+# The in-memory path needs about 70 bytes per voxel at its peak, so this limit is about 4.5 GB.
+# The limit is fixed, so that the result for an input does not depend on the memory of the machine.
+MAX_IN_MEMORY_VOXELS = 2 ** 26
+# With the default halo of (18, 52, 52), a 3D block with its halo holds about 13 million voxels (0.8 GB per worker).
+DEFAULT_BLOCK_SHAPES = {2: (1024, 1024), 3: (64, 256, 256)}
+# The halo of 'sparse' covers the distance that a flow particle travels, up to these values (z, in-plane).
+MAX_FLOW_HALO = (16, 128)
 
 
 def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
@@ -87,7 +95,8 @@ def _compute_flow_density(
 
 
 def watershed_heightmap(
-    foreground: np.ndarray, directed_distances: np.ndarray, foreground_weight: float
+    foreground: np.ndarray, directed_distances: np.ndarray, foreground_weight: float,
+    distance_range: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
     """Build the heightmap that separates touching objects in the seeded watershed.
 
@@ -99,13 +108,21 @@ def watershed_heightmap(
         foreground: Foreground probability map, shape (*spatial).
         directed_distances: Distance channels stacked along axis 0, shape (ndim, *spatial).
         foreground_weight: Weight of the foreground term. 0 uses the distances only.
+        distance_range: The (minimum, maximum) of the distance magnitude that scales the distance term.
+            By default the range of the given distances. Pass the range of the full image for a block of it,
+            so that all blocks have the same scale.
 
     Returns:
         The watershed heightmap, float32 array of the same spatial shape as foreground.
     """
     distances = np.linalg.norm(directed_distances, axis=0)
-    distances = distances.max() - distances
-    distances /= (distances.max() + 1e-9)
+    if distance_range is None:
+        distances = distances.max() - distances
+        distances /= (distances.max() + 1e-9)
+    else:
+        minimum, maximum = distance_range
+        distances = maximum - distances
+        distances /= ((maximum - minimum) + 1e-9)
     hmap = foreground_weight * (1.0 - np.clip(foreground, 0, 1)) + (1.0 - foreground_weight) * distances
     return np.ascontiguousarray(hmap, dtype="float32")
 
@@ -134,55 +151,244 @@ def _read_channel(prediction, channel):
     return np.asarray(RoiSource(prediction, (channel,), squeeze=True)[:])
 
 
-def _write_output(segmentation, output):
-    if output is None:
-        return segmentation.astype("uint32", copy=False)
-    if tuple(output.shape) != segmentation.shape:
-        raise ValueError(f"The output {tuple(output.shape)} must have the shape {segmentation.shape}.")
-    output[:] = segmentation.astype("uint32", copy=False)
-    return output
+def _get_container(container, spatial_shape, dtype, name):
+    if container is None:
+        return np.zeros(spatial_shape, dtype=dtype)
+    if tuple(container.shape) != tuple(spatial_shape):
+        raise ValueError(f"The container '{name}' {tuple(container.shape)} must have the shape {spatial_shape}.")
+    return container
 
 
-def _flow_segmentation(
-    foreground, directed_distances, boundary=None, *, foreground_threshold, n_iter, dt, sigma, spacing,
-    density_threshold, min_size, foreground_weight, boundary_weight, boundary_mask_threshold, n_threads,
-):
-    fg_mask = foreground > foreground_threshold
+class _CallbackProgress:
+    """Sends the progress reports of bioimage-py to the callbacks of an external progress bar."""
 
-    density = _compute_flow_density(
-        directed_distances, fg_mask, n_iter=n_iter, dt=dt, sigma=sigma, spacing=spacing, n_threads=n_threads,
+    def __init__(self, pbar_init, pbar_update):
+        self._pbar_init, self._pbar_update = pbar_init, pbar_update
+
+    def start(self, total, name):
+        self._pbar_init(total, name)
+
+    def update(self, increment):
+        self._pbar_update(increment)
+
+
+def _progress(verbose, pbar_init, pbar_update):
+    if pbar_init is not None:
+        return _CallbackProgress(pbar_init, pbar_update)
+    return None if verbose else False
+
+
+def default_block_shape(spatial_shape: Sequence[int], containers: Sequence = ()) -> Optional[Tuple[int, ...]]:
+    """Select the block shape for the post-processing of an image or a volume.
+
+    Args:
+        spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
+        containers: The chunked containers that the post-processing writes to, e.g. a zarr output.
+            The block shape is a multiple of each chunk shape.
+
+    Returns:
+        The block shape. None if the input is small enough for the in-memory path.
+    """
+    if math.prod(spatial_shape) <= MAX_IN_MEMORY_VOXELS:
+        return None
+    block_shape = DEFAULT_BLOCK_SHAPES[len(spatial_shape)]
+    chunk_shapes = [container.chunks for container in containers if getattr(container, "chunks", None) is not None]
+    chunks = [math.lcm(*axis_chunks) for axis_chunks in zip(*chunk_shapes)] or [1] * len(block_shape)
+    return tuple(math.ceil(block / chunk) * chunk for block, chunk in zip(block_shape, chunks))
+
+
+def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_shape: Sequence[int]) -> dict:
+    """Create the on-disk containers for the intermediate results of the block-wise post-processing.
+
+    Args:
+        group: The zarr group for the containers.
+        mode: The segmentation mode, 'sparse' or 'dense'.
+        spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
+        block_shape: The block shape of the post-processing. It is a multiple of the chunk shape of each container.
+
+    Returns:
+        The containers, as keyword arguments for `flow_instance_segmentation` ('sparse')
+        or `multicut_segmentation` ('dense').
+    """
+    from ..util import _create_dataset_without_data
+
+    ndim = len(spatial_shape)
+    limits = (64,) * (ndim - 2) + (512, 512)
+    chunks = tuple(
+        max(divisor for divisor in range(1, limit + 1) if block % divisor == 0)
+        for block, limit in zip(block_shape, limits)
+    )
+    if mode == "dense":
+        # Each block of the over-segmentation covers full planes, see `_multicut`.
+        chunks = (1,) * (ndim - 2) + chunks[-2:]
+        dtypes = {"oversegmentation": "uint32"}
+    else:
+        dtypes = {"seed_mask": "uint8", "seeds": "uint64", "unfiltered": "uint32"}
+    shape = tuple(int(size) for size in spatial_shape)
+    return {
+        name: _create_dataset_without_data(group, name, shape=shape, dtype=dtype, chunks=chunks)
+        for name, dtype in dtypes.items()
+    }
+
+
+def _flow_halo(parameters, ndim):
+    travel = parameters["n_iter"] * parameters["dt"]
+    spacing = parameters["spacing"] if ndim == 3 and parameters["spacing"] is not None else (1.0,) * ndim
+    limits = (MAX_FLOW_HALO[0],) * (ndim - 2) + (MAX_FLOW_HALO[1],) * 2
+    return tuple(
+        int(math.ceil(min(travel, limit) + 4 * parameters["sigma"] / axis_spacing))
+        for limit, axis_spacing in zip(limits, spacing)
     )
 
-    seeds = label(density > density_threshold)
-    hmap = watershed_heightmap(foreground, directed_distances, foreground_weight)
-    if boundary_weight:
-        # The predicted boundary becomes a ridge, so the fronts of two touching objects meet on it.
-        hmap = np.ascontiguousarray(hmap + np.float32(boundary_weight) * np.clip(boundary, 0, 1), dtype="float32")
-    if boundary_mask_threshold is not None:
-        # Flood everything but the boundary pixels first, then let the instances claim the boundary pixels.
-        open_mask = fg_mask & ~(boundary > boundary_mask_threshold)
-        first = watershed(hmap, markers=np.where(open_mask, seeds, 0).astype(seeds.dtype), mask=open_mask)
-        seg = watershed(hmap, markers=first, mask=fg_mask)
-    else:
-        seg = watershed(hmap, markers=seeds, mask=fg_mask)
 
-    if min_size > 0:
+def _flow_seed_mask(fg_mask, distances, parameters, n_threads):
+    density = _compute_flow_density(
+        distances, fg_mask, n_iter=parameters["n_iter"], dt=parameters["dt"], sigma=parameters["sigma"],
+        spacing=parameters["spacing"], n_threads=n_threads,
+    )
+    return density > parameters["density_threshold"]
+
+
+def _flow_heightmap(foreground, distances, boundary, parameters, distance_range=None):
+    hmap = watershed_heightmap(foreground, distances, parameters["foreground_weight"], distance_range)
+    if parameters["boundary_weight"]:
+        # The predicted boundary becomes a ridge, so the fronts of two touching objects meet on it.
+        weight = np.float32(parameters["boundary_weight"])
+        hmap = np.ascontiguousarray(hmap + weight * np.clip(boundary, 0, 1), dtype="float32")
+    return hmap
+
+
+def _seeded_watershed(hmap, seeds, fg_mask, boundary, boundary_mask_threshold):
+    if boundary_mask_threshold is None:
+        return watershed(hmap, markers=seeds, mask=fg_mask)
+    # Flood everything but the boundary pixels first, then let the instances claim the boundary pixels.
+    open_mask = fg_mask & ~(boundary > boundary_mask_threshold)
+    first = watershed(hmap, markers=np.where(open_mask, seeds, 0).astype(seeds.dtype), mask=open_mask)
+    return watershed(hmap, markers=first, mask=fg_mask)
+
+
+def _flow_segmentation(foreground, distances, boundary, parameters, n_threads):
+    fg_mask = foreground > parameters["foreground_threshold"]
+    seeds = label(_flow_seed_mask(fg_mask, distances, parameters, n_threads))
+    hmap = _flow_heightmap(foreground, distances, boundary, parameters)
+    seg = _seeded_watershed(hmap, seeds, fg_mask, boundary, parameters["boundary_mask_threshold"])
+
+    if parameters["min_size"] > 0:
         ids, sizes = np.unique(seg, return_counts=True)
-        discard = ids[(sizes < min_size) & (ids > 0)]
+        discard = ids[(sizes < parameters["min_size"]) & (ids > 0)]
         seg[np.isin(seg, discard)] = 0
         seg = watershed(hmap, markers=seg, mask=fg_mask)
 
     return seg
 
 
+def _blockwise_flow_segmentation(
+    prediction, output, parameters, block_shape, halo, seed_mask, seeds, unfiltered, num_workers, progress,
+):
+    spatial_shape = _spatial_shape(prediction)
+    ndim = len(spatial_shape)
+    source = bp.as_source(prediction)
+    uses_boundary = bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
+    foreground_threshold, min_size = parameters["foreground_threshold"], parameters["min_size"]
+
+    def run(function, inputs, outputs, **kwargs):
+        return bp.get_runner("local").run(
+            function, inputs, outputs, block_shape=block_shape, halo=halo, num_workers=num_workers,
+            progress=progress, **kwargs,
+        )
+
+    def regions(block):
+        return bp.to_roi(block.outer_block), bp.to_roi(block.inner_block), bp.to_roi(block.inner_block_local)
+
+    def read(roi, with_boundary):
+        foreground = source[(0,) + roi]
+        distances = source[(slice(4 - ndim, 4),) + roi]
+        return foreground, distances, source[(4,) + roi] if with_boundary else None
+
+    # Each bioimage-cpp call in a block uses one thread, because the blocks already run in parallel.
+    def seed_block(block, inputs, outputs, mask):
+        outer, inner, local = regions(block)
+        foreground, distances, _ = read(outer, with_boundary=False)
+        block_seeds = _flow_seed_mask(foreground > foreground_threshold, distances, parameters, n_threads=1)
+        outputs[0][inner] = block_seeds[local].astype(outputs[0].dtype)
+        magnitude = np.linalg.norm(distances[(slice(None),) + local], axis=0)
+        return float(magnitude.min()), float(magnitude.max())
+
+    # The foreground channel defines the domain of the blocks.
+    domain = RoiSource(source, (0,), squeeze=True)
+    seed_mask = _get_container(seed_mask, spatial_shape, "bool", "seed_mask")
+    ranges = run(seed_block, [domain], [seed_mask], has_return_val=True, name="Flow density")
+    distance_range = min(minimum for minimum, _ in ranges), max(maximum for _, maximum in ranges)
+
+    seeds = _get_container(seeds, spatial_shape, "uint64", "seeds")
+    bp.segmentation.label(
+        seed_mask, seeds, connectivity=ndim, block_shape=block_shape, num_workers=num_workers, progress=progress,
+    )
+
+    def block_heightmap(outer):
+        foreground, distances, boundary = read(outer, uses_boundary)
+        hmap = _flow_heightmap(foreground, distances, boundary, parameters, distance_range)
+        return hmap, foreground > foreground_threshold, boundary
+
+    def watershed_block(block, inputs, outputs, mask):
+        outer, inner, local = regions(block)
+        hmap, fg_mask, boundary = block_heightmap(outer)
+        seg = _seeded_watershed(hmap, inputs[0][outer], fg_mask, boundary, parameters["boundary_mask_threshold"])
+        outputs[0][inner] = seg[local].astype("uint32")
+
+    output = _get_container(output, spatial_shape, "uint32", "output")
+    if min_size == 0:
+        run(watershed_block, [seeds], [output], name="Watershed")
+        return output
+
+    unfiltered = _get_container(unfiltered, spatial_shape, "uint32", "unfiltered")
+    run(watershed_block, [seeds], [unfiltered], name="Watershed")
+    ids, sizes = bp.stats.unique(
+        unfiltered, return_counts=True, block_shape=block_shape, num_workers=num_workers, progress=progress,
+    )
+    discard = ids[(sizes < min_size) & (ids > 0)]
+
+    # The filter writes to a second container, so that the result does not depend on the order of the blocks.
+    def filter_block(block, inputs, outputs, mask):
+        outer, inner, local = regions(block)
+        seg = np.array(inputs[0][outer])
+        small = np.isin(seg, discard)
+        if small.any():
+            seg[small] = 0
+            hmap, fg_mask, _ = block_heightmap(outer)
+            seg = watershed(hmap, markers=seg, mask=fg_mask)
+        outputs[0][inner] = seg[local].astype("uint32")
+
+    run(filter_block, [unfiltered], [output], name="Size filter")
+    return output
+
+
 def flow_instance_segmentation(
-    prediction, output=None, *, model_type: str = DEFAULT_MODEL, num_workers: int = 8, **parameters,
+    prediction,
+    output=None,
+    *,
+    model_type: str = DEFAULT_MODEL,
+    block_shape: Optional[Tuple[int, ...]] = None,
+    halo: Optional[Tuple[int, ...]] = None,
+    seed_mask=None,
+    seeds=None,
+    unfiltered=None,
+    num_workers: int = 8,
+    verbose: bool = True,
+    pbar_init: Optional[Callable] = None,
+    pbar_update: Optional[Callable] = None,
+    **parameters,
 ):
     """Instance segmentation from the decoder prediction via flow following.
 
     Integrates a CellPose-style flow field derived from the directed distances,
     extracts convergence-density seeds, and finalises instances with a seeded
     watershed. Works for both 2D and 3D inputs.
+
+    The function has two paths. Without 'block_shape' it segments the full prediction in memory.
+    With 'block_shape' it segments block by block in four passes (flow density, seeds, watershed, size filter)
+    and holds only the blocks of the workers in memory. The block-wise result can differ from the in-memory
+    result at single pixels. An object that is larger than the halo can be split at a block border.
 
     Args:
         prediction: The decoder prediction with the shape (5, [Z,] Y, X): foreground, three directed distances
@@ -193,7 +399,21 @@ def flow_instance_segmentation(
             By default a numpy array is allocated.
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
             for each parameter below that is not given or None, see `default_postprocessing`.
-        num_workers: Number of threads for the flow computation.
+        block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
+            of the chunk shape of each on-disk container. None selects the in-memory path.
+        halo: The overlap of the blocks on each side. By default the distance that a flow particle travels
+            ('n_iter * dt', at most 128 pixels in-plane and 16 slices) plus the smoothing radius.
+        seed_mask: The container for the seed mask of the block-wise path, in uint8 or bool.
+        seeds: The container for the seeds of the block-wise path, in uint64.
+        unfiltered: The container for the segmentation before the size filter of the block-wise path, in uint32.
+            A numpy array is allocated for each of these three containers that is not given.
+            See `create_intermediates` for containers on disk.
+        num_workers: The number of threads for the flow computation (in-memory path) or the number of
+            blocks that are processed in parallel (block-wise path).
+        verbose: Whether to show a progress bar for the block-wise path.
+        pbar_init: Callback that starts an external progress bar with '(total, description)'.
+            It is called once for each pass of the block-wise path and replaces the progress bar.
+        pbar_update: Callback that advances the external progress bar. Give it together with 'pbar_init'.
         parameters: The post-processing parameters:
             foreground_threshold: Foreground binarisation threshold.
             n_iter: Number of flow-integration steps.
@@ -213,21 +433,34 @@ def flow_instance_segmentation(
     Returns:
         The instance segmentation: 'output', or a new uint32 array.
     """
-    ndim = len(_spatial_shape(prediction))
+    spatial_shape = _spatial_shape(prediction)
+    ndim = len(spatial_shape)
     parameters = _resolve_parameters(
         parameters, default_postprocessing(model_type, "sparse", is_volume=ndim == 3),
         optional=("spacing", "boundary_weight", "boundary_mask_threshold"),
     )
+    if block_shape is not None:
+        return _blockwise_flow_segmentation(
+            prediction, output, parameters, tuple(block_shape),
+            _flow_halo(parameters, ndim) if halo is None else tuple(halo),
+            seed_mask, seeds, unfiltered, num_workers, _progress(verbose, pbar_init, pbar_update),
+        )
+
     foreground = _read_channel(prediction, 0)
     distances = np.stack([_read_channel(prediction, channel) for channel in range(4 - ndim, 4)])
     uses_boundary = bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
     boundary = _read_channel(prediction, 4) if uses_boundary else None
-    segmentation = _flow_segmentation(foreground, distances, boundary, n_threads=num_workers, **parameters)
-    return _write_output(segmentation, output)
+    segmentation = _flow_segmentation(foreground, distances, boundary, parameters, n_threads=num_workers)
+    if output is None:
+        return segmentation.astype("uint32", copy=False)
+    output = _get_container(output, spatial_shape, "uint32", "output")
+    output[:] = segmentation.astype("uint32", copy=False)
+    return output
 
 
 def multicut_boundary_map(
     foreground: np.ndarray, boundary: Optional[np.ndarray] = None, boundary_weight: Optional[float] = None,
+    foreground_range: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
     """Build the boundary map that `run_multicut` segments.
 
@@ -240,12 +473,15 @@ def multicut_boundary_map(
         boundary_weight: The weight of the predicted boundary in the map,
             ``(1 - boundary_weight) * inverted foreground + boundary_weight * boundary``.
             None or 0 uses the inverted foreground only.
+        foreground_range: The (minimum, maximum) of the foreground that scales the map.
+            By default the range of the given foreground. Pass the range of the full image for a block of it.
 
     Returns:
         The boundary map, same shape as the foreground.
     """
-    boundary_map = foreground.max() - foreground
-    denom = boundary_map.max()
+    minimum, maximum = (foreground.min(), foreground.max()) if foreground_range is None else foreground_range
+    boundary_map = maximum - foreground
+    denom = maximum - minimum
     if denom > 0:
         boundary_map = boundary_map / denom
     if boundary_weight is None or boundary_weight == 0:
@@ -256,6 +492,109 @@ def multicut_boundary_map(
         raise ValueError(f"The boundary map {boundary.shape} must have the shape of the foreground {foreground.shape}.")
     weight = np.float32(boundary_weight)
     return ((1 - weight) * boundary_map + weight * np.clip(boundary, 0, 1)).astype(boundary_map.dtype, copy=False)
+
+
+def _oversegment_plane(boundary_map, distances, parameters):
+    fg_mask = np.ones(boundary_map.shape, dtype="bool")
+    density = _compute_flow_density(
+        distances, fg_mask, n_iter=parameters["n_iter"], dt=parameters["dt"], sigma=parameters["sigma"], n_threads=1,
+    )
+    seeds = label(density > parameters["density_threshold"])
+    # A plane without seeds becomes one region. With zeros, the plane would have no node in the graph.
+    if seeds.max() == 0:
+        seeds = np.ones(boundary_map.shape, dtype=seeds.dtype)
+    dtype = boundary_map.dtype if np.issubdtype(boundary_map.dtype, np.floating) else "float32"
+    return watershed(np.ascontiguousarray(boundary_map, dtype=dtype), markers=seeds)
+
+
+def _multicut(boundary_map, distances, output, oversegmentation, block_shape, parameters, num_workers, progress):
+    """Segment a boundary map ([Z,] Y, X) with the in-plane distances (2, [Z,] Y, X). Both are bioimage-py sources.
+
+    The in-memory path and the block-wise path share this code. 'block_shape' is None for the in-memory path.
+    """
+    spatial_shape = tuple(boundary_map.shape)
+    ndim = len(spatial_shape)
+    oversegmentation = _get_container(oversegmentation, spatial_shape, "uint32", "oversegmentation")
+    output = _get_container(output, spatial_shape, "uint32", "output")
+    runner = bp.get_runner("local")
+
+    # A block of the over-segmentation covers full planes, so the over-segmentation does not depend on the blocking.
+    # The planes of one block are processed one after the other.
+    chunks = getattr(oversegmentation, "chunks", None) or (1,) * ndim
+    plane_block = tuple(math.ceil(size / chunk) * chunk for size, chunk in zip(spatial_shape[-2:], chunks[-2:]))
+    if ndim == 3:
+        plane_block = (int(chunks[0]), *plane_block)
+
+    def planes(roi):
+        if ndim == 2:
+            return [roi]
+        return [(slice(z, z + 1), *roi[1:]) for z in range(roi[0].start, roi[0].stop)]
+
+    def oversegment(block, inputs, outputs, mask):
+        counts = []
+        for plane in planes(bp.to_roi(block)):
+            plane_map = inputs[0][plane]
+            plane_shape = plane_map.shape[-2:]
+            segmentation = _oversegment_plane(
+                plane_map.reshape(plane_shape), distances[(slice(None),) + plane].reshape(2, *plane_shape), parameters,
+            )
+            counts.append(int(segmentation.max()))
+            outputs[0][plane] = segmentation.reshape(plane_map.shape).astype("uint32")
+        return counts
+
+    counts = runner.run(
+        oversegment, [boundary_map], [oversegmentation], block_shape=plane_block, num_workers=num_workers,
+        has_return_val=True, name="Slice-wise oversegmentation", progress=progress,
+    )
+    counts = [count for block_counts in counts for count in block_counts]
+    # The ids of each plane start at one, so node 0 has no pixels.
+    n_nodes = sum(counts) + 1
+    if n_nodes > np.iinfo("uint32").max:
+        raise ValueError(f"The over-segmentation has {n_nodes} regions, which is too many for uint32.")
+
+    offsets = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype("uint32")
+
+    def add_offsets(block, inputs, outputs, mask):
+        for plane in planes(bp.to_roi(block)):
+            offset = offsets[plane[0].start]
+            if offset > 0:
+                outputs[0][plane] = inputs[0][plane] + offset
+
+    if len(counts) > 1:
+        runner.run(
+            add_offsets, [oversegmentation], [oversegmentation], block_shape=plane_block, num_workers=num_workers,
+            progress=False,
+        )
+
+    # bioimage-py runs on the full array only with one worker and without a block shape.
+    workers = 1 if block_shape is None else num_workers
+    graph, features = distributed_edge_features(
+        oversegmentation, boundary_map, feature_type="edge_map", block_shape=block_shape, n_nodes=n_nodes,
+        num_workers=workers, progress=progress,
+    )
+
+    labeling = np.arange(n_nodes, dtype="uint32")
+    if graph.number_of_edges > 0:  # A single region leaves nothing to merge.
+        node_slices = np.concatenate([[0], np.repeat(np.arange(len(counts)), counts)])
+        uv_ids = graph.uv_ids()
+        z_edges = node_slices[uv_ids[:, 0]] != node_slices[uv_ids[:, 1]]
+        # 'xyz' weights in-plane and z edges as separate populations, so it needs both to be present.
+        if z_edges.all() or not z_edges.any():
+            costs = compute_edge_costs(
+                features[:, 0], edge_sizes=features[:, 1], weighting_scheme="all", beta=parameters["beta"],
+            )
+        else:
+            costs = compute_edge_costs(
+                features[:, 0], edge_sizes=features[:, 1],
+                weighting_scheme="xyz", z_edge_mask=z_edges, beta=parameters["beta"],
+            )
+        node_labels = np.asarray(multicut_decomposition(graph, costs, n_threads=num_workers))
+        # Label 0 is the background, so the objects get consecutive ids that start at one.
+        object_ids = np.unique(node_labels[1:], return_inverse=True)[1] + 1
+        labeling = np.concatenate([[0], object_ids]).astype("uint32")
+
+    relabel(oversegmentation, labeling, output, block_shape=block_shape, num_workers=workers, progress=progress)
+    return output
 
 
 def run_multicut(
@@ -298,82 +637,39 @@ def run_multicut(
             Give it together with 'pbar_init'.
 
     Returns:
-        Instance segmentation, uint64 array, shape (Z, Y, X).
+        Instance segmentation, uint32 array, shape (Z, Y, X).
     """
-    defaults = default_postprocessing(model_type, "dense")
-    if beta is None:
-        beta = defaults["beta"]
-    if density_threshold is None:
-        density_threshold = defaults["density_threshold"]
-    if n_iter is None:
-        n_iter = defaults["n_iter"]
-    if dt is None:
-        dt = defaults["dt"]
-    if sigma is None:
-        sigma = defaults["sigma"]
-
-    n_slices = boundary_map.shape[0]
-    overseg = np.zeros(boundary_map.shape, dtype="uint64")
-
-    def _run_overseg(z):
-        bd = boundary_map[z]
-        dists = distances[:, z]
-        fg_mask = np.ones(bd.shape, dtype="bool")
-        # 1 thread per slice: the ThreadPoolExecutor above already parallelizes across slices, so a
-        # higher value here would oversubscribe instead of adding throughput.
-        density = _compute_flow_density(dists, fg_mask, n_iter=n_iter, dt=dt, sigma=sigma, n_threads=1)
-        seeds = label(density > density_threshold)
-        # A slice without seeds becomes one region, else the z offset turns its zeros into the previous slice's last id.
-        if seeds.max() == 0:
-            seeds = np.ones(bd.shape, dtype=seeds.dtype)
-        # watershed requires a float heightmap. Boundary maps are usually float already.
-        bd = bd if np.issubdtype(bd.dtype, np.floating) else bd.astype("float32")
-        wsz = watershed(bd, markers=seeds)
-        overseg[z] = wsz
-        return int(wsz.max())
-
-    from micro_sam.util import handle_pbar
-    _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
-    pbar_init(n_slices, "Slice-wise oversegmentation")
-    ids_per_slice = []
-    with futures.ThreadPoolExecutor(n_threads) as tp:
-        # The results arrive in the calling thread, so a GUI callback can safely repaint.
-        for n_ids in tp.map(_run_overseg, range(n_slices)):
-            ids_per_slice.append(n_ids)
-            pbar_update(1)
-    pbar_close()
-
-    overseg[1:] += np.cumsum(ids_per_slice, dtype="uint64")[:-1, None, None]
-
-    rag = region_adjacency_graph(overseg, number_of_threads=n_threads)
-    if rag.number_of_edges == 0:  # A single region leaves nothing to merge.
-        return overseg
-
-    features = edge_map_features(rag, overseg, boundary_map, number_of_threads=n_threads)
-    # The ids of each slice start at one, so node 0 has no pixels.
-    node_slices = np.concatenate([[0], np.repeat(np.arange(n_slices), ids_per_slice)])
-    uv_ids = rag.uv_ids()
-    z_edges = node_slices[uv_ids[:, 0]] != node_slices[uv_ids[:, 1]]
-    # 'xyz' weights in-plane and z edges as separate populations, so it needs both to be present.
-    if z_edges.all() or not z_edges.any():
-        costs = compute_edge_costs(features[:, 0], edge_sizes=features[:, 1], weighting_scheme="all", beta=beta)
-    else:
-        costs = compute_edge_costs(
-            features[:, 0], edge_sizes=features[:, 1],
-            weighting_scheme="xyz", z_edge_mask=z_edges, beta=beta,
-        )
-    node_labels = multicut_decomposition(rag, costs, n_threads=n_threads)
-    return project_node_labels_to_pixels(rag, overseg, node_labels, number_of_threads=n_threads)
+    parameters = _resolve_parameters(
+        dict(beta=beta, density_threshold=density_threshold, n_iter=n_iter, dt=dt, sigma=sigma),
+        default_postprocessing(model_type, "dense"),
+    )
+    return _multicut(
+        bp.as_source(boundary_map), bp.as_source(distances), None, None, None, parameters, n_threads,
+        _progress(verbose, pbar_init, pbar_update),
+    )
 
 
 def multicut_segmentation(
-    prediction, output=None, *, model_type: str = DEFAULT_MODEL, num_workers: int = 8,
-    verbose: bool = True, pbar_init: Optional[Callable] = None, pbar_update: Optional[Callable] = None,
+    prediction,
+    output=None,
+    *,
+    model_type: str = DEFAULT_MODEL,
+    block_shape: Optional[Tuple[int, ...]] = None,
+    oversegmentation=None,
+    num_workers: int = 8,
+    verbose: bool = True,
+    pbar_init: Optional[Callable] = None,
+    pbar_update: Optional[Callable] = None,
     **parameters,
 ):
     """Instance segmentation from the decoder prediction via slice-wise oversegmentation + multicut.
 
     Works for both 2D and 3D inputs. See `run_multicut` for the algorithm.
+
+    The function over-segments one plane at a time. Without 'block_shape' it builds the graph of the
+    over-segmentation from the full arrays in memory. With 'block_shape' it builds the graph and writes the result
+    block by block. Both paths give the same objects. A worker holds one full plane in memory, and the multicut runs
+    on the full graph in memory.
 
     Args:
         prediction: The decoder prediction with the shape (5, [Z,] Y, X): foreground, three directed distances
@@ -383,12 +679,15 @@ def multicut_segmentation(
             By default a numpy array is allocated.
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
             for each parameter below that is not given or None, see `default_postprocessing`.
+        block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
+            of the chunk shape of each on-disk container. None selects the in-memory path.
+        oversegmentation: The container for the over-segmentation in uint32. By default a numpy array is
+            allocated. See `create_intermediates` for a container on disk.
         num_workers: Number of threads.
-        verbose: Whether to report the progress of the slice-wise oversegmentation.
+        verbose: Whether to report the progress.
         pbar_init: Callback that starts an external progress bar with '(total, description)'.
-            The external progress bar replaces the terminal progress bar.
-        pbar_update: Callback that advances the external progress bar by a number of slices.
-            Give it together with 'pbar_init'.
+            It is called once for each pass and replaces the progress bar.
+        pbar_update: Callback that advances the external progress bar. Give it together with 'pbar_init'.
         parameters: The post-processing parameters:
             beta: Multicut boundary bias. A higher value gives more objects, a lower value merges more.
             density_threshold: Convergence-density threshold for seed extraction
@@ -402,18 +701,25 @@ def multicut_segmentation(
     Returns:
         The instance segmentation: 'output', or a new uint32 array.
     """
-    spatial_shape = _spatial_shape(prediction)
+    _spatial_shape(prediction)
     parameters = _resolve_parameters(
         parameters, default_postprocessing(model_type, "dense"), optional=("boundary_weight",),
     )
     boundary_weight = parameters.pop("boundary_weight")
-    boundary = _read_channel(prediction, 4) if boundary_weight else None
-    boundary_map = multicut_boundary_map(_read_channel(prediction, 0), boundary, boundary_weight)
-    distances = np.stack([_read_channel(prediction, 2), _read_channel(prediction, 3)])
-    if len(spatial_shape) == 2:  # An image runs as a volume with one slice, which has no z edges.
-        boundary_map, distances = boundary_map[None], distances[:, None]
-    segmentation = run_multicut(
-        boundary_map, distances, n_threads=num_workers,
-        verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update, **parameters,
+    progress = _progress(verbose, pbar_init, pbar_update)
+
+    foreground = RoiSource(prediction, (0,), squeeze=True)
+    foreground_range = bp.stats.min_and_max(
+        foreground, num_workers=1 if block_shape is None else num_workers, block_shape=block_shape, progress=progress,
     )
-    return _write_output(segmentation.reshape(spatial_shape), output)
+    # The range has the data type of the foreground, so that a block gives the same values as the full array.
+    foreground_range = tuple(foreground.dtype.type(value) for value in foreground_range)
+
+    def boundary_map(foreground, boundary=None):
+        return multicut_boundary_map(foreground, boundary, boundary_weight, foreground_range)
+
+    sources = [foreground] + ([RoiSource(prediction, (4,), squeeze=True)] if boundary_weight else [])
+    return _multicut(
+        MultiTransformationSource(boundary_map, *sources), RoiSource(prediction, (slice(2, 4),)),
+        output, oversegmentation, block_shape, parameters, num_workers, progress,
+    )

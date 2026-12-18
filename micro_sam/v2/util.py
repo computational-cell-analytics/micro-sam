@@ -251,13 +251,6 @@ DEFAULT_TILING_THRESHOLD = 768
 DEFAULT_TILE_SHAPE = (512, 512)
 DEFAULT_HALO = (128, 128)
 
-# Default z block / halo for volumetric (3d) tiling. Each decoder pass spans the inner block plus the
-# halo on each side, i.e. DEFAULT_TILE_Z + 2 * DEFAULT_HALO_Z = 8 slices, matching the UniSAM2 8-slice
-# training crop (so the z-convolutions see the z-context they were trained on. Do not enlarge this
-# beyond the training crop). Set the z tile >= the slice count to disable z-tiling.
-DEFAULT_TILE_Z = 4
-DEFAULT_HALO_Z = 2
-
 # Z block and Z halo of the segmentation decoder for volumes. A decoder pass spans the block plus the
 # halo on each side, 10 + 2 * 2 = 14 slices, the number of slices of the decoder training.
 DECODER_Z_BLOCK = 10
@@ -938,6 +931,41 @@ def _normalization_bounds_digest(norm_bounds):
     return digest.hexdigest()
 
 
+def _write_normalization_bounds(f, norm_bounds):
+    """Store the normalization bounds of a volume and their digest in the attributes of the embedding zarr."""
+    f.attrs["normalization_bounds_digest"] = _normalization_bounds_digest(norm_bounds)
+    f.attrs["normalization_bounds"] = [
+        {"dtype": bound.dtype.str, "shape": list(bound.shape), "values": bound.ravel().tolist()}
+        for bound in map(np.asarray, norm_bounds)
+    ]
+
+
+def load_normalization_bounds(save_path: Union[str, os.PathLike]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Load the normalization bounds of a volume from an embedding zarr.
+
+    Pass them as `norm_bounds` to a later encoder pass for the same volume, so that it uses the same
+    normalization as the stored embeddings and does not compute the bounds again.
+
+    Args:
+        save_path: The path of the embedding zarr.
+
+    Returns:
+        The (lower, upper) bounds. None if the zarr does not exist or holds no valid bounds.
+    """
+    if save_path is None or not os.path.exists(save_path):
+        return None
+    from micro_sam.util import _open_embeddings
+
+    attrs = _open_embeddings(save_path, mode="r").attrs
+    stored = attrs.get("normalization_bounds")
+    if stored is None:
+        return None
+    bounds = tuple(
+        np.asarray(bound["values"], dtype=bound["dtype"]).reshape(bound["shape"]) for bound in stored
+    )
+    return bounds if _normalization_bounds_digest(bounds) == attrs.get("normalization_bounds_digest") else None
+
+
 def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, preprocessing, norm_bounds=None):
     """Validate saved embeddings against the requested configuration.
 
@@ -1006,9 +1034,8 @@ def _write_embedding_signature(
 
     _write_common_signature(f, input_, predictor, tile_shape, halo, input_size, original_size)
     f.attrs["normalization"] = preprocessing
-    bounds_digest = _normalization_bounds_digest(norm_bounds) if preprocessing == VIDEO_PREPROCESSING else None
-    if bounds_digest is not None:
-        f.attrs["normalization_bounds_digest"] = bounds_digest
+    if preprocessing == VIDEO_PREPROCESSING and norm_bounds is not None:
+        _write_normalization_bounds(f, norm_bounds)
     # Only for the warning in `_check_saved_embeddings`.
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
@@ -1119,6 +1146,7 @@ def precompute_image_embeddings(
     prediction=None,
     z_block: Optional[int] = None,
     z_halo: Optional[int] = None,
+    slice_wise: bool = False,
 ):
     """Compute the image embeddings (output of the encoder) for the input.
 
@@ -1157,9 +1185,14 @@ def precompute_image_embeddings(
         decoder: The segmentation decoder, see `micro_sam.v2.instance_segmentation.get_decoder`.
         prediction: The container for the decoder prediction with shape (5, [Z,] Y, X) in float32.
             It is a numpy array, a zarr array or a z5py dataset. It is required with a `decoder`.
+            Pass a function without arguments that returns the container, if the container is in the zarr at
+            `save_path`. The function is called after stale embeddings were removed from this zarr.
+            With `slice_wise`, a mapping from the slice index to the container (5, Y, X) of this slice.
         z_block: The number of slices that the decoder processes together for a volume,
             see `micro_sam.v2.batched_inference.resolve_z_blocking`.
         z_halo: The number of context slices on each side of a Z block.
+        slice_wise: Whether the decoder processes each slice of a volume on its own,
+            see `micro_sam.v2.batched_inference.encode_and_decode`.
 
     Returns:
         An `ImageEmbeddings` resource. Call `close()` when finished or use it as a context manager.
@@ -1220,7 +1253,7 @@ def precompute_image_embeddings(
     if save_path is not None:
         f.attrs["normalization"] = preprocessing
         if ndim == 3:
-            f.attrs["normalization_bounds_digest"] = _normalization_bounds_digest(norm_bounds)
+            _write_normalization_bounds(f, norm_bounds)
 
     from micro_sam.util import handle_pbar
     from micro_sam.v2.batched_inference import _compute_3d, _compute_tiled_2d, _compute_tiled_3d, _PredictionTarget
@@ -1229,8 +1262,13 @@ def precompute_image_embeddings(
 
     target = None
     if decoder is not None:
+        # The store is valid now. A container that was created in it before could be lost, see above.
+        if callable(prediction):
+            prediction = prediction()
         image_size = int(getattr(predictor, "model", predictor).image_size)
-        target = _PredictionTarget(decoder, prediction, image_size, z_block=z_block, z_halo=z_halo)
+        target = _PredictionTarget(
+            decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
+        )
 
     resource = ImageEmbeddings({}, store=f, temporary_path=temporary_path, path=save_path)
     if ndim == 2 and tile_shape is None:

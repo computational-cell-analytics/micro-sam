@@ -8,6 +8,7 @@ import hashlib
 import threading
 import traceback
 import contextlib
+from numbers import Integral
 from pathlib import Path
 from typing import Optional
 import multiprocessing as mp
@@ -2386,11 +2387,6 @@ class EmbeddingWidget(_WidgetBase):
                 custom_weights,
                 update_decoder=with_decoder,
             )
-            # Record the location of the cached decoder predictions. The widget reads and writes the cache.
-            if with_decoder:
-                state.autoseg_state = vutil._autoseg_state_descriptor(state.embedding_path, "ais")
-            else:
-                state.autoseg_state = None
 
         # Now that the embeddings exist, refresh the 'Batched' control on the segment/track widgets.
         for widget in state.widgets.values():
@@ -2525,11 +2521,12 @@ class EmbeddingWidget(_WidgetBase):
         )
         setting_values.layout().addLayout(weights_layout)
 
-        # Opt-in disk caching of the automatic-segmentation state (off by default). When on, the state
-        # is precomputed to disk (next to the embeddings) while the embeddings are computed and reused
-        # across runs / sessions. The automatic segmentation widget reads this flag from here. Not
+        # Disk caching of the decoder predictions for the automatic segmentation (on by default). When on,
+        # the predictions are kept in the Zarr of the embeddings and reused across runs / sessions. For an
+        # image they are computed in the encoder pass of the embeddings, so that the automatic segmentation
+        # does not run the encoder again. The automatic segmentation widget reads this flag from here. Not
         # offered by the classification tools (no automatic segmentation).
-        self.cache_state = False
+        self.cache_state = self.supports_state_caching
         if self.supports_state_caching:
             self.cache_state_checkbox = self._add_boolean_param(
                 "cache_state", self.cache_state, title="cache automatic segmentation state",
@@ -2885,7 +2882,7 @@ class EmbeddingWidget(_WidgetBase):
         widget = state.widgets.get("autosegment")
         if widget is not None:
             widget._release_segmenter()
-            widget._drop_decoder_state()
+            widget._drop_prediction()
 
     def _n_tiles(self, tile_shape, shape):
         """The number of tiles the embedding computation is split into (1 without tiling)."""
@@ -2987,16 +2984,15 @@ class EmbeddingWidget(_WidgetBase):
         # Warn CPU users once per session that processing can be slow.
         self._maybe_warn_cpu(ndim, tile_shape, state.image_shape)
 
-        # Eager caching of the automatic-segmentation state: if the 'cache automatic segmentation state'
-        # option (in these embedding settings) is on, precompute the state to disk while computing the
-        # embeddings. It persists wherever the embeddings live on disk - the given save path, or the
-        # ephemeral zarr the eager setup creates for SAM2 volumes / tiled images (removed on reset).
-        # Plain in-memory 2d has no disk location, so it needs a save path to persist.
+        # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
+        # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
+        # in the ephemeral zarr of a tiled image (removed on reset). The predictions of a volume or a time
+        # series are computed when the automatic segmentation needs them, because a slice and the full
+        # volume use different predictions. An image without tiling and without a save path has no disk
+        # location, so its predictions are computed on the first run and kept in memory.
         is_sam2 = self.model_type.startswith("hvit")
-        embeddings_on_disk = save_path is not None or (is_sam2 and (ndim >= 3 or tile_shape is not None))
-        precompute_autoseg_state = self.cache_state and embeddings_on_disk
-        if self.cache_state and not embeddings_on_disk:
-            show_info("Set an embeddings save path to cache the automatic segmentation state.")
+        embeddings_on_disk = save_path is not None or (is_sam2 and tile_shape is not None)
+        precompute_autoseg_state = self.cache_state and embeddings_on_disk and ndim == 2
 
         # The first use of a model downloads it. The download has its own progress bar.
         download = None if self.custom_weights else _download_model(self.model_type)
@@ -4796,7 +4792,7 @@ class InteractiveTrackingWidget(_WidgetBase):
 #
 
 
-# Every automatic segmentation mode runs off the UniSAM2 decoder predictions, so a model without a
+# Every automatic segmentation mode runs off the predictions of the segmentation decoder, so a model without a
 # decoder has no automatic segmentation at all.
 NO_DECODER_MESSAGE = (
     "Automatic segmentation requires a UniSAM2 model with a decoder. Load one via the model dropdown "
@@ -4855,7 +4851,7 @@ class AutoSegmentWidget(_WidgetBase):
     Subclasses set `_is_tracking = True` to hide the z-tiling controls (tracking segments per frame
     in 2d, so z-tiling does not apply).
 
-    All modes need a UniSAM2 decoder. Automatic prompt generation (APG) derives point prompts from
+    All modes need a segmentation decoder. Automatic prompt generation (APG) derives point prompts from
     the decoder predictions and applies them to the interactive branch; it is the default on CUDA
     and MPS. The sparse mode (AIS) is the CPU default. Sparse and dense modes post-process the
     decoder predictions directly. Without a decoder there is no automatic segmentation: the run
@@ -4867,7 +4863,7 @@ class AutoSegmentWidget(_WidgetBase):
 
     Args:
         viewer: The napari viewer.
-        with_decoder: Whether the loaded model has a UniSAM2 decoder for automatic segmentation.
+        with_decoder: Whether the loaded model has a segmentation decoder for automatic segmentation.
         volumetric: Whether the data is volumetric (3d).
         parent: The parent Qt widget.
     """
@@ -4888,19 +4884,13 @@ class AutoSegmentWidget(_WidgetBase):
         # for tracking, so it is dropped from the list there - see '_available_modes'.
         self.mode = self._default_mode()
         self.settings = None
-        # z block / halo for 3d decoder inference: the volume is decoded in z chunks to bound memory.
-        # These only matter for volumetric decoder modes. Set 'tile_z' >= the slice count for no z-tiling.
-        from micro_sam.v2.util import DEFAULT_TILE_Z, DEFAULT_HALO_Z
-        self.tile_z, self.halo_z = DEFAULT_TILE_Z, DEFAULT_HALO_Z
-        # Cache of the (initialized) segmentation generator so changing post-processing parameters
-        # only re-runs 'generate', not the expensive UniSAM2 inference. Keyed by the inputs.
+        # The APG generator with its state, so that a parameter change does not set the state again.
         self._segmenter = None
         self._segmenter_key = None
-        # The decoder prediction the generator is built from. It does not depend on the mode, so it
-        # outlives the generator and is shared by 'sparse', 'dense' and 'apg'.
-        self._decoder_state = None
-        self._decoder_state_key = None
-        self._decoder_state_save_path = None
+        # The decoder prediction of an image without tiling, which is kept in memory. A volume, a time
+        # series and a tiled image keep their predictions in a Zarr, see '_get_prediction'.
+        self._prediction = None
+        self._prediction_key = None
         # The APG proposals, so that changing only the merge parameters skips the prompting.
         self._proposals = None
         self._proposals_key = None
@@ -5012,7 +5002,7 @@ class AutoSegmentWidget(_WidgetBase):
         # Drop the cached segmenter and the decoder prediction, since the loaded model (and so its
         # predictions) changed, and refresh the settings panel to match the new default mode.
         self._release_segmenter()
-        self._drop_decoder_state()
+        self._drop_prediction()
         self._on_mode_changed()
 
     def _on_mode_changed(self, index=None):
@@ -5025,11 +5015,10 @@ class AutoSegmentWidget(_WidgetBase):
 
     def _make_settings_widget(self):
         # All hyperparameters (except mode and apply-to-volume) live in one collapsible
-        # 'Advanced Settings' panel. The z block / halo (3d decoder modes) sit at the very top.
+        # 'Advanced Settings' panel.
         advanced = QtWidgets.QWidget()
         advanced.setLayout(QtWidgets.QVBoxLayout())
         advanced.layout().setContentsMargins(0, 0, 0, 0)
-        self._add_z_tiling_params(advanced)
         if self.mode == "apg":
             self._apg_settings(advanced)
         elif self.mode == "dense":
@@ -5050,23 +5039,6 @@ class AutoSegmentWidget(_WidgetBase):
             tooltip=get_tooltip("autosegment", "density_threshold"),
         )
         settings.layout().addLayout(layout)
-
-    def _add_z_tiling_params(self, settings):
-        # 3d decoder inference decodes the volume in z blocks (with a halo for context) to bound
-        # memory. 'tile_z' and 'halo_z' sit at the top of the settings. Only for volumetric
-        # segmentation. 2d and tracking (which segments each frame in 2d) do not use them.
-        if not self.volumetric or self._is_tracking:
-            return
-        self.tile_z_param, tile_row = self._add_int_param(
-            "tile_z", self.tile_z, min_val=1, max_val=512, title="Tile Z",
-            tooltip=get_tooltip("autosegment", "tile_z"),
-        )
-        settings.layout().addLayout(tile_row)
-        self.halo_z_param, halo_row = self._add_int_param(
-            "halo_z", self.halo_z, min_val=0, max_val=128, title="Overlap Z",
-            tooltip=get_tooltip("autosegment", "halo_z"),
-        )
-        settings.layout().addLayout(halo_row)
 
     def _add_flow_integration_params(self, settings, n_iter, dt=0.5, sigma=1.0):
         self.n_iter = n_iter
@@ -5378,32 +5350,31 @@ class AutoSegmentWidget(_WidgetBase):
 
         if self.volumetric:
             settings["apply_to_volume"] = bool(getattr(self, "apply_to_volume", False))
-        # The z block / halo exist only while the z-tiling controls are shown, see '_add_z_tiling_params'.
-        if hasattr(self, "tile_z_param"):
-            settings["tile_z"], settings["halo_z"] = self.tile_z, self.halo_z
 
         return settings
 
-    def _z_tiling(self, n_slices):
-        # The z block / halo for 3d decoder inference. 'tile_z' >= the slice count means no z-tiling
-        # (the whole volume is decoded in one z block).
-        z_block = self.tile_z if 0 < self.tile_z < n_slices else n_slices
-        z_halo = self.halo_z if z_block < n_slices else 0
-        return z_block, z_halo
-
-    def _run_settings(self, ndim, n_slices=None):
+    def _run_settings(self, ndim):
         """Read the settings of a run in the main thread, so that the user can change them while the job runs.
 
         Args:
             ndim: The dimensionality of the run.
-            n_slices: The number of slices of a 3d run.
 
         Returns:
             The settings that `_run_unisam2` and `_run_apg` read.
         """
+        from micro_sam.v2.util import load_normalization_bounds
+
+        state = AnnotatorState()
+        # The decoder predictions use the in-plane tiling of the embeddings.
+        tile_shape, halo = state.embedding_tiling()
+        embed_widget = state.widgets.get("embeddings")
         settings = {
-            "mode": self.mode, "save_path": self._state_save_path(AnnotatorState()),
-            "z_tiling": self._z_tiling(n_slices) if ndim == 3 else (None, None),
+            "mode": self.mode, "tile_shape": tile_shape, "halo": halo,
+            "save_path": state.decoder_prediction_path(
+                cache=getattr(embed_widget, "cache_state", False), on_disk=self.volumetric or tile_shape is not None,
+            ),
+            # A new encoder pass must use the normalization of the embeddings.
+            "norm_bounds": load_normalization_bounds(state.embedding_path) if self.volumetric else None,
         }
         if self.mode == "apg":
             settings.update(
@@ -5413,15 +5384,9 @@ class AutoSegmentWidget(_WidgetBase):
             settings["postproc"] = self._postproc_kwargs()
         return settings
 
-    def _state_save_path(self, state):
-        # The state cache is opted into via the embedding settings' 'cache automatic segmentation state'
-        # checkbox. When on, it persists next to the embeddings, else in-memory only ('_segmenter' cache).
-        embed_widget = state.widgets.get("embeddings")
-        return state.embedding_path if getattr(embed_widget, "cache_state", False) else None
-
     def _release_segmenter(self):
         # Dropping the reference is not enough: the volumetric prompt generator holds a SAM2 video
-        # inference state and an ephemeral embedding store, which only 'clear_state' releases.
+        # inference state, which only 'clear_state' releases.
         if self._segmenter is not None:
             self._segmenter.clear_state()
         self._segmenter = None
@@ -5429,184 +5394,108 @@ class AutoSegmentWidget(_WidgetBase):
         self._proposals = None
         self._proposals_key = None
 
-    def _decoder_key(self, state, ndim, z, is_tiled, z_block, z_halo):
-        # What the decoder prediction depends on. The mode is deliberately absent: the same
-        # prediction feeds the 'sparse' and 'dense' post-processing and the 'apg' prompt generation.
-        return (state.data_signature, ndim, z, is_tiled, z_block, z_halo)
-
-    def _cached_decoder_state(self, key):
-        return self._decoder_state if self._decoder_state_key == key else None
-
-    def _store_decoder_state(self, key, decoder_state, save_path=None):
-        self._decoder_state = dict(decoder_state)
-        self._decoder_state_key = key
-        self._decoder_state_save_path = save_path
-
-    def _persist_decoder_state(self, decoder_state, save_path, state_index, model_type):
-        if save_path is None or getattr(self, "_decoder_state_save_path", None) == save_path:
-            return
-        from micro_sam.precompute_state import save_ais_state
-        save_ais_state(decoder_state, save_path, state_index=state_index, model_type=model_type)
-        self._decoder_state_save_path = save_path
-
-    def _drop_decoder_state(self):
+    def _drop_prediction(self):
         # Only for a new input or a new model: the prediction is derived from both.
-        self._decoder_state = None
-        self._decoder_state_key = None
-        self._decoder_state_save_path = None
+        self._prediction = None
+        self._prediction_key = None
 
-    def _run_unisam2(self, state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-        from micro_sam.precompute_state import cache_autoseg_state
+    def _get_prediction(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        """Get the decoder prediction for a run. The models run only if there is no stored prediction.
 
-        device = next(state.decoder.parameters()).device
-        model_type = getattr(state.predictor, "model_type", None)
+        Args:
+            state: The annotator state.
+            raw: The image, the volume or the time series.
+            ndim: The dimensionality of the run. It is 2 for a slice of a volume or a frame of a time series.
+            z: The index of the slice or frame, or the indices of several of them. None for the full input.
+            settings: The settings of the run, see `_run_settings`.
+            pbar_init: Callback to initialize the progress bar.
+            pbar_update: Callback to update the progress bar.
+
+        Returns:
+            The prediction. For several indices, a dictionary from each index to its prediction.
+        """
+        from micro_sam.precompute_state import get_decoder_predictions
+        from micro_sam.v2.batched_inference import encode_and_decode
+
         save_path = settings["save_path"]
+        if save_path is None:  # An image without tiling. Its prediction is the single entry in memory.
+            key = (state.data_signature, id(state.decoder))
+            if self._prediction is None or self._prediction_key != key:
+                self._prediction = encode_and_decode(
+                    state.predictor, state.decoder, raw, 2, pbar_init=pbar_init, pbar_update=pbar_update,
+                )
+                self._prediction_key = key
+            return self._prediction
 
-        # All decoder auto-seg cases reuse the precomputed embeddings and run the decoder on them (no
-        # encoder re-run). The in-plane tiling is taken from the embeddings (tiled embeddings have a
-        # top-level 'input_size' of None), so only the z entry of 'tile_shape'/'halo' below matters -
-        # the y, x entries are filler, ignored by the decoder-from-embeddings path. This covers 2d
-        # and 3d, tiled and untiled.
-        tile_shape, halo = None, None
-        z_block, z_halo = None, None
-        if not self.volumetric or ndim == 3:
-            # Plain 2d image, or the whole 3d volume: the precomputed embeddings match directly.
-            image_embeddings = state.image_embeddings
-            is_tiled = image_embeddings["input_size"] is None
-            if ndim == 3:  # the decoder pass is z-chunked using the auto-seg z block / halo controls.
-                z_block, z_halo = settings["z_tiling"]
-                tile_shape = (z_block, run_raw.shape[1], run_raw.shape[2])
-                halo = (z_halo, 0, 0)
-        else:
-            # A single slice of a 3d volume: reuse that slice's features (no re-encode). For untiled
-            # embeddings, build the slice's 2d embedding. For tiled embeddings, pass the tiled 3d
-            # embeddings + slice index 'z' and let the segmenter reconstruct each tile's slice.
-            emb3d = state.image_embeddings
-            if emb3d is not None and emb3d.get("input_size") is not None:
-                image_embeddings = {
-                    "features": np.asarray(emb3d["features"][z:z + 1]),
-                    "input_size": emb3d["input_size"], "original_size": emb3d["original_size"],
-                }
-                is_tiled = False
-            else:
-                image_embeddings, is_tiled = emb3d, True
-
-        # The in-memory cache avoids re-running the model when only the post-processing parameters
-        # change. 'cache_autoseg_state' additionally persists the decoder predictions in the
-        # embedding Zarr so a later run or session reuses them. The whole volume is
-        # cached under one key ('state'); a single segmented slice under 'state-{z}'.
-        cache_key = (
-            state.data_signature, "unisam2", ndim, z, tile_shape, halo, z_block, z_halo,
-            image_embeddings is not None, save_path,
+        # A slice is predicted as an image, with the preprocessing of its volume.
+        predictions, _ = get_decoder_predictions(
+            state.predictor, state.decoder, raw, 3 if (ndim == 3 or z is not None) else 2, save_path,
+            state_index=z, tile_shape=settings["tile_shape"], halo=settings["halo"],
+            norm_bounds=settings["norm_bounds"], data_signature=state.data_signature,
+            devices=state.inference_devices, pbar_init=pbar_init, pbar_update=pbar_update,
         )
-        decoder_key = self._decoder_key(state, ndim, z, is_tiled, z_block, z_halo)
-        if self._segmenter is None or self._segmenter_key != cache_key:
-            self._release_segmenter()
-            decoder_state = self._cached_decoder_state(decoder_key)
-            if decoder_state is None:
-                self._segmenter = cache_autoseg_state(
-                    "ais", state.decoder, run_raw, image_embeddings, save_path, ndim=ndim,
-                    model_type=model_type,
-                    i=z, state_index=(None if ndim == 3 else z), is_tiled=is_tiled,
-                    tile_shape=tile_shape, halo=halo, device=device, devices=state.inference_devices,
-                    pbar_init=pbar_init, pbar_update=pbar_update, verbose=False,
-                )
-                decoder_state = self._segmenter.get_state()
-                self._store_decoder_state(decoder_key, decoder_state, save_path=save_path)
-            else:
-                from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
-                self._segmenter = get_unisam2_segmentation_generator(
-                    state.decoder, is_tiled=is_tiled, device=device, inference_device=state.inference_devices,
-                )
-                self._segmenter.set_state(decoder_state)
-            self._persist_decoder_state(
-                decoder_state, save_path, state_index=(None if ndim == 3 else z), model_type=model_type,
-            )
-            self._segmenter_key = cache_key
+        return predictions[z] if isinstance(z, Integral) else predictions
 
-        postproc_kwargs = dict(settings["postproc"])
-        if settings["mode"] == "dense":  # Only the multicut of 'dense' mode accepts progress callbacks.
-            postproc_kwargs.update(pbar_init=pbar_init, pbar_update=pbar_update)
-        return self._segmenter.generate(mode=settings["mode"], **postproc_kwargs)
+    def _run_unisam2(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        from micro_sam.precompute_state import temporary_intermediates
+        from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
+        from micro_sam.v2.postprocessing import default_block_shape
 
-    def _run_apg(self, state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-        from micro_sam.precompute_state import cache_autoseg_state
+        prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+        # The segmenter only post-processes the prediction, so it needs no SAM2 model.
+        segmenter = UniSAM2InstanceSegmentation(state.decoder)
+        segmenter.set_state({"prediction": prediction})
+        kwargs = dict(
+            settings["postproc"], mode=settings["mode"], verbose=False, pbar_init=pbar_init, pbar_update=pbar_update,
+        )
+
+        spatial_shape = tuple(prediction.shape[1:])
+        save_path = settings["save_path"]
+        block_shape = None if save_path is None else default_block_shape(spatial_shape)
+        if block_shape is None:
+            return segmenter.generate(**kwargs)
+        # The layer needs the segmentation in memory. The intermediate results go to the Zarr of the prediction.
+        output = np.zeros(spatial_shape, dtype="uint32")
+        with temporary_intermediates(save_path) as intermediates:
+            return segmenter.generate(output=output, block_shape=block_shape, intermediates=intermediates, **kwargs)
+
+    def _run_apg(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        from micro_sam.v2.automatic_prompt_generation import stitching_z_blocks
         from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
 
+        prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
         model = getattr(state.predictor, "model", state.predictor)
-        model_type = getattr(state.predictor, "model_type", None)
         device = next(state.decoder.parameters()).device
-        save_path = settings["save_path"]
         image_embeddings = state.image_embeddings
-        is_tiled = image_embeddings is not None and image_embeddings.get("input_size") is None
-        decoder_embeddings = image_embeddings
-        if z is not None and not is_tiled:
-            decoder_embeddings = {
-                "features": np.asarray(image_embeddings["features"][z:z + 1]),
-                "input_size": image_embeddings["input_size"],
-                "original_size": image_embeddings["original_size"],
-            }
+        tile_shape, halo = settings["tile_shape"], settings["halo"]
+        is_tiled = tile_shape is not None
 
-        tile_shape, halo = None, None
-        if is_tiled:
-            attrs = image_embeddings["features"].attrs
-            tile_shape = tuple(int(value) for value in attrs["tile_shape"])
-            halo = tuple(int(value) for value in attrs["halo"])
-
-        z_block, z_halo = None, None
-        decoder_tile_shape, decoder_halo = tile_shape, halo
-        if ndim == 3:
-            z_block, z_halo = settings["z_tiling"]
-            # The decoder's z chunk goes in front; y, x are the in-plane tiling above, or filler
-            # (ignored by the decoder-from-embeddings path) when there is none.
-            decoder_tile_shape = (z_block, *(tile_shape or run_raw.shape[1:3]))
-            decoder_halo = (z_halo, *(halo or (0, 0)))
-
-        cache_key = (
-            state.data_signature, "apg", ndim, z, tile_shape, halo, z_block, z_halo,
-            image_embeddings is not None, save_path,
-        )
+        cache_key = (state.data_signature, "apg", ndim, z, tile_shape, halo, settings["save_path"])
         if self._segmenter is None or self._segmenter_key != cache_key:
             self._release_segmenter()
             self._segmenter = get_instance_segmentation_generator(
                 model=model, decoder=state.decoder, is_tiled=is_tiled, segmentation_mode="apg",
                 device=device, inference_device=state.inference_devices, ndim=ndim,
             )
+            # The generator prompts with the embeddings of the tool and the stored prediction. No model runs.
             if is_tiled:
-                # The blocks use the tiling of the embeddings, so each block reads its tile.
-                self._segmenter.initialize(
-                    run_raw, ndim=ndim, tile_shape=decoder_tile_shape, halo=decoder_halo, verbose=False,
-                    image_embeddings=image_embeddings, i=z,
-                )
+                if ndim == 3:
+                    z_block, z_halo = stitching_z_blocks(raw.shape[0])
+                    tile_shape, halo = (z_block, *tile_shape), (z_halo, *halo)
+                self._segmenter.set_state({
+                    "image": raw if z is None else raw[z], "ndim": ndim, "tile_shape": tile_shape, "halo": halo,
+                    "image_embeddings": image_embeddings, "prediction": prediction, "i": z,
+                })
             else:
-                decoder_key = self._decoder_key(state, ndim, z, is_tiled, z_block, z_halo)
-                decoder_state = self._cached_decoder_state(decoder_key)
-                if decoder_state is None:
-                    decoder_segmenter = cache_autoseg_state(
-                        "ais", state.decoder, run_raw, decoder_embeddings, save_path, ndim=ndim,
-                        model_type=model_type, i=z, state_index=(None if ndim == 3 else z),
-                        is_tiled=False, tile_shape=decoder_tile_shape, halo=decoder_halo, device=device,
-                        devices=state.inference_devices,
-                        pbar_init=pbar_init, pbar_update=pbar_update, verbose=False,
-                    )
-                    decoder_state = decoder_segmenter.get_state()
-                    self._store_decoder_state(decoder_key, decoder_state, save_path=save_path)
-                self._persist_decoder_state(
-                    decoder_state, save_path, state_index=(None if ndim == 3 else z), model_type=model_type,
-                )
-                apg_state = dict(decoder_state)
-                apg_state["image_embeddings"] = image_embeddings
+                apg_state = {"prediction": prediction, "image_embeddings": image_embeddings}
                 if z is not None:
                     apg_state["i"] = z
                 if ndim == 3:
-                    apg_state["volume"] = run_raw
+                    apg_state["volume"] = raw
                 self._segmenter.set_state(apg_state)
             self._segmenter_key = cache_key
 
-        if is_tiled:
-            return self._segmenter.generate(**settings["apg"], pbar_init=pbar_init, pbar_update=pbar_update)
-
-        if ndim == 3:  # One pass: the volumetric stages are not separable the way the 2d ones are.
+        if is_tiled or ndim == 3:  # One pass: the volumetric stages are not separable the way the 2d ones are.
             return self._segmenter.generate(**settings["apg"], pbar_init=pbar_init, pbar_update=pbar_update)
 
         # 'propose' does the prompting and 'select' only merges, so re-running with a different
@@ -5631,9 +5520,9 @@ class AutoSegmentWidget(_WidgetBase):
             return _generate_message("error", NO_DECODER_MESSAGE)
         if _validate_layers(self._viewer, automatic_segmentation=True):
             return
-        # Every mode reuses the precomputed image embeddings, so they must exist and match
-        # the current image. If embeddings were reset (e.g. after an image change) this prompts the
-        # user to recompute them instead of segmenting with stale embeddings.
+        # Every mode uses the model and the tiling of the precomputed image embeddings, and APG prompts with
+        # them, so they must exist and match the current image. If embeddings were reset (e.g. after an image
+        # change) this prompts the user to recompute them instead of segmenting with stale embeddings.
         if _validate_embeddings(self._viewer):
             return
 
@@ -5641,15 +5530,13 @@ class AutoSegmentWidget(_WidgetBase):
         image_name = state.get_image_name(self._viewer)
         raw = np.asarray(self._viewer.layers[image_name].data)
 
-        apply_to_volume = self.volumetric and getattr(self, "apply_to_volume", False)
-        z = None
-        if apply_to_volume:
-            run_raw, ndim = raw, 3
+        # A slice of a volume is segmented in 2d. Its run still gets the volume, because the prediction
+        # for a slice uses the preprocessing of the volume.
+        z, ndim = None, 2
+        if self.volumetric and getattr(self, "apply_to_volume", False):
+            ndim = 3
         elif self.volumetric:  # segment only the current slice
             z = vutil.current_slice(self._viewer, self._viewer.layers[image_name])
-            run_raw, ndim = raw[z], 2
-        else:
-            run_raw, ndim = raw, 2
 
         if self.mode == "apg":
             apg_error = _apg_error(state, self.volumetric, is_tracking=self._is_tracking)
@@ -5660,12 +5547,12 @@ class AutoSegmentWidget(_WidgetBase):
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Running automatic segmentation ({self.mode})")
 
         pbar_init, pbar_update = _progress_init(pbar_signals), _progress_update(pbar_signals)
-        settings = self._run_settings(ndim, run_raw.shape[0] if ndim == 3 else None)
+        settings = self._run_settings(ndim)
         run = self._run_apg if settings["mode"] == "apg" else self._run_unisam2
 
         def segment():
             try:
-                return run(state, run_raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+                return run(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
             finally:
                 pbar_signals.pbar_stop.emit()
 
@@ -5736,26 +5623,6 @@ class AutoTrackWidget(AutoSegmentWidget):
             "Try adjusting the automatic tracking settings.",
         )
 
-    def _run_frame_segmentation(self, state, frame, frame_id, settings, pbar_init=None, pbar_update=None):
-        # Forward the progress callbacks so a frame advances the overall bar per tile (tiled) or by
-        # one step (untiled). The caller passes a no-op 'pbar_init' so a frame cannot reset the total.
-        run = self._run_apg if settings["mode"] == "apg" else self._run_unisam2
-        return run(state, frame, 2, frame_id, settings, pbar_init=pbar_init, pbar_update=pbar_update)
-
-    def _n_inplane_tiles(self, state, raw):
-        # In-plane tiles per frame for the current run (1 if not tiled). The auto-tracking bar
-        # advances per tile, so its total is this times the number of frames.
-        from bioimage_cpp.utils import Blocking
-
-        # The modes reuse the precomputed embeddings; tiled ones have no top-level input_size.
-        emb = state.image_embeddings
-        tile_shape = None
-        if emb is not None and emb.get("input_size") is None:
-            tile_shape = tuple(int(s) for s in emb["features"].attrs["tile_shape"])
-        if tile_shape is None:
-            return 1
-        return Blocking([0, 0], list(raw.shape[1:3]), list(tile_shape)).number_of_blocks
-
     def commit_settings(self):
         """The parameters of the current automatic tracking, for the commit history.
 
@@ -5778,9 +5645,9 @@ class AutoTrackWidget(AutoSegmentWidget):
             The worker of the job.
         """
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
-        n_tiles = self._n_inplane_tiles(state, raw)
         settings = self._run_settings(ndim=2)
         mode = settings["mode"]
+        run = self._run_apg if mode == "apg" else self._run_unisam2
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Automatic segmentation ({mode})")
 
         def tracking_pbar_init(total, description):
@@ -5789,27 +5656,34 @@ class AutoTrackWidget(AutoSegmentWidget):
             pbar_signals.pbar_description.emit(description)
 
         def segment_and_track():
-            # Decoder modes share a total over all frames. APG has candidate-dependent stages,
-            # so reset for each stage and keep the frame number in its description.
+            def stage_pbar_init(total, description):
+                pbar_signals.pbar_reset.emit()
+                tracking_pbar_init(total, description)
+
+            # APG reports several stages per frame, whose totals depend on its candidates.
             def frame_pbar_init(total, description):
-                # APG reports several stages per frame, whose totals depend on its candidates.
-                if mode == "apg":
-                    pbar_signals.pbar_reset.emit()
-                    tracking_pbar_init(total, f"Frame {frame_id + 1}/{len(raw)} - {description}")
+                stage_pbar_init(total, f"Frame {frame_id + 1}/{len(raw)} - {description}")
+
+            frame_progress = {}
+            if mode == "apg":
+                frame_progress = dict(pbar_init=frame_pbar_init, pbar_update=_progress_update(pbar_signals))
 
             try:
-                # Decoder modes advance per tile (or once per untiled frame). APG replaces this
-                # initial total as soon as its first stage starts.
-                pbar_signals.pbar_total.emit(n_tiles * len(raw))
+                # One pass predicts all frames that have no stored prediction. The frame runs then read them.
+                self._get_prediction(
+                    state, raw, 2, range(len(raw)), settings, pbar_init=stage_pbar_init,
+                    pbar_update=_progress_update(pbar_signals),
+                )
+                # The post-processing advances once per frame. APG replaces this total with its stages.
+                stage_pbar_init(len(raw), f"Automatic segmentation ({mode})")
                 offset = 0
-                for frame_id, frame in enumerate(raw):
+                for frame_id in range(len(raw)):
                     pbar_signals.pbar_description.emit(
                         f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
                     )
-                    seg = self._run_frame_segmentation(
-                        state, frame, frame_id, settings, pbar_init=frame_pbar_init,
-                        pbar_update=_progress_update(pbar_signals),
-                    )
+                    seg = run(state, raw, 2, frame_id, settings, **frame_progress)
+                    if mode != "apg":
+                        _progress_update(pbar_signals)(1)
                     seg_max = int(seg.max())
                     if seg_max != 0:
                         seg[seg != 0] += offset

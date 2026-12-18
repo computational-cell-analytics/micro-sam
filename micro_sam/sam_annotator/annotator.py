@@ -60,7 +60,7 @@ class Annotator(_AnnotatorBase):
         The interactive segmentation widget merges the prompt menu, the segment and the
         clear controls into a single ndim-aware widget placed right after the embeddings.
         """
-        # Automatic segmentation needs a UniSAM2 decoder. At startup the decoder is not loaded yet
+        # Automatic segmentation needs a segmentation decoder. At startup the decoder is not loaded yet
         # (only on 'Compute Embeddings'), so also treat the default model as decoder-capable when it
         # has a registered decoder - otherwise the widget would start disabled for the Microscopy
         # default. This is re-synced after compute via '_sync_autosegment_widget' once the actual
@@ -304,8 +304,11 @@ class Annotator(_AnnotatorBase):
 
 def _store_decoder_predictions(state, image, ndim, model_type):
     """Store the decoder predictions on disk and open them lazily."""
-    from ..precompute_state import open_decoder_predictions, save_ais_state
+    from ..precompute_state import get_decoder_predictions
+    from ..v2.util import load_normalization_bounds
 
+    if ndim not in (2, 3):
+        raise ValueError("The annotator can show the decoder predictions only for an image or a volume.")
     if state.decoder is None:
         name = getattr(state.predictor, "model_type", model_type)
         raise ValueError(
@@ -313,14 +316,14 @@ def _store_decoder_predictions(state, image, ndim, model_type):
             "Use a model that has a decoder, with 'prefer_decoder=True'."
         )
 
-    # The embedding Zarr caches the predictions for the automatic segmentation widget too.
-    save_path = state.embedding_path
-    segmenter = state._precompute_autoseg_state(image, ndim, save_path, model_type)
-    if save_path is None:
-        save_path = util.make_temp_embedding_path()
-        save_ais_state(segmenter.get_state(), save_path, model_type=getattr(state.predictor, "model_type", model_type))
-    segmenter.clear_state()
-    return open_decoder_predictions(save_path)
+    # The automatic segmentation widget reads the predictions from the same Zarr.
+    tile_shape, halo = state.embedding_tiling()
+    prediction, _ = get_decoder_predictions(
+        state.predictor, state.decoder, image, ndim, state.decoder_prediction_path(cache=True, on_disk=True),
+        tile_shape=tile_shape, halo=halo, data_signature=state.data_signature, devices=state.inference_devices,
+        norm_bounds=load_normalization_bounds(state.embedding_path) if ndim == 3 else None,
+    )
+    return prediction
 
 
 def annotator(

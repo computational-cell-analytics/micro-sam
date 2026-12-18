@@ -3,7 +3,7 @@
 tooltips = {
     "embedding": {
         "batch_size": "Number of slices or tiles per GPU step. Higher is faster, but uses more GPU memory.",
-        "cache_state": "Save the automatic segmentation state to disk for faster runs.",
+        "cache_state": "Keep the predictions for the automatic segmentation with the embeddings, for faster runs.",
         "custom_weights": (
             "Your own model weights. For automatic segmentation, use 'best.pt' "
             "or a model file with its '_decoder' file next to it."
@@ -42,8 +42,6 @@ tooltips = {
         "apply_to_volume": "Segment the current slice or the full volume.",
         "min_object_size": "Minimum object size in pixels (per slice in 3d).",
         "run_button": "Run the automatic segmentation.",
-        "tile_z": "Slices per block in 3d. Less uses less memory.",
-        "halo_z": "Overlap slices between the 3d blocks.",
         # Settings for the SAM2 automatic segmentation modes.
         "mode": "'apg': default on GPU. 'sparse': default on CPU. 'dense': multicut. All need a decoder.",
         "foreground_threshold": "Threshold for the foreground.",

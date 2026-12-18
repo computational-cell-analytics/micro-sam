@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: it predicts through 'evaluate_decoder.py', which is outdated. Update the script before you
+# run it.
 """Search the AIS post-processing parameters for a decoder trained on a frozen uSAM2 encoder.
 
 The search is the one of 'finetuning/v2/evaluation/parameter_search.py' (`search`): the broad grid on the tuning data

@@ -2,6 +2,7 @@
 
 BioImage.IO tools build this module, load the exported weights into it and call it.
 """
+import warnings
 from typing import Optional, Tuple
 
 import numpy as np
@@ -15,7 +16,7 @@ class SAM2PredictorAdaptor(nn.Module):
 
     The module segments one object per prompt when you give box, point or mask prompts.
     It does automatic instance segmentation (AIS) when you give no prompts and the weights hold
-    a UniSAM2 decoder. The module needs the 'micro_sam' and 'sam2' packages.
+    a segmentation decoder. The module needs the 'micro_sam' and 'sam2' packages.
 
     Args:
         model_type: The SAM2 backbone, one of 'hvit_t', 'hvit_s' or 'hvit_l'.
@@ -33,10 +34,11 @@ class SAM2PredictorAdaptor(nn.Module):
         self._cached_image = None
 
     def load_state_dict(self, state, strict: bool = True, **kwargs):
-        """Load the weights of the SAM2 model and, if the state has one, of the UniSAM2 decoder.
+        """Load the weights of the SAM2 model and, if the state has one, of the segmentation decoder.
 
         Args:
-            state: The SAM2 weights under 'model_state' and the decoder weights under 'decoder_state'.
+            state: The SAM2 weights under 'model_state'. For a decoder also its weights under 'decoder_state',
+                its arguments under 'decoder_config' and the name of its SAM2 model under 'encoder_model_type'.
                 The state can also hold only the SAM2 weights.
             strict: Whether the keys must match the model exactly.
             kwargs: Other arguments for `torch.nn.Module.load_state_dict`.
@@ -51,16 +53,15 @@ class SAM2PredictorAdaptor(nn.Module):
         if decoder_state is None:
             self.decoder = None
         else:
-            from micro_sam.v2.models.util import UniSAM2, joint_unetr_state
-            output_channels, initial_features = decoder_state["out_conv.weight"].shape[:2]
-            # The decoder reuses the image encoder of the SAM2 model.
-            self.decoder = UniSAM2(
-                encoder=self.sam2.image_encoder, output_channels=int(output_channels),
-                initial_features=int(initial_features), device=self._device,
-            )
-            self.decoder.load_state_dict(joint_unetr_state(state), strict=strict)
-            self.decoder.eval()
-            self.decoder.model_type = self.model_type
+            from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
+            with warnings.catch_warnings():
+                # The module knows only the backbone, so the name always differs from the name of the decoder.
+                warnings.simplefilter("ignore", UserWarning)
+                self.decoder = SegmentationDecoder(
+                    self.model_type, state["encoder_model_type"], state["decoder_config"],
+                )
+            self.decoder.load_state_dict(decoder_state, strict=strict)
+            self.decoder.to(self._device).eval()
         self._predictor = None
         self._segmenter = None
         self._cached_image = None

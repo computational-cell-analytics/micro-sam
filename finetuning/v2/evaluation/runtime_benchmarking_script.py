@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: decoder inference on precomputed embeddings, and the model loading and the prediction
+# functions of 'finetuning/v2/evaluation/common.py'. Update the script before you run it.
 """Runtime benchmark of micro-sam2 and its references on CPU, GPU and Apple silicon (Extended Data Figure 2).
 
 The benchmark times the evaluation pipelines of 'evaluate_automatic_segmentation.py' (AIS and APG with the library

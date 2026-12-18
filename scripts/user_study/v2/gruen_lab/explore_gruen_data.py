@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: decoder inference on precomputed embeddings ('image_embeddings' argument of 'initialize').
+# Update the script before you run it.
 """Automatic instance segmentation with APG or AIS and 'hvit_t_cells' on a crop of the lisa_data RGYB image.
 
 The 'tissuenet_norm' input takes channel 1 (R) as channel 1, channel 4 (B) as channel 2 and sets channel 3 to zeros.

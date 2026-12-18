@@ -608,9 +608,12 @@ class _PredictionTarget:
         decoder: The segmentation decoder, see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`.
         prediction: The container for the prediction with shape (5, [Z,] Y, X).
             It is a numpy array, a zarr array or a z5py dataset.
+            With `slice_wise`, a mapping from the slice index to the container (5, Y, X) of this slice.
         image_size: The input size of the image encoder.
         z_block: The number of slices that the decoder processes together for a volume.
         z_halo: The number of context slices on each side of a Z block.
+        slice_wise: Whether the decoder processes each slice of a volume on its own, without Z context.
+            Only the slices in `prediction` are decoded.
     """
 
     def __init__(
@@ -620,12 +623,16 @@ class _PredictionTarget:
         image_size: int,
         z_block: Optional[int] = None,
         z_halo: Optional[int] = None,
+        slice_wise: bool = False,
     ) -> None:
+        if slice_wise and (z_block is not None or z_halo is not None):
+            raise ValueError("The slice-wise prediction has no Z block and no Z halo.")
         self.decoder = decoder
         self.prediction = prediction
         self.image_size = int(image_size)
         self.z_block = z_block
         self.z_halo = z_halo
+        self.slice_wise = slice_wise
         self._decoders = {}
 
     def reservation_gib(self, n_slices: int) -> float:
@@ -700,6 +707,26 @@ class _PredictionTarget:
                 prediction = self.decode(device, levels, captured["image"][index], original_size)
                 for position, value in zip(index, prediction):
                     results[position]["prediction"] = value
+
+    def slices(self, n_slices: int, with_embeddings: bool) -> List[int]:
+        """Get the slices of a volume that the slice-wise pass encodes and decodes.
+
+        Raises:
+            ValueError: If the pass also computes the embeddings, but the prediction does not hold each slice.
+        """
+        slices = sorted(int(z) for z in self.prediction)
+        if with_embeddings and slices != list(range(n_slices)):
+            raise ValueError(
+                "The slice-wise prediction must hold each slice of the volume if the same pass computes the embeddings."
+            )
+        return slices
+
+    def predict_slices(self, model: torch.nn.Module, items: List[Dict], device: torch.device, with_features: bool):
+        """Encode a batch of slices and decode each slice on its own."""
+        with _capture_encoder_output(model) as captured:
+            results = _forward_video_batch(model, items, device, with_features=with_features)
+        self.decode_images(device, captured, results)
+        return results
 
 
 def _inner_tile(tiling, halo: Sequence[int], tile_id: int) -> Tuple[Tuple[slice, ...], Tuple[slice, ...]]:
@@ -1337,13 +1364,17 @@ def _compute_3d(
 
     n_slices = int(input_.shape[0])
     image_size = int(predictor.image_size)
-    pbar_init(n_slices, "Compute Image Embeddings 3D" if store else "Predict volume")
+    slice_wise = target is not None and target.slice_wise
+    jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
+    pbar_init(len(jobs), "Compute Image Embeddings 3D" if store else "Predict volume")
 
     reserved_gib = 0.0
-    if target is not None:
+    if slice_wise:
+        reserved_gib = target.reservation_gib(MAX_DECODER_IMAGES)
+    elif target is not None:
         devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, 1, devices)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
-        predictor, n_slices, batch_size, devices, reserved_gib=reserved_gib,
+        predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
     )
 
     # Computed once over the whole volume, so every slice normalizes against the same statistics
@@ -1401,19 +1432,28 @@ def _compute_3d(
     def write_prediction(stream, z_begin, z_end, prediction):
         target.prediction[:, z_begin:z_end] = prediction
 
+    def write_slice_with_prediction(z, result):
+        if store:
+            write_slice(z, result)
+        target.prediction[z][:] = result["prediction"]
+
     try:
-        if target is None:
-            _run_batched_pipeline(
-                jobs=range(n_slices),
-                model_devices=model_devices,
-                batch_sizes=batch_sizes,
-                load_fn=load_slice,
-                predict_fn=_forward_video_batch,
-                write_fn=write_slice,
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
-                update_progress=pbar_update,
-            )
+        if target is None or slice_wise:
+            with contextlib.ExitStack() as stack:
+                if slice_wise:
+                    stack.enter_context(target.on_devices([device for _, device in model_devices]))
+                _run_batched_pipeline(
+                    jobs=jobs,
+                    model_devices=model_devices,
+                    batch_sizes=batch_sizes,
+                    load_fn=load_slice,
+                    predict_fn=partial(target.predict_slices, with_features=store) if slice_wise
+                    else _forward_video_batch,
+                    write_fn=write_slice_with_prediction if slice_wise else write_slice,
+                    num_prefetch_workers=num_prefetch_workers,
+                    num_write_workers=num_write_workers,
+                    update_progress=pbar_update,
+                )
         else:
             with target.on_devices([device for _, device in model_devices]):
                 _run_stream_pipeline(
@@ -1544,7 +1584,9 @@ def _compute_tiled_3d(
     n_tiles = tiling.number_of_blocks
     n_slices = int(input_.shape[0])
     image_size = int(predictor.image_size)
-    jobs = [(tile_id, z) for tile_id in range(n_tiles) for z in range(n_slices)]
+    slice_wise = target is not None and target.slice_wise
+    slices = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
+    jobs = [(tile_id, z) for tile_id in range(n_tiles) for z in slices]
 
     if store:
         features.attrs["shape"] = list(input_.shape[:3])
@@ -1564,7 +1606,9 @@ def _compute_tiled_3d(
         norm_bounds = _volume_normalization_bounds(input_)
 
     reserved_gib = 0.0
-    if target is not None:
+    if slice_wise:
+        reserved_gib = target.reservation_gib(MAX_DECODER_IMAGES)
+    elif target is not None:
         devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
@@ -1609,19 +1653,30 @@ def _compute_tiled_3d(
         inner, local = _inner_tile(tiling, halo, stream.tile_id)
         target.prediction[(slice(None), slice(z_begin, z_end)) + inner] = prediction[(slice(None), slice(None)) + local]
 
+    def write_tile_slice_with_prediction(job, result):
+        if store:
+            write_tile_slice(job, result)
+        tile_id, z = job
+        inner, local = _inner_tile(tiling, halo, tile_id)
+        target.prediction[z][(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
+
     try:
-        if target is None:
-            _run_batched_pipeline(
-                jobs=jobs,
-                model_devices=model_devices,
-                batch_sizes=batch_sizes,
-                load_fn=load_tile_slice,
-                predict_fn=_forward_video_batch,
-                write_fn=write_tile_slice,
-                num_prefetch_workers=num_prefetch_workers,
-                num_write_workers=num_write_workers,
-                update_progress=pbar_update,
-            )
+        if target is None or slice_wise:
+            with contextlib.ExitStack() as stack:
+                if slice_wise:
+                    stack.enter_context(target.on_devices([device for _, device in model_devices]))
+                _run_batched_pipeline(
+                    jobs=jobs,
+                    model_devices=model_devices,
+                    batch_sizes=batch_sizes,
+                    load_fn=load_tile_slice,
+                    predict_fn=partial(target.predict_slices, with_features=store) if slice_wise
+                    else _forward_video_batch,
+                    write_fn=write_tile_slice_with_prediction if slice_wise else write_tile_slice,
+                    num_prefetch_workers=num_prefetch_workers,
+                    num_write_workers=num_write_workers,
+                    update_progress=pbar_update,
+                )
         else:
             def write_embeddings(stream, z, result):
                 write_tile_slice((stream.tile_id, z), result)
@@ -1673,6 +1728,7 @@ def encode_and_decode(
     verbose: bool = False,
     pbar_init: Optional[Callable] = None,
     pbar_update: Optional[Callable] = None,
+    slice_wise: bool = False,
 ):
     """Run the SAM2 image encoder and the segmentation decoder in one pass, without storing embeddings.
 
@@ -1689,6 +1745,8 @@ def encode_and_decode(
         z_halo: The number of context slices on each side of a Z block.
         prediction: The container for the prediction with shape (5, [Z,] Y, X) in float32. It is a numpy array,
             a zarr array or a z5py dataset. By default the function allocates a numpy array.
+            With `slice_wise`, a mapping from the slice index to the container (5, Y, X) of this slice.
+            Only these slices are processed. By default the function allocates a numpy array for each slice.
         norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
             By default the function computes them from the volume, see `_volume_normalization_bounds`.
         batch_size: The number of tiles or slices per encoder call. By default it is looked up from the
@@ -1699,6 +1757,9 @@ def encode_and_decode(
         verbose: Whether to show a progress bar.
         pbar_init: Callback to initialize an external progress bar.
         pbar_update: Callback to update an external progress bar.
+        slice_wise: Whether the decoder processes each slice of a volume on its own, as an image with the
+            preprocessing of the volume. This is the prediction for a time series and for single slices.
+            It requires `ndim == 3` and has no Z block.
 
     Returns:
         The prediction container. The channels are foreground, three directed distances (z, y, x) and boundaries.
@@ -1710,11 +1771,18 @@ def encode_and_decode(
         raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
     if (tile_shape is None) != (halo is None):
         raise ValueError("Pass both 'tile_shape' and 'halo', or neither of them.")
+    if slice_wise and ndim != 3:
+        raise ValueError("The slice-wise prediction requires a volume or a time series.")
 
-    if prediction is None:
+    if prediction is None and slice_wise:
+        slice_shape = (UNISAM2_OUTPUT_CHANNELS, *input_.shape[1:3])
+        prediction = {z: np.zeros(slice_shape, dtype="float32") for z in range(input_.shape[0])}
+    elif prediction is None:
         prediction = np.zeros((UNISAM2_OUTPUT_CHANNELS, *input_.shape[:ndim]), dtype="float32")
     image_size = int(getattr(predictor, "model", predictor).image_size)
-    target = _PredictionTarget(decoder, prediction, image_size, z_block=z_block, z_halo=z_halo)
+    target = _PredictionTarget(
+        decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
+    )
 
     # 'handle_pbar' drops external callbacks without 'verbose'.
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose or pbar_init is not None, pbar_init, pbar_update)

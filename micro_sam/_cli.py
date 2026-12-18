@@ -523,9 +523,10 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
     "For a single image use a tif file."
 )
 @click.option(
-    "-e", "--embedding_path", default=None,
-    help="Optional path where the embeddings will be cached. Not allowed for the engine 'ais', "
-    "which does not use embeddings."
+    "--decoder_prediction_path", default=None,
+    help="Optional Zarr path to store the predictions of the segmentation decoder (engines 'ais' and 'apg'). "
+    "A later run with the same input, model and tiling reads them and runs no model. "
+    "The engine 'apg' also stores the image embeddings there. For multiple inputs use a folder."
 )
 @click.option(
     "--pattern", default=None,
@@ -587,7 +588,7 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_segmentation(
-    ctx, input_path, output_path, embedding_path, pattern, key, model_type, checkpoint_path,
+    ctx, input_path, output_path, decoder_prediction_path, pattern, key, model_type, checkpoint_path,
     tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view, view_decoder_predictions, verbose,
 ):
     """Run automatic instance segmentation.
@@ -607,9 +608,9 @@ def inference_segmentation(
     from .v2.instance_segmentation import NoDecoderError
     from .util import load_image_data, make_temp_embedding_path
 
-    if view_decoder_predictions and engine == "amg":
+    if (view_decoder_predictions or decoder_prediction_path is not None) and engine == "amg":
         raise click.UsageError(
-            "The engine 'amg' has no decoder, so '--view_decoder_predictions' cannot show its predictions. "
+            "The engine 'amg' has no decoder, so it has no decoder predictions to store or show. "
             "Use '--engine ais' or '--engine apg'."
         )
     view = view or view_decoder_predictions
@@ -646,33 +647,24 @@ def inference_segmentation(
         )
     except NoDecoderError as e:
         raise click.ClickException(str(e))
-    if embedding_path is not None and getattr(segmenter, "_encodes_input", False):
-        raise click.UsageError(
-            "The engine 'ais' does not use image embeddings, so '--embedding_path' cannot be used with it."
-        )
 
     has_one_input = len(input_paths) == 1
     output_paths = _resolve_output_paths(input_paths, output_path)
 
     for path, output_fpath in zip(tqdm(input_paths, desc="Run automatic segmentation"), output_paths):
-        if has_one_input or embedding_path is None:
-            embedding_fpath = embedding_path
-        else:
-            embedding_folder = os.path.splitext(embedding_path)[0]
-            os.makedirs(embedding_folder, exist_ok=True)
-            embedding_fpath = os.path.join(embedding_folder, f"{os.path.splitext(os.path.basename(path))[0]}.zarr")
-
-        # Store the predictions in the embedding Zarr, so the annotator can reuse them. Otherwise, use a temporary Zarr.
-        decoder_prediction_path = None
-        if view_decoder_predictions:
-            decoder_prediction_path = embedding_fpath or make_temp_embedding_path()
+        prediction_fpath, temporary_path = decoder_prediction_path, None
+        if prediction_fpath is not None and not has_one_input:
+            prediction_folder = os.path.splitext(prediction_fpath)[0]
+            os.makedirs(prediction_folder, exist_ok=True)
+            prediction_fpath = os.path.join(prediction_folder, f"{os.path.splitext(os.path.basename(path))[0]}.zarr")
+        elif prediction_fpath is None and view_decoder_predictions:
+            prediction_fpath = temporary_path = make_temp_embedding_path()
 
         segmentation = automatic_instance_segmentation(
             predictor=predictor,
             segmenter=segmenter,
             input_path=path,
             output_path=output_fpath,
-            embedding_path=embedding_fpath,
             model_type=model_type,
             checkpoint=checkpoint_path,
             key=key,
@@ -684,13 +676,13 @@ def inference_segmentation(
             batch_size=batch_size,
             devices=devices,
             verbose=verbose,
-            decoder_prediction_path=decoder_prediction_path,
+            decoder_prediction_path=prediction_fpath,
             **generate_kwargs,
         )
         if view:
-            _view_result(path, key, segmentation, decoder_prediction_path)
-        if decoder_prediction_path is not None and decoder_prediction_path != embedding_fpath:
-            shutil.rmtree(decoder_prediction_path, ignore_errors=True)
+            _view_result(path, key, segmentation, prediction_fpath if view_decoder_predictions else None)
+        if temporary_path is not None:
+            shutil.rmtree(temporary_path, ignore_errors=True)
 
 
 @inference_group.command(
@@ -966,9 +958,22 @@ def inference_object_classification(
     help="The in-plane tile overlap, comma-separated, e.g. '64,64'. By default, the tool uses the overlap of "
     "cached embeddings, or else the default overlap. Pass 'none' together with '--tile_shape none'."
 )
+@click.option(
+    "--z_block", type=int, default=None,
+    help="The number of slices that the segmentation decoder processes together for a volume. "
+    "Only used with '--precompute_autoseg_state'. By default the decoder selects it."
+)
+@click.option(
+    "--z_halo", type=int, default=None,
+    help="The number of context slices on each side of a Z block of the segmentation decoder."
+)
+@click.option(
+    "--slice_wise", is_flag=True, default=False,
+    help="Whether to precompute one decoder prediction per slice for a 3D input. Use it for a time series."
+)
 def precompute_embeddings(
     input_path, embedding_path, pattern, key, model_type, checkpoint_path, ndim,
-    precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo,
+    precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo, z_block, z_halo, slice_wise,
 ):
     """Precompute image embeddings (and optionally the automatic-segmentation state)."""
     from .precompute_state import precompute_state
@@ -980,6 +985,7 @@ def precompute_embeddings(
         prefer_decoder=prefer_decoder,
         batch_size=_parse_batch_size(batch_size), devices=_parse_devices(devices),
         tile_shape=_parse_shape(tile_shape), halo=_parse_shape(halo),
+        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
     )
 
 

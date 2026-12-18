@@ -21,6 +21,7 @@ Both engines share the `initialize` / `generate` / `get_state` / `set_state` int
 `get_instance_segmentation_generator`.
 """
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -34,7 +35,9 @@ from bioimage_cpp.utils import Blocking
 from micro_sam.v1.inference import _merge_segmentations
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
-from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
+from micro_sam.v2.postprocessing import (
+    create_intermediates, flow_instance_segmentation, multicut_segmentation,
+)
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.util import (
     get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, _load_list_datasets,
@@ -732,38 +735,37 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
     `generate` converts the prediction of the decoder into an instance segmentation.
     Use the class as follows:
     ```python
-    segmenter = UniSAM2InstanceSegmentation(decoder, sam_model)
+    segmenter = UniSAM2InstanceSegmentation(decoder, model)
     segmenter.initialize(image, ndim=2)  # Run the encoder and the decoder.
     masks = segmenter.generate(mode="sparse", foreground_threshold=0.6)  # Post-process.
     ```
 
     Args:
-        model: The segmentation decoder, see `get_decoder`.
-        sam_model: The SAM2 model, see `micro_sam.v2.util.get_sam2_model`. `initialize` requires it.
+        decoder: The segmentation decoder, see `get_decoder`.
+        model: The SAM2 model, see `micro_sam.v2.util.get_sam2_model`. `initialize` requires it.
+            A segmenter without it can post-process a prediction that is set with `set_state`.
         device: The device of the models.
         inference_device: The device intent used as the `devices=None` fallback. Defaults to the
             model device (single GPU); pass None to fan out over all visible GPUs, or a device / list.
     """
 
     _is_decoder_based = True
-    # The segmenter runs the image encoder. A front end must not precompute embeddings for it.
-    _encodes_input = True
     # Tiling is an argument of `initialize`. There is no separate class for tiled inference.
     _handles_tiling = True
 
     def __init__(
         self,
-        model: torch.nn.Module,
-        sam_model: Optional[torch.nn.Module] = None,
+        decoder: torch.nn.Module,
+        model: Optional[torch.nn.Module] = None,
         device: Optional[Union[str, torch.device]] = None,
         inference_device: Devices = USE_MODEL_DEVICE,
     ) -> None:
-        self._model = model
-        self._sam_model = sam_model
+        self._decoder = decoder
+        self._sam_model = model
         self._image_predictor = None
         # 'model_type' can be unset on a manually assembled module; the postprocessing defaults need
         # a concrete backbone to look up, so fall back to the single-source default rather than None.
-        self._model_type = getattr(model, "model_type", None) or DEFAULT_BASE_MODEL
+        self._model_type = getattr(decoder, "model_type", None) or DEFAULT_BASE_MODEL
         self._device = device
         self._inference_device = device if inference_device is USE_MODEL_DEVICE else inference_device
         self._prediction = None
@@ -772,6 +774,19 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
     def _inference_devices(self, devices: Devices) -> Devices:
         """Resolve the inference devices, falling back to the configured device intent."""
         return devices if devices is not None else self._inference_device
+
+    def _encoder_predictor(self, ndim: int):
+        """Get the predictor that encodes an image (`ndim == 2`) or a volume (`ndim == 3`)."""
+        if self._sam_model is None:
+            raise RuntimeError(
+                "The segmenter needs the SAM2 model to encode the input. "
+                "Pass it as 'model', or build the segmenter with 'get_instance_segmentation_generator'."
+            )
+        if ndim == 3:
+            return self._sam_model
+        if self._image_predictor is None:
+            self._image_predictor = get_sam2_image_predictor(self._sam_model)
+        return self._image_predictor
 
     @torch.no_grad()
     def initialize(
@@ -791,6 +806,7 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         verbose: bool = False,
         pbar_init: Optional[callable] = None,
         pbar_update: Optional[callable] = None,
+        save_path: Optional[Union[str, os.PathLike]] = None,
     ) -> None:
         """Run the image encoder and the decoder, and keep the prediction of the decoder.
 
@@ -805,6 +821,7 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
             z_halo: The number of context slices on each side of a Z block.
             prediction: The container for the prediction with shape (5, [Z,] Y, X) in float32. It is a numpy
                 array, a zarr array or a z5py dataset. By default a numpy array is allocated.
+                You cannot use it together with 'save_path'.
             norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
                 By default they are computed from the volume.
             batch_size: The number of tiles or slices per encoder call. Defaults to one.
@@ -815,59 +832,69 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
             verbose: Whether to show a progress bar.
             pbar_init: Callback to initialize an external progress bar.
             pbar_update: Callback to update an external progress bar.
+            save_path: The Zarr path for the prediction. The segmenter uses a stored prediction for the same
+                input, models and tiling, and runs no model. Otherwise it stores the prediction there.
+                See `micro_sam.precompute_state.get_decoder_predictions`.
         """
+        from micro_sam.precompute_state import get_decoder_predictions
         from micro_sam.v2.batched_inference import encode_and_decode
 
-        if self._sam_model is None:
-            raise RuntimeError(
-                "The segmenter needs the SAM2 model to encode the input. "
-                "Pass it as 'sam_model', or build the segmenter with 'get_instance_segmentation_generator'."
-            )
-        if ndim == 2:
-            if self._image_predictor is None:
-                self._image_predictor = get_sam2_image_predictor(self._sam_model)
-            predictor = self._image_predictor
-        else:
-            predictor = self._sam_model
+        if prediction is not None and save_path is not None:
+            raise ValueError("Pass 'prediction' or 'save_path', not both of them.")
+        predictor = self._encoder_predictor(ndim)
+        inference_kwargs = dict(
+            tile_shape=tile_shape, halo=halo, z_block=z_block, z_halo=z_halo, norm_bounds=norm_bounds,
+            batch_size=batch_size, devices=self._inference_devices(devices),
+            num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+            verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update,
+        )
 
         self._is_initialized = False
-        self._prediction = encode_and_decode(
-            predictor,
-            self._model,
-            image,
-            ndim,
-            tile_shape=tile_shape,
-            halo=halo,
-            z_block=z_block,
-            z_halo=z_halo,
-            prediction=prediction,
-            norm_bounds=norm_bounds,
-            batch_size=batch_size,
-            devices=self._inference_devices(devices),
-            num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers,
-            verbose=verbose,
-            pbar_init=pbar_init,
-            pbar_update=pbar_update,
-        )
+        if save_path is None:
+            self._prediction = encode_and_decode(
+                predictor, self._decoder, image, ndim, prediction=prediction, **inference_kwargs,
+            )
+        else:
+            self._prediction, _ = get_decoder_predictions(
+                predictor, self._decoder, image, ndim, save_path, **inference_kwargs,
+            )
         self._is_initialized = True
 
-    def generate(self, mode: str = "sparse", **kwargs) -> np.ndarray:
+    def generate(
+        self,
+        mode: str = "sparse",
+        output=None,
+        block_shape: Optional[Tuple[int, ...]] = None,
+        halo: Optional[Tuple[int, ...]] = None,
+        intermediates=None,
+        **parameters,
+    ) -> np.ndarray:
         """Convert the stored predictions into an instance segmentation.
 
         Args:
             mode: The segmentation mode. 'sparse' uses `flow_instance_segmentation` (LM data),
                 'dense' uses `multicut_segmentation` (EM data).
-            kwargs: Additional parameters forwarded to the postprocessing.
+            output: The container for the segmentation with shape ([Z,] Y, X) in uint32.
+                By default a numpy array is allocated.
+            block_shape: The block shape for the block-wise post-processing, see
+                `micro_sam.v2.postprocessing.default_block_shape`. None post-processes the full prediction
+                in memory.
+            halo: The overlap of the blocks for the mode 'sparse'. By default it is derived from the parameters.
+            intermediates: The zarr group for the intermediate results of the block-wise post-processing.
+                By default they are kept in memory.
+            parameters: The parameters of the post-processing, see the functions for the two modes.
 
         Returns:
-            The instance segmentation, uint32 array.
+            The instance segmentation in uint32: 'output', or a new numpy array.
         """
         if not self._is_initialized:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
-        kwargs.setdefault("model_type", self._model_type)
-        segment = multicut_segmentation if mode == "dense" else flow_instance_segmentation
-        return segment(self._prediction, **kwargs)
+        parameters.setdefault("model_type", self._model_type)
+        if block_shape is not None and intermediates is not None:
+            parameters.update(create_intermediates(intermediates, mode, self._prediction.shape[1:], block_shape))
+        if mode == "dense":
+            return multicut_segmentation(self._prediction, output, block_shape=block_shape, **parameters)
+        return flow_instance_segmentation(self._prediction, output, block_shape=block_shape, halo=halo, **parameters)
 
     def get_state(self) -> dict:
         """Return the cached decoder predictions so they can be serialized and later restored.
@@ -895,25 +922,23 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
 
 
 def get_unisam2_segmentation_generator(
-    model: torch.nn.Module,
-    is_tiled: bool = False,
+    decoder: torch.nn.Module,
+    model: Optional[torch.nn.Module] = None,
     device: Optional[Union[str, torch.device]] = None,
     inference_device: Devices = USE_MODEL_DEVICE,
-    sam_model: Optional[torch.nn.Module] = None,
 ) -> UniSAM2InstanceSegmentation:
     """Get the decoder-based (AIS) instance segmentation generator.
 
     Args:
-        model: The segmentation decoder.
-        is_tiled: Without effect. Tiling is an argument of `UniSAM2InstanceSegmentation.initialize`.
+        decoder: The segmentation decoder.
+        model: The SAM2 model. The generator needs it to run the inference.
         device: The device the model lives on.
         inference_device: The `devices=None` fallback (see `UniSAM2InstanceSegmentation`).
-        sam_model: The SAM2 model. The generator needs it to run the inference.
 
     Returns:
         The instance segmentation generator.
     """
-    return UniSAM2InstanceSegmentation(model, sam_model=sam_model, device=device, inference_device=inference_device)
+    return UniSAM2InstanceSegmentation(decoder, model=model, device=device, inference_device=inference_device)
 
 
 def get_instance_segmentation_generator(
@@ -1008,7 +1033,7 @@ def _build_instance_segmentation_generator(
         if decoder is None:
             raise ValueError("The 'ais' segmentation mode requires a segmentation 'decoder'.")
         return get_unisam2_segmentation_generator(
-            decoder, device=device, inference_device=inference_device, sam_model=model,
+            decoder, model=model, device=device, inference_device=inference_device,
         )
     elif segmentation_mode.lower() == "apg":
         # Imported here because the APG module builds on this one.

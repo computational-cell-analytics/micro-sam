@@ -1,3 +1,4 @@
+import os
 import types
 import warnings
 from pathlib import Path
@@ -309,10 +310,6 @@ def test_automatic_3d_ais_splits_the_tile_shape_into_z_block_and_tiles():
     calls = _stage_3d_ais()
     assert calls["tile_shape"] is None and calls["z_block"] is None
 
-    # AIS runs the encoder and the decoder in one pass, so it has no use for stored embeddings.
-    with pytest.raises(ValueError, match="embedding_path"):
-        _stage_3d_ais(embedding_path="user.zarr")
-
 
 def test_automatic_3d_ais_forwards_norm_bounds():
     # The bounds of a larger volume reach the encoder, so that a block is not normalized by its own bounds.
@@ -351,77 +348,53 @@ def test_precompute_3d_embeddings_requires_full_3d_tile_shape():
         )
 
 
-@pytest.mark.parametrize("embedding_path", [None, "embeddings.zarr"])
+@pytest.mark.parametrize("with_prediction_path", [False, True])
 @pytest.mark.parametrize(
     "shape,ndim,tile_shape,halo",
     [((8, 8), 2, (4, 4), (1, 1)), ((2, 8, 8), 3, (1, 4, 4), (0, 1, 1))],
 )
-def test_tiled_apg_reads_its_blocks_from_cached_embeddings_only(
-    monkeypatch, shape, ndim, tile_shape, halo, embedding_path,
-):
-    """Without an embedding path, the blocks encode themselves.
-
-    With an embedding path, the front end caches the embeddings with the tiling of the blocks, and the
-    blocks read them, as in the annotator.
-    """
+def test_decoder_based_segmenter_gets_a_prediction_store(tmp_path, shape, ndim, tile_shape, halo, with_prediction_path):
+    """A volume or a tiled image keeps the prediction in a Zarr: the one of the caller, or a temporary one."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
     class TiledAPG:
         _is_decoder_based = True
-        _precompute_embeddings_in_frontend = False
         _has_postprocessing_mode = False
+        cleared = False
 
         def _inference_devices(self, devices):
             return devices
 
-        def initialize(self, image, ndim, tile_shape, halo, verbose, image_embeddings):
-            self.image = image
-            self.initialize_args = ndim, tile_shape, halo, verbose, image_embeddings
+        def initialize(self, image, ndim, save_path, **kwargs):
+            self.image, self.save_path, self.kwargs = image, save_path, kwargs
+            os.makedirs(save_path)
 
         def generate(self, **kwargs):
             self.generate_kwargs = kwargs
             return np.ones(shape, dtype="uint32")
 
-    class Embeddings(dict):
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    embeddings = Embeddings()
-    precompute_calls = []
-
-    def precompute(predictor, raw, **kwargs):
-        precompute_calls.append(kwargs)
-        return embeddings
-
-    def fail(*args, **kwargs):
-        pytest.fail("Tiled APG must not run slice-wise AMG.")
-
-    monkeypatch.setattr("micro_sam.v2.util.precompute_image_embeddings", precompute)
-    monkeypatch.setattr("micro_sam.v2.instance_segmentation.amg_3d_segmentation", fail)
+        def clear_state(self):
+            self.cleared = True
 
     raw = np.zeros(shape, dtype="uint8")
     segmenter = TiledAPG()
+    prediction_path = str(tmp_path / "predictions.zarr") if with_prediction_path else None
     result = automatic_instance_segmentation(
-        predictor=object(), segmenter=segmenter, input_path=raw, embedding_path=embedding_path,
+        predictor=object(), segmenter=segmenter, input_path=raw, decoder_prediction_path=prediction_path,
         ndim=ndim, tile_shape=tile_shape, halo=halo, devices="cpu", verbose=False,
     )
 
     assert segmenter.image is raw
     assert segmenter.generate_kwargs == {}
     assert result.shape == shape
-    if embedding_path is None:
-        assert precompute_calls == []
-        assert segmenter.initialize_args == (ndim, tile_shape, halo, False, None)
+    assert segmenter.cleared
+    # The segmenter gets the in-plane tiling. The Z entry of a 3D tile shape is the Z block.
+    assert (segmenter.kwargs["tile_shape"], segmenter.kwargs["halo"]) == (tile_shape[-2:], halo[-2:])
+    assert (segmenter.kwargs["z_block"], segmenter.kwargs["z_halo"]) == ((1, 0) if ndim == 3 else (None, None))
+    if with_prediction_path:
+        assert segmenter.save_path == prediction_path and os.path.exists(prediction_path)
     else:
-        assert len(precompute_calls) == 1
-        call = precompute_calls[0]
-        assert (call["save_path"], call["ndim"], call["tile_shape"], call["halo"]) == (
-            embedding_path, ndim, tile_shape, halo,
-        )
-        assert segmenter.initialize_args == (ndim, tile_shape, halo, False, embeddings)
-        assert embeddings.closed
+        assert not os.path.exists(segmenter.save_path)
 
 
 def test_inference_device_intent():
@@ -455,7 +428,7 @@ def test_factory_dispatch_ais():
     decoder, model = object(), object()
     segmenter = get_instance_segmentation_generator(model=model, decoder=decoder, segmentation_mode="ais")
     assert isinstance(segmenter, UniSAM2InstanceSegmentation)
-    assert segmenter._model is decoder and segmenter._sam_model is model
+    assert segmenter._decoder is decoder and segmenter._sam_model is model
     # With a decoder and no explicit mode, the factory defaults to AIS.
     assert isinstance(get_instance_segmentation_generator(decoder=decoder), UniSAM2InstanceSegmentation)
     # Tiling is an argument of 'initialize', so there is no other class to swap in.
@@ -550,7 +523,7 @@ def test_inference_does_not_claim_tiling_a_handmade_segmenter_cannot_do():
     calls = {}
     shape = (2048, 2048)
     segmenter = types.SimpleNamespace(
-        _is_decoder_based=True, _precompute_embeddings_in_frontend=False, _has_postprocessing_mode=False,
+        _is_decoder_based=True, _has_postprocessing_mode=False,
         _inference_devices=lambda devices: devices,
         initialize=lambda raw, ndim, **kwargs: calls.update(tile_shape=kwargs.get("tile_shape")),
         generate=lambda **kwargs: np.ones(shape, dtype="uint32"),

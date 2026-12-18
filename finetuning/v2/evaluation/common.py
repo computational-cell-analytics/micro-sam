@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: 'get_unisam2_model', 'ResizeLongestSideWrapper' and decoder inference on precomputed
+# embeddings. Update the script before you run it.
 import os
 import ast
 import csv

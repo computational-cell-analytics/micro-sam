@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
+# Update the script before you run it.
 """Automatic instance segmentation (AIS) evaluation of a decoder trained on a frozen uSAM2 encoder.
 
 The decoder is scored on the test data of the automatic segmentation panels of Figures 2 and 3 of the micro-sam2 paper

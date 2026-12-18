@@ -150,52 +150,22 @@ def _resolve_tiling(spatial_shape, tile_shape, halo, with_z_axis, embedding_path
     return (z_tile, *in_plane_tile), (z_halo, *in_plane_halo), True
 
 
-def _initialize_with_prediction_store(segmenter, raw, ndim, save_path, init_kwargs):
-    """Initialize an AIS segmenter with the decoder predictions in a Zarr.
+def _postprocess(
+    segmenter, mode, spatial_shape, store, output, block_shape, halo, verbose, generate_kwargs,
+):
+    """Convert the prediction of an AIS segmenter into the segmentation, in memory or block by block."""
+    from ..precompute_state import temporary_intermediates
+    from .postprocessing import default_block_shape
 
-    The function uses the stored predictions if their signature matches. Otherwise it runs the inference
-    and writes the predictions to the Zarr.
-    """
-    from ..precompute_state import (
-        create_decoder_predictions, decoder_prediction_signature, finish_decoder_predictions, open_decoder_predictions,
-    )
-    from .batched_inference import _volume_normalization_bounds, resolve_z_blocking
-    from .util import UNISAM2_OUTPUT_CHANNELS
-
-    sam_model, decoder = segmenter._sam_model, segmenter._model
-    init_kwargs = dict(init_kwargs)
-    if ndim == 3 and init_kwargs["norm_bounds"] is None:
-        init_kwargs["norm_bounds"] = _volume_normalization_bounds(raw)
-    signature = decoder_prediction_signature(
-        raw, sam_model, decoder, ndim, tile_shape=init_kwargs["tile_shape"], halo=init_kwargs["halo"],
-        norm_bounds=init_kwargs["norm_bounds"],
-    )
-
-    def z_blocking():
-        return resolve_z_blocking(
-            sam_model, raw.shape[0], init_kwargs["z_block"], init_kwargs["z_halo"], init_kwargs["devices"],
-        )
-
-    # Without a Z block from the caller, the stored predictions are valid for each Z block.
-    # The Z block that the decoder selects depends on the free memory of the device.
-    expected = dict(signature)
-    if ndim == 3 and init_kwargs["z_block"] is not None:
-        expected["z_block"], expected["z_halo"] = z_blocking()
-    else:
-        del expected["z_block"], expected["z_halo"]
-
-    prediction = open_decoder_predictions(save_path, signature=expected)
-    if prediction is not None:
-        segmenter.set_state({"prediction": prediction})
-        return
-
-    if ndim == 3:
-        init_kwargs["z_block"], init_kwargs["z_halo"] = z_blocking()
-        signature.update(z_block=init_kwargs["z_block"], z_halo=init_kwargs["z_halo"])
-    shape = (UNISAM2_OUTPUT_CHANNELS, *raw.shape[:ndim])
-    prediction = create_decoder_predictions(save_path, shape, signature, tile_shape=init_kwargs["tile_shape"])
-    segmenter.initialize(raw, ndim=ndim, prediction=prediction, **init_kwargs)
-    finish_decoder_predictions(save_path)
+    if block_shape is None:
+        block_shape = default_block_shape(spatial_shape, containers=[] if output is None else [output])
+    kwargs = dict(mode=mode, output=output, verbose=verbose, **generate_kwargs)
+    if block_shape is None:
+        return segmenter.generate(**kwargs)
+    if store is None:
+        return segmenter.generate(block_shape=block_shape, halo=halo, **kwargs)
+    with temporary_intermediates(store) as intermediates:
+        return segmenter.generate(block_shape=block_shape, halo=halo, intermediates=intermediates, **kwargs)
 
 
 def automatic_instance_segmentation(
@@ -203,7 +173,6 @@ def automatic_instance_segmentation(
     segmenter,
     input_path: Union[str, os.PathLike, np.ndarray],
     output_path: Optional[Union[str, os.PathLike]] = None,
-    embedding_path: Optional[Union[str, os.PathLike]] = None,
     model_type: str = DEFAULT_MODEL,
     checkpoint: Optional[Union[str, os.PathLike]] = None,
     key: Optional[str] = None,
@@ -219,21 +188,23 @@ def automatic_instance_segmentation(
     num_write_workers: int = 2,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     decoder_prediction_path: Optional[Union[str, os.PathLike]] = None,
+    output=None,
+    postprocessing_block_shape: Optional[tuple] = None,
+    postprocessing_halo: Optional[tuple] = None,
     **generate_kwargs,
 ) -> np.ndarray:
     """Run automatic instance segmentation for a single input and save the result.
 
+    The decoder-based engines (AIS and APG) run the image encoder and the segmentation decoder in one pass.
+    For a volume or a tiled image, the prediction of the decoder is written to a Zarr and not held in memory.
+    AIS post-processes a large prediction block by block, see `micro_sam.v2.postprocessing`.
+
     Args:
-        predictor: The SAM2 predictor (see `get_predictor_and_segmenter`). APG uses it to precompute the
-            image embeddings. AIS runs the image encoder itself, in the same pass as the decoder.
+        predictor: The SAM2 predictor (see `get_predictor_and_segmenter`). The segmenter holds the models that
+            it needs, so the function does not use it.
         segmenter: The automatic instance segmentation generator (see `get_predictor_and_segmenter`).
         input_path: The input image, either a filepath (e.g. tif or a container with `key`) or an array.
         output_path: Optional path to save the segmentation as a tif file.
-        embedding_path: The optional path to cache the image embeddings. The function saves the
-            embeddings there, and it uses them again in a later call. APG always precomputes the
-            embeddings. Without this path, it keeps the embeddings in memory (untiled 2d) or in an
-            ephemeral cache. Without this path, tiled APG encodes each tile / block itself.
-            AIS does not use embeddings, so the path is not allowed with it.
         model_type: Retained for API compatibility; the loaded predictor determines the embedding model.
         checkpoint: Retained for API compatibility; the loaded predictor already contains its weights.
         key: The key for opening `input_path` with `elf.io.open_file` (container files or image stacks).
@@ -243,12 +214,13 @@ def automatic_instance_segmentation(
         tile_shape: Shape of the tiles for tiled prediction, (y, x). For a 3d AIS or APG volume,
             always the full (z, y, x) instead - it is chunked along z regardless of tiling, so the z
             entry sets that chunk too (its own default when tile_shape is None). For AIS the z entry is
-            the Z block of the decoder, see `batched_inference.resolve_z_blocking`. AMG segments a
+            the Z block of the decoder, see `batched_inference.resolve_z_blocking`. For tiled APG it is the
+            depth of the blocks that are prompted and stitched. AMG segments a
             volume slice by slice, so it stays (y, x) even for a 3d volume. By default the tiling of
-            already cached embeddings is reused, else images exceeding the in-plane size threshold
+            a store at 'decoder_prediction_path' is reused, else images exceeding the in-plane size threshold
             are tiled with the default tile shape and smaller ones run untiled.
-        halo: Overlap of the tiles, matching `tile_shape`'s axes. By default the overlap of already
-            cached embeddings is reused, else the default overlap whenever tiling is active.
+        halo: Overlap of the tiles, matching `tile_shape`'s axes. By default the overlap of a store
+            at 'decoder_prediction_path' is reused, else the default overlap whenever tiling is active.
         mode: The AIS post-processing mode, 'sparse' (flow) or 'dense' (multicut). Ignored for AMG.
         device: The device to run inference on.
         verbose: Whether to print progress.
@@ -258,29 +230,32 @@ def automatic_instance_segmentation(
         num_prefetch_workers: Number of input reading and preprocessing threads.
         num_write_workers: Number of output writing threads.
         norm_bounds: Volumes only, for the decoder-based engines. Precomputed (lower, upper) percentile
-            bounds that normalize the input of the embeddings (see
+            bounds that normalize the input of the image encoder (see
             `batched_inference._volume_normalization_bounds`), computed from the input when not given.
             Pass the bounds of the whole volume when the input is only one block of it, so that a
             block of mostly background is not stretched to its own bounds.
         decoder_prediction_path: The optional Zarr path for the decoder predictions. Open them with
-            `precompute_state.open_decoder_predictions`. AIS writes the predictions to this path during
-            the inference. A later call with the same input, models and tiling reads them and runs no model.
+            `precompute_state.open_decoder_predictions`. The decoder-based engines write the predictions to
+            this path during the inference. APG also writes the image embeddings to it. A later call with the
+            same input, models and tiling reads them and runs no model.
             You cannot use this path with 'amg', because 'amg' has no decoder.
+        output: The optional container for the segmentation with shape ([Z,] Y, X) in uint32, for example a
+            zarr array for a segmentation that does not fit in memory. Only AIS supports it.
+        postprocessing_block_shape: The block shape for the block-wise post-processing of AIS. By default
+            `micro_sam.v2.postprocessing.default_block_shape` selects it; a small input is post-processed
+            in memory.
+        postprocessing_halo: The overlap of the post-processing blocks for the mode 'sparse'.
+            By default it is derived from the post-processing parameters.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 
     Returns:
-        The instance segmentation, uint32 array.
+        The instance segmentation in uint32: a numpy array, or 'output' if it is given.
     """
     import shutil
     import warnings
 
-    from .util import precompute_image_embeddings
-    from ..precompute_state import save_ais_state
     from ..util import load_image_data, make_temp_embedding_path, prepare_annotation_image
-    from .instance_segmentation import (
-        UniSAM2InstanceSegmentation, amg_3d_segmentation, get_unisam2_segmentation_generator,
-        retile_instance_segmentation_generator,
-    )
+    from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
     raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
     # Normalize the input the same way the annotation tools do: squeeze singleton axes and move a
@@ -291,9 +266,17 @@ def automatic_instance_segmentation(
     raw, ndim, is_rgb = prepare_annotation_image(raw, ndim=ndim)
     spatial_shape = raw.shape[:-1] if is_rgb else raw.shape
 
-    # Decoder-based segmenters use this staged path. APG prompts instead of post-processing.
+    # Decoder-based segmenters encode the input themselves. AMG computes its own embeddings.
     # Both tiling variants of an engine share this, so it is safe to read before the swap below.
     is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
+    takes_mode = getattr(segmenter, "_has_postprocessing_mode", True)
+    if not is_decoder_based and decoder_prediction_path is not None:
+        raise ValueError(
+            f"The segmenter {type(segmenter).__name__} has no decoder, so it has no decoder predictions. "
+            "Use the 'ais' or the 'apg' engine."
+        )
+    if output is not None and not (is_decoder_based and takes_mode):
+        raise ValueError("Only the 'ais' engine can write the segmentation to an 'output' container.")
 
     # Tiling is decided from the image, which the caller has usually not read yet when it builds the
     # segmenter, so swap in the tiling variant that matches. Only decoder-based inference on a volume
@@ -301,7 +284,7 @@ def automatic_instance_segmentation(
     requested_tile_shape = tile_shape
     with_z_axis = ndim == 3 and is_decoder_based
     tile_shape, halo, is_tiled = _resolve_tiling(
-        spatial_shape, tile_shape, halo, with_z_axis=with_z_axis, embedding_path=embedding_path,
+        spatial_shape, tile_shape, halo, with_z_axis=with_z_axis, embedding_path=decoder_prediction_path,
     )
     swapped = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
 
@@ -320,142 +303,56 @@ def automatic_instance_segmentation(
         tile_shape, halo, is_tiled = None, None, False
     segmenter = swapped
 
-    # Tiled APG encodes every block itself, unless there are cached embeddings to read them from.
-    precompute_embeddings = getattr(segmenter, "_precompute_embeddings_in_frontend", True)
-    takes_mode = getattr(segmenter, "_has_postprocessing_mode", True)
-
-    if decoder_prediction_path is not None and not is_decoder_based:
-        raise ValueError(
-            f"The segmenter {type(segmenter).__name__} has no decoder, so it has no decoder predictions. "
-            "Use the 'ais' or the 'apg' engine."
-        )
-
-    if getattr(segmenter, "_encodes_input", False):
-        # AIS runs the image encoder and the decoder in one pass. It does not read or write embeddings.
-        if embedding_path is not None:
-            raise ValueError(
-                "The 'ais' engine does not use image embeddings, so 'embedding_path' cannot be used with it. "
-                "Pass 'decoder_prediction_path' to store the decoder predictions."
-            )
+    if is_decoder_based:
         z_block = z_halo = None
         if ndim == 3 and tile_shape is not None:
-            # Without a Z block from the caller, the decoder selects it.
+            # Without a Z block from the caller, the segmenter selects it.
             if requested_tile_shape is not None and len(requested_tile_shape) == 3:
                 z_block, z_halo = int(tile_shape[0]), int(halo[0])
             tile_shape, halo = tuple(tile_shape[1:]), tuple(halo[1:])
 
+        # A volume or a tiled image keeps the prediction on disk. A store that the caller did not select
+        # is removed after the call.
+        store, temporary_store = decoder_prediction_path, None
+        if store is None and (ndim == 3 or tile_shape is not None):
+            store = temporary_store = make_temp_embedding_path()
         # Without a device selection, the device intent of the segmenter is used.
         requested_devices = devices if devices is not None else device
-        init_kwargs = {
-            "tile_shape": tile_shape, "halo": halo, "z_block": z_block, "z_halo": z_halo,
-            "norm_bounds": norm_bounds if ndim == 3 else None, "batch_size": batch_size,
-            "devices": segmenter._inference_devices(requested_devices),
-            "num_prefetch_workers": num_prefetch_workers, "num_write_workers": num_write_workers,
-            "verbose": verbose,
-        }
-        if decoder_prediction_path is None:
-            segmenter.initialize(raw, ndim=ndim, **init_kwargs)
-        else:
-            _initialize_with_prediction_store(segmenter, raw, ndim, decoder_prediction_path, init_kwargs)
-        segmentation = segmenter.generate(mode=mode, **generate_kwargs)
-        if decoder_prediction_path is not None:
-            segmenter.clear_state()
-
-    elif is_decoder_based:
-        # One selection for the whole staged workflow; without either the segmenter's intent stands.
-        requested_devices = devices if devices is not None else device
-        inference_devices = segmenter._inference_devices(requested_devices)
-
-        # 3d stages the encoder and the decoder, so the z-halo is encoded once and the peaks do not add up.
-        # Every run decodes from embeddings, so that the result is the same as in the annotation tools.
-        image_embeddings = None
-        temp_embedding_path = None
         try:
-            if embedding_path is not None or precompute_embeddings:
-                # The tool streams volumes and tiled images from the zarr. Only small 2d stays in memory.
-                is_streamed = ndim == 3 or tile_shape is not None
-                # Owned here, so a multi-input loop does not pile up one store per input.
-                effective_path = embedding_path
-                if effective_path is None and is_streamed:
-                    temp_embedding_path = make_temp_embedding_path()
-                    effective_path = temp_embedding_path
-                # The underlying SAM2 model, so no second backbone lands on the device.
-                emb_predictor = getattr(predictor, "model", predictor) if ndim == 3 else predictor
-                image_embeddings = precompute_image_embeddings(
-                    emb_predictor,
-                    raw,
-                    save_path=effective_path,
-                    ndim=ndim,
-                    tile_shape=tile_shape,
-                    halo=halo,
-                    verbose=verbose,
-                    lazy_loading=is_streamed,
-                    batch_size=batch_size,
-                    devices=inference_devices,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                    norm_bounds=norm_bounds if ndim == 3 else None,
-                )
-            if precompute_embeddings:
-                segmenter.initialize(
-                    raw,
-                    ndim=ndim,
-                    image_embeddings=image_embeddings,
-                    tile_shape=tile_shape,
-                    halo=halo,
-                    batch_size=batch_size,
-                    devices=inference_devices,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                )
-            else:
-                # The blocks use the tiling of the embeddings, so each block reads its tile.
-                segmenter.initialize(
-                    raw, ndim=ndim, tile_shape=tile_shape, halo=halo, verbose=verbose,
-                    image_embeddings=image_embeddings,
-                )
+            segmenter.initialize(
+                raw, ndim=ndim, tile_shape=tile_shape, halo=halo, z_block=z_block, z_halo=z_halo,
+                norm_bounds=norm_bounds if ndim == 3 else None, batch_size=batch_size,
+                devices=segmenter._inference_devices(requested_devices),
+                num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+                verbose=verbose, save_path=store,
+            )
             if takes_mode:
-                segmentation = segmenter.generate(mode=mode, **generate_kwargs)
+                segmentation = _postprocess(
+                    segmenter, mode, spatial_shape, store, output, postprocessing_block_shape, postprocessing_halo,
+                    verbose, generate_kwargs,
+                )
             else:
                 segmentation = segmenter.generate(**generate_kwargs)
-            if decoder_prediction_path is not None:
-                prediction_segmenter = segmenter
-                if not isinstance(segmenter, UniSAM2InstanceSegmentation):
-                    # Tiled APG keeps no prediction of the whole image, so run the decoder once for it.
-                    prediction_segmenter = get_unisam2_segmentation_generator(
-                        segmenter._model, is_tiled=True, device=segmenter._device, inference_device=inference_devices,
-                    )
-                    prediction_segmenter.initialize(
-                        raw, ndim=ndim, image_embeddings=image_embeddings, tile_shape=tile_shape, halo=halo,
-                        batch_size=batch_size, devices=inference_devices,
-                        num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
-                    )
-                model_type = getattr(predictor, "model_type", model_type)
-                save_ais_state(prediction_segmenter.get_state(), decoder_prediction_path, model_type=model_type)
-                prediction_segmenter.clear_state()
         finally:
-            # Close all handles. Remove only a store created implicitly for this call.
-            if image_embeddings is not None:
-                image_embeddings.close()
-            image_embeddings = None
-            if temp_embedding_path is not None:
-                shutil.rmtree(temp_embedding_path, ignore_errors=True)
+            if store is not None:
+                segmenter.clear_state()
+            if temporary_store is not None:
+                shutil.rmtree(temporary_store, ignore_errors=True)
 
     elif ndim == 3:
         # Grid-based AMG on a volume: segment slice-by-slice and stitch across z.
         segmentation = amg_3d_segmentation(
-            raw, segmenter, tile_shape=tile_shape, halo=halo, state_save_path=embedding_path,
-            verbose=verbose, **generate_kwargs,
+            raw, segmenter, tile_shape=tile_shape, halo=halo, verbose=verbose, **generate_kwargs,
         )
     else:
-        # Grid-based AMG on a single 2d image. The segmenter computes and caches its own embeddings.
+        # Grid-based AMG on a single 2d image. The segmenter computes its own embeddings.
         init_kwargs = {"tile_shape": tile_shape, "halo": halo} if tile_shape is not None else {}
-        segmenter.initialize(raw, save_path=embedding_path, verbose=verbose, **init_kwargs)
+        segmenter.initialize(raw, verbose=verbose, **init_kwargs)
         segmentation = segmenter.generate(**generate_kwargs)
 
     if output_path is not None:
         import imageio.v3 as imageio
-        imageio.imwrite(output_path, segmentation, compression="zlib")
+        imageio.imwrite(output_path, np.asarray(segmentation[:]), compression="zlib")
         if verbose:
             print(f"The automatic segmentation results are stored at '{os.path.abspath(str(output_path))}'.")
 
@@ -479,9 +376,13 @@ def automatic_tracking(
 ):
     """Run automatic tracking for a timeseries.
 
-    Each frame is segmented independently with the segmenter (`automatic_instance_segmentation`), the
+    Each frame is segmented independently with the segmenter, the
     per-frame results are relabeled to globally-unique ids, and the objects are linked across frames
     with Trackastra (see `micro_sam.v1.multi_dimensional_segmentation.track_across_frames`).
+
+    AIS predicts all frames in one pass, as images with the intensity normalization of the full series.
+    The tracking tool does the same, so both give the same segmentation.
+    AMG and APG segment each frame with `automatic_instance_segmentation`.
 
     Args:
         predictor: The SAM2 predictor (see `get_predictor_and_segmenter`).
@@ -504,9 +405,12 @@ def automatic_tracking(
         The tracking result, a (T, Y, X) array where each object is labeled by its track id.
         The lineages, encoding cell divisions.
     """
+    import shutil
+
     from tqdm import trange
 
-    from ..util import load_image_data
+    from ..precompute_state import get_decoder_predictions
+    from ..util import load_image_data, make_temp_embedding_path
     from ..v1.multi_dimensional_segmentation import _require_trackastra, track_across_frames
     from .instance_segmentation import retile_instance_segmentation_generator
 
@@ -519,24 +423,52 @@ def automatic_tracking(
     # than per frame, then pass the resolved settings down.
     tile_shape, halo, is_tiled = _resolve_tiling(timeseries.shape[1:], tile_shape, halo, with_z_axis=False)
     segmenter = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
-    # None means "default" to the per-frame call, so keep an untiled run explicit.
-    if not is_tiled:
-        tile_shape, halo = (0, 0), (0, 0)
+    n_frames = timeseries.shape[0]
+    uses_decoder_postprocessing = (
+        getattr(segmenter, "_is_decoder_based", False) and getattr(segmenter, "_has_postprocessing_mode", True)
+    )
+
+    store = None
+    if uses_decoder_postprocessing:
+        # The predictions of all frames stay on disk. Only the prediction of one frame is in memory.
+        store = make_temp_embedding_path()
+
+        def segment_frames():
+            predictions, _ = get_decoder_predictions(
+                segmenter._encoder_predictor(3), segmenter._decoder, timeseries, 3, store,
+                state_index=range(n_frames), tile_shape=tile_shape, halo=halo, batch_size=1,
+                devices=segmenter._inference_devices(device), verbose=verbose,
+            )
+            for t in trange(n_frames, desc="Segment frames", disable=not verbose):
+                segmenter.set_state({"prediction": predictions[t]})
+                yield segmenter.generate(mode=mode, verbose=False, **generate_kwargs)
+    else:
+        # None means "default" to the per-frame call, so keep an untiled run explicit.
+        frame_tiling = (tile_shape, halo) if is_tiled else ((0, 0), (0, 0))
+
+        def segment_frames():
+            for t in trange(n_frames, desc="Segment frames", disable=not verbose):
+                yield automatic_instance_segmentation(
+                    predictor=predictor, segmenter=segmenter, input_path=timeseries[t], ndim=2,
+                    tile_shape=frame_tiling[0], halo=frame_tiling[1], mode=mode, device=device, verbose=False,
+                    **generate_kwargs,
+                )
 
     # Segment every frame independently and relabel so ids do not overlap across frames.
     segmentation = np.zeros(timeseries.shape, dtype="uint32")
     offset = 0
-    for t in trange(timeseries.shape[0], desc="Segment frames", disable=not verbose):
-        frame_seg = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=timeseries[t], ndim=2,
-            tile_shape=tile_shape, halo=halo, mode=mode, device=device, verbose=False, **generate_kwargs,
-        )
-        max_id = int(frame_seg.max())
-        if max_id == 0:
-            continue
-        frame_seg[frame_seg != 0] += offset
-        offset += max_id
-        segmentation[t] = frame_seg
+    try:
+        for t, frame_seg in enumerate(segment_frames()):
+            max_id = int(frame_seg.max())
+            if max_id == 0:
+                continue
+            frame_seg[frame_seg != 0] += offset
+            offset += max_id
+            segmentation[t] = frame_seg
+    finally:
+        if store is not None:
+            segmenter.clear_state()
+            shutil.rmtree(store, ignore_errors=True)
 
     segmentation, lineage = track_across_frames(
         timeseries=timeseries, segmentation=segmentation, gap_closing=gap_closing,

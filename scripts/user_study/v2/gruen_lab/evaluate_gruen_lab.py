@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the 'encoder' argument of 'get_decoder' and a decoder file in the UNETR format. Update the
+# script before you run it.
 """Evaluate the registry 'hvit_l_cells' and the Gruen lab finetuned checkpoints on all three crops.
 
 Every model runs the same setup on every crop, the two training crops and the validation crop:

@@ -15,7 +15,7 @@ The subcommands are:
     - `micro_sam inference segmentation`: Automatic instance segmentation. Select the method with `--engine`: `ais` (the default), `apg` or `amg`, see [APG](#apg).
     - `micro_sam inference tracking`: Automatic tracking for a timeseries.
     - `micro_sam inference object-classification` and `micro_sam inference pixel-classification`: Apply a trained classifier.
-- `micro_sam precompute-embeddings`: Compute the image embeddings in advance and save them, so that the annotation tools and the automatic segmentation can reuse them.
+- `micro_sam precompute-embeddings`: Compute the image embeddings in advance and save them, so that the annotation tools can reuse them. With `--precompute_autoseg_state`, it also saves the predictions for the automatic segmentation in the annotation tools. Add `--slice_wise` for a timeseries.
 - `micro_sam train`: Train a model on your own data, see [training your own model](#training-your-own-model).
 - `micro_sam train-generalist`: Train a generalist model on the collection of datasets we use for the `micro-sam2` models.
 - `micro_sam v1`: The commands of the previous version for SAM1 models, for example `micro_sam v1 automatic_segmentation` and `micro_sam v1 evaluate`.
@@ -23,6 +23,13 @@ The subcommands are:
 The automatic segmentation uses the best post-processing parameters for the chosen model by default.
 You can change a parameter by passing it to `micro_sam inference segmentation` as `--<PARAMETER_NAME> <VALUE>`, for example `--min_size 100` to remove smaller objects.
 The defaults are listed by `micro_sam.v2.postprocessing.default_postprocessing` (AIS) and `micro_sam.v2.automatic_prompt_generation.default_prompt_generation` (APG).
+
+AIS and APG run the model once for an image and then derive the segmentation from the predictions of the segmentation decoder.
+Pass `--decoder_prediction_path predictions.zarr` to save these predictions. A later call for the same image, model and tiling reads them and does not run the model again, for example to test other post-processing parameters.
+
+For a volume or a tiled image, the predictions are kept on disk and not in memory. AIS post-processes a large prediction block by block:
+- `sparse` can split an object that is larger than the overlap of the blocks. By default, the overlap is 128 pixels in-plane and 16 slices.
+- `dense` needs the memory for one full plane per worker, and it solves the multicut for the full image in memory.
 
 Some examples:
 ```bash

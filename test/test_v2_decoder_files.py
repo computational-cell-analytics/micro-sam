@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import numpy as np
 import imageio.v3 as imageio
+import z5py
 
 import torch
 
@@ -122,9 +123,84 @@ def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
     assert len(np.unique(segmentation)) > 2
     assert open_decoder_predictions(kwargs["decoder_prediction_path"]).shape == (5, *raw.shape)
 
-    # The second call reads the stored predictions and runs no model.
-    monkeypatch.setattr(segmenter, "initialize", lambda *args, **kwargs: pytest.fail("The inference ran again."))
+    # The next calls read the stored predictions and run no model.
+    monkeypatch.setattr(
+        "micro_sam.v2.batched_inference.encode_and_decode",
+        lambda *args, **kwargs: pytest.fail("The inference ran again."),
+    )
     assert np.array_equal(automatic_instance_segmentation(predictor, segmenter, raw, **kwargs), segmentation)
+
+    # The block-wise post-processing gives the same result for a numpy output and for an output on disk.
+    kwargs["postprocessing_block_shape"] = (2, 64, 64)
+    output = z5py.ZarrFile(str(tmp_path / "segmentation.zarr"), mode="a", zarr_format=3).create_dataset(
+        "segmentation", shape=raw.shape, dtype="uint32", chunks=(2, 64, 64),
+    )
+    assert automatic_instance_segmentation(predictor, segmenter, raw, output=output, **kwargs) is output
+    assert len(np.unique(output[:])) > 2
+    assert np.array_equal(output[:], automatic_instance_segmentation(predictor, segmenter, raw, **kwargs))
+
+
+@pytest.mark.slow
+def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkeypatch):
+    from micro_sam.precompute_state import get_decoder_predictions, open_decoder_predictions, precompute_state
+    from micro_sam.util import _get_sam_model, _open_embeddings
+    from micro_sam.v2.batched_inference import _volume_normalization_bounds
+    from micro_sam.v2.instance_segmentation import get_decoder
+    from micro_sam.v2.util import load_normalization_bounds
+
+    volume = np.stack([image[:128, :128]] * 3)
+    save_path = str(tmp_path / "embeddings.zarr")
+
+    # One encoder pass writes the embeddings and the decoder predictions to the same Zarr.
+    precompute_state(volume, save_path, model_type=MODEL_TYPE, ndim=3, precompute_autoseg_state=True)
+    assert "features" in _open_embeddings(save_path, mode="r")
+    assert open_decoder_predictions(save_path).shape == (5, *volume.shape)
+    # A later encoder pass can read the normalization bounds of the embeddings.
+    bounds, expected_bounds = load_normalization_bounds(save_path), _volume_normalization_bounds(volume)
+    assert all(np.array_equal(bound, expected) for bound, expected in zip(bounds, expected_bounds))
+
+    # The annotation tools read the predictions with this function. It runs no model for stored predictions.
+    predictor, _ = _get_sam_model(MODEL_TYPE, 3, "cpu", None, None, True)
+    decoder = get_decoder(MODEL_TYPE, device="cpu")
+    with monkeypatch.context() as context:
+        context.setattr(
+            "micro_sam.v2.batched_inference.encode_and_decode",
+            lambda *args, **kwargs: pytest.fail("The inference ran again."),
+        )
+        prediction, _ = get_decoder_predictions(predictor, decoder, volume, 3, save_path)
+    assert prediction.shape == (5, *volume.shape)
+
+    # The prediction for a single slice is a separate state. The prediction of the volume stays.
+    predictions, _ = get_decoder_predictions(predictor, decoder, volume, 3, save_path, state_index=1)
+    assert predictions[1].shape == (5, *volume.shape[1:])
+    assert open_decoder_predictions(save_path, state_index=1).shape == (5, *volume.shape[1:])
+    assert open_decoder_predictions(save_path).shape == (5, *volume.shape)
+
+
+@pytest.mark.slow
+def test_apg_segmentation(image, tmp_path):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+
+    predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, device="cpu", segmentation_mode="apg")
+    encoder_calls = []
+    predictor.model.image_encoder.register_forward_hook(lambda *args: encoder_calls.append(1))
+
+    segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
+    assert len(np.unique(segmentation)) > 2
+    assert len(encoder_calls) == 1
+
+    # One encoder pass over the four tiles gives the embeddings and the decoder prediction for each block.
+    kwargs = {"ndim": 2, "tile_shape": (128, 128), "halo": (32, 32), "verbose": False}
+    kwargs["decoder_prediction_path"] = str(tmp_path / "predictions.zarr")
+    encoder_calls.clear()
+    tiled = automatic_instance_segmentation(predictor, segmenter, image, **kwargs)
+    assert len(np.unique(tiled)) > 2
+    assert len(encoder_calls) == 4
+
+    # The second call reads the stored embeddings and predictions and runs no encoder.
+    encoder_calls.clear()
+    assert np.array_equal(automatic_instance_segmentation(predictor, segmenter, image, **kwargs), tiled)
+    assert len(encoder_calls) == 0
 
 
 @pytest.mark.slow

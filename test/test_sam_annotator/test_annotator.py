@@ -1,3 +1,4 @@
+import os
 import platform
 
 import pytest
@@ -668,38 +669,16 @@ def test_commit_keeps_edits_outside_the_segmented_slices(make_napari_viewer_prox
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 class TestZTilingControls:
-    """The z block / halo controls live on the (volumetric) auto-seg widget, not the embedding widget."""
+    """The tools have no Z block controls. A stored decoder prediction belongs to one Z blocking of the decoder."""
 
-    def test_z_tiling_not_on_embedding_widget(self, make_napari_viewer_proxy):
+    @pytest.mark.parametrize("ndim", [2, 3])
+    def test_no_z_block_controls(self, make_napari_viewer_proxy, ndim):
         viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=3)
-        ew = widget._embedding_widget
-        # The embedding widget keeps only the in-plane tile/halo, not the z block/halo.
-        assert hasattr(ew, "tile_x") and hasattr(ew, "halo_x")
-        assert not hasattr(ew, "tile_z_param") and not hasattr(ew, "halo_z_param")
-        viewer.close()
-
-    def test_z_tiling_on_volumetric_autoseg_widget(self, make_napari_viewer_proxy):
-        from micro_sam.v2.util import DEFAULT_TILE_Z, DEFAULT_HALO_Z
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=3)
+        widget = Annotator(viewer, ndim=ndim)
         autoseg = widget._widgets["autosegment"]
-        assert autoseg.volumetric is True
-        assert (autoseg.tile_z, autoseg.halo_z) == (DEFAULT_TILE_Z, DEFAULT_HALO_Z)
-        # 'tile_z' >= the slice count disables z-tiling (whole volume in one block).
-        assert autoseg._z_tiling(n_slices=2) == (2, 0)
-        # A deeper volume gets the configured z block + halo.
-        assert autoseg._z_tiling(n_slices=100) == (DEFAULT_TILE_Z, DEFAULT_HALO_Z)
-        viewer.close()
-
-    def test_z_tiling_hidden_for_2d_autoseg(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        autoseg = widget._widgets["autosegment"]
-        assert autoseg.volumetric is False
-        # No z-tiling spinboxes are built for a 2d segmentation widget.
-        assert not hasattr(autoseg, "tile_z_param")
+        assert autoseg.volumetric is (ndim == 3)
+        for tool in (widget._embedding_widget, autoseg):
+            assert not hasattr(tool, "tile_z_param") and not hasattr(tool, "halo_z_param")
         viewer.close()
 
 
@@ -727,18 +706,18 @@ class TestAutoSegVolumeDispatch:
         calls = {}
         progress_events = []
 
-        def fake_run_apg(state, run_raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-            calls.update(run_raw_shape=tuple(run_raw.shape), ndim=ndim, z=z)
+        def fake_run_apg(state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+            calls.update(raw_shape=tuple(raw.shape), ndim=ndim, z=z)
             for total, description in [(2, "Prompt batches"), (1, "Merge masks")]:
                 pbar_init(total, description)
                 pbar_update(total)
-            return np.zeros(run_raw.shape if ndim == 3 else run_raw.shape[-2:], dtype="uint32")
+            return np.zeros(raw.shape if ndim == 3 else raw.shape[-2:], dtype="uint32")
 
         # Duck-typed stand-in so we exercise the '__call__' dispatch without instantiating a QWidget.
         widget = SimpleNamespace(
             _viewer=viewer, mode="apg", volumetric=True, apply_to_volume=apply_to_volume,
             with_decoder=True, _is_tracking=False, _run_apg=fake_run_apg,
-            _run_settings=lambda ndim, n_slices=None: {"mode": "apg"},
+            _run_settings=lambda ndim: {"mode": "apg"},
             segmentation_finished=SimpleNamespace(emit=lambda: calls.update(finished=True)),
         )
         widget._show_segmentation = lambda seg, z: AutoSegmentWidget._show_segmentation(widget, seg, z)
@@ -775,13 +754,14 @@ class TestAutoSegVolumeDispatch:
         calls = self._dispatch(monkeypatch, apply_to_volume=False, current_slice=2)
         assert calls["ndim"] == 2  # a single 2d slice, not the whole volume
         assert calls["z"] == 2  # the currently viewed slice
-        assert calls["run_raw_shape"] == (16, 16)
+        # The run gets the volume, because the prediction of a slice uses the preprocessing of the volume.
+        assert calls["raw_shape"] == (5, 16, 16)
 
     def test_apply_to_volume_on_runs_whole_volume(self, monkeypatch):
         calls = self._dispatch(monkeypatch, apply_to_volume=True)
         assert calls["ndim"] == 3  # the whole volume, segmented slice by slice
         assert calls["z"] is None
-        assert calls["run_raw_shape"] == (5, 16, 16)
+        assert calls["raw_shape"] == (5, 16, 16)
 
     @pytest.mark.parametrize("apply_to_volume", [False, True])
     def test_apg_on_a_volume_is_refused_on_the_cpu(self, monkeypatch, apply_to_volume):
@@ -885,124 +865,112 @@ class TestApgModeIsHiddenOnCpu:
         viewer.close()
 
 
-class TestAutoSegStatePersistence:
-    """By default (caching off) auto-seg persists no state, so the embedding zarr gets no
-    'autoseg_state' group; it is written only when the user opts in. '_state_save_path'
-    is the gate: None means in-memory only, a path means persist into the embedding zarr."""
+class _Decoder:
+    model_type = "hvit_t"
 
-    def _state_save_path(self, cache_state, embedding_path="/tmp/e.zarr", with_widget=True):
+    def parameters(self):
+        from types import SimpleNamespace
+        yield SimpleNamespace(device="cpu")
+
+
+def _autoseg_widget_stand_in(*method_names):
+    """A stand-in for the automatic segmentation widget, with the given methods of the widget bound to it."""
+    from types import MethodType, SimpleNamespace
+    from micro_sam.sam_annotator._widgets import AutoSegmentWidget
+
+    widget = SimpleNamespace(
+        volumetric=False, _segmenter=None, _segmenter_key=None, _proposals=None, _proposals_key=None,
+        _prediction=None, _prediction_key=None,
+    )
+    for name in ("_release_segmenter", "_get_prediction", *method_names):
+        setattr(widget, name, MethodType(getattr(AutoSegmentWidget, name), widget))
+    return widget
+
+
+class TestAutoSegStatePersistence:
+    """A volume, a time series and a tiled image keep their decoder predictions in a Zarr.
+    'AnnotatorState.decoder_prediction_path' selects it. The prediction of an image without tiling stays in memory,
+    unless the user caches the state in the Zarr of the embeddings."""
+
+    def test_prediction_store_selection_and_reset(self, tmp_path):
+        from micro_sam.sam_annotator._state import AnnotatorState
+
+        state = AnnotatorState()
+        # Embeddings in a Zarr of the user: it holds the predictions only with the cache option.
+        state.embedding_path = user_path = str(tmp_path / "embeddings.zarr")
+        assert state.decoder_prediction_path(cache=True, on_disk=False) == user_path
+        assert state.decoder_prediction_path(cache=False, on_disk=False) is None
+        temporary_path = state.decoder_prediction_path(cache=False, on_disk=True)
+        assert temporary_path not in (None, user_path)
+        assert state.decoder_prediction_path(cache=False, on_disk=True) == temporary_path
+
+        # Embeddings in the temporary Zarr of the tool: it also holds the predictions.
+        state.embedding_path = state.embedding_tmpdir = str(tmp_path / "temporary_embeddings.zarr")
+        assert state.decoder_prediction_path(cache=False, on_disk=True) == state.embedding_path
+
+        os.makedirs(temporary_path)
+        state.reset_state()
+        assert not os.path.exists(temporary_path)
+        assert state.prediction_tmpdir is None
+
+    @pytest.mark.parametrize("on_disk", [False, True])
+    def test_a_parameter_change_runs_no_model(self, monkeypatch, tmp_path, on_disk):
         from types import SimpleNamespace
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget
 
-        widgets = {"embeddings": SimpleNamespace(cache_state=cache_state)} if with_widget else {}
-        state = SimpleNamespace(widgets=widgets, embedding_path=embedding_path)
-        return AutoSegmentWidget._state_save_path(SimpleNamespace(), state)
+        passes = []
 
-    def test_persists_only_when_opted_in(self):
-        assert self._state_save_path(cache_state=False) is None  # default: in-memory only, no zarr group
-        assert self._state_save_path(cache_state=True) == "/tmp/e.zarr"
-        assert self._state_save_path(cache_state=True, with_widget=False) is None
+        def encode_and_decode(predictor, decoder, input_, ndim, prediction=None, **kwargs):
+            passes.append(ndim)
+            if prediction is None:
+                prediction = np.zeros((5, *input_.shape), dtype="float32")
+            # The foreground of one square object. The distances are zero, so no flow particle moves.
+            prediction[0, 4:12, 4:12] = 1.0
+            return prediction
 
-    def test_enabling_decoder_persistence_writes_the_in_memory_state(self, monkeypatch):
-        from types import MethodType, SimpleNamespace
+        monkeypatch.setattr("micro_sam.v2.batched_inference.encode_and_decode", encode_and_decode)
 
-        import micro_sam.precompute_state as precompute_state
-        import micro_sam.v2.instance_segmentation as instance_segmentation
-        from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-
-        calls = {"cache": [], "save": []}
-        prediction = np.ones((4, 8, 8), dtype="float32")
-
-        class Decoder:
-            def parameters(self):
-                yield SimpleNamespace(device="cpu")
-
-        class Segmenter:
-            def __init__(self):
-                self.state = {"prediction": prediction}
-
-            def get_state(self):
-                return self.state
-
-            def set_state(self, state):
-                self.state = state
-
-            def generate(self, **kwargs):
-                return np.zeros((8, 8), dtype="uint32")
-
-            def clear_state(self):
-                pass
-
-        def fake_cache(*args, **kwargs):
-            calls["cache"].append(args[4])
-            return Segmenter()
-
-        def fake_save(state, save_path, **kwargs):
-            calls["save"].append((state, save_path, kwargs))
-
-        monkeypatch.setattr(precompute_state, "cache_autoseg_state", fake_cache)
-        monkeypatch.setattr(precompute_state, "save_ais_state", fake_save)
-        monkeypatch.setattr(instance_segmentation, "get_unisam2_segmentation_generator", lambda *a, **k: Segmenter())
-
-        embedding_widget = SimpleNamespace(cache_state=False)
         state = SimpleNamespace(
-            predictor=SimpleNamespace(model_type="hvit_t_cells"), decoder=Decoder(),
-            image_embeddings={"input_size": (8, 8)}, inference_devices=None,
-            embedding_path="/tmp/embeddings.zarr", data_signature="data",
-            widgets={"embeddings": embedding_widget},
+            predictor=SimpleNamespace(model_name="hvit_t_cells"), decoder=_Decoder(), inference_devices=None,
+            data_signature="image",
         )
-        widget = SimpleNamespace(
-            volumetric=False, mode="sparse", _segmenter=None, _segmenter_key=None,
-            _decoder_state=None, _decoder_state_key=None, _decoder_state_save_path=None,
-            _proposals=None, _proposals_key=None,
-        )
-        for name in (
-            "_state_save_path", "_release_segmenter", "_decoder_key", "_cached_decoder_state",
-            "_store_decoder_state", "_persist_decoder_state",
-        ):
-            setattr(widget, name, MethodType(getattr(AutoSegmentWidget, name), widget))
+        widget = _autoseg_widget_stand_in()
+        # A tiled image keeps its prediction in a Zarr, an image without tiling in memory.
+        settings = {
+            "mode": "sparse", "norm_bounds": None, "save_path": str(tmp_path / "predictions.zarr") if on_disk else None,
+            "tile_shape": (8, 8) if on_disk else None, "halo": (2, 2) if on_disk else None,
+        }
+        raw = np.zeros((16, 16), dtype="uint8")
+        results = [
+            AutoSegmentWidget._run_unisam2(
+                widget, state, raw, ndim=2, z=None,
+                settings={**settings, "postproc": {"min_size": min_size, "density_threshold": 0.5}},
+            )
+            for min_size in (0, 10, 1000)
+        ]
 
-        def settings():
-            save_path = widget._state_save_path(state)
-            return {"mode": "sparse", "save_path": save_path, "z_tiling": (None, None), "postproc": {}}
-
-        raw = np.zeros((8, 8), dtype="uint8")
-        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None, settings=settings())
-        embedding_widget.cache_state = True
-        AutoSegmentWidget._run_unisam2(widget, state, raw, ndim=2, z=None, settings=settings())
-
-        assert calls["cache"] == [None]
-        assert len(calls["save"]) == 1
-        saved_state, save_path, kwargs = calls["save"][0]
-        assert saved_state["prediction"] is prediction
-        assert save_path == "/tmp/embeddings.zarr"
-        assert kwargs == {"state_index": None, "model_type": "hvit_t_cells"}
-        assert widget._decoder_state_save_path == "/tmp/embeddings.zarr"
+        assert passes == [2]
+        assert [int(result.max()) for result in results] == [1, 1, 0]  # The size filter removes the object.
 
 
 @pytest.mark.parametrize("z", [None, 3])
 def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
-    from types import MethodType, SimpleNamespace
+    from types import SimpleNamespace
 
     import micro_sam.precompute_state as precompute_state
     import micro_sam.v2.instance_segmentation as instance_segmentation
     from micro_sam.sam_annotator._widgets import AutoSegmentWidget
 
-    calls = {"cache": 0, "factory": 0}
-
-    class Decoder:
-        def parameters(self):
-            yield SimpleNamespace(device="cpu")
-
-    class DecoderSegmenter:
-        def get_state(self):
-            return {"prediction": np.ones((4, 8, 8), dtype="float32")}
+    calls = {"factory": 0}
+    prediction = np.ones((5, 8, 8), dtype="float32")
 
     class PromptGenerator:
         def __init__(self):
             self.propose_calls = 0
+            self.set_state_calls = 0
 
         def set_state(self, state):
+            self.set_state_calls += 1
             self.state = state
 
         def propose(self, **kwargs):
@@ -1015,21 +983,22 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
             self.select_kwargs = kwargs
             return np.ones((8, 8), dtype="uint32")
 
+        def clear_state(self):
+            pass
+
     prompt_generator = PromptGenerator()
 
-    def fake_cache(*args, **kwargs):
-        calls["cache"] += 1
-        assert args[0] == "ais"
-        assert kwargs["is_tiled"] is False
-        assert kwargs["i"] == z
-        return DecoderSegmenter()
+    def stored_predictions(predictor, decoder, raw, ndim, save_path, state_index=None, **kwargs):
+        # A slice of a volume has its own prediction, which uses the preprocessing of the volume.
+        assert (ndim, state_index) == ((2, None) if z is None else (3, z))
+        return (prediction if z is None else {z: prediction}), None
 
     def fake_factory(**kwargs):
         calls["factory"] += 1
-        assert kwargs["segmentation_mode"] == "apg"
+        assert kwargs["segmentation_mode"] == "apg" and kwargs["is_tiled"] is False
         return prompt_generator
 
-    monkeypatch.setattr(precompute_state, "cache_autoseg_state", fake_cache)
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", stored_predictions)
     monkeypatch.setattr(instance_segmentation, "get_instance_segmentation_generator", fake_factory)
 
     image_embeddings = {
@@ -1039,38 +1008,32 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
     }
     state = SimpleNamespace(
         predictor=SimpleNamespace(model=object(), model_type="hvit_t_cells"),
-        decoder=Decoder(), image_embeddings=image_embeddings, inference_devices=None,
+        decoder=_Decoder(), image_embeddings=image_embeddings, inference_devices=None,
         data_signature="image", widgets={}, embedding_path=None,
     )
-    widget = SimpleNamespace(
-        _segmenter=None, _segmenter_key=None, _decoder_state=None, _decoder_state_key=None,
-        _proposals=None, _proposals_key=None,
-    )
+    widget = _autoseg_widget_stand_in()
     settings = {
-        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "z_tiling": (None, None), "apg": {},
-        "apg_propose": {"candidate_threshold": 1.5}, "apg_select": {"score_threshold": 0.6},
+        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "tile_shape": None, "halo": None, "norm_bounds": None,
+        "apg": {}, "apg_propose": {"candidate_threshold": 1.5}, "apg_select": {"score_threshold": 0.6},
     }
-    for name in (
-        "_release_segmenter", "_decoder_key", "_cached_decoder_state", "_store_decoder_state",
-        "_persist_decoder_state",
-    ):
-        setattr(widget, name, MethodType(getattr(AutoSegmentWidget, name), widget))
 
     stages, updates = [], []
 
     def pbar_init(total, description):
         stages.append((total, description))
 
+    raw = np.zeros((8, 8)) if z is None else np.zeros((5, 8, 8))
     result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
-        pbar_init=pbar_init, pbar_update=updates.append,
+        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
     )
     second_result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
-        pbar_init=pbar_init, pbar_update=updates.append,
+        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
     )
 
-    assert calls == {"cache": 1, "factory": 1}
+    # The generator gets the stored prediction and the embeddings of the tool, and no model runs.
+    assert calls == {"factory": 1}
+    assert prompt_generator.set_state_calls == 1
+    assert prompt_generator.state["prediction"] is prediction
     assert prompt_generator.state["image_embeddings"] is image_embeddings
     assert prompt_generator.state.get("i") == z
     assert prompt_generator.propose_calls == 1
@@ -1081,40 +1044,32 @@ def test_apg_widget_reuses_the_decoder_state(monkeypatch, z):
     assert prompt_generator.select_kwargs == {"score_threshold": 0.6}
     assert np.array_equal(result, second_result)
 
-    # Rebuilding APG after a mode switch reuses the decoder state but regenerates the prompts.
-    widget._segmenter = None
-    widget._segmenter_key = None
-    widget._proposals = None
-    widget._proposals_key = None
+    # Rebuilding APG after a mode switch regenerates the prompts.
+    widget._release_segmenter()
     third_result = AutoSegmentWidget._run_apg(
-        widget, state, np.zeros((8, 8)), ndim=2, z=z, settings=settings,
-        pbar_init=pbar_init, pbar_update=updates.append,
+        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=updates.append,
     )
 
-    assert calls == {"cache": 1, "factory": 2}
+    assert calls == {"factory": 2}
     assert prompt_generator.propose_calls == 2
     assert np.array_equal(result, third_result)
 
 
-@pytest.mark.parametrize("z", [None, 3])
-def test_tiled_apg_widget_hands_the_raw_image_and_embeddings_to_the_generator(monkeypatch, z):
-    from types import MethodType, SimpleNamespace
+@pytest.mark.parametrize("ndim, z", [(2, None), (2, 3), (3, None)])
+def test_tiled_apg_widget_hands_the_stored_state_to_the_generator(monkeypatch, ndim, z):
+    from types import SimpleNamespace
 
     import micro_sam.precompute_state as precompute_state
     import micro_sam.v2.instance_segmentation as instance_segmentation
     from micro_sam.sam_annotator._widgets import AutoSegmentWidget
 
-    calls = {"factory": 0, "initialize": 0, "generate": 0}
-
-    class Decoder:
-        def parameters(self):
-            yield SimpleNamespace(device="cpu")
+    calls = {"factory": 0, "set_state": 0, "generate": 0}
+    prediction = object()
 
     class TiledPromptGenerator:
-        def initialize(self, image, **kwargs):
-            calls["initialize"] += 1
-            self.image = image
-            self.initialize_kwargs = kwargs
+        def set_state(self, state):
+            calls["set_state"] += 1
+            self.state = state
 
         def generate(self, **kwargs):
             calls["generate"] += 1
@@ -1126,34 +1081,29 @@ def test_tiled_apg_widget_hands_the_raw_image_and_embeddings_to_the_generator(mo
 
     prompt_generator = TiledPromptGenerator()
 
-    def fail_cache(*args, **kwargs):
-        pytest.fail("Tiled APG must not use the whole-image decoder state.")
-
     def fake_factory(**kwargs):
         calls["factory"] += 1
-        assert kwargs["is_tiled"] is True
+        assert kwargs["is_tiled"] is True and kwargs["ndim"] == ndim
         assert kwargs["segmentation_mode"] == "apg"
         return prompt_generator
 
-    monkeypatch.setattr(precompute_state, "cache_autoseg_state", fail_cache)
+    monkeypatch.setattr(
+        precompute_state, "get_decoder_predictions",
+        lambda *args, state_index=None, **kwargs: ((prediction if z is None else {z: prediction}), None),
+    )
     monkeypatch.setattr(instance_segmentation, "get_instance_segmentation_generator", fake_factory)
 
-    features = SimpleNamespace(attrs={"tile_shape": (4, 4), "halo": (1, 1)})
-    image_embeddings = {"features": features, "input_size": None}
+    image_embeddings = {"features": SimpleNamespace(attrs={"tile_shape": (4, 4), "halo": (1, 1)}), "input_size": None}
     state = SimpleNamespace(
         predictor=SimpleNamespace(model=object(), model_type="hvit_t_cells"),
-        decoder=Decoder(), image_embeddings=image_embeddings, inference_devices=None,
+        decoder=_Decoder(), image_embeddings=image_embeddings, inference_devices=None,
         data_signature="image", widgets={}, embedding_path=None,
     )
-    widget = SimpleNamespace(
-        _segmenter=None, _segmenter_key=None, _decoder_state=None, _decoder_state_key=None,
-        _decoder_state_save_path=None, _proposals=None, _proposals_key=None,
-    )
+    widget = _autoseg_widget_stand_in()
     settings = {
-        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "z_tiling": (None, None),
+        "mode": "apg", "save_path": "/tmp/embeddings.zarr", "tile_shape": (4, 4), "halo": (1, 1), "norm_bounds": None,
         "apg": {"candidate_threshold": 1.5, "score_threshold": 0.6},
     }
-    widget._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, widget)
 
     def pbar_init(total, desc):
         pass
@@ -1161,89 +1111,26 @@ def test_tiled_apg_widget_hands_the_raw_image_and_embeddings_to_the_generator(mo
     def pbar_update(n):
         pass
 
-    raw = np.zeros((8, 8), dtype="uint8")
-    result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
-    )
-    second_result = AutoSegmentWidget._run_apg(
-        widget, state, raw, ndim=2, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
-    )
+    # A volume of 12 slices is stitched from blocks with the default depth of 10 slices and a halo of 2 slices.
+    raw = np.zeros((8, 8), dtype="uint8") if (ndim == 2 and z is None) else np.zeros((12, 8, 8), dtype="uint8")
+    for _ in range(2):
+        AutoSegmentWidget._run_apg(
+            widget, state, raw, ndim=ndim, z=z, settings=settings, pbar_init=pbar_init, pbar_update=pbar_update,
+        )
 
-    assert calls == {"factory": 1, "initialize": 1, "generate": 2}
-    assert prompt_generator.image is raw
-    # The blocks read the embeddings, and a slice of a volume passes its index.
-    assert prompt_generator.initialize_kwargs == {
-        "ndim": 2, "tile_shape": (4, 4), "halo": (1, 1), "verbose": False,
-        "image_embeddings": image_embeddings, "i": z,
+    assert calls == {"factory": 1, "set_state": 1, "generate": 2}
+    # The blocks read the embeddings and the prediction. A slice of a volume passes its index.
+    generator_state = dict(prompt_generator.state)
+    image = generator_state.pop("image")
+    assert image is raw if z is None else np.shares_memory(image, raw) and image.shape == (8, 8)
+    tiling = {"tile_shape": (10, 4, 4), "halo": (2, 1, 1)} if ndim == 3 else {"tile_shape": (4, 4), "halo": (1, 1)}
+    assert generator_state == {
+        "ndim": ndim, **tiling, "image_embeddings": image_embeddings, "prediction": prediction, "i": z,
     }
     assert prompt_generator.generate_kwargs == {
         "candidate_threshold": 1.5, "score_threshold": 0.6,
         "pbar_init": pbar_init, "pbar_update": pbar_update,
     }
-    assert np.array_equal(result, second_result)
-
-
-@pytest.mark.parametrize("tile_z, halo_z, expected_z", [(4, 2, (4, 2)), (32, 2, (10, 0))])
-def test_tiled_apg_widget_blocks_a_volume_in_z(monkeypatch, tile_z, halo_z, expected_z):
-    """The widget segments a tiled volume in (z, y, x) blocks.
-
-    The z tiling of the widget comes before the in-plane tiling of the embeddings. A single z block
-    that spans the volume has no z halo.
-    """
-    from types import MethodType, SimpleNamespace
-
-    import micro_sam.precompute_state as precompute_state
-    from micro_sam.sam_annotator._widgets import AutoSegmentWidget
-    import micro_sam.v2.instance_segmentation as instance_segmentation
-
-    class TiledPromptGenerator:
-        def initialize(self, image, **kwargs):
-            self.image = image
-            self.initialize_kwargs = kwargs
-
-        def generate(self, **kwargs):
-            self.generate_kwargs = kwargs
-            return np.ones(self.image.shape, dtype="uint32")
-
-    prompt_generator = TiledPromptGenerator()
-
-    def fake_factory(**kwargs):
-        assert kwargs["is_tiled"] is True and kwargs["ndim"] == 3
-        return prompt_generator
-
-    def fail_cache(*args, **kwargs):
-        pytest.fail("Tiled APG must not use the whole-volume decoder state.")
-
-    monkeypatch.setattr(precompute_state, "cache_autoseg_state", fail_cache)
-    monkeypatch.setattr(instance_segmentation, "get_instance_segmentation_generator", fake_factory)
-
-    features = SimpleNamespace(attrs={"tile_shape": (4, 4), "halo": (1, 1)})
-    state = SimpleNamespace(
-        predictor=SimpleNamespace(model=object(), model_type="hvit_t_cells"),
-        decoder=SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="mps")])),
-        image_embeddings={"features": features, "input_size": None}, inference_devices=None,
-        data_signature="volume", widgets={}, embedding_path=None,
-    )
-    widget = SimpleNamespace(
-        _segmenter=None, _segmenter_key=None, _proposals=None, _proposals_key=None,
-        tile_z=tile_z, halo_z=halo_z,
-    )
-    widget._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, widget)
-
-    raw = np.zeros((10, 8, 8), dtype="uint8")
-    settings = {
-        "mode": "apg", "save_path": None, "z_tiling": AutoSegmentWidget._z_tiling(widget, raw.shape[0]),
-        "apg": {"candidate_threshold": (1.5, 2.0), "n_objects_per_pass": 16},
-    }
-    result = AutoSegmentWidget._run_apg(widget, state, raw, ndim=3, z=None, settings=settings)
-
-    assert prompt_generator.image is raw
-    assert prompt_generator.initialize_kwargs == {
-        "ndim": 3, "tile_shape": (expected_z[0], 4, 4), "halo": (expected_z[1], 1, 1), "verbose": False,
-        "image_embeddings": state.image_embeddings, "i": None,
-    }
-    assert prompt_generator.generate_kwargs["n_objects_per_pass"] == 16
-    assert result.shape == raw.shape
 
 
 @pytest.mark.gui
@@ -1462,9 +1349,6 @@ class TestAutoSegDefaultMode:
                 assert options["object_ids"] == [1, 2]
                 assert options["mode"] == mode
                 assert options["apply_to_volume"] is apply_to_volume
-                # The z block / halo are part of a volumetric decoder run.
-                assert options["tile_z"] == autoseg.tile_z
-                assert options["halo_z"] == autoseg.halo_z
                 json.dumps(options)  # It is written to the zarr attributes of the commit path.
 
         assert _get_auto_segmentation_options(state, [])["mode"] == "dense"
@@ -1480,20 +1364,17 @@ class TestAutoSegDefaultMode:
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget
 
         autosegment = SimpleNamespace(
-            _segmenter=None, _segmenter_key=object(),
-            _decoder_state={"prediction": 1}, _decoder_state_key=object(),
-            _decoder_state_save_path="/tmp/embeddings.zarr",
+            _segmenter=None, _segmenter_key=object(), _prediction=object(), _prediction_key=object(),
         )
         autosegment._release_segmenter = MethodType(AutoSegmentWidget._release_segmenter, autosegment)
-        autosegment._drop_decoder_state = MethodType(AutoSegmentWidget._drop_decoder_state, autosegment)
+        autosegment._drop_prediction = MethodType(AutoSegmentWidget._drop_prediction, autosegment)
         state = SimpleNamespace(widgets={"autosegment": autosegment})
         EmbeddingWidget._clear_autosegment_cache(state)
         assert autosegment._segmenter is None
         assert autosegment._segmenter_key is None
         # The prediction belongs to the embeddings that were just replaced.
-        assert autosegment._decoder_state is None
-        assert autosegment._decoder_state_key is None
-        assert autosegment._decoder_state_save_path is None
+        assert autosegment._prediction is None
+        assert autosegment._prediction_key is None
 
 
 @pytest.mark.parametrize("mode", ["apg", "sparse"])
@@ -1522,18 +1403,29 @@ def test_tracking_progress_handles_apg_stages(monkeypatch, run_jobs_inline, mode
     raw = np.zeros((2, 8, 8), dtype="uint8")
     layer = SimpleNamespace(data=np.zeros_like(raw, dtype="uint32"), refresh=lambda: None)
 
-    def segment(state, frame, frame_id, settings, pbar_init, pbar_update):
-        stages = [(3, "APG: prompting batches"), (1, "APG: merging masks")] if mode == "apg" else [(1, "Decoder")]
-        for total, description in stages:
+    predicted_frames = []
+
+    def predict(state, raw, ndim, z, settings, pbar_init, pbar_update):
+        # One pass predicts all frames, before the frames are segmented.
+        predicted_frames.extend(z)
+        pbar_init(len(z), "Predict volume")
+        for _ in z:
+            pbar_update(1)
+
+    def segment(state, raw, ndim, frame_id, settings, pbar_init=None, pbar_update=None):
+        assert predicted_frames == [0, 1] and ndim == 2
+        # Only APG reports stages for a frame.
+        assert (pbar_init is not None) == (mode == "apg")
+        for total, description in [(3, "APG: prompting batches"), (1, "APG: merging masks")] if mode == "apg" else []:
             pbar_init(total, description)
             for _ in range(total):
                 pbar_update(1)
-        return np.zeros(frame.shape, dtype="uint32")
+        return np.zeros(raw.shape[1:], dtype="uint32")
 
     widget = SimpleNamespace(
         mode=mode, _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
-        _n_inplane_tiles=lambda state, raw: 1, _run_frame_segmentation=segment,
-        _run_settings=lambda ndim, n_slices=None: {"mode": mode},
+        _get_prediction=predict, _run_apg=segment, _run_unisam2=segment,
+        _run_settings=lambda ndim: {"mode": mode},
         _empty_tracking_warning=lambda: None,
     )
     _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)
