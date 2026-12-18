@@ -5,8 +5,8 @@ decoder for interactive segmentation, and the segmentation decoder for automatic
 Panel b shows the diversity of the training data: example crops of the datasets, grouped by domain, with their
 annotations. It reads the crops from the training data.
 Panel c shows the tasks that micro-sam2 supports around its hub: interactive analysis (segmentation in 2D and 3D,
-tracking in 2D+T, pixel and object classification, with the prompts that the tools support) on the left, and
-automatic analysis (segmentation in 2D and 3D, tracking in 2D+T and 3D+T, batch processing) on the right.
+tracking in 2D+T and 3D+T, pixel and object classification, with the prompts that the tools support) on the left,
+and automatic analysis (segmentation in 2D and 3D, tracking in 2D+T and 3D+T, batch processing) on the right.
 Panel d shows examples from the user studies as studio renders: the objects in 3D with distinct colours for close
 objects, on a light grey floor with walls and shadows (the expanded Platynereis nuclei, the MCF7 spheroid nuclei and
 the cells of a heart section). The renders run off screen with pyvista on a GPU node (--render) and are saved in
@@ -1096,8 +1096,14 @@ NUCLEI_3DT = {
 }
 
 
-def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
-    """A dark volume with the segmented nuclei of the last time point and their tracks through earlier ones."""
+# the lineage that is prompted and followed in the interactive 3D time-lapse, and the colour of the other nuclei
+LINEAGE_3DT, UNTRACKED_3DT = ("blue", "pink", "orange"), "#8d8b99"
+
+
+def volume_3dt(drawing, x, cy, tracked=None, front=SIZE, depth=3.5):
+    """A dark volume with the segmented nuclei of the last time point and their tracks through earlier ones. With
+    'tracked' only the nuclei of these colours are segmented and tracked; the others stand grey at their last
+    position, without a track."""
     fx, fy, d = x, cy - (front + depth) / 2 + depth, depth
 
     def project(nx, ny, nz):
@@ -1117,21 +1123,25 @@ def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
     # earlier time points are smaller and faded, the last time point is solid; draw from back to front
     nuclei = []
     for color, positions in NUCLEI_3DT.items():
+        if tracked is not None and color not in tracked:
+            nuclei.append((positions[-1], UNTRACKED_3DT, 0.13, 0.7))
+            continue
         for k, position in enumerate(positions):
             is_last = color != "blue" and k == len(positions) - 1
-            nuclei.append((position, color, 0.13 if is_last else 0.075, 1.0 if is_last else 0.45))
+            nuclei.append((position, NUCLEUS_COLORS[color], 0.13 if is_last else 0.075, 1.0 if is_last else 0.45))
     for (nx, ny, nz), color, r, opacity in sorted(nuclei, key=lambda n: -n[0][2]):
         px, py = project(nx, ny, nz)
         w, h = 2 * r * front, 1.75 * r * front
         parts.append(
             f'<image x="{fmt(px - w / 2)}" y="{fmt(py - h / 2)}" width="{fmt(w)}" height="{fmt(h)}" '
             f'preserveAspectRatio="none" opacity="{fmt(opacity)}" '
-            f'xlink:href="{nucleus_sprite(NUCLEUS_COLORS[color], seed=len(parts))}"/>'
+            f'xlink:href="{nucleus_sprite(color, seed=len(parts))}"/>'
         )
     drawing.add("".join(parts))
 
+    shown = [c for c in ("purple", "teal", "gold", "blue") if tracked is None or c in tracked]
     split = project(*NUCLEI_3DT["blue"][-1])
-    tracks = [([project(*p) for p in NUCLEI_3DT[c]], NUCLEUS_COLORS[c]) for c in ("purple", "teal", "gold", "blue")]
+    tracks = [([project(*p) for p in NUCLEI_3DT[c]], NUCLEUS_COLORS[c]) for c in shown]
     tracks += [([split, project(*NUCLEI_3DT[c][0])], NUCLEUS_COLORS[c]) for c in ("pink", "orange")]
     draw_tracks(drawing, tracks, split)
     drawing.add(
@@ -1139,6 +1149,20 @@ def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
         f'{fmt(-d)}h{fmt(front)}l{fmt(-d)},{fmt(d)}M{fmt(fx + front + d)},{fmt(fy - d)}v{fmt(front)}l{fmt(-d)},'
         f'{fmt(d)}" fill="none" stroke="#2d2b36" stroke-width="0.18" stroke-linejoin="round"/>'
     )
+
+
+def automatic_3dt(drawing, x, cy):
+    volume_3dt(drawing, x, cy)
+
+
+def interactive_3dt(drawing, x, cy, front=SIZE, depth=3.5):
+    """A prompted nucleus of a volume is followed through time and through its division; the other nuclei are not
+    segmented."""
+    volume_3dt(drawing, x, cy, tracked=LINEAGE_3DT, front=front, depth=depth)
+    # the prompt sits on the nucleus at its first time point (the projection of 'volume_3dt')
+    nx, ny, nz = NUCLEI_3DT["blue"][0]
+    fy = cy - (front + depth) / 2 + depth
+    point_prompt(drawing, x + nx * front + nz * depth, fy + ny * front - nz * depth, r=0.55)
 
 
 def batch_stack(drawing, x, cy, draw_slide):
@@ -1201,6 +1225,7 @@ ITEMS = {
     "interactive_2d": (interactive_2d, SIZE, "2D"),
     "interactive_3d": (interactive_3d, SIZE + 3.5, "3D"),
     "interactive_2dt": (interactive_2dt, STACK_FRAME + 2 * STACK_OFFSET, "2D time-lapse"),
+    "interactive_3dt": (interactive_3dt, SIZE + 3.5, "3D time-lapse"),
     "pixel_classification": (pixel_classification, SIZE, "pixels"),
     "object_classification": (object_classification, SIZE, "objects"),
     "automatic_2d": (automatic_2d, SIZE, "2D"),
@@ -1323,8 +1348,8 @@ A4_WIDTH, A_TEXT_SCALE = 180.0, 1.12
 A_HEADER_Y = 5.5
 # the inputs in a narrow column, the automatic band right of the encoder, the interactive band below
 A_ENCODER_X = (18.0, 40.0)
-A_BAND_X, A_BAND_GAP = 61.5, 3.0
-AUTO_BAND_H, INTER_H = 57.0, 45.0
+A_BAND_X, A_BAND_GAP = 61.5, 1.2
+AUTO_BAND_H, INTER_H = 59.0, 45.0
 INTER_Y = AUTO_BAND_H + A_BAND_GAP
 A_H = INTER_Y + INTER_H
 A_CONTENT_X = 69.0
@@ -1334,18 +1359,18 @@ A_OUTPUT_X = 151.5
 A_SCALE = 1.45
 # the width of the inputs and of the automatic outputs, in mm of panel a
 INPUT_SIZE = 14.6
-# the prompt encoder of the interactive band (left edge and width); APG leads into it from the decoder maps
+# the prompt encoder of the interactive band (left edge and width)
 PROMPT_ENCODER_X, PROMPT_ENCODER_W = 27.0, 17.0
 # the rows of the 2D and the 3D outputs, relative to the top of a band
-A_ROW_2D, A_ROW_3D, AUTO_ROW_3D = 11.0, 31.0, 44.0
+A_ROW_2D, A_ROW_3D, AUTO_ROW_3D = 11.0, 31.0, 46.0
 # the 3D input and its embeddings, relative to the top of the panel
-A_TRUNK_3D = 44.0
+A_TRUNK_3D = 46.0
 # the Hiera stages as (tokens per side, size, layers, global attention), and the gap between them
 HIERA_GAP = 3.0
 # the stages are 7% larger than first drawn, in the room that the lower attention key leaves
 HIERA_STAGES = [(16, 7.9, 2, False), (8, 6.2, 3, False), (4, 4.8, 5, True), (2, 3.65, 3, True)]
 # the box of the segmentation decoder (left and right edge), and the rows of its skip features and of its blocks
-DECODER_X = (65.5, 109.0)
+DECODER_X = (64.5, 109.0)
 DECODER_SKIP_Y, DECODER_Y = 12.2, 26.0
 # the decoder blocks at stride 16, 8, 4, 2 and 1 as (channels, height, depth) of their feature maps
 STAGES = [(3.0, 5.6, 1.6), (2.4, 7.6, 2.1), (1.8, 9.8, 2.8), (1.2, 12.0, 3.5), (0.7, 14.0, 4.2)]
@@ -1358,6 +1383,8 @@ INTERACTIVE_STYLE = ("#d7b9c3", "#8f6676")
 AUTOMATIC_STYLE = ("#b9d1c8", "#6f9186")
 GATE_STYLE = ("#b8e2e8", "#2a8f9c")
 SLICE_STYLE = ("#dcdce1", "#8d8d96")
+# the layer for the convolution along z at the end of a decoder block: a very pale green, lighter than the blocks
+Z_LAYER_FILL = "#f1f7f4"
 
 
 def scaled(drawing, scale, draw, x, cy):
@@ -1800,68 +1827,6 @@ def render_prompted_slice():
 
 
 @lru_cache
-def apg_points():
-    """One positive point per object of the middle slice, at its most interior pixel, as (row, col): the prompts
-    that APG derives from the decoder maps. Every object gets one; only specks of fewer
-    than 20 pixels at the border are left out."""
-    labels, points = slice_labels(), []
-    for label, box in enumerate(ndimage.find_objects(labels), start=1):
-        if box is None:
-            continue
-        mask = labels == label
-        if mask.sum() < 20:
-            continue
-        distance = ndimage.distance_transform_edt(mask)
-        points.append(np.unravel_index(distance.argmax(), distance.shape))
-    return points
-
-
-def slice_apg(drawing, x, cy):
-    """The middle slice with a positive point on each object, as APG prompts it."""
-    tx, ty = slice_tile(drawing, x, cy, em_slice(MIDDLE))
-    for point in apg_points():
-        # the points of objects at the border stay inside the tile
-        px, py = slice_point(tx, ty, point)
-        px, py = np.clip(px, tx + 0.6, tx + SIZE - 0.6), np.clip(py, ty + 0.6, ty + SIZE - 0.6)
-        point_prompt(drawing, px, py, r=0.32)
-
-
-def slice_apg_sheets(drawing, x, cy, n_sheets=3, step=0.85):
-    """The APG plane with the neighbouring slices of the volume behind it, as translucent sheets of paper shifted up
-    and to the right."""
-    for k in range(n_sheets, 0, -1):
-        sx, sy = x + k * step, cy - SIZE / 2 - k * step
-        clip = drawing.clip_rect(sx, sy, SIZE, SIZE, 0.9)
-        drawing.add(
-            f'<image x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" preserveAspectRatio="none" '
-            f'clip-path="url(#{clip})" opacity="0.45" xlink:href="{array_uri(em_slice(MIDDLE + 4 * k))}"/>'
-            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" rx="0.9" fill="none" '
-            f'stroke="#8d8d96" stroke-width="0.15"/>'
-        )
-    slice_apg(drawing, x, cy)
-
-
-@lru_cache
-def render_apg_slice():
-    """The volume with its middle slice, with a positive point on each object of the slice, as APG prompts it."""
-    middle = VOLUME_N // 2
-
-    def add(plotter):
-        n, z, faces = VOLUME_N, VOLUME_N - 1 - middle, em_volume_faces()
-        back = n - middle
-        add_colors(plotter, [
-            color_grid((n, 1, back), (0, n - 1, 0), faces["top"][middle:][::-1][:, None]),
-            color_grid((1, n, back), (n - 1, 0, 0), faces["side"][middle:][::-1, ::-1][:, :, None]),
-        ])
-        front = pv.Box(bounds=(0, n - 1, 0, n - 1, z + 0.5, n - 1))
-        plotter.add_mesh(front, color="#c9c3e3", opacity=0.12, ambient=0.5)
-        add_colors(plotter, [slice_slab(em_slice(middle), middle)])
-        for row, col in apg_points():
-            add_point_prompt(plotter, (col / (n - 1), row / (n - 1), PROMPT[2]), radius=4.0)
-    return render(add)
-
-
-@lru_cache
 def render_map_block(name):
     return render(lambda plotter: add_colors(plotter, face_slabs(decoder_maps()[1][name])))
 
@@ -1903,27 +1868,6 @@ def colored_slice_rgb(index):
     image = np.where((labels > 0)[..., None], 0.45 * base + 0.55 * colors[labels], base)
     image[membranes(labels)] *= 0.45
     return image
-
-
-def slice_apg_output_sheets(drawing, x, cy, n_sheets=3, step=0.85):
-    """The APG output as a stack like the APG input: the middle slice in front with all objects and their points,
-    and the slices behind it as translucent sheets with the same objects in the same colors, so that the objects
-    chain through the volume."""
-    for k in range(n_sheets, 0, -1):
-        sx, sy = x + k * step, cy - SIZE / 2 - k * step
-        clip = drawing.clip_rect(sx, sy, SIZE, SIZE, 0.9)
-        drawing.add(
-            f'<image x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" preserveAspectRatio="none" '
-            f'clip-path="url(#{clip})" opacity="0.6" xlink:href="{array_uri(colored_slice_rgb(MIDDLE + 4 * k))}"/>'
-            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" rx="0.9" fill="none" '
-            f'stroke="#8d8d96" stroke-width="0.15"/>'
-        )
-    tx, ty = slice_tile(drawing, x, cy, colored_slice_rgb(MIDDLE))
-    # the stack is drawn larger than the APG input, so its points are smaller in its own units
-    for point in apg_points():
-        px, py = slice_point(tx, ty, point)
-        px, py = np.clip(px, tx + 0.45, tx + SIZE - 0.45), np.clip(py, ty + 0.45, ty + SIZE - 0.45)
-        point_prompt(drawing, px, py, r=0.25)
 
 
 def rgba_uri(image):
@@ -2326,17 +2270,6 @@ def memory_bank(drawing, cx, cy, size=5.6, gap=0.7, step=14, squeeze=0.45, shear
     return x0, x1
 
 
-def apg_frame():
-    """The dashed frame of the APG stack (x0, y0, x1, y1), centered on the APG arrow above the prompt encoder, the
-    left edge of the stack and the center height of its front sheet."""
-    line_x, shift = PROMPT_ENCODER_X + PROMPT_ENCODER_W / 2, 3 * 0.85 * 9.0 / SIZE
-    apg_cy = INTER_Y + 9.6
-    width = 9.0 + shift
-    stack_x = line_x - width / 2
-    frame = (stack_x - 0.7, apg_cy - 4.5 - shift - 0.7, stack_x + width + 0.7, apg_cy + 4.5 + 0.7)
-    return frame, stack_x, apg_cy
-
-
 def draw_interactive_head(drawing, bus_x):
     """Draw the interactive band below the trunk: the prompts below the inputs, the prompt encoder below the image
     encoder, the memory attention that propagates a mask through volumes, and the mask decoder."""
@@ -2344,7 +2277,8 @@ def draw_interactive_head(drawing, bus_x):
     a_band(
         drawing, 0.0, y0, INTER_H, "Interactive segmentation", INTERACTIVE_BACKGROUND, y0 + INTER_H / 2, horizontal=True
     )
-    decoder_x = A_OUTPUT_X - 30.0
+    # the mask decoder stands close to the outputs, so that the arrows to them are short
+    decoder_x = A_OUTPUT_X - 18.5
     decoder_right = decoder_x + 13.5
     module(
         drawing, decoder_x, y0 + 1.5, decoder_right - decoder_x, INTER_H - 3.0, ["Mask", "decoder"], INTERACTIVE_STYLE
@@ -2362,9 +2296,6 @@ def draw_interactive_head(drawing, bus_x):
     drawing.text(split + 1.5, memory - 0.8, "3D", 1.3, color=SUBTEXT, anchor="start")
     module(drawing, memory_x, memory - 3.6, 26.0, 7.2, ["Memory attention"], INTERACTIVE_STYLE)
     flow_arrow(drawing, [(memory_x + 26.7, memory), (decoder_x - 0.7, memory)])
-    # the APG prompts of a volume take the memory path too: dashed lines next to it
-    apg = dict(color=TEXT, dash="0.9,0.5")
-    flow_arrow(drawing, [(memory_x + 26.7, memory + 1.0), (decoder_x - 0.7, memory + 1.0)], **apg)
     # the loop from the mask decoder through the memory bank into the memory attention
     loop_y, loop_x, bend = y0 + 0.72 * INTER_H, memory_x + 13.0, 2.0
     drawing.add(
@@ -2372,32 +2303,18 @@ def draw_interactive_head(drawing, bus_x):
         f'{fmt(loop_x)},{fmt(loop_y - bend)}V{fmt(memory + 5.4)}" fill="none" stroke="{ARROW}" stroke-width="0.25"/>'
     )
     flow_arrow(drawing, [(loop_x, memory + 5.5), (loop_x, memory + 4.2)])
-    # the dashed APG loop runs inside the solid loop, with the same round bend
-    dx, dy = loop_x + 1.0, loop_y - 1.0
-    drawing.add(
-        f'<path d="M{fmt(decoder_x - 0.3)},{fmt(dy)}H{fmt(dx + bend)}Q{fmt(dx)},{fmt(dy)} {fmt(dx)},{fmt(dy - bend)}'
-        f'V{fmt(memory + 5.5)}" fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-dasharray="0.9,0.5"/>'
-    )
-    flow_arrow(drawing, [(dx, memory + 5.5), (dx, memory + 4.2)], color=TEXT)
     memory_bank(drawing, (loop_x + decoder_x) / 2, loop_y)
     # prompts are placed on a 2D image, or on one slice of a volume, at the left
     row_2d, row_3d = y0 + A_ROW_2D, y0 + A_ROW_3D
     # the prompted volume sits lower, in the room at the bottom left of the band
     in_row_3d = row_3d + 3.0
     prompt = 12.5  # the size of the prompted image
-    # the prompted inputs move left into the room of the former vertical band title
-    in_2d, in_3d = 3.0, 2.0
+    # the prompted inputs stand in the column of the inputs above them, centred on the same vertical line
+    column = 15.4
+    in_2d, in_3d = (column - prompt) / 2, (column - 1.2 * prompt) / 2
     scaled(drawing, prompt / SIZE, slice_prompted, in_2d, row_2d)
     place_render(drawing, render_prompted_slice(), in_3d, in_row_3d, 1.2 * prompt)
     encoder_x, encoder_y, elbow = PROMPT_ENCODER_X, y0 + INTER_H / 2, 23.5
-    # the APG prompts: a dashed frame on the APG arrow, so that both read as one unit
-    (fx0, fy0, fx1, fy1), stack_x, apg_cy = apg_frame()
-    scaled(drawing, 9.0 / SIZE, slice_apg_sheets, stack_x, apg_cy)
-    flow_arrow(drawing, [((fx0 + fx1) / 2, fy1), ((fx0 + fx1) / 2, encoder_y - 5.0 - 0.7)], color=TEXT, dash="0.9,0.5")
-    drawing.add(
-        f'<rect x="{fmt(fx0)}" y="{fmt(fy0)}" width="{fmt(fx1 - fx0)}" height="{fmt(fy1 - fy0)}" rx="1.0" '
-        f'fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-dasharray="0.9,0.5"/>'
-    )
     module(drawing, encoder_x, encoder_y - 5.0, PROMPT_ENCODER_W, 10.0, ["Prompt", "encoder"], INTERACTIVE_STYLE)
     inputs = ((in_2d + 0.6 + prompt, row_2d, encoder_y - 2.0), (in_3d + 0.6 + 1.2 * prompt, in_row_3d, encoder_y + 2.0))
     for start, row, end in inputs:
@@ -2405,37 +2322,10 @@ def draw_interactive_head(drawing, bus_x):
     # the prompt embeddings run below the memory to the mask decoder
     lane = y0 + INTER_H - 2.5
     flow_arrow(drawing, [(encoder_x + 8.5, encoder_y + 5.6), (encoder_x + 8.5, lane), (decoder_x - 0.7, lane)])
-    # the APG prompts take the same way to the mask decoder
-    apg_lane = lane - 1.0
-    flow_arrow(
-        drawing, [(encoder_x + 9.5, encoder_y + 5.6), (encoder_x + 9.5, apg_lane), (decoder_x - 0.7, apg_lane)],
-        color=TEXT, dash="0.9,0.5"
-    )
-    # the outputs in two rows: promptable segmentation on top, APG below
-    tile, width_3d = 10.5, 12.0
-    # the outputs keep to the right edge, so that the arrows from the mask decoder get room
-    x_3d = A_W - width_3d - 0.3
-    x_2d = x_3d - tile - 2.5
-    # the interactive outputs: the 2D output left of the 3D output
-    row = row_2d
-    flow_arrow(drawing, [(decoder_right + 0.7, row), (x_2d - 0.6, row)])
-    scaled(drawing, tile / SIZE, slice_interactive, x_2d, row)
-    height = place_render(drawing, render_neuron(), x_3d, row, width_3d)
-    top, bottom = row - max(tile, height) / 2, row + max(tile, height) / 2 + 2.0
-    drawing.text((x_2d + x_3d + width_3d) / 2, top - 1.0, "Interactive segmentation", 1.3, weight="bold", color=SUBTEXT)
-    drawing.text(x_2d + tile / 2, bottom, "2D", 1.5, color=SUBTEXT)
-    drawing.text(x_3d + width_3d / 2, bottom, "3D", 1.5, color=SUBTEXT)
-    # the APG output: one stack of slices, as the APG input
-    row, stack = row_3d + 3.5, 13.0
-    shift = 3 * 0.85 * stack / SIZE
-    x_stack = (x_2d + A_W - 0.3) / 2 - (stack + shift) / 2
-    flow_arrow(drawing, [(decoder_right + 0.7, row), (x_stack - 0.6, row)], color=TEXT, dash="0.9,0.5")
-    scaled(drawing, stack / SIZE, slice_apg_output_sheets, x_stack, row)
-    drawing.text(
-        x_stack + (stack + shift) / 2, row - stack / 2 - shift - 1.0, "APG: automatic segmentation", 1.3, weight="bold",
-        color=SUBTEXT
-    )
-    drawing.text(x_stack + stack / 2, row + stack / 2 + 2.0, "2D / 3D", 1.5, color=SUBTEXT)
+    # the outputs in the output column, the 2D output above the 3D output, as in the automatic band
+    x2, x3 = outputs(drawing, slice_interactive, interactive_3d_render, y0, row_2d=A_ROW_2D, row_3d=A_ROW_3D)
+    for row, end in ((row_2d, x2), (row_3d, x3)):
+        flow_arrow(drawing, [(decoder_right + 0.7, row), (end - 1.0, row)])
 
 
 def draw_automatic_head(drawing, bus_x, encoder_box):
@@ -2459,29 +2349,36 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     )
     drawing.text(x0 + 1.5, A_HEADER_Y, "Segmentation decoder", 2.12, weight="bold", anchor="start")
     # the blocks of the U-Net decoder in a row, from the embedding at stride 16 to the full resolution
-    pad, marker, drop, dash = 2.2, 1.25, 3.8, "0.35,0.3"
-    gap = (x1 - x0 - 2 * pad - sum(w + 0.7 * d for w, _, d in STAGES)) / (len(STAGES) - 1)
-    flow_arrow(drawing, [(bus_x, cy), (x0 + pad - 0.7, cy)])
+    # the blocks start a little further in on the left: the name of the encoder features needs the room above them
+    pad, pad_left, z_layer = 2.2, 3.2, 0.42
+    # darker than the outline of the blocks, so that the pale layer stands out
+    z_edge = mix(edge, "#000000", 0.4)
+    gap = (x1 - x0 - pad_left - pad - sum(w + 0.7 * d for w, _, d in STAGES)) / (len(STAGES) - 1)
+    flow_arrow(drawing, [(bus_x, cy), (x0 + pad_left - 0.7, cy)])
     drawing.text(x0 - 0.6, cy - 0.8, "1/16", 1.2, color=SUBTEXT, anchor="end")
-    x, tops = x0 + pad, []
+    x, tops = x0 + pad_left, []
     for k, (w, h, d) in enumerate(STAGES):
         # the middle of the top face, where the skip features enter the block
         tops.append((x + w / 2 + 0.35 * d, cy - h / 2))
+        left = x
         x = feature_map(drawing, x, cy, w, h, d, AUTOMATIC_STYLE)
         if k == len(STAGES) - 1:
             break
-        # an image passes from block to block; in a volume each block but the last also mixes along z
-        mx = x + gap / 2
-        flow_arrow(drawing, [(x + 0.25, cy), (x + gap - 0.3, cy)], head=0.5, width=0.2)
+        # in a volume each block but the last ends with a convolution along z: a thin pale layer on the right
+        # face of the block, as its last layer
+        sx, sy, dx, dy = left + w, cy - h / 2 + 0.25 * d, 0.7 * d, -0.5 * d
         drawing.add(
-            f'<path d="M{fmt(x + 0.8)},{fmt(cy)}V{fmt(cy + drop)}H{fmt(mx - marker)}'
-            f'M{fmt(mx + marker)},{fmt(cy + drop)}H{fmt(x + gap - 0.8)}V{fmt(cy)}" fill="none" stroke="{ARROW}" '
-            f'stroke-width="0.2" stroke-linejoin="round" stroke-dasharray="{dash}"/>'
-            f'<circle cx="{fmt(mx)}" cy="{fmt(cy + drop)}" r="{fmt(marker)}" fill="#ffffff" stroke="{edge}" '
-            'stroke-width="0.22"/>'
+            f'<path d="M{fmt(sx)},{fmt(sy)}l{fmt(dx)},{fmt(dy)}h{fmt(z_layer)}l{fmt(-dx)},{fmt(-dy)}Z" '
+            f'fill="{Z_LAYER_FILL}"/>'
+            f'<path d="M{fmt(sx + z_layer)},{fmt(sy)}l{fmt(dx)},{fmt(dy)}v{fmt(h)}l{fmt(-dx)},{fmt(-dy)}Z" '
+            f'fill="{mix(Z_LAYER_FILL, edge, 0.25)}"/>'
+            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(z_layer)}" height="{fmt(h)}" fill="{Z_LAYER_FILL}"/>'
+            f'<path d="M{fmt(sx)},{fmt(sy)}h{fmt(z_layer)}v{fmt(h)}h{fmt(-z_layer)}ZM{fmt(sx)},{fmt(sy)}'
+            f'l{fmt(dx)},{fmt(dy)}h{fmt(z_layer)}l{fmt(-dx)},{fmt(-dy)}M{fmt(sx + z_layer + dx)},{fmt(sy + dy)}'
+            f'v{fmt(h)}l{fmt(-dx)},{fmt(-dy)}" fill="none" stroke="{z_edge}" stroke-width="0.15" '
+            'stroke-linejoin="round"/>'
         )
-        # darker than the outline, for a contrast above 4.5 on white
-        drawing.text(mx, cy + drop + 0.5, "Z", 0.85, weight="bold", color=mix(edge, "#000000", 0.4))
+        flow_arrow(drawing, [(x + z_layer + 0.25, cy), (x + gap - 0.3, cy)], head=0.5, width=0.2)
         x += gap
     decoder_end = x
     # the skip features above the blocks: the encoder features at stride 8 and 4, the image stem at stride 2 and 1
@@ -2503,32 +2400,36 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     )
     for tx, (_, _, side_top) in zip(enter, sides):
         flow_arrow(drawing, [(tx, rail), (tx, side_top - 0.2)], head=0.5, width=0.2)
-    for k, word in enumerate(("encoder", "features")):
-        drawing.text(x0 + 1.5, rail + 1.8 + 1.5 * k, word, 1.2, color=SUBTEXT, anchor="start")
+    drawing.text(x0 + 0.9, rail + 1.8, "encoder features", 1.2, color=SUBTEXT, anchor="start")
     # the encoder has no features above stride 4: convolutions on the input itself give the last two skips; the
     # second one halves the resolution. The input stands above them as a slice with faint further slices behind
     # it: an image, or the slices of a volume, which pass one by one
-    stem_x, tile, shift = tops[4][0], 3.4, 0.45
+    stem_x, tile, shift = tops[4][0], 3.6, 0.75
     tile_cy = top + 0.5 + 2 * shift + tile / 2
     for k in (2, 1, 0):
         start = len(drawing.body)
+        sheet_x, sheet_cy = stem_x - tile / 2 + (k - 1) * shift, tile_cy - k * shift
         scaled(
-            drawing, tile / SIZE, lambda d, x, cy: slice_tile(d, x, cy, em_slice(MIDDLE + 18 * k)),
-            stem_x - tile / 2 + (k - 1) * shift, tile_cy - k * shift
+            drawing, tile / SIZE, lambda d, x, cy: slice_tile(d, x, cy, em_slice(MIDDLE + 18 * k)), sheet_x, sheet_cy
+        )
+        # every sheet has an outline, so that the slices behind the first one show as a stack
+        drawing.add(
+            f'<rect x="{fmt(sheet_x)}" y="{fmt(sheet_cy - tile / 2)}" width="{fmt(tile)}" height="{fmt(tile)}" '
+            f'rx="{fmt(0.9 * tile / SIZE)}" fill="none" stroke="{SLICE_STYLE[1]}" stroke-width="0.12"/>'
         )
         if k > 0:
             sheet = "".join(drawing.body[start:])
             del drawing.body[start:]
-            drawing.add(f'<g opacity="{fmt(0.75 - 0.25 * k)}">{sheet}</g>')
+            drawing.add(f'<g opacity="{fmt(0.95 - 0.15 * k)}">{sheet}</g>')
     flow_arrow(drawing, [(stem_x, tile_cy + tile / 2 + 0.2), (stem_x, sides[3][2] - 0.2)], head=0.5, width=0.2)
     flow_arrow(drawing, [(sides[3][0] - 0.3, skip_cy), (sides[2][1] + 0.3, skip_cy)], head=0.5, width=0.2)
-    # the key of the dashed path: the convolution along z is applied only in 3D
+    # the key of the pale layers: the convolution along z is applied only in 3D
     ky = bottom - 1.1
     drawing.add(
-        f'<path d="M{fmt(x0 + 1.2)},{fmt(ky - 0.45)}H{fmt(x0 + 4.2)}" fill="none" stroke="{ARROW}" '
-        f'stroke-width="0.22" stroke-dasharray="{dash}"/>'
+        f'<rect x="{fmt(x0 + 2.1)}" y="{fmt(ky - 1.75)}" width="0.75" height="2.4" fill="{Z_LAYER_FILL}" '
+        f'stroke="{z_edge}" stroke-width="0.15"/>'
     )
-    drawing.text(x0 + 4.8, ky, "3D only: Z = convolution along z", 1.3, color=SUBTEXT, anchor="start")
+    drawing.text(x0 + 4.8, ky, "convolution along z, 3D only", 1.3, color=SUBTEXT, anchor="start")
     # the outputs of the decoder, computed with the training targets of micro-sam; z only exists in volumes
     maps_2d = decoder_maps()[0]
     names = ["foreground", "boundary", "x-distance", "y-distance", "z-distance"]
@@ -2561,33 +2462,9 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     flow_arrow(drawing, [(branch, cy), (branch, row_2d), (mx - 0.7, row_2d)])
     flow_arrow(drawing, [(branch, cy), (branch, row_3d - block / 2 - 0.6)])
     x2, x3 = outputs(drawing, slice_automatic, automatic_3d_render, 0.0, row_2d=row_2d, row_3d=row_3d)
-    # AIS post-processes the maps; APG makes prompts from them for the interactive branch
+    # the maps are post-processed into the instance segmentation
     for row, start, end in ((row_2d, maps_end, x2), (row_3d, row_end, x3)):
         flow_arrow(drawing, [(start + 0.5, row), (end - 1.0, row)])
-    drawing.text((maps_end + x2) / 2 - 0.4, row_2d - 1.0, "AIS", 1.15, weight="bold", color=SUBTEXT)
-    apg_x = maps_end + 1.6
-    gap_y = AUTO_BAND_H + A_BAND_GAP / 2
-    target_x = PROMPT_ENCODER_X + PROMPT_ENCODER_W / 2
-    # the arrow ends on the top of the dashed frame of the APG stack (see 'apg_frame')
-    target_y = apg_frame()[0][1]
-    # the APG path touches the arrows to both outputs; it is drawn after the interactive band
-    return [(apg_x, row_2d), (apg_x, gap_y), (target_x, gap_y), (target_x, target_y)], [row_2d, row_3d]
-
-
-def draw_apg(drawing, points, taps):
-    """The dashed APG path from the decoder maps down to the prompt encoder, with its name along the line between
-    the arrows to the 2D and the 3D output."""
-    # darker than the other arrows, without a head: it runs into the frame of the APG stack
-    line = "M" + "L".join(f"{fmt(px)},{fmt(py)}" for px, py in points)
-    drawing.add(
-        f'<path d="{line}" fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-linejoin="round" '
-        'stroke-dasharray="0.9,0.5"/>'
-    )
-    apg_x = points[0][0]
-    for y in taps:
-        drawing.add(f'<circle cx="{fmt(apg_x)}" cy="{fmt(y)}" r="0.55" fill="{TEXT}"/>')
-    # the name runs along the dashed line between the two taps, as AIS names its arrow
-    drawing.text(apg_x - 0.7, (taps[0] + taps[1]) / 2, "APG", 1.3, weight="bold", color=SUBTEXT, rotate=-90)
 
 
 def fetch_python_logo(path, url=PYTHON_LOGO_URL):
@@ -3081,9 +2958,8 @@ def build_panel_a(width=A4_WIDTH):
     stays between MIN_TEXT and MAX_TEXT in print)."""
     drawing = Drawing(text_scale=A_TEXT_SCALE, scale=width / A_W)
     bus_x, encoder_box = draw_trunk(drawing)
-    apg_path, apg_taps = draw_automatic_head(drawing, bus_x, encoder_box)
+    draw_automatic_head(drawing, bus_x, encoder_box)
     draw_interactive_head(drawing, bus_x)
-    draw_apg(drawing, apg_path, apg_taps)
     w3 = (SIZE + 3.5) * A_SCALE
     drawing.text(A_OUTPUT_X + w3 / 2, A_HEADER_Y, "Output", 2.12, weight="bold")
     body = f'<g transform="scale({fmt(width / A_W)})">{"".join(drawing.body)}</g>'
@@ -3148,7 +3024,7 @@ def correction_badge(drawing, x, y, label_dy=4.2):
 # the rows of panel c: the name, the interactive items and the automatic items
 C_ROWS = [
     ("Segmentation", ["interactive_2d", "interactive_3d"], ["automatic_2d", "automatic_3d"]),
-    ("Tracking", ["interactive_2dt"], ["automatic_2dt", "automatic_3dt"]),
+    ("Tracking", ["interactive_2dt", "interactive_3dt"], ["automatic_2dt", "automatic_3dt"]),
     (
         "Classification", ["pixel_classification", "object_classification"],
         ["automatic_batch", "automatic_batch_objects"]
