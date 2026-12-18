@@ -108,13 +108,22 @@ The results are in `<OUT>/nc_ratio/`:
 | `nc_ratio_cells.tsv` | one row per cell and time point: volumes (voxels), N/C ratio, track id, `outlier` (empty for the cells in the ratio) |
 | `nuclei.tsv` | one row per object of the nucleus segmentation: track, volume, cell, `chromatin` (changed by the post-processing) |
 | `nc_ratio_summary.tsv`, `cell_counts.tsv` | median, quartiles and mean of the N/C ratio and the cell numbers per time point |
+| `nc_ratio.png` | the N/C ratio and the cell numbers over time (of `analyze_huisken_nc_ratio_2p5min.py`) |
+
+`plot_huisken_lineage_nc_ratio_2p5min.py` saves its plots in `<OUT>/plots/`:
+
+| File | Content |
+|---|---|
 | `nc_ratio.png` | the N/C ratio and the cell numbers over time |
-| `lineage_tree.png`, `lineage_cycles.png` | the N/C ratio on the lineage and over the cell cycle per generation |
+| `lineage_tree.png` | the N/C ratio on the lineage |
+| `lineage_cycles.png` | the N/C ratio and the volumes over the cell cycle, colored by generation |
 
 ```
 python analyze_huisken_nc_ratio_2p5min.py  # the tables and nc_ratio.png; --plot for the filters and the plot only
-python plot_huisken_lineage_nc_ratio_2p5min.py  # lineage_tree.png
-python plot_huisken_lineage_nc_ratio_2p5min.py --cycles  # lineage_cycles.png
+python plot_huisken_lineage_nc_ratio_2p5min.py  # the plots in <OUT>/plots
+# The same plots from the copy of the results, in ../results/platynereis-tracking/plots:
+python plot_huisken_lineage_nc_ratio_2p5min.py --result_dir ../results/platynereis-tracking/nc_ratio \
+    --tracks ../results/platynereis-tracking/nuclei_tracks_fixed.h5
 ```
 
 State of 2026-12-04: the analysis and its filters were checked and accepted. The median N/C ratio rises from 0.20

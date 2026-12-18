@@ -9,13 +9,16 @@ The objects of the attribute 'excluded' of the export are not full nuclei or cel
 are in the table with the column 'excluded' ('nucleus and cell' or 'nucleus'), but they are not part of the
 histogram and the summary: without a full nucleus the ratio of a cell is not valid, also if the cell is a full cell.
 
-Outputs, in NC_RATIO_DIR:
-- nc_ratio.csv: one row per cell, with the columns of compute_nc_ratio and 'excluded'.
-- nc_ratio_histogram.png: the histogram of the N/C ratio of the cells that are not excluded.
+Outputs:
+- nc_ratio.csv in --result_dir (by default NC_RATIO_DIR): one row per cell, with the columns of compute_nc_ratio and
+  'excluded'.
+- nc_ratio_histogram.png in --plot_dir (by default the folder 'plots' in --result_dir): the histogram of the N/C ratio
+  of the cells that are not excluded.
 
 Example:
     python compute_beghin_em_nc_ratio.py  # the table and the plot
     python compute_beghin_em_nc_ratio.py --plot  # only the plot, from the saved table
+    python compute_beghin_em_nc_ratio.py --plot --result_dir ../results/spheroids-em  # the plot of a copy of the table
 """
 import os
 import sys
@@ -33,8 +36,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pard
 from nc_ratio import compute_nc_ratio  # noqa: E402
 
 NC_RATIO_DIR = os.path.join(explore.VOLUME_PREDICTION_DIR, "nc_ratio")
-TABLE_PATH = os.path.join(NC_RATIO_DIR, "nc_ratio.csv")
-PLOT_PATH = os.path.join(NC_RATIO_DIR, "nc_ratio_histogram.png")
+TABLE_NAME, PLOT_NAME = "nc_ratio.csv", "nc_ratio_histogram.png"
 VOLUME_COLUMNS = ("cell_volume", "nucleus_volume", "cytoplasm_volume")
 BIN_WIDTH = 0.025
 
@@ -111,11 +113,14 @@ def main():
     parser.add_argument("--level", type=int, default=0, help="The scale level of the export, by default s0.")
     parser.add_argument("--num_workers", type=int, default=1)
     parser.add_argument("--plot", action="store_true", help="Only plot, from the saved table.")
-    parser.add_argument("--output_dir", default=NC_RATIO_DIR)
+    parser.add_argument("--result_dir", default=NC_RATIO_DIR, help="The folder of the table.")
+    parser.add_argument("--plot_dir", help="The folder for the plot, by default 'plots' in --result_dir.")
     args = parser.parse_args()
 
-    os.makedirs(args.output_dir, exist_ok=True)
-    table_path = os.path.join(args.output_dir, os.path.basename(TABLE_PATH))
+    plot_dir = args.plot_dir or os.path.join(args.result_dir, "plots")
+    os.makedirs(args.result_dir, exist_ok=True)
+    os.makedirs(plot_dir, exist_ok=True)
+    table_path = os.path.join(args.result_dir, TABLE_NAME)
     if args.plot:
         table = pd.read_csv(table_path, keep_default_na=False, na_values=["nan", "NaN"])
     else:
@@ -123,7 +128,7 @@ def main():
         table.to_csv(table_path, index=False)
         print(f"Table: {table_path}")
     print_summary(table)
-    plot_histogram(table, os.path.join(args.output_dir, os.path.basename(PLOT_PATH)))
+    plot_histogram(table, os.path.join(plot_dir, PLOT_NAME))
 
 
 if __name__ == "__main__":
