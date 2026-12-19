@@ -715,8 +715,8 @@ class TestAutoSegVolumeDispatch:
         # Duck-typed stand-in so we exercise the '__call__' dispatch without instantiating a QWidget.
         widget = SimpleNamespace(
             _viewer=viewer, mode="sparse", volumetric=True, apply_to_volume=apply_to_volume,
-            with_decoder=True, _is_tracking=False, _run_unisam2=fake_run,
-            _run_settings=lambda ndim: {"mode": "sparse"},
+            with_decoder=True, _is_tracking=False, _run_ais=fake_run,
+            _run_settings=lambda: {"mode": "sparse"},
             segmentation_finished=SimpleNamespace(emit=lambda: calls.update(finished=True)),
         )
         widget._show_segmentation = lambda seg, z: AutoSegmentWidget._show_segmentation(widget, seg, z)
@@ -835,7 +835,7 @@ class TestAutoSegStatePersistence:
         }
         raw = np.zeros((16, 16), dtype="uint8")
         results = [
-            AutoSegmentWidget._run_unisam2(
+            AutoSegmentWidget._run_ais(
                 widget, state, raw, ndim=2, z=None,
                 settings={**settings, "postproc": {"min_size": min_size, "density_threshold": 0.5}},
             )
@@ -1040,8 +1040,8 @@ def test_tracking_progress_counts_the_frames(monkeypatch, run_jobs_inline):
 
     widget = SimpleNamespace(
         mode="sparse", _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
-        _get_prediction=predict, _run_unisam2=segment,
-        _run_settings=lambda ndim: {"mode": "sparse"},
+        _get_prediction=predict, _run_ais=segment,
+        _run_settings=lambda: {"mode": "sparse"},
         _empty_tracking_warning=lambda: None,
     )
     _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)

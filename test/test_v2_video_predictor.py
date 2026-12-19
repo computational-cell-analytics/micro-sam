@@ -489,7 +489,7 @@ def test_the_encoder_stays_in_fp32_outside_mps():
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Needs Apple silicon.")
 def test_the_encoder_runs_in_fp16_on_mps():
-    """The encoder is converted in place, because the UniSAM2 decoder shares it."""
+    """The encoder is converted in place, because the segmentation decoder shares it."""
     from micro_sam.v2.util import _use_half_precision_encoder, autocast
 
     encoder = _tiny_image_encoder().to("mps")

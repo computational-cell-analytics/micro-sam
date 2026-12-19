@@ -38,7 +38,7 @@ def _precision_device(device: Device = None) -> torch.device:
 
 
 def autocast_dtype(device: Device = None) -> Optional[torch.dtype]:
-    """The dtype SAM2 and UniSAM2 inference runs in on a device.
+    """The dtype that the inference of SAM2 and of the segmentation decoder runs in on a device.
 
     MPS runs fp16: it makes the encoder and the propagation up to 2x faster, and it keeps the decoding
     of 3d volumes inside the unified memory.
@@ -139,7 +139,7 @@ class _HalfPrecisionImageEncoder(ImageEncoder):
 def _use_half_precision_encoder(model: torch.nn.Module) -> None:
     """Convert the image encoder of a SAM2 model on MPS to fp16 weights, which are faster than autocast there.
 
-    The encoder is changed in place, because the UniSAM2 decoder shares it. Use this for inference only.
+    The encoder is changed in place, because the segmentation decoder shares it. Use this for inference only.
 
     Args:
         model: The SAM2 model. It is not changed on other devices.
@@ -256,6 +256,30 @@ DEFAULT_HALO = (128, 128)
 DECODER_Z_BLOCK = 10
 DECODER_Z_HALO = 2
 
+
+def clamp_z_blocking(n_slices: int, z_block: Optional[int] = None, z_halo: Optional[int] = None) -> Tuple[int, int]:
+    """Get the Z block and the Z halo for a volume with `n_slices` slices.
+
+    Args:
+        n_slices: The number of slices of the volume.
+        z_block: The number of slices per block. Defaults to `DECODER_Z_BLOCK`.
+        z_halo: The number of slices on each side of a block. Defaults to `DECODER_Z_HALO`.
+
+    Returns:
+        The Z block, at most `n_slices`.
+        The Z halo. It is 0 if one block holds the full volume.
+
+    Raises:
+        ValueError: If `z_block` is not positive or `z_halo` is negative.
+    """
+    z_block = DECODER_Z_BLOCK if z_block is None else int(z_block)
+    z_halo = DECODER_Z_HALO if z_halo is None else int(z_halo)
+    if z_block < 1 or z_halo < 0:
+        raise ValueError(f"z_block must be positive and z_halo must not be negative, got {z_block}, {z_halo}.")
+    z_block = min(z_block, int(n_slices))
+    return z_block, (z_halo if z_block < n_slices else 0)
+
+
 # Encoder batch size per free-VRAM band in GiB, then per backbone, measured end to end. A device
 # uses the largest band it reaches, see BAND_TOLERANCE.
 VRAM_BATCH_SIZES = {
@@ -306,6 +330,22 @@ def _free_vram_gib(device):
     if device.type != "cuda" or not torch.cuda.is_available():
         return None
     return torch.cuda.mem_get_info(device)[0] / 1024 ** 3
+
+
+def _free_memory_gib(device):
+    """The free memory of a device in GiB, or None if it cannot be read.
+
+    This is the free VRAM for a CUDA device. The CPU and MPS use the system memory, so for them it is
+    the available system memory.
+    """
+    device = torch.device(device)
+    if device.type == "cuda":
+        return _free_vram_gib(device)
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 1024 ** 3
+    except Exception:
+        return None
 
 
 def recommend_batch_size(model_type, device, n_jobs=None, reserved_gib=0.0):
@@ -371,6 +411,26 @@ def tiling_is_turned_off(value):
     return value is not None and len(value) > 0 and all(int(entry) == 0 for entry in value)
 
 
+def check_tile_shape(tile_shape, name: str = "tile_shape") -> None:
+    """Check that the in-plane entries of a tile shape or of a block shape are multiples of 8.
+
+    Parallel workers write the decoder predictions and the intermediate results of the post-processing,
+    one tile or block each. The chunks of these containers are thus divisors of the tile shape. A multiple
+    of 8 has a divisor of a suitable size. A prime tile shape, for example, only allows chunks of one pixel.
+
+    Args:
+        tile_shape: The tile shape or block shape, (y, x) or (z, y, x). None and all zeros are not checked.
+        name: The name of the parameter for the error message.
+
+    Raises:
+        ValueError: If an in-plane entry is not a multiple of 8.
+    """
+    if tile_shape is None or tiling_is_turned_off(tile_shape):
+        return
+    if any(int(entry) % 8 != 0 for entry in tuple(tile_shape)[-2:]):
+        raise ValueError(f"The in-plane entries of '{name}' must be multiples of 8, got {tuple(tile_shape)}.")
+
+
 def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
     """Resolve the tiling settings for an entry point from the image shape and the embedding cache.
 
@@ -394,7 +454,7 @@ def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
         shape: The image shape without any channel axis. Either 2d (y, x) or 3d (z / t, y, x).
         tile_shape: The requested in-plane tile shape. If None, the tile shape of the cached
             embeddings is used, else the default tile shape for images exceeding the in-plane size
-            cutoff. All zeros turns tiling off.
+            cutoff. All zeros turns tiling off. The entries must be multiples of 8, see `check_tile_shape`.
         halo: The requested in-plane tile overlap. If None, the overlap of the cached embeddings is
             used, or the default overlap, since tiling without an overlap cuts objects at the tile
             borders.
@@ -405,7 +465,8 @@ def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
         The resolved halo, None if the embeddings are computed without tiling.
 
     Raises:
-        ValueError: If tiling is turned off with an all-zero tile shape but a real halo is given.
+        ValueError: If tiling is turned off with an all-zero tile shape but a real halo is given,
+            or if the requested tile shape is not a multiple of 8.
     """
     from micro_sam.util import read_cached_tiling
 
@@ -416,6 +477,7 @@ def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
                 "be used. Set both to zero, or give a real tile shape."
             )
         return None, None
+    check_tile_shape(tile_shape)
 
     cached = read_cached_tiling(embedding_path) if tile_shape is None else None
     if cached is not None and cached[0] is not None:
@@ -448,7 +510,7 @@ DEFAULT_MODEL = "hvit_t_cells"
 
 # The Hiera-U decoder prediction for automatic segmentation: foreground probability, the three directed
 # distances and the object boundary, in this order. Inference supports only this layout.
-UNISAM2_OUTPUT_CHANNELS = 5
+DECODER_OUTPUT_CHANNELS = 5
 
 # The cells predictors use the v6 weights.
 FINETUNED_URLS = {
@@ -940,7 +1002,9 @@ def _write_normalization_bounds(f, norm_bounds):
     ]
 
 
-def load_normalization_bounds(save_path: Union[str, os.PathLike]) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+def load_normalization_bounds(
+    save_path: Union[str, os.PathLike], data_signature: Optional[str] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Load the normalization bounds of a volume from an embedding zarr.
 
     Pass them as `norm_bounds` to a later encoder pass for the same volume, so that it uses the same
@@ -948,6 +1012,8 @@ def load_normalization_bounds(save_path: Union[str, os.PathLike]) -> Optional[Tu
 
     Args:
         save_path: The path of the embedding zarr.
+        data_signature: The signature of the volume, see `micro_sam.util._compute_data_signature`.
+            If it is given, the bounds are loaded only if the embeddings belong to this volume.
 
     Returns:
         The (lower, upper) bounds. None if the zarr does not exist or holds no valid bounds.
@@ -957,6 +1023,8 @@ def load_normalization_bounds(save_path: Union[str, os.PathLike]) -> Optional[Tu
     from micro_sam.util import _open_embeddings
 
     attrs = _open_embeddings(save_path, mode="r").attrs
+    if data_signature is not None and attrs.get("data_signature") != data_signature:
+        return None
     stored = attrs.get("normalization_bounds")
     if stored is None:
         return None
@@ -1046,11 +1114,10 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=
     With a `target`, the segmentation decoder runs in the same pass as the encoder and its prediction
     is written to the target, see `micro_sam.v2.batched_inference._PredictionTarget`.
     """
+    from micro_sam.v2.batched_inference import _embedding_cache_is_complete
+
     # Check if the embeddings are already cached.
-    if save_path is not None and "original_size" in f.attrs:
-        # The decoder needs encoder features that the cache does not hold, so the encoder runs again.
-        if target is not None:
-            _compute_2d(input_, predictor, None, None, pbar_init, pbar_update, target=target)
+    if _embedding_cache_is_complete(f, save_path, tiled=False):
         # In this case we load the embeddings.
         features = f["features"][:]
         original_size = f.attrs["original_size"]
@@ -1256,7 +1323,7 @@ def precompute_image_embeddings(
             _write_normalization_bounds(f, norm_bounds)
 
     from micro_sam.util import handle_pbar
-    from micro_sam.v2.batched_inference import _compute_3d, _compute_tiled_2d, _compute_tiled_3d, _PredictionTarget
+    from micro_sam.v2.batched_inference import _compute_embeddings, _PredictionTarget
 
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
 
@@ -1271,28 +1338,11 @@ def precompute_image_embeddings(
         )
 
     resource = ImageEmbeddings({}, store=f, temporary_path=temporary_path, path=save_path)
-    if ndim == 2 and tile_shape is None:
-        embeddings = _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=target)
-    elif ndim == 2 and tile_shape is not None:
-        embeddings = _compute_tiled_2d(
-            input_, predictor, in_plane_tile_shape, in_plane_halo, f, save_path, pbar_init, pbar_update,
-            batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers, target=target,
-        )
-    elif ndim == 3 and tile_shape is None:
-        embeddings = _compute_3d(
-            input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_update,
-            batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers, norm_bounds=norm_bounds, target=target,
-        )
-    elif ndim == 3 and tile_shape is not None:
-        embeddings = _compute_tiled_3d(
-            input_, predictor, in_plane_tile_shape, in_plane_halo, f, save_path, pbar_init, pbar_update,
-            batch_size=batch_size, devices=devices, num_prefetch_workers=num_prefetch_workers,
-            num_write_workers=num_write_workers, norm_bounds=norm_bounds, target=target,
-        )
-    else:
-        raise ValueError(f"Invalid dimensionality {input_.ndim}, expect 2 or 3 dim data.")
+    embeddings = _compute_embeddings(
+        input_, predictor, ndim, in_plane_tile_shape, in_plane_halo, f, save_path, lazy_loading,
+        pbar_init, pbar_update, target=target, norm_bounds=norm_bounds, batch_size=batch_size, devices=devices,
+        num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+    )
 
     pbar_close()
     uses_store = tile_shape is not None or (ndim == 3 and lazy_loading)
@@ -1358,7 +1408,8 @@ def tile_size(tile_embeddings):
     from micro_sam.v2.transforms.resize import TileSize
 
     size = np.asarray(tile_embeddings.attrs["original_size"]).reshape(-1)[-2:]
-    return TileSize(size, tile_embeddings.attrs["padding"])
+    # Tiles of SAM1 and of the other feature models are clipped to the image, so they have no padding.
+    return TileSize(size, tile_embeddings.attrs.get("padding", ((0, 0), (0, 0))))
 
 
 def tile_features_in_image(features: np.ndarray, size) -> np.ndarray:

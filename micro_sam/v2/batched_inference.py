@@ -26,8 +26,7 @@ import torch
 from micro_sam.util import _create_dataset_without_data
 from .transforms.resize import get_preprocess_shape
 from .util import (
-    DECODER_Z_BLOCK, DECODER_Z_HALO, UNISAM2_OUTPUT_CHANNELS,
-    Devices, autocast, recommend_batch_size, to_float32, _free_vram_gib,
+    DECODER_OUTPUT_CHANNELS, Devices, autocast, clamp_z_blocking, recommend_batch_size, to_float32, _free_memory_gib,
 )
 from .normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, to_image
 
@@ -110,6 +109,47 @@ class _AtomicCounter:
         with self.lock:
             self.value -= 1
             return self.value
+
+
+class _PipelineState:
+    """The state that the workers of a pipeline share: the stop signal, the first error and the progress."""
+
+    def __init__(self) -> None:
+        self.stop_event = threading.Event()
+        self.progress_queue = queue.Queue()
+        self._error = None
+        self._lock = threading.Lock()
+
+    def record_error(self, exc: Exception) -> None:
+        """Keep the first error and stop all workers."""
+        with self._lock:
+            if self._error is None:
+                self._error = exc
+        self.stop_event.set()
+
+    def forward_progress(self, update_progress: Optional[Callable[[int], None]], block: bool) -> None:
+        """Send the progress that the workers reported to the callback. Call it on the calling thread.
+
+        Args:
+            update_progress: The callback for the progress, or None.
+            block: Whether to wait a short time for progress.
+        """
+        try:
+            increments = self.progress_queue.get(timeout=0.05 if block else 0)
+        except queue.Empty:
+            return
+        while True:
+            try:
+                increments += self.progress_queue.get_nowait()
+            except queue.Empty:
+                break
+        if update_progress is not None:
+            update_progress(increments)
+
+    def raise_error(self) -> None:
+        """Raise the first error of the workers, if there is one."""
+        if self._error is not None:
+            raise self._error
 
 
 @dataclass
@@ -369,18 +409,10 @@ def _run_batched_pipeline(
     # Sized to hold a full batch from every device: a consumer that cannot hand off all of its
     # predictions blocks mid-batch and idles the GPU until the writers catch up.
     output_queue = queue.Queue(maxsize=max(2 * sum(batch_sizes), 2 * num_write_workers, 2))
-    progress_queue = queue.Queue()
-    stop_event = threading.Event()
-    error_box = []
-    error_lock = threading.Lock()
+    state = _PipelineState()
+    stop_event, record_error = state.stop_event, state.record_error
     remaining_producers = _AtomicCounter(num_prefetch_workers)
     remaining_consumers = _AtomicCounter(len(model_devices))
-
-    def record_error(exc):
-        with error_lock:
-            if not error_box:
-                error_box.append(exc)
-        stop_event.set()
 
     def producer():
         try:
@@ -451,7 +483,7 @@ def _run_batched_pipeline(
                 write_fn(item.spec, item.data)
                 if update_progress is not None:
                     increment = 1 if progress_increment is None else int(progress_increment(item.spec))
-                    progress_queue.put(increment)
+                    state.progress_queue.put(increment)
         except _PipelineAborted:
             pass
         except Exception as exc:  # noqa
@@ -471,19 +503,6 @@ def _run_batched_pipeline(
     ]
     threads = [*writer_threads, *consumer_threads, *producer_threads]
 
-    def forward_progress(block):
-        increments = 0
-        try:
-            increments = progress_queue.get(timeout=0.05 if block else 0)
-        except queue.Empty:
-            return
-        while True:
-            try:
-                increments += progress_queue.get_nowait()
-            except queue.Empty:
-                break
-        update_progress(increments)
-
     try:
         for thread in threads:
             thread.start()
@@ -494,17 +513,16 @@ def _run_batched_pipeline(
             # The writer performs I/O off-thread, but UI progress callbacks must run on the calling
             # thread. Poll completed writes here instead of queuing Qt signals behind this wait.
             while any(thread.is_alive() for thread in threads):
-                forward_progress(block=True)
+                state.forward_progress(update_progress, block=True)
             for thread in threads:
                 thread.join()
-            forward_progress(block=False)
+            state.forward_progress(update_progress, block=False)
     finally:
         stop_event.set()
         for thread in threads:
             thread.join()
 
-    if error_box:
-        raise error_box[0]
+    state.raise_error()
 
 
 @contextlib.contextmanager
@@ -537,6 +555,8 @@ def _capture_encoder_output(model: torch.nn.Module):
 # The device memory of the decoder, measured on an A100 in bf16 for slices that fill the encoder input of
 # 1024 x 1024 pixels. The decoder is the same for each backbone. A slice with a shorter side needs less,
 # for example 0.41 GiB for 640 x 1024 pixels.
+# The estimate from these constants also holds for the CPU in fp32: the peak memory of the process for one
+# decoder call with 4, 8 and 14 slices is 4.9, 7.6 and 11.6 GiB (estimate with ENCODER_GIB: 4.8, 7.5 and 11.7).
 # One slice in a decoder call, with the copy of its encoder features and of its image for this call.
 DECODER_GIB_PER_SLICE = 0.63
 # The encoder features and the image of one slice in the window.
@@ -566,8 +586,9 @@ def resolve_z_blocking(
 
     The decoder processes a volume in blocks of `z_block` slices. Each block gets `z_halo` context slices
     on each side. The defaults are `DECODER_Z_BLOCK` and `DECODER_Z_HALO`, the values of the decoder training.
-    If `z_block` is None and a CUDA device has too little free memory for the default, the function
-    selects a smaller Z block.
+    If `z_block` is None and a device has too little free memory for the default, the function
+    selects a smaller Z block. The free memory is the free VRAM of a CUDA device and the available system
+    memory for the CPU and for MPS.
 
     Args:
         model: The SAM2 model. It selects the devices if `devices` is None.
@@ -584,25 +605,23 @@ def resolve_z_blocking(
         ValueError: If `z_block` is not positive or `z_halo` is negative.
     """
     select_block = z_block is None
-    z_block = DECODER_Z_BLOCK if z_block is None else int(z_block)
-    z_halo = DECODER_Z_HALO if z_halo is None else int(z_halo)
-    if z_block < 1 or z_halo < 0:
-        raise ValueError(f"z_block must be positive and z_halo must not be negative, got {z_block}, {z_halo}.")
+    z_block, z_halo = clamp_z_blocking(n_slices, z_block, z_halo)
+    if not select_block or n_slices <= SMALL_Z_BLOCK:
+        return z_block, z_halo
 
-    if select_block and n_slices > SMALL_Z_BLOCK:
-        required = _decoder_reservation_gib(min(z_block, n_slices) + 2 * z_halo) + ENCODER_GIB
-        free = [_free_vram_gib(device) for device in _resolve_devices(model, devices)]
-        if any(value is not None and value < required for value in free):
+    for device in _resolve_devices(model, devices):
+        required = _decoder_reservation_gib(z_block + 2 * z_halo) + ENCODER_GIB
+        free = _free_memory_gib(device)
+        if free is not None and free < required:
             warnings.warn(
-                f"The free GPU memory is below the estimate of {required:.1f} GiB for a Z block of {z_block} slices. "
+                f"The free memory of the device '{device}' ({free:.1f} GiB) is below the estimate of "
+                f"{required:.1f} GiB for a Z block of {z_block} slices. "
                 f"The decoder uses a Z block of {SMALL_Z_BLOCK} slices and a Z halo of {SMALL_Z_HALO} slices.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            z_block, z_halo = SMALL_Z_BLOCK, SMALL_Z_HALO
-
-    z_block = min(z_block, int(n_slices))
-    return z_block, (z_halo if z_block < n_slices else 0)
+            return clamp_z_blocking(n_slices, SMALL_Z_BLOCK, SMALL_Z_HALO)
+    return z_block, z_halo
 
 
 class _PredictionTarget:
@@ -638,10 +657,6 @@ class _PredictionTarget:
         self.z_halo = z_halo
         self.slice_wise = slice_wise
         self._decoders = {}
-
-    def reservation_gib(self, n_slices: int) -> float:
-        """Estimate the device memory in GiB that the encoder must leave free for the decoder."""
-        return _decoder_reservation_gib(n_slices)
 
     @contextlib.contextmanager
     def on_devices(self, devices: Sequence[torch.device]):
@@ -735,6 +750,18 @@ class _PredictionTarget:
         return results
 
 
+def tile_with_halo(tiling, halo: Sequence[int], tile_id: int) -> Tuple[slice, ...]:
+    """Get the slices of a tile or a block with its halo in the image, clipped to the image.
+
+    Args:
+        tiling: The tiling of the image, or the blocking of the volume.
+        halo: The overlap of the tiles, with one entry per axis of the tiling.
+        tile_id: The id of the tile.
+    """
+    outer = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
+    return tuple(slice(int(begin), int(end)) for begin, end in zip(outer.begin, outer.end))
+
+
 def padded_tile(
     tiling, tile_shape: Sequence[int], halo: Sequence[int], tile_id: int,
 ) -> Tuple[Tuple[slice, ...], Tuple[Tuple[int, int], ...], Tuple[slice, ...], Tuple[slice, ...]]:
@@ -758,9 +785,9 @@ def padded_tile(
         The inner block of the tile in the image.
         The inner block of the tile in the coordinates of the padded tile.
     """
-    block = tiling.get_block_with_halo(tile_id, list(halo))
-    outer = tuple(slice(int(begin), int(end)) for begin, end in zip(block.outer_block.begin, block.outer_block.end))
-    inner = tuple(slice(int(begin), int(end)) for begin, end in zip(block.inner_block.begin, block.inner_block.end))
+    outer = tile_with_halo(tiling, halo, tile_id)
+    block = tiling.get_block(tile_id)
+    inner = tuple(slice(int(begin), int(end)) for begin, end in zip(block.begin, block.end))
     padding = tuple(
         (clipped.start - (tile.start - int(overlap)), tile.start + int(size) + int(overlap) - clipped.stop)
         for clipped, tile, size, overlap in zip(outer, inner, tile_shape, halo)
@@ -906,21 +933,13 @@ def _run_stream_pipeline(
     for stream in streams:
         stream_queue.put(stream)
 
-    progress_queue = queue.Queue()
-    stop_event = threading.Event()
-    error_box = []
-    error_lock = threading.Lock()
+    state = _PipelineState()
+    stop_event, record_error = state.stop_event, state.record_error
     # The limit for the results that wait for a writer, so that a slow output slows the devices down
     # and the memory does not grow.
     write_slots = threading.Semaphore(max(2 * sum(batch_sizes), 2 * num_write_workers))
     prefetch_pool = ThreadPoolExecutor(max(1, int(num_prefetch_workers)), thread_name_prefix="sam2-producer")
     write_pool = ThreadPoolExecutor(num_write_workers, thread_name_prefix="sam2-writer")
-
-    def record_error(exc):
-        with error_lock:
-            if not error_box:
-                error_box.append(exc)
-        stop_event.set()
 
     def emit(write_fn, *args, steps=0):
         while not write_slots.acquire(timeout=0.2):
@@ -932,7 +951,7 @@ def _run_stream_pipeline(
                 if not stop_event.is_set():
                     write_fn(*args)
                     if steps:
-                        progress_queue.put(steps)
+                        state.progress_queue.put(steps)
             except Exception as exc:  # noqa
                 record_error(exc)
             finally:
@@ -1011,20 +1030,6 @@ def _run_stream_pipeline(
         except Exception as exc:  # noqa
             record_error(exc)
 
-    def forward_progress(block):
-        increments = 0
-        try:
-            increments = progress_queue.get(timeout=0.05 if block else 0)
-        except queue.Empty:
-            return
-        while True:
-            try:
-                increments += progress_queue.get_nowait()
-            except queue.Empty:
-                break
-        if update_progress is not None:
-            update_progress(increments)
-
     threads = [
         threading.Thread(target=consumer, args=(worker_id,), name=f"sam2-consumer-{worker_id}")
         for worker_id in range(len(model_devices))
@@ -1034,9 +1039,9 @@ def _run_stream_pipeline(
             thread.start()
         # Progress callbacks for a user interface must run on the calling thread.
         while any(thread.is_alive() for thread in threads):
-            forward_progress(block=True)
+            state.forward_progress(update_progress, block=True)
         write_pool.shutdown(wait=True)
-        forward_progress(block=False)
+        state.forward_progress(update_progress, block=False)
     finally:
         stop_event.set()
         for thread in threads:
@@ -1044,8 +1049,7 @@ def _run_stream_pipeline(
         prefetch_pool.shutdown(wait=True, cancel_futures=True)
         write_pool.shutdown(wait=True, cancel_futures=True)
 
-    if error_box:
-        raise error_box[0]
+    state.raise_error()
 
 
 def _clear_group(group) -> None:
@@ -1053,8 +1057,22 @@ def _clear_group(group) -> None:
         del group[key]
 
 
-def _embedding_cache_complete(features, root) -> bool:
-    return bool(features.attrs.get("complete", "input_size" in root.attrs))
+def _embedding_cache_is_complete(root, save_path: Optional[Union[str, os.PathLike]], tiled: bool) -> bool:
+    """Check if the store at `save_path` holds the complete embeddings, so that they are loaded and not computed.
+
+    Args:
+        root: The zarr container of the embeddings, or None.
+        save_path: The path of the container, or None for a container in memory.
+        tiled: Whether the embeddings are tiled.
+    """
+    if root is None or save_path is None:
+        return False
+    if not tiled:
+        return "original_size" in root.attrs
+    if "features" not in root:
+        return False
+    features = root["features"]
+    return "shape" in features.attrs and bool(features.attrs.get("complete", "input_size" in root.attrs))
 
 
 # The largest encoder batch. In half precision on CUDA, the image encoder fails with
@@ -1169,13 +1187,6 @@ def _compute_tiled_2d(
     from bioimage_cpp.utils import Blocking
     from micro_sam.v2.util import _write_embedding_signature
 
-    def compute_prediction_only():
-        return _compute_tiled_2d(
-            input_, predictor, tile_shape, halo, None, None, pbar_init, pbar_update, batch_size=batch_size,
-            devices=devices, num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
-            target=target,
-        )
-
     store = root is not None
     embeddings = None
     if store:
@@ -1184,9 +1195,7 @@ def _compute_tiled_2d(
         embeddings = {
             "features": features, "high_res_feats": high_res_group, "input_size": None, "original_size": None,
         }
-        if save_path is not None and "shape" in features.attrs and _embedding_cache_complete(features, root):
-            if target is not None:
-                compute_prediction_only()
+        if _embedding_cache_is_complete(root, save_path, tiled=True):
             return embeddings
 
         _clear_group(features)
@@ -1201,7 +1210,8 @@ def _compute_tiled_2d(
         features.attrs["complete"] = False
 
     pbar_init(n_tiles, "Compute Image Embeddings 2D tiled" if store else "Predict tiles")
-    reserved_gib = 0.0 if target is None else target.reservation_gib(MAX_DECODER_IMAGES)
+    # The decoder runs in the same pass, so the encoder leaves its memory free.
+    reserved_gib = 0.0 if target is None else _decoder_reservation_gib(MAX_DECODER_IMAGES)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, n_tiles, batch_size, devices, reserved_gib=reserved_gib,
     )
@@ -1370,23 +1380,108 @@ def _load_feature_levels(group, lazy_loading: bool) -> List:
 
 
 def _prepare_volume_decoding(
-    predictor, target: _PredictionTarget, n_slices: int, n_tiles: int, devices: Devices,
-) -> Tuple[List[torch.device], List[_Stream], float]:
-    """Set the Z blocking of the target for a volume and split the volume into streams.
+    predictor, target: Optional[_PredictionTarget], n_slices: int, n_tiles: int, devices: Devices,
+) -> Tuple[Devices, Optional[List[_Stream]], float]:
+    """Prepare the decoding for a volume: the devices, the streams and the memory of the decoder.
+
+    For a target with Z blocks, the function sets the Z blocking of the target and splits the volume
+    into streams. Without a target and for a slice-wise target there are no streams.
 
     Returns:
         The devices for the inference.
-        The streams.
+        The streams, or None if the slices are independent jobs.
         The device memory in GiB that the encoder must leave free for the decoder.
     """
+    if target is None:
+        return devices, None, 0.0
+    if target.slice_wise:
+        return devices, None, _decoder_reservation_gib(MAX_DECODER_IMAGES)
     model = getattr(predictor, "model", predictor)
     resolved_devices = _resolve_devices(model, devices)
     target.z_block, target.z_halo = resolve_z_blocking(
         model, n_slices, target.z_block, target.z_halo, resolved_devices,
     )
     streams = _z_streams(n_slices, target.z_block, target.z_halo, n_tiles, len(resolved_devices))
-    reserved_gib = target.reservation_gib(min(n_slices, target.z_block + 2 * target.z_halo))
+    reserved_gib = _decoder_reservation_gib(min(n_slices, target.z_block + 2 * target.z_halo))
     return resolved_devices, streams, reserved_gib
+
+
+def _run_volume_pipeline(
+    jobs: Sequence[Any],
+    streams: Optional[Sequence[_Stream]],
+    stream_job: Callable[[_Stream, int], Any],
+    n_slices: int,
+    target: Optional[_PredictionTarget],
+    store: bool,
+    model_devices: Sequence[Tuple[torch.nn.Module, torch.device]],
+    batch_sizes: Sequence[int],
+    load_fn: Callable[[Any], Dict],
+    write_embedding_fn: Callable[[Any, Dict], None],
+    write_prediction_fn: Callable[[_Stream, int, int, np.ndarray], None],
+    write_slice_prediction_fn: Callable[[Any, Dict], None],
+    num_prefetch_workers: int,
+    num_write_workers: int,
+    update_progress: Optional[Callable[[int], None]],
+) -> None:
+    """Run the image encoder for the slices of a volume, and the decoder if there is a target.
+
+    Without a target each slice is an independent job. The same holds for a slice-wise target, which decodes
+    each slice on its own. Otherwise the decoder needs the slices in Z order, see `_run_stream_pipeline`.
+
+    Args:
+        jobs: One job per slice, or per slice of each tile.
+        streams: The streams for a target with Z blocks, see `_prepare_volume_decoding`.
+        stream_job: Called as `stream_job(stream, z)` to get the job of a slice in a stream.
+        n_slices: The number of slices of the volume.
+        target: The prediction target, or None to compute only the embeddings.
+        store: Whether to store the embeddings.
+        model_devices: The (model, device) pairs for the encoder, see `_prepare_models`.
+        batch_sizes: The encoder batch size for each entry in `model_devices`.
+        load_fn: Called as `load_fn(job)` to read and preprocess one slice.
+        write_embedding_fn: Called as `write_embedding_fn(job, result)` to store the embeddings of a slice.
+        write_prediction_fn: Called as `write_prediction_fn(stream, z_begin, z_end, prediction)` to store the
+            prediction of a Z block.
+        write_slice_prediction_fn: Called as `write_slice_prediction_fn(job, result)` to store the prediction
+            of a slice for a slice-wise target.
+        num_prefetch_workers: The number of threads that read and preprocess slices.
+        num_write_workers: The number of threads that write results.
+        update_progress: Optional callback to advance external progress.
+    """
+    pipeline_kwargs = dict(
+        model_devices=model_devices, batch_sizes=batch_sizes, num_prefetch_workers=num_prefetch_workers,
+        num_write_workers=num_write_workers, update_progress=update_progress,
+    )
+    if target is None:
+        _run_batched_pipeline(
+            jobs=jobs, load_fn=load_fn, predict_fn=_forward_video_batch, write_fn=write_embedding_fn,
+            **pipeline_kwargs,
+        )
+        return
+
+    def write_slice(job, result):
+        if store:
+            write_embedding_fn(job, result)
+        write_slice_prediction_fn(job, result)
+
+    with target.on_devices([device for _, device in model_devices]):
+        if target.slice_wise:
+            _run_batched_pipeline(
+                jobs=jobs, load_fn=load_fn, predict_fn=partial(target.predict_slices, with_features=store),
+                write_fn=write_slice, **pipeline_kwargs,
+            )
+        else:
+            _run_stream_pipeline(
+                streams=streams,
+                n_slices=n_slices,
+                target=target,
+                load_fn=lambda stream, z: load_fn(stream_job(stream, z)),
+                encode_fn=partial(_encode_video_batch, with_features=store),
+                write_embedding_fn=(
+                    (lambda stream, z, result: write_embedding_fn(stream_job(stream, z), result)) if store else None
+                ),
+                write_prediction_fn=write_prediction_fn,
+                **pipeline_kwargs,
+            )
 
 
 def _compute_3d(
@@ -1435,13 +1530,7 @@ def _compute_3d(
     from micro_sam.v2.util import _write_embedding_signature
 
     store = root is not None
-    if store and save_path is not None and "original_size" in root.attrs:
-        if target is not None:
-            _compute_3d(
-                input_, predictor, None, None, False, pbar_init, pbar_update, batch_size=batch_size,
-                devices=devices, num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
-                norm_bounds=norm_bounds, target=target,
-            )
+    if _embedding_cache_is_complete(root, save_path, tiled=False):
         features = root["features"] if lazy_loading else root["features"][:]
         return {
             "features": features,
@@ -1462,11 +1551,7 @@ def _compute_3d(
     jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
     pbar_init(len(jobs), "Compute Image Embeddings 3D" if store else "Predict volume")
 
-    reserved_gib = 0.0
-    if slice_wise:
-        reserved_gib = target.reservation_gib(MAX_DECODER_IMAGES)
-    elif target is not None:
-        devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, 1, devices)
+    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, 1, devices)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
     )
@@ -1526,44 +1611,17 @@ def _compute_3d(
     def write_prediction(stream, z_begin, z_end, prediction):
         target.prediction[:, z_begin:z_end] = prediction
 
-    def write_slice_with_prediction(z, result):
-        if store:
-            write_slice(z, result)
+    def write_slice_prediction(z, result):
         target.prediction[z][:] = result["prediction"]
 
     try:
-        if target is None or slice_wise:
-            with contextlib.ExitStack() as stack:
-                if slice_wise:
-                    stack.enter_context(target.on_devices([device for _, device in model_devices]))
-                _run_batched_pipeline(
-                    jobs=jobs,
-                    model_devices=model_devices,
-                    batch_sizes=batch_sizes,
-                    load_fn=load_slice,
-                    predict_fn=partial(target.predict_slices, with_features=store) if slice_wise
-                    else _forward_video_batch,
-                    write_fn=write_slice_with_prediction if slice_wise else write_slice,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                    update_progress=pbar_update,
-                )
-        else:
-            with target.on_devices([device for _, device in model_devices]):
-                _run_stream_pipeline(
-                    streams=streams,
-                    n_slices=n_slices,
-                    target=target,
-                    model_devices=model_devices,
-                    batch_sizes=batch_sizes,
-                    load_fn=lambda stream, z: load_slice(z),
-                    encode_fn=partial(_encode_video_batch, with_features=store),
-                    write_embedding_fn=(lambda stream, z, result: write_slice(z, result)) if store else None,
-                    write_prediction_fn=write_prediction,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                    update_progress=pbar_update,
-                )
+        _run_volume_pipeline(
+            jobs=jobs, streams=streams, stream_job=lambda stream, z: z, n_slices=n_slices, target=target,
+            store=store, model_devices=model_devices, batch_sizes=batch_sizes, load_fn=load_slice,
+            write_embedding_fn=write_slice, write_prediction_fn=write_prediction,
+            write_slice_prediction_fn=write_slice_prediction, num_prefetch_workers=num_prefetch_workers,
+            num_write_workers=num_write_workers, update_progress=pbar_update,
+        )
     finally:
         _release_model_replicas(model_devices)
 
@@ -1661,13 +1719,7 @@ def _compute_tiled_3d(
             "input_size": None,
             "original_size": None,
         }
-        if save_path is not None and "shape" in features.attrs and _embedding_cache_complete(features, root):
-            if target is not None:
-                _compute_tiled_3d(
-                    input_, predictor, tile_shape, halo, None, None, pbar_init, pbar_update, batch_size=batch_size,
-                    devices=devices, num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers, norm_bounds=norm_bounds, target=target,
-                )
+        if _embedding_cache_is_complete(root, save_path, tiled=True):
             return embeddings
 
         _clear_group(features)
@@ -1697,11 +1749,7 @@ def _compute_tiled_3d(
     if norm_bounds is None:
         norm_bounds = _volume_normalization_bounds(input_)
 
-    reserved_gib = 0.0
-    if slice_wise:
-        reserved_gib = target.reservation_gib(MAX_DECODER_IMAGES)
-    elif target is not None:
-        devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
+    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
     )
@@ -1746,49 +1794,19 @@ def _compute_tiled_3d(
         _, _, inner, local = tiles[stream.tile_id]
         target.prediction[(slice(None), slice(z_begin, z_end)) + inner] = prediction[(slice(None), slice(None)) + local]
 
-    def write_tile_slice_with_prediction(job, result):
-        if store:
-            write_tile_slice(job, result)
+    def write_tile_slice_prediction(job, result):
         tile_id, z = job
         _, _, inner, local = tiles[tile_id]
         target.prediction[z][(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
 
     try:
-        if target is None or slice_wise:
-            with contextlib.ExitStack() as stack:
-                if slice_wise:
-                    stack.enter_context(target.on_devices([device for _, device in model_devices]))
-                _run_batched_pipeline(
-                    jobs=jobs,
-                    model_devices=model_devices,
-                    batch_sizes=batch_sizes,
-                    load_fn=load_tile_slice,
-                    predict_fn=partial(target.predict_slices, with_features=store) if slice_wise
-                    else _forward_video_batch,
-                    write_fn=write_tile_slice_with_prediction if slice_wise else write_tile_slice,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                    update_progress=pbar_update,
-                )
-        else:
-            def write_embeddings(stream, z, result):
-                write_tile_slice((stream.tile_id, z), result)
-
-            with target.on_devices([device for _, device in model_devices]):
-                _run_stream_pipeline(
-                    streams=streams,
-                    n_slices=n_slices,
-                    target=target,
-                    model_devices=model_devices,
-                    batch_sizes=batch_sizes,
-                    load_fn=lambda stream, z: load_tile_slice((stream.tile_id, z)),
-                    encode_fn=partial(_encode_video_batch, with_features=store),
-                    write_embedding_fn=write_embeddings if store else None,
-                    write_prediction_fn=write_prediction,
-                    num_prefetch_workers=num_prefetch_workers,
-                    num_write_workers=num_write_workers,
-                    update_progress=pbar_update,
-                )
+        _run_volume_pipeline(
+            jobs=jobs, streams=streams, stream_job=lambda stream, z: (stream.tile_id, z), n_slices=n_slices,
+            target=target, store=store, model_devices=model_devices, batch_sizes=batch_sizes,
+            load_fn=load_tile_slice, write_embedding_fn=write_tile_slice, write_prediction_fn=write_prediction,
+            write_slice_prediction_fn=write_tile_slice_prediction, num_prefetch_workers=num_prefetch_workers,
+            num_write_workers=num_write_workers, update_progress=pbar_update,
+        )
     finally:
         _release_model_replicas(model_devices)
 
@@ -1801,6 +1819,75 @@ def _compute_tiled_3d(
         )
     features.attrs["complete"] = True
     return embeddings
+
+
+def _compute_embeddings(
+    input_: np.ndarray,
+    predictor,
+    ndim: int,
+    tile_shape: Optional[Tuple[int, int]],
+    halo: Optional[Tuple[int, int]],
+    root,
+    save_path: Optional[Union[str, os.PathLike]],
+    lazy_loading: bool,
+    pbar_init: Callable,
+    pbar_update: Callable,
+    target: Optional[_PredictionTarget] = None,
+    norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    **inference_kwargs,
+) -> Optional[Dict]:
+    """Compute the embeddings and / or the decoder prediction for an image or a volume, with or without tiling.
+
+    Args:
+        input_: The image or the volume.
+        predictor: The SAM2 image predictor for `ndim == 2`. The SAM2 model or the video predictor for `ndim == 3`.
+        ndim: The number of spatial dimensions, 2 or 3.
+        tile_shape: The in-plane tile shape. None runs each plane in one piece.
+        halo: The in-plane overlap of the tiles.
+        root: The zarr container for the embeddings. None computes no embeddings. This requires a `target`.
+        save_path: The path of `root`, or None for a container in memory. Complete embeddings at this path
+            are loaded and not computed again.
+        lazy_loading: Whether to return the zarr datasets of the embeddings of a volume and not their data.
+        pbar_init: Callback to initialize an external progress bar.
+        pbar_update: Callback to update an external progress bar.
+        target: The target for the prediction of the segmentation decoder, see `_PredictionTarget`.
+        norm_bounds: The percentile bounds for the normalization of a volume.
+        inference_kwargs: The arguments 'batch_size', 'devices', 'num_prefetch_workers' and 'num_write_workers'
+            for the batched pipelines. An image without tiling is a single encoder call and does not use them.
+
+    Returns:
+        The embeddings. None if `root` is None.
+    """
+    from micro_sam.v2.util import _compute_2d
+
+    tiled = tile_shape is not None
+    if target is not None and _embedding_cache_is_complete(root, save_path, tiled):
+        # The decoder needs encoder features that the stored embeddings do not hold. So the encoder runs again
+        # for the prediction only. Then the embeddings are loaded.
+        _compute_embeddings(
+            input_, predictor, ndim, tile_shape, halo, None, None, False, pbar_init, pbar_update,
+            target=target, norm_bounds=norm_bounds, **inference_kwargs,
+        )
+        target = None
+
+    if ndim == 2 and not tiled:
+        return _compute_2d(input_, predictor, root, save_path, pbar_init, pbar_update, target=target)
+    if ndim == 2:
+        return _compute_tiled_2d(
+            input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, target=target,
+            **inference_kwargs,
+        )
+    if ndim == 3 and not tiled:
+        return _compute_3d(
+            input_, predictor, root, save_path, lazy_loading, pbar_init, pbar_update, norm_bounds=norm_bounds,
+            target=target, **inference_kwargs,
+        )
+    if ndim == 3:
+        return _compute_tiled_3d(
+            input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, norm_bounds=norm_bounds,
+            target=target, **inference_kwargs,
+        )
+    raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
 
 
 def encode_and_decode(
@@ -1858,7 +1945,6 @@ def encode_and_decode(
         The prediction container. The channels are foreground, three directed distances (z, y, x) and boundaries.
     """
     from micro_sam.util import handle_pbar
-    from micro_sam.v2.util import _compute_2d
 
     if ndim not in (2, 3):
         raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
@@ -1868,38 +1954,22 @@ def encode_and_decode(
         raise ValueError("The slice-wise prediction requires a volume or a time series.")
 
     if prediction is None and slice_wise:
-        slice_shape = (UNISAM2_OUTPUT_CHANNELS, *input_.shape[1:3])
+        slice_shape = (DECODER_OUTPUT_CHANNELS, *input_.shape[1:3])
         prediction = {z: np.zeros(slice_shape, dtype="float32") for z in range(input_.shape[0])}
     elif prediction is None:
-        prediction = np.zeros((UNISAM2_OUTPUT_CHANNELS, *input_.shape[:ndim]), dtype="float32")
+        prediction = np.zeros((DECODER_OUTPUT_CHANNELS, *input_.shape[:ndim]), dtype="float32")
     image_size = int(getattr(predictor, "model", predictor).image_size)
     target = _PredictionTarget(
         decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
     )
 
-    # 'handle_pbar' drops external callbacks without 'verbose'.
-    _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose or pbar_init is not None, pbar_init, pbar_update)
-    inference_kwargs = {
-        "batch_size": batch_size, "devices": devices, "num_prefetch_workers": num_prefetch_workers,
-        "num_write_workers": num_write_workers, "target": target,
-    }
+    _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
     try:
-        if ndim == 2 and tile_shape is None:
-            _compute_2d(input_, predictor, None, None, pbar_init, pbar_update, target=target)
-        elif ndim == 2:
-            _compute_tiled_2d(
-                input_, predictor, tile_shape, halo, None, None, pbar_init, pbar_update, **inference_kwargs,
-            )
-        elif tile_shape is None:
-            _compute_3d(
-                input_, predictor, None, None, False, pbar_init, pbar_update, norm_bounds=norm_bounds,
-                **inference_kwargs,
-            )
-        else:
-            _compute_tiled_3d(
-                input_, predictor, tile_shape, halo, None, None, pbar_init, pbar_update, norm_bounds=norm_bounds,
-                **inference_kwargs,
-            )
+        _compute_embeddings(
+            input_, predictor, ndim, tile_shape, halo, None, None, False, pbar_init, pbar_update, target=target,
+            norm_bounds=norm_bounds, batch_size=batch_size, devices=devices,
+            num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+        )
     finally:
         pbar_close()
     return prediction

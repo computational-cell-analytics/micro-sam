@@ -362,8 +362,62 @@ class TestEncoderBatchSizes(unittest.TestCase):
         release.assert_called_once_with(pairs)
 
 
+class TestZBlocking(unittest.TestCase):
+    """The Z block of the decoder: the defaults, the clamp to the volume and the selection by the free memory."""
+
+    def test_clamp_z_blocking(self):
+        from micro_sam.v2.util import DECODER_Z_BLOCK, DECODER_Z_HALO, clamp_z_blocking
+
+        self.assertEqual(clamp_z_blocking(32), (DECODER_Z_BLOCK, DECODER_Z_HALO))
+        self.assertEqual(clamp_z_blocking(32, 4, 1), (4, 1))
+        # One block holds the volume, so it has no halo.
+        self.assertEqual(clamp_z_blocking(6), (6, 0))
+        self.assertEqual(clamp_z_blocking(6, 6, 2), (6, 0))
+        with self.assertRaises(ValueError):
+            clamp_z_blocking(6, 0, 2)
+        with self.assertRaises(ValueError):
+            clamp_z_blocking(6, 2, -1)
+
+    def test_small_z_block_for_a_device_with_too_little_free_memory(self):
+        from micro_sam.v2.util import DECODER_Z_BLOCK, DECODER_Z_HALO
+
+        model = torch.nn.Linear(1, 1)  # on the CPU
+        small = (batched_inference.SMALL_Z_BLOCK, batched_inference.SMALL_Z_HALO)
+        with mock.patch.object(batched_inference, "_free_memory_gib", return_value=8.0):
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32), small)
+            # A Z block from the caller is used as it is.
+            self.assertEqual(batched_inference.resolve_z_blocking(model, 32, z_block=10), (10, DECODER_Z_HALO))
+            # A volume that fits in one small block has nothing to select.
+            self.assertEqual(batched_inference.resolve_z_blocking(model, 4), (4, 0))
+        for free in (64.0, None):  # Enough memory, or memory that cannot be read.
+            with mock.patch.object(batched_inference, "_free_memory_gib", return_value=free):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32), (DECODER_Z_BLOCK, DECODER_Z_HALO))
+
+    def test_free_memory_of_the_cpu_is_the_available_system_memory(self):
+        from micro_sam.v2.util import _free_memory_gib
+
+        free = _free_memory_gib("cpu")
+        self.assertIsNotNone(free)
+        self.assertGreater(free, 0)
+
+
 class TestPaddedTiles(unittest.TestCase):
     """The image encoder gets each tile in its full size. Prompts and masks refer to the tile inside of the image."""
+
+    def test_tile_size_crop_and_tile_with_halo(self):
+        from micro_sam.v2.transforms.resize import TileSize
+
+        shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
+        tiling = Blocking([0, 0], list(shape), list(tile_shape))
+        image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
+        for tile_id in range(tiling.number_of_blocks):
+            outer, padding, _, _ = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
+            self.assertEqual(batched_inference.tile_with_halo(tiling, halo, tile_id), outer)
+            size = TileSize(image[outer].shape, padding)
+            self.assertEqual(size.padded, (320, 320))
+            # The crop of the padded tile is the tile inside of the image.
+            np.testing.assert_array_equal(batched_inference.pad_tile(image[outer], padding)[size.crop], image[outer])
 
     def test_each_tile_is_padded_to_the_full_size(self):
         shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)

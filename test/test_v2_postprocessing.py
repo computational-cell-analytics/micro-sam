@@ -87,3 +87,72 @@ def test_blockwise_segmentation_with_a_block_larger_than_the_volume(tmp_path, mo
         assert matching(result, expected, threshold=0.75)["f1"] >= 0.99
     else:
         assert np.array_equal(result, expected)
+
+
+def test_none_switches_an_optional_parameter_off(monkeypatch):
+    """An explicit None for a boundary parameter is not replaced by the default of the model."""
+    from micro_sam.v2 import postprocessing
+
+    defaults = postprocessing.default_postprocessing("hvit_t_cells", "sparse")
+    assert defaults["boundary_mask_threshold"] == 0.5
+
+    seen = []
+
+    def record(hmap, seeds, fg_mask, boundary, boundary_mask_threshold):
+        seen.append((boundary is not None, boundary_mask_threshold))
+        return np.zeros(hmap.shape, dtype="uint32")
+
+    monkeypatch.setattr(postprocessing, "_seeded_watershed", record)
+    prediction = np.random.default_rng(0).random((5, 16, 16)).astype("float32")
+
+    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0)
+    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0, boundary_mask_threshold=None)
+    # The boundary is read only if a boundary parameter uses it. The default weight of the model is zero.
+    assert seen == [(True, 0.5), (False, None)]
+
+    # For the other parameters, None selects the default.
+    resolved = postprocessing._resolve_parameters(
+        {"n_iter": None, "boundary_weight": None}, defaults, optional=("spacing", "boundary_weight"),
+    )
+    assert resolved["n_iter"] == defaults["n_iter"] and resolved["boundary_weight"] is None
+    assert postprocessing._resolve_parameters({}, defaults, optional=("spacing",))["boundary_weight"] == 0.0
+
+
+def test_intermediates_require_a_block_shape_in_multiples_of_8(tmp_path):
+    f = z5py.ZarrFile(str(tmp_path / "data.zarr"), mode="a", zarr_format=3)
+    for block_shape in ((1021, 1024), (64, 256, 1042)):
+        with pytest.raises(ValueError, match="multiples of 8"):
+            create_intermediates(f, "sparse", (3000,) * len(block_shape), block_shape)
+    # The block along Z is not restricted.
+    containers = create_intermediates(f, "sparse", (30, 3000, 3000), (7, 1000, 1016))
+    assert containers["seeds"].chunks == (7, 500, 508)
+
+
+def test_default_block_shape_for_an_output_with_odd_chunks(tmp_path):
+    from micro_sam.v2.postprocessing import default_block_shape
+
+    f = z5py.ZarrFile(str(tmp_path / "data.zarr"), mode="a", zarr_format=3)
+    output = f.create_dataset("segmentation", shape=(100, 3000, 3000), dtype="uint32", chunks=(5, 300, 127))
+    # The block shape is a multiple of the chunks of the output, and in-plane also of 8.
+    assert default_block_shape(output.shape, containers=[output]) == (65, 600, 1016)
+
+
+@pytest.mark.parametrize("mode", ["sparse", "dense"])
+def test_generate_with_a_block_that_is_larger_than_the_image(tmp_path, mode):
+    from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
+
+    prediction = _prediction((160, 160), n_objects=40, radius=10)
+    parameters = {"verbose": False}
+    if mode == "sparse":
+        parameters.update(n_iter=20, min_size=30, dt=1.0)
+    segmenter = object.__new__(InstanceSegmentationWithDecoder)
+    segmenter._is_initialized, segmenter._prediction, segmenter._model_type = True, prediction, "hvit_t"
+    expected = segmenter.generate(mode=mode, **parameters)
+    assert expected.max() > 10
+
+    f = z5py.ZarrFile(str(tmp_path / "data.zarr"), mode="a", zarr_format=3)
+    output = f.create_dataset("segmentation", shape=(160, 160), dtype="uint32", chunks=(64, 64))
+    group = f.create_group("intermediates")
+    segmenter.generate(mode=mode, output=output, block_shape=(1024, 1024), intermediates=group, **parameters)
+    assert len(list(group.keys())) > 0 and all(group[name].chunks == (128, 128) for name in group.keys())
+    assert np.array_equal(output[:], expected)

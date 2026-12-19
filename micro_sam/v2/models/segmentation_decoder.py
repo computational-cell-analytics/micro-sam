@@ -6,7 +6,7 @@ from typing import Sequence, Tuple
 import torch
 
 from micro_sam.v2.models.util import CustomActivation
-from micro_sam.v2.util import UNISAM2_OUTPUT_CHANNELS
+from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS
 
 
 class SegmentationDecoder(torch.nn.Module):
@@ -29,7 +29,7 @@ class SegmentationDecoder(torch.nn.Module):
             raise ValueError(f"Decoder backbone mismatch for {model_type}. Expected {encoder_model_type}.")
         if model_type != encoder_model_type:
             warnings.warn(f"Using {model_type} with a decoder trained for {encoder_model_type}.", stacklevel=2)
-        if decoder_config["decoder"] != "hiera_u" or decoder_config["out_channels"] != UNISAM2_OUTPUT_CHANNELS:
+        if decoder_config["decoder"] != "hiera_u" or decoder_config["out_channels"] != DECODER_OUTPUT_CHANNELS:
             raise ValueError(f"Expected a five-channel Hiera-U decoder. Got {decoder_config}.")
         self.model_type = model_type
         self.encoder_model_type = encoder_model_type

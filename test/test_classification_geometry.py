@@ -217,3 +217,16 @@ def test_project_prediction_to_image_3d():
     prediction = project_prediction_to_image(probabilities.reshape(-1, 2), np.array([1, 2]), grid_shape, image_shape)
     assert prediction.shape == image_shape
     assert (prediction[0] == 1).all() and (prediction[1] == 2).all()
+
+
+def test_tile_size_without_padding():
+    """Tiles of SAM1 and of the other feature models have no 'padding' attribute, so they have no padding."""
+    from types import SimpleNamespace
+    from micro_sam.v2.util import tile_size
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [48, 64]}))
+    assert tuple(size) == (48, 64)
+    assert size.padding == ((0, 0), (0, 0)) and size.padded == (48, 64)
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [[48, 64]], "padding": [[0, 16], [8, 0]]}))
+    assert tuple(size) == (48, 64) and size.padded == (64, 72)

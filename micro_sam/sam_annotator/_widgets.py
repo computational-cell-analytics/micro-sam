@@ -2238,6 +2238,9 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
             halo = None
         else:
             halo = (max_val, max_val)
+    # The tile shape must be a multiple of 8, see `micro_sam.v2.util.check_tile_shape`.
+    if tile_shape is not None:
+        tile_shape = tuple(8 * math.ceil(tile / 8) for tile in tile_shape)
     return tile_shape, halo
 
 
@@ -4992,6 +4995,12 @@ class AutoSegmentWidget(_WidgetBase):
         ("min_object_size", "min_size"), ("n_iter", "n_iter"), ("dt", "dt"), ("sigma", "sigma"),
     )
 
+    def _default_postprocessing(self, mode, is_volume=False):
+        """The default post-processing parameters of the model for a mode."""
+        from micro_sam.v2.postprocessing import default_postprocessing
+        from micro_sam.v2.util import DEFAULT_MODEL
+        return default_postprocessing(getattr(self, "model_type", None) or DEFAULT_MODEL, mode, is_volume=is_volume)
+
     def _sparse_default_values(self, is_volume):
         """The defaults of the sparse parameters, which depend on the dimensionality of the run.
 
@@ -5001,10 +5010,7 @@ class AutoSegmentWidget(_WidgetBase):
         Returns:
             The default values, keyed by the widget attribute.
         """
-        from micro_sam.v2.postprocessing import default_postprocessing
-        from micro_sam.v2.util import DEFAULT_MODEL
-        model_type = getattr(self, "model_type", None) or DEFAULT_MODEL
-        defaults = default_postprocessing(model_type, "sparse", is_volume=is_volume)
+        defaults = self._default_postprocessing("sparse", is_volume=is_volume)
         return {attribute: defaults[key] for attribute, key in self._SPARSE_DIMENSION_PARAMS}
 
     def _on_apply_to_volume_changed(self, state=None):
@@ -5052,9 +5058,7 @@ class AutoSegmentWidget(_WidgetBase):
 
     def _dense_settings(self, settings):
         # Multicut-based instance segmentation parameters (EM data, 2d and 3d).
-        from micro_sam.v2.postprocessing import default_postprocessing
-        from micro_sam.v2.util import DEFAULT_MODEL
-        defaults = default_postprocessing(getattr(self, "model_type", None) or DEFAULT_MODEL, "dense")
+        defaults = self._default_postprocessing("dense")
 
         self.beta = defaults["beta"]
         self.beta_param, layout = self._add_float_param(
@@ -5105,14 +5109,11 @@ class AutoSegmentWidget(_WidgetBase):
 
         return settings
 
-    def _run_settings(self, ndim):
+    def _run_settings(self):
         """Read the settings of a run in the main thread, so that the user can change them while the job runs.
 
-        Args:
-            ndim: The dimensionality of the run.
-
         Returns:
-            The settings that `_run_unisam2` reads.
+            The settings that `_run_ais` reads.
         """
         from micro_sam.v2.util import load_normalization_bounds
 
@@ -5173,28 +5174,20 @@ class AutoSegmentWidget(_WidgetBase):
         )
         return predictions[z] if isinstance(z, Integral) else predictions
 
-    def _run_unisam2(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-        from micro_sam.precompute_state import temporary_intermediates
-        from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
-        from micro_sam.v2.postprocessing import default_block_shape
+    def _run_ais(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        from micro_sam.v2.automatic_segmentation import postprocess_prediction
+        from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
 
         prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
         # The segmenter only post-processes the prediction, so it needs no SAM2 model.
-        segmenter = UniSAM2InstanceSegmentation(state.decoder)
+        segmenter = InstanceSegmentationWithDecoder(state.decoder)
         segmenter.set_state({"prediction": prediction})
-        kwargs = dict(
-            settings["postproc"], mode=settings["mode"], verbose=False, pbar_init=pbar_init, pbar_update=pbar_update,
+        # The layer needs the segmentation in memory. The intermediate results of the block-wise
+        # post-processing go to the Zarr of the prediction.
+        return postprocess_prediction(
+            segmenter, settings["mode"], tuple(prediction.shape[1:]), store=settings["save_path"],
+            verbose=False, pbar_init=pbar_init, pbar_update=pbar_update, **settings["postproc"],
         )
-
-        spatial_shape = tuple(prediction.shape[1:])
-        save_path = settings["save_path"]
-        block_shape = None if save_path is None else default_block_shape(spatial_shape)
-        if block_shape is None:
-            return segmenter.generate(**kwargs)
-        # The layer needs the segmentation in memory. The intermediate results go to the Zarr of the prediction.
-        output = np.zeros(spatial_shape, dtype="uint32")
-        with temporary_intermediates(save_path) as intermediates:
-            return segmenter.generate(output=output, block_shape=block_shape, intermediates=intermediates, **kwargs)
 
     def __call__(self):
         if _job_running():
@@ -5226,11 +5219,11 @@ class AutoSegmentWidget(_WidgetBase):
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Running automatic segmentation ({self.mode})")
 
         pbar_init, pbar_update = _progress_init(pbar_signals), _progress_update(pbar_signals)
-        settings = self._run_settings(ndim)
+        settings = self._run_settings()
 
         def segment():
             try:
-                return self._run_unisam2(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+                return self._run_ais(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
             finally:
                 pbar_signals.pbar_stop.emit()
 
@@ -5323,7 +5316,7 @@ class AutoTrackWidget(AutoSegmentWidget):
             The worker of the job.
         """
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
-        settings = self._run_settings(ndim=2)
+        settings = self._run_settings()
         mode = settings["mode"]
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Automatic segmentation ({mode})")
 
@@ -5350,7 +5343,7 @@ class AutoTrackWidget(AutoSegmentWidget):
                     pbar_signals.pbar_description.emit(
                         f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
                     )
-                    seg = self._run_unisam2(state, raw, 2, frame_id, settings)
+                    seg = self._run_ais(state, raw, 2, frame_id, settings)
                     _progress_update(pbar_signals)(1)
                     seg_max = int(seg.max())
                     if seg_max != 0:

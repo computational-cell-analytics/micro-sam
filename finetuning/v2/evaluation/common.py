@@ -2989,16 +2989,16 @@ def load_unisam2_model(checkpoint_path, device, encoder="hvit_t", devices=None):
         devices: The devices inference spreads over. By default the device of the model.
 
     Returns:
-        The segmenter (`micro_sam.v2.instance_segmentation.UniSAM2InstanceSegmentation`) with the SAM2 model
+        The segmenter (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`) with the SAM2 model
         and the decoder. `predict_unisam2` runs it. Its attribute 'model_type' is `encoder`.
     """
     from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
+    from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
 
     decoder = load_segmentation_decoder(checkpoint_path, device, model_type=encoder)
     model = get_sam2_model(decoder.encoder_model_type, device=device)
     kwargs = {} if devices is None else {"inference_device": devices}
-    segmenter = UniSAM2InstanceSegmentation(decoder, model, device=device, **kwargs)
+    segmenter = InstanceSegmentationWithDecoder(decoder, model, device=device, **kwargs)
     segmenter.model_type = encoder
     return segmenter
 
@@ -3198,7 +3198,7 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     """Predict the five AIS channels for an image or a volume.
 
     The function runs the image encoder and the decoder through the library
-    (`micro_sam.v2.instance_segmentation.UniSAM2InstanceSegmentation.initialize`), with the tiling of the evaluation:
+    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the evaluation:
     an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
     always tiled. This differs from the defaults of the library (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
 

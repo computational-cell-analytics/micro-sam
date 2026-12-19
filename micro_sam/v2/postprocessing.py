@@ -1,4 +1,4 @@
-"""Post-processing for UniSAM2 automatic segmentation predictions.
+"""Post-processing for the predictions of the segmentation decoder (Hiera-U) for automatic segmentation.
 
 Converts the model's raw outputs (foreground probability + directed distance channels)
 into instance segmentation maps. Two strategies are provided:
@@ -21,7 +21,7 @@ from bioimage_py.graph import distributed_edge_features
 from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition, relabel
 from bioimage_py.wrapper import MultiTransformationSource, RoiSource
 
-from .util import DEFAULT_MODEL, UNISAM2_OUTPUT_CHANNELS, parameter_family
+from .util import DEFAULT_MODEL, DECODER_OUTPUT_CHANNELS, check_tile_shape, parameter_family
 from .._model_settings import DEFAULT_POSTPROCESSING
 
 # The in-memory path needs about 70 bytes per voxel at its peak, so this limit is about 4.5 GB.
@@ -128,20 +128,31 @@ def watershed_heightmap(
 
 
 def _resolve_parameters(parameters, defaults, optional=()):
+    """Combine the given post-processing parameters with the defaults of the model.
+
+    A parameter that is not given gets its default. None is a value for the 'optional' parameters: it switches
+    the parameter off, also if the model has a default for it. For the other parameters None selects the default.
+    """
     unknown = sorted(set(parameters) - set(defaults) - set(optional))
     if unknown:
         raise TypeError(f"Unknown post-processing parameters: {', '.join(unknown)}.")
     resolved = dict.fromkeys(optional)
     resolved.update(defaults)
-    resolved.update({name: value for name, value in parameters.items() if value is not None})
+    resolved.update({
+        name: value for name, value in parameters.items() if value is not None or name in optional
+    })
     return resolved
+
+
+def _uses_boundary(parameters):
+    return bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
 
 
 def _spatial_shape(prediction):
     shape = tuple(prediction.shape)
-    if shape[0] != UNISAM2_OUTPUT_CHANNELS or len(shape) not in (3, 4):
+    if shape[0] != DECODER_OUTPUT_CHANNELS or len(shape) not in (3, 4):
         raise ValueError(
-            f"Expected a prediction with the shape ({UNISAM2_OUTPUT_CHANNELS}, [Z,] Y, X) (foreground, three "
+            f"Expected a prediction with the shape ({DECODER_OUTPUT_CHANNELS}, [Z,] Y, X) (foreground, three "
             f"directed distances, boundary), got {shape}."
         )
     return shape[1:]
@@ -194,6 +205,8 @@ def default_block_shape(spatial_shape: Sequence[int], containers: Sequence = ())
     block_shape = DEFAULT_BLOCK_SHAPES[len(spatial_shape)]
     chunk_shapes = [container.chunks for container in containers if getattr(container, "chunks", None) is not None]
     chunks = [math.lcm(*axis_chunks) for axis_chunks in zip(*chunk_shapes)] or [1] * len(block_shape)
+    # The in-plane block shape is also a multiple of 8, see `create_intermediates`.
+    chunks = chunks[:-2] + [math.lcm(8, chunk) for chunk in chunks[-2:]]
     return tuple(math.ceil(block / chunk) * chunk for block, chunk in zip(block_shape, chunks))
 
 
@@ -205,21 +218,24 @@ def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_s
         mode: The segmentation mode, 'sparse' or 'dense'.
         spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
         block_shape: The block shape of the post-processing. It is a multiple of the chunk shape of each container.
-            It can be larger than the image or the volume.
+            It can be larger than the image or the volume. Its in-plane entries must be multiples of 8,
+            see `micro_sam.v2.util.check_tile_shape`.
 
     Returns:
         The containers, as keyword arguments for `flow_instance_segmentation` ('sparse')
         or `multicut_segmentation` ('dense').
-    """
-    from ..util import _create_dataset_without_data
 
+    Raises:
+        ValueError: If an in-plane entry of the block shape is not a multiple of 8.
+    """
+    from ..util import _aligned_chunk, _create_dataset_without_data
+
+    check_tile_shape(block_shape, "block_shape")
     ndim = len(spatial_shape)
     limits = (64,) * (ndim - 2) + (512, 512)
-    # A chunk is not larger than the container. Otherwise the container clips it, and the block shape is no
-    # multiple of the clipped chunk.
+    # The block shape is a multiple of each chunk, also for a block that is larger than the container.
     chunks = tuple(
-        max(divisor for divisor in range(1, min(limit, int(size)) + 1) if block % divisor == 0)
-        for block, limit, size in zip(block_shape, limits, spatial_shape)
+        _aligned_chunk(int(block), int(size), limit) for block, limit, size in zip(block_shape, limits, spatial_shape)
     )
     if mode == "dense":
         # Each block of the over-segmentation covers full planes, see `_multicut`.
@@ -291,7 +307,7 @@ def _blockwise_flow_segmentation(
     spatial_shape = _spatial_shape(prediction)
     ndim = len(spatial_shape)
     source = bp.as_source(prediction)
-    uses_boundary = bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
+    uses_boundary = _uses_boundary(parameters)
     foreground_threshold, min_size = parameters["foreground_threshold"], parameters["min_size"]
 
     def run(function, inputs, outputs, **kwargs):
@@ -401,7 +417,9 @@ def flow_instance_segmentation(
         output: The container for the segmentation with the shape ([Z,] Y, X) in uint32.
             By default a numpy array is allocated.
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
-            for each parameter below that is not given or None, see `default_postprocessing`.
+            for each parameter below that is not given, see `default_postprocessing`. None also selects the
+            default, except for 'spacing', 'boundary_weight' and 'boundary_mask_threshold': for these three,
+            None switches the parameter off, also if the model has a default for it.
         block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
             of the chunk shape of each on-disk container. None selects the in-memory path.
         halo: The overlap of the blocks on each side. By default the distance that a flow particle travels
@@ -426,7 +444,7 @@ def flow_instance_segmentation(
             min_size: Minimum object size (pixels/voxels) to keep.
             foreground_weight: Weight of the foreground term in the watershed heightmap, see
                 `watershed_heightmap`.
-            spacing: Anisotropic voxel spacing for 3D inputs, e.g. (4, 1, 1). No default.
+            spacing: Anisotropic voxel spacing for 3D inputs, e.g. (4, 1, 1). No default. None is isotropic.
             boundary_weight: Adds ``boundary_weight * boundary`` to the watershed height map, so that the fronts of
                 two touching objects meet on the predicted boundary. None or 0 leaves the height map unchanged.
             boundary_mask_threshold: Excludes the pixels with ``boundary > threshold`` from the first seeded
@@ -451,8 +469,7 @@ def flow_instance_segmentation(
 
     foreground = _read_channel(prediction, 0)
     distances = np.stack([_read_channel(prediction, channel) for channel in range(4 - ndim, 4)])
-    uses_boundary = bool(parameters["boundary_weight"]) or parameters["boundary_mask_threshold"] is not None
-    boundary = _read_channel(prediction, 4) if uses_boundary else None
+    boundary = _read_channel(prediction, 4) if _uses_boundary(parameters) else None
     segmentation = _flow_segmentation(foreground, distances, boundary, parameters, n_threads=num_workers)
     if output is None:
         return segmentation.astype("uint32", copy=False)
@@ -465,10 +482,10 @@ def multicut_boundary_map(
     foreground: np.ndarray, boundary: Optional[np.ndarray] = None, boundary_weight: Optional[float] = None,
     foreground_range: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
-    """Build the boundary map that `run_multicut` segments.
+    """Build the boundary map that `multicut_segmentation` segments.
 
     The inverted foreground, scaled to [0, 1], marks the membranes between densely packed objects. The predicted
-    object boundary (channel 4 of the UniSAM2 prediction) can be mixed in.
+    object boundary (channel 4 of the decoder prediction) can be mixed in.
 
     Args:
         foreground: Foreground probability map, shape (*spatial).
@@ -600,58 +617,6 @@ def _multicut(boundary_map, distances, output, oversegmentation, block_shape, pa
     return output
 
 
-def run_multicut(
-    boundary_map: np.ndarray,
-    distances: np.ndarray,
-    model_type: str = DEFAULT_MODEL,
-    beta: Optional[float] = None,
-    density_threshold: Optional[float] = None,
-    n_iter: Optional[int] = None,
-    dt: Optional[float] = None,
-    sigma: Optional[float] = None,
-    n_threads: int = 8,
-    verbose: bool = True,
-    pbar_init: Optional[Callable] = None,
-    pbar_update: Optional[Callable] = None,
-) -> np.ndarray:
-    """Instance segmentation for 3D EM data via slice-wise oversegmentation + multicut.
-
-    For each z-slice a convergence-density seeded watershed produces an
-    oversegmentation. A region-adjacency graph is then lifted across all
-    slices and a multicut optimisation yields the final 3D instances.
-
-    Args:
-        boundary_map: Boundary probability map, shape (Z, Y, X).
-            Typically ``1 - foreground`` or ``fg.max() - fg``.
-        distances: In-plane distance channels (ydist, xdist), shape (2, Z, Y, X).
-        model_type: The SAM2 backbone the predictions came from, e.g. 'hvit_t'. Selects the default
-            for any of the tunable parameters below left as None, see `default_postprocessing`.
-        beta: Multicut boundary bias. A higher value gives more objects, a lower value merges more.
-        density_threshold: Convergence-density threshold for seed extraction
-            in the slice-wise oversegmentation.
-        n_iter: Flow integration steps for the oversegmentation seeding.
-        dt: Flow integration step size.
-        sigma: Gaussian sigma for smoothing the convergence-density map.
-        n_threads: Number of threads for the parallel slice-wise oversegmentation.
-        verbose: Whether to report the progress of the slice-wise oversegmentation.
-        pbar_init: Callback that starts an external progress bar with '(total, description)'.
-            The external progress bar replaces the terminal progress bar.
-        pbar_update: Callback that advances the external progress bar by a number of slices.
-            Give it together with 'pbar_init'.
-
-    Returns:
-        Instance segmentation, uint32 array, shape (Z, Y, X).
-    """
-    parameters = _resolve_parameters(
-        dict(beta=beta, density_threshold=density_threshold, n_iter=n_iter, dt=dt, sigma=sigma),
-        default_postprocessing(model_type, "dense"),
-    )
-    return _multicut(
-        bp.as_source(boundary_map), bp.as_source(distances), None, None, None, parameters, n_threads,
-        _progress(verbose, pbar_init, pbar_update),
-    )
-
-
 def multicut_segmentation(
     prediction,
     output=None,
@@ -667,7 +632,9 @@ def multicut_segmentation(
 ):
     """Instance segmentation from the decoder prediction via slice-wise oversegmentation + multicut.
 
-    Works for both 2D and 3D inputs. See `run_multicut` for the algorithm.
+    For each plane a convergence-density seeded watershed produces an over-segmentation. A region-adjacency
+    graph is then built across all planes and a multicut optimisation yields the final instances.
+    Works for both 2D and 3D inputs.
 
     The function over-segments one plane at a time. Without 'block_shape' it builds the graph of the
     over-segmentation from the full arrays in memory. With 'block_shape' it builds the graph and writes the result
@@ -681,7 +648,8 @@ def multicut_segmentation(
         output: The container for the segmentation with the shape ([Z,] Y, X) in uint32.
             By default a numpy array is allocated.
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
-            for each parameter below that is not given or None, see `default_postprocessing`.
+            for each parameter below that is not given, see `default_postprocessing`. None also selects the
+            default, except for 'boundary_weight': None switches it off, also if the model has a default for it.
         block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
             of the chunk shape of each on-disk container. None selects the in-memory path.
         oversegmentation: The container for the over-segmentation in uint32. By default a numpy array is

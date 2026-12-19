@@ -16,7 +16,7 @@ from bioimage_cpp.utils import Blocking
 
 from micro_sam.util import _open_embeddings, _create_dataset_with_data
 from micro_sam.v2.instance_segmentation import (
-    UniSAM2InstanceSegmentation,
+    InstanceSegmentationWithDecoder,
     AutomaticMaskGenerationSegmenter,
     TiledAutomaticMaskGenerationSegmenter,
     _LazyRLEMask,
@@ -122,11 +122,11 @@ def test_tiled_amg_get_set_state_roundtrip():
 
 def test_ais_get_set_state_roundtrip():
     prediction = np.random.RandomState(0).rand(5, 16, 16).astype("float32")
-    segmenter = UniSAM2InstanceSegmentation(None)
+    segmenter = InstanceSegmentationWithDecoder(None)
     segmenter._prediction = prediction
     segmenter._is_initialized = True
 
-    restored = UniSAM2InstanceSegmentation(None)
+    restored = InstanceSegmentationWithDecoder(None)
     restored.set_state(segmenter.get_state())
     assert restored._is_initialized
     assert np.array_equal(restored._prediction, prediction)

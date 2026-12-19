@@ -483,7 +483,7 @@ def tracking_viewer(make_napari_viewer_proxy, monkeypatch):
     frame[2:6, 2:6] = 1
     frame[10:14, 10:14] = 2
     monkeypatch.setattr(widget, "_get_prediction", lambda *args, **kwargs: None)
-    monkeypatch.setattr(widget, "_run_unisam2", lambda *args, **kwargs: frame.copy())
+    monkeypatch.setattr(widget, "_run_ais", lambda *args, **kwargs: frame.copy())
     yield viewer, widget, frame
     viewer.close()
     state.reset_state()

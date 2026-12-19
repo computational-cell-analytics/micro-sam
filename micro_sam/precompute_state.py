@@ -300,13 +300,12 @@ def _prediction_chunks(shape, tile_shape):
     """Get the chunks for a prediction dataset, with one chunk per channel and per slice.
 
     Each tile must cover full chunks, so that two writers of the inference pipeline never share a chunk.
+    The tile shape is a multiple of 8, see `micro_sam.v2.util.check_tile_shape`.
     """
     def in_plane_chunk(size, tile):
-        if tile is None or tile >= size:
+        if tile is None or tile >= size:  # One tile covers the axis, so the chunk needs no alignment.
             return min(size, 512)
-        if tile <= 512:
-            return tile
-        return max(divisor for divisor in range(1, 513) if tile % divisor == 0)
+        return util._aligned_chunk(tile, size, 512)
 
     tiles = (None, None) if tile_shape is None else tile_shape
     in_plane = tuple(in_plane_chunk(int(size), tile) for size, tile in zip(shape[-2:], tiles))
@@ -386,15 +385,38 @@ def open_decoder_predictions(save_path, state_index=None, signature=None):
     return state_group["prediction"]
 
 
-def _stored_normalization_bounds(save_path, data_signature):
-    """Load the normalization bounds of the embeddings at `save_path`, if the embeddings belong to the input."""
-    from .v2.util import load_normalization_bounds
+def read_decoder_prediction_tiling(save_path, state_index=None):
+    """Read the in-plane tiling that stored decoder predictions were computed with.
 
-    if save_path is None or not os.path.exists(save_path):
+    The tiling is part of the signature of the predictions, so predictions with another tiling than the
+    requested one are computed again. A caller without a tiling of its own can thus use this tiling.
+
+    Args:
+        save_path: The Zarr path that holds the predictions.
+        state_index: The slice index of a per-slice state, or None for the whole image / volume.
+
+    Returns:
+        The in-plane (tile_shape, halo) of the predictions, where a tile shape of None means that they were
+        computed without tiling. None if `save_path` holds no complete predictions.
+    """
+    if not isinstance(save_path, (str, os.PathLike)) or not os.path.exists(save_path):
         return None
-    if util._open_embeddings(save_path, mode="r").attrs.get("data_signature") != data_signature:
+    try:
+        group = _get_autoseg_state_group(util._open_embeddings(save_path, mode="r"), "ais")
+    except (OSError, RuntimeError):  # Not a readable container.
         return None
-    return load_normalization_bounds(save_path)
+    key = _autoseg_state_key(state_index)
+    if group is None or key not in group:
+        return None
+    attrs = group[key].attrs
+    signature = attrs.get("signature", None)
+    if signature is None or not attrs.get("complete", False):
+        return None
+    tile_shape, halo = signature.get("tile_shape"), signature.get("halo")
+    return (
+        None if tile_shape is None else tuple(int(size) for size in tile_shape),
+        None if halo is None else tuple(int(size) for size in halo),
+    )
 
 
 def get_decoder_predictions(
@@ -438,6 +460,7 @@ def get_decoder_predictions(
             one prediction per slice of a volume or a time series. The decoder then processes each slice on its
             own, with the preprocessing of the volume.
         tile_shape: The in-plane tile shape (y, x). None runs each plane in one piece.
+            The entries must be multiples of 8, see `micro_sam.v2.util.check_tile_shape`.
         halo: The in-plane overlap of the tiles (y, x).
         z_block: The number of slices that the decoder processes together for a volume, see
             `micro_sam.v2.batched_inference.resolve_z_blocking`. With None, stored predictions with each
@@ -465,8 +488,11 @@ def get_decoder_predictions(
         The image embeddings as `micro_sam.v2.util.ImageEmbeddings`, or None without `with_embeddings`.
     """
     from .v2.batched_inference import _volume_normalization_bounds, encode_and_decode, resolve_z_blocking
-    from .v2.util import UNISAM2_OUTPUT_CHANNELS, precompute_image_embeddings
+    from .v2.util import (
+        DECODER_OUTPUT_CHANNELS, check_tile_shape, load_normalization_bounds, precompute_image_embeddings,
+    )
 
+    check_tile_shape(tile_shape)
     slice_wise = state_index is not None
     if slice_wise and ndim != 3:
         raise ValueError("Predictions per slice require a volume or a time series.")
@@ -483,7 +509,8 @@ def get_decoder_predictions(
     if save_path is not None and data_signature is None:
         data_signature = util._compute_data_signature(input_)
     if ndim == 3 and norm_bounds is None:
-        norm_bounds = _stored_normalization_bounds(save_path, data_signature)
+        # The bounds of stored embeddings, if they belong to this input.
+        norm_bounds = load_normalization_bounds(save_path, data_signature=data_signature)
         if norm_bounds is None:
             norm_bounds = _volume_normalization_bounds(input_)
 
@@ -493,10 +520,12 @@ def get_decoder_predictions(
     )
     expected = dict(signature)
     uses_z_block = ndim == 3 and not slice_wise
-    if uses_z_block and z_block is not None:
-        expected["z_block"], expected["z_halo"] = resolve_z_blocking(
-            sam_model, input_.shape[0], z_block, z_halo, devices,
-        )
+    # A Z block from the caller is part of the expected signature. Otherwise the Z block is selected only
+    # if the decoder has to run, because it depends on the free memory of the device.
+    z_block_is_given = uses_z_block and z_block is not None
+    if z_block_is_given:
+        z_block, z_halo = resolve_z_blocking(sam_model, input_.shape[0], z_block, z_halo, devices)
+        expected.update(z_block=z_block, z_halo=z_halo)
     else:
         del expected["z_block"], expected["z_halo"]
 
@@ -504,7 +533,7 @@ def get_decoder_predictions(
         return None if save_path is None else open_decoder_predictions(save_path, key, expected)
 
     def create(missing):
-        shape = (UNISAM2_OUTPUT_CHANNELS, *input_.shape[(1 if slice_wise else 0):ndim])
+        shape = (DECODER_OUTPUT_CHANNELS, *input_.shape[(1 if slice_wise else 0):ndim])
         if save_path is None:
             return {key: np.zeros(shape, dtype="float32") for key in missing}
         return {
@@ -520,7 +549,8 @@ def get_decoder_predictions(
     predictions = {key: stored(key) for key in keys}
     missing = [key for key in keys if predictions[key] is None]
     if uses_z_block and missing:
-        z_block, z_halo = resolve_z_blocking(sam_model, input_.shape[0], z_block, z_halo, devices)
+        if not z_block_is_given:
+            z_block, z_halo = resolve_z_blocking(sam_model, input_.shape[0], z_block, z_halo, devices)
         signature.update(z_block=z_block, z_halo=z_halo)
 
     inference_kwargs = dict(
@@ -777,7 +807,7 @@ def _cache_amg_volume_state(
     return segmenter
 
 
-def _resolve_unisam2_decoder(predictor, checkpoint_path, device):
+def _resolve_decoder(predictor, checkpoint_path, device):
     """Return the segmentation decoder for the SAM2 model if one is available, else None (fall back to AMG).
 
     Uses `micro_sam.v2.instance_segmentation.get_decoder`: a decoder from a custom `checkpoint_path`
@@ -934,7 +964,7 @@ def precompute_state(
             current_ndim = file_ndim
 
         if precompute_autoseg_state and prefer_decoder and not decoder_resolved:
-            decoder = _resolve_unisam2_decoder(predictor, checkpoint_path, device=None)
+            decoder = _resolve_decoder(predictor, checkpoint_path, device=None)
             decoder_resolved = True
 
         save_path = str(Path(out_path).with_suffix(".zarr"))

@@ -13,7 +13,8 @@ class TileSize(tuple):
 
     The image encoder gets each tile with its halo in the full size, so that each tile has the same
     magnification. The part of this full tile that lies outside of the image is padded by reflection, see
-    `micro_sam.v2.batched_inference.tile_padding`. The size is the size of the part inside of the image.
+    `micro_sam.v2.batched_inference.padded_tile` and `pad_tile`. The size is the size of the part inside of
+    the image.
     Prompts and masks of a tile refer to this part. `ResizeLongestSideTransforms` maps them to the padded tile.
 
     Args:
@@ -38,6 +39,11 @@ class TileSize(tuple):
     def offset(self) -> Tuple[int, int]:
         """The position (y, x) of the part inside of the image in the padded tile."""
         return tuple(before for before, _ in self.padding)
+
+    @property
+    def crop(self) -> Tuple[slice, slice]:
+        """The slices (y, x) that crop the padded tile to the part inside of the image."""
+        return tuple(slice(offset, offset + size) for offset, size in zip(self.offset, self))
 
 
 def padded_frame(size) -> Tuple[Tuple[int, int], Tuple[int, int]]:

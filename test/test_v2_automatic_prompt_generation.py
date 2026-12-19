@@ -1,3 +1,4 @@
+import os
 import copy
 import types
 
@@ -1573,6 +1574,40 @@ def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddin
     segmenter.set_state(_tiled_apg_state(image, ndim, tile_shape, halo, image_embeddings, i))
     segmenter.generate()
     return states
+
+
+def test_tiled_apg_keeps_its_temporary_store_until_the_state_is_cleared(monkeypatch, tmp_path):
+    """Without a save path, `initialize` uses a temporary store. `generate` reads from it, so it must stay."""
+    shape, tile_shape, halo = (8, 12), (8, 8), (2, 2)
+    image = np.zeros(shape, dtype="float32")
+    store = tmp_path / "temporary.zarr"
+    calls = {}
+
+    def fake_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+        calls["save_path"] = save_path
+        os.makedirs(save_path)
+        return np.zeros((5, *shape), dtype="float32"), _fake_tiled_embeddings(shape, tile_shape, halo, video=False)
+
+    monkeypatch.setattr(automatic_prompt_generation, "make_temp_embedding_path", lambda: str(store))
+    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", fake_predictions)
+    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
+    segmenter.initialize(image, ndim=2, tile_shape=tile_shape, halo=halo)
+
+    assert calls["save_path"] == str(store)
+    assert store.exists() and segmenter._temporary_path == str(store)
+    segmenter._owns_image_embeddings = False  # The stand-in embeddings have no 'close'.
+    segmenter.clear_state()
+    assert not store.exists() and segmenter._temporary_path is None
+
+    # A failed pass leaves no store behind.
+    def failing_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+        os.makedirs(save_path)
+        raise RuntimeError("no memory")
+
+    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", failing_predictions)
+    with pytest.raises(RuntimeError):
+        segmenter.initialize(image, ndim=2, tile_shape=tile_shape, halo=halo)
+    assert not store.exists() and segmenter._temporary_path is None
 
 
 def _tile_crop(shape, tile_shape, halo, tile_id):

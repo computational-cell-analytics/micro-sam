@@ -9,7 +9,7 @@ micro-sam v1 `instance_segmentation` module (which holds AMG / AIS / APG). Two e
   images and, via `amg_3d_segmentation`, for 3d volumes (run slice-by-slice and stitched
   across z with `micro_sam.v1.multi_dimensional_segmentation.merge_instance_segmentation_3d`).
 
-- AIS (`UniSAM2InstanceSegmentation`): decoder-based instance segmentation with the Hiera-U segmentation
+- AIS (`InstanceSegmentationWithDecoder`): decoder-based instance segmentation with the Hiera-U segmentation
   decoder (see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`). The decoder runs on the
   features of the SAM2 image encoder, in the same pass as the encoder. It predicts a foreground probability
   map, three directed distance channels and the object boundaries, which `generate` converts into an
@@ -40,6 +40,7 @@ from micro_sam.v2.postprocessing import (
 )
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.batched_inference import padded_tile
+from micro_sam.v2.transforms.resize import TileSize
 from micro_sam.v2.util import (
     get_sam2_image_predictor, precompute_image_embeddings, set_precomputed, tile_size, _load_list_datasets,
     DEFAULT_BASE_MODEL, Devices,
@@ -415,17 +416,19 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
                     image_embeddings = None
                     shutil.rmtree(temporary_embedding_path, ignore_errors=True)
 
+    def _set_tiling(self, original_size, tile_shape, halo) -> None:
+        """Set the in-plane tiling of the image with the shape `original_size`."""
+        self._original_size = tuple(int(s) for s in original_size)
+        self._tile_shape = tuple(int(s) for s in tile_shape)
+        self._halo = tuple(int(s) for s in halo)
+        self._tiling = Blocking([0, 0], list(self._original_size), list(self._tile_shape))
+
     def _initialize_from_tiled_embeddings(
         self, predictor, image_embeddings, verbose, pbar_init, pbar_update,
     ) -> None:
         """Run per-tile AMG from embeddings that remain valid for the duration of this call."""
         feats = image_embeddings["features"]
-        tile_shape = tuple(int(s) for s in feats.attrs["tile_shape"])
-        halo = tuple(int(s) for s in feats.attrs["halo"])
-        self._original_size = tuple(int(s) for s in feats.attrs["shape"])
-        self._tile_shape = tile_shape
-        self._tiling = Blocking([0, 0], list(self._original_size), list(tile_shape))
-        self._halo = tuple(halo)
+        self._set_tiling(feats.attrs["shape"], feats.attrs["tile_shape"], feats.attrs["halo"])
 
         from micro_sam.util import handle_pbar
         _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
@@ -456,13 +459,8 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         """
         predictor = self._mask_generator.predictor
         feats = image_embeddings["features"]
-        full_shape = tuple(int(s) for s in feats.attrs["shape"])  # (Z, Y, X)
-        tile_shape = tuple(int(s) for s in feats.attrs["tile_shape"])
-        halo = tuple(int(s) for s in feats.attrs["halo"])
-        self._original_size = full_shape[1:]  # in-plane (Y, X); z is not tiled
-        self._tile_shape = tile_shape
-        self._tiling = Blocking([0, 0], list(self._original_size), list(tile_shape))
-        self._halo = halo
+        # The shape of the embeddings is (Z, Y, X). The tiling is in-plane, z is not tiled.
+        self._set_tiling(feats.attrs["shape"][1:], feats.attrs["tile_shape"], feats.attrs["halo"])
 
         self._masks = []
         for tile_id in range(self._tiling.number_of_blocks):
@@ -505,25 +503,19 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         segmentation = np.zeros(self._original_size, dtype="uint32")
         offset = 0
         for tile_id, masks in enumerate(self._masks):
-            # The masks of a tile cover the padded tile, see `_initialize_from_tiled_embeddings`.
-            bb, padding, _, _ = padded_tile(self._tiling, self._tile_shape, self._halo, tile_id)
-            padded_shape = tuple(
-                clipped.stop - clipped.start + before + after for clipped, (before, after) in zip(bb, padding)
-            )
-            in_image = tuple(
-                slice(before, before + clipped.stop - clipped.start) for clipped, (before, _) in zip(bb, padding)
-            )
-
             if len(masks) == 0:
                 continue
+            # The masks of a tile cover the padded tile, see `_initialize_from_tiled_embeddings`.
+            bb, padding, _, _ = padded_tile(self._tiling, self._tile_shape, self._halo, tile_id)
+            size = TileSize([clipped.stop - clipped.start for clipped in bb], padding)
             this_seg = mask_data_to_segmentation(
                 masks=masks,
-                shape=padded_shape,
+                shape=size.padded,
                 min_object_size=min_object_size,
                 max_object_size=max_object_size,
                 with_background=with_background,
                 merge_exclusively=False,
-            )[in_image]
+            )[size.crop]
 
             # Offset the per-tile instance ids so that they stay unique across tiles.
             max_id = int(this_seg.max())
@@ -554,10 +546,7 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
     def set_state(self, state: Dict[str, Any]) -> None:
         """Restore the per-tile masks and rebuild the tiling from `get_state`."""
         self._masks = [[_LazyRLEMask(mask) for mask in tile_masks] for tile_masks in state["masks"]]
-        self._original_size = tuple(int(s) for s in state["original_size"])
-        self._tile_shape = tuple(int(s) for s in state["tile_shape"])
-        self._halo = tuple(int(s) for s in state["halo"])
-        self._tiling = Blocking([0, 0], list(self._original_size), list(self._tile_shape))
+        self._set_tiling(state["original_size"], state["tile_shape"], state["halo"])
         self._is_initialized = True
 
 
@@ -588,7 +577,6 @@ def amg_3d_segmentation(
     tile_shape: Optional[Tuple[int, int]] = None,
     halo: Optional[Tuple[int, int]] = None,
     image_embeddings: Optional[dict] = None,
-    state_save_path: Optional[str] = None,
     verbose: bool = True,
     pbar_init: Optional[callable] = None,
     pbar_update: Optional[callable] = None,
@@ -613,9 +601,6 @@ def amg_3d_segmentation(
         halo: The overlap between the tiles, (y, x). By default 'None'.
         image_embeddings: Optional precomputed 3d (video-style) embeddings for the volume. When given
             (and not tiled), each slice's AMG reuses the precomputed features instead of re-encoding.
-        state_save_path: Optional path to the embedding Zarr in which to cache the per-slice
-            grid-prediction state. When set, a slice reuses its cached state instead of re-running
-            the grid prediction; freshly computed slices are written back.
         verbose: Verbosity flag. By default 'True'.
         pbar_init: Callback to initialize an external progress bar, called with the number of slices.
         pbar_update: Callback to update an external progress bar, called once per segmented slice.
@@ -643,17 +628,10 @@ def amg_3d_segmentation(
         else:
             segmenter.initialize(volume[i], verbose=False, **init_kwargs)
 
-    if state_save_path is not None:
-        from micro_sam.precompute_state import _cache_amg_slice, _embedding_signature
-        state_signature = _embedding_signature(state_save_path)
-
     segmentation = np.zeros(volume.shape[:3], dtype="uint32")
     offset = 0
     for i in range(volume.shape[0]):
-        if state_save_path is not None:
-            _cache_amg_slice(segmenter, state_save_path, i, init_slice, embedding_signature=state_signature)
-        else:
-            init_slice(i)
+        init_slice(i)
         seg = segmenter.generate(**kwargs)
 
         # Offset the per-slice instance ids so that they are unique across the whole volume.
@@ -734,7 +712,7 @@ def get_decoder(model_type, checkpoint=None, device=None):
     return decoder.to(device).eval()
 
 
-class UniSAM2InstanceSegmentation(AutoSegBase):
+class InstanceSegmentationWithDecoder(AutoSegBase):
     """Generates an instance segmentation with the segmentation decoder (AIS).
 
     `initialize` runs the SAM2 image encoder and the decoder in one pass. The decoder needs encoder features
@@ -742,7 +720,7 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
     `generate` converts the prediction of the decoder into an instance segmentation.
     Use the class as follows:
     ```python
-    segmenter = UniSAM2InstanceSegmentation(decoder, model)
+    segmenter = InstanceSegmentationWithDecoder(decoder, model)
     segmenter.initialize(image, ndim=2)  # Run the encoder and the decoder.
     masks = segmenter.generate(mode="sparse", foreground_threshold=0.6)  # Post-process.
     ```
@@ -890,6 +868,7 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
             intermediates: The zarr group for the intermediate results of the block-wise post-processing.
                 By default they are kept in memory.
             parameters: The parameters of the post-processing, see the functions for the two modes.
+                A parameter that is not given gets the default of the model.
 
         Returns:
             The instance segmentation in uint32: 'output', or a new numpy array.
@@ -928,24 +907,24 @@ class UniSAM2InstanceSegmentation(AutoSegBase):
         self._is_initialized = False
 
 
-def get_unisam2_segmentation_generator(
+def get_ais_segmenter(
     decoder: torch.nn.Module,
     model: Optional[torch.nn.Module] = None,
     device: Optional[Union[str, torch.device]] = None,
     inference_device: Devices = USE_MODEL_DEVICE,
-) -> UniSAM2InstanceSegmentation:
-    """Get the decoder-based (AIS) instance segmentation generator.
+) -> InstanceSegmentationWithDecoder:
+    """Get the segmenter for decoder-based instance segmentation (AIS).
 
     Args:
-        decoder: The segmentation decoder.
-        model: The SAM2 model. The generator needs it to run the inference.
+        decoder: The segmentation decoder, see `get_decoder`.
+        model: The SAM2 model. The segmenter needs it to run the inference.
         device: The device the model lives on.
-        inference_device: The `devices=None` fallback (see `UniSAM2InstanceSegmentation`).
+        inference_device: The `devices=None` fallback (see `InstanceSegmentationWithDecoder`).
 
     Returns:
-        The instance segmentation generator.
+        The segmenter.
     """
-    return UniSAM2InstanceSegmentation(decoder, model=model, device=device, inference_device=inference_device)
+    return InstanceSegmentationWithDecoder(decoder, model=model, device=device, inference_device=inference_device)
 
 
 def get_instance_segmentation_generator(
@@ -970,7 +949,7 @@ def get_instance_segmentation_generator(
             given, otherwise 'amg'.
         device: The device the model lives on ('ais' and 'apg' only).
         inference_device: The `devices=None` fallback ('ais' and 'apg' only, see
-            `UniSAM2InstanceSegmentation`).
+            `InstanceSegmentationWithDecoder`).
         ndim: The number of spatial dimensions. Only 'apg' has a separate volumetric segmenter; the
             other modes handle a volume in their front-end (see `automatic_instance_segmentation`).
         kwargs: Additional keyword arguments for the segmenter, e.g. 'beta' for tiled/blocked APG
@@ -1039,7 +1018,7 @@ def _build_instance_segmentation_generator(
     elif segmentation_mode.lower() == "ais":
         if decoder is None:
             raise ValueError("The 'ais' segmentation mode requires a segmentation 'decoder'.")
-        return get_unisam2_segmentation_generator(
+        return get_ais_segmenter(
             decoder, model=model, device=device, inference_device=inference_device,
         )
     elif segmentation_mode.lower() == "apg":
@@ -1056,12 +1035,10 @@ def _build_instance_segmentation_generator(
                 "The 'apg' segmentation mode requires a SAM2 'model', which it prompts to turn the "
                 "decoder's candidates into masks."
             )
-        if ndim == 3:
-            # A volume is prompted through the video predictor, which propagates its prompts.
-            cls = TiledAutomaticPromptGenerator if is_tiled else AutomaticPromptGenerator
-            return cls(decoder, model, device=device, inference_device=inference_device, **kwargs)
         cls = TiledAutomaticPromptGenerator if is_tiled else AutomaticPromptGenerator
-        return cls(decoder, get_sam2_image_predictor(model), device=device, inference_device=inference_device, **kwargs)
+        # A volume is prompted through the video predictor, which is the SAM2 model and propagates its prompts.
+        predictor = model if ndim == 3 else get_sam2_image_predictor(model)
+        return cls(decoder, predictor, device=device, inference_device=inference_device, **kwargs)
     else:
         raise ValueError(
             f"Invalid segmentation_mode: {segmentation_mode}. Choose 'amg', 'ais' or 'apg'."

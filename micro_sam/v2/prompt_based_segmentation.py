@@ -16,6 +16,7 @@ import torch
 
 from micro_sam.v2.util import Devices
 from micro_sam.util import device_type
+from micro_sam.v2.batched_inference import tile_with_halo
 from micro_sam.v1.prompt_based_segmentation import _process_box, _compute_logits_from_mask
 from micro_sam.v2.transforms.resize import (
     resize_longest_side_and_pad_spatial_numpy, ResizeLongestSideTransforms, TileSize,
@@ -191,16 +192,10 @@ def _box_to_tiles(tiling, halo, box):
     return assignments
 
 
-def _outer_block_slices(tiling, halo, tile_id):
-    """Return the global slices of a tile's outer (halo-included) block."""
-    outer = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
-    return tuple(slice(int(b), int(e)) for b, e in zip(outer.begin, outer.end))
-
-
 def _crop_mask_to_tile(tiling, halo, tile_id, mask):
     """Crop a full-plane 2d mask to a tile's outer (halo-included) block, so it stays aligned with
     the tile's sub-volume."""
-    return np.asarray(mask)[_outer_block_slices(tiling, halo, tile_id)]
+    return np.asarray(mask)[tile_with_halo(tiling, halo, tile_id)]
 
 
 def _points_in_block(points, block):
@@ -296,7 +291,7 @@ def _find_hand_offs(tiling, halo, tile_id, seg, done, object_id=None, all_slices
     """
     from bioimage_cpp.distance import distance_transform
 
-    outer = _outer_block_slices(tiling, halo, tile_id)
+    outer = tile_with_halo(tiling, halo, tile_id)
     begin, end = [s.start for s in outer], [s.stop for s in outer]
     hand_offs = []
     for neighbour in tiling.get_block_ids_overlapping_bounding_box(begin, end):
@@ -309,7 +304,7 @@ def _find_hand_offs(tiling, halo, tile_id, seg, done, object_id=None, all_slices
         if any(s.start >= s.stop for s in overlap):
             continue
 
-        neighbour_outer = _outer_block_slices(tiling, halo, neighbour)
+        neighbour_outer = tile_with_halo(tiling, halo, neighbour)
         offset = np.array([b - o.start for b, o in zip(begin, neighbour_outer)])
 
         labels_in_overlap = seg[(slice(None),) + overlap]
@@ -662,7 +657,7 @@ def tiled_promptable_segmentation_2d(
 
     def negatives_in(tile_id, object_id=None, inner_only=False):
         """Return the negative points in the outer (or inner) block of a tile, local to its outer block."""
-        outer = _outer_block_slices(tiling, halo, tile_id)
+        outer = tile_with_halo(tiling, halo, tile_id)
         region = _inner_block_slices(tiling, halo, tile_id)[1] if inner_only else outer
         candidates = negatives if object_id is None else object_negatives[object_id - 1]
         return candidates[_points_in_block(candidates, region)] - np.array([s.start for s in outer])
@@ -670,7 +665,7 @@ def tiled_promptable_segmentation_2d(
     tile_jobs = []
     for tile_id in sorted(set(tile_points) | set(tile_boxes)):
         tboxes = tile_boxes.get(tile_id, [])
-        y0, x0 = (s.start for s in _outer_block_slices(tiling, halo, tile_id))
+        y0, x0 = (s.start for s in tile_with_halo(tiling, halo, tile_id))
         tpoints = np.asarray(tile_points.get(tile_id, [])).reshape(-1, 2) - np.array([y0, x0])
         local_boxes = [b - np.array([y0, x0, y0, x0]) for b in tboxes]
         if batched:
@@ -1526,7 +1521,6 @@ class _PaddedTileSegmenter:
     def __init__(self, segmenter, size: TileSize):
         self._segmenter = segmenter
         self._size = size
-        self._crop = tuple(slice(offset, offset + extent) for offset, extent in zip(size.offset, size))
 
     def __getattr__(self, name):
         return getattr(self._segmenter, name)
@@ -1550,7 +1544,7 @@ class _PaddedTileSegmenter:
 
     def _cropped(self, array):
         """Crop a result of the padded tile, with the in-plane axes last, to the tile inside of the image."""
-        return None if array is None else array[(Ellipsis,) + self._crop]
+        return None if array is None else array[(Ellipsis,) + self._size.crop]
 
     def add_point_prompts(self, frame_ids, points, point_labels, object_id=None, multiple_objects=False):
         return self._segmenter.add_point_prompts(
@@ -1831,7 +1825,7 @@ class TiledPromptableSegmentation3D:
             point: The (y, x) point of the hand-off, local to the outer block of the tile.
             negatives: The (y, x) negative points of the slice, in global coordinates.
         """
-        outer = _outer_block_slices(self.tiling, self.halo, tile_id)
+        outer = tile_with_halo(self.tiling, self.halo, tile_id)
         negatives = np.asarray(negatives, dtype="float32").reshape(-1, 2)
         negatives = negatives[_points_in_block(negatives, outer)] - np.array([s.start for s in outer])
         points = np.concatenate([np.asarray(point, dtype="float32")[None], negatives])[:, ::-1]
@@ -1959,7 +1953,7 @@ class TiledPromptableSegmentation3D:
         video_segments = self._get_segmenter(tile_id).propagate_prompts(
             update_progress=update_progress, early_stop_patience=early_stop_patience, z_range=z_range,
         )
-        return video_segments, _outer_block_slices(self.tiling, self.halo, tile_id)
+        return video_segments, tile_with_halo(self.tiling, self.halo, tile_id)
 
     def release_tile(self, tile_id: int) -> None:
         """Free one tile's video-predictor state, leaving the other tiles' states alive.
@@ -2010,7 +2004,7 @@ class TiledPromptableSegmentation3D:
 
         tile_jobs = {}
         for tile_id in sorted(set(tile_points) | set(tile_boxes)):
-            outer = _outer_block_slices(self.tiling, self.halo, tile_id)
+            outer = tile_with_halo(self.tiling, self.halo, tile_id)
             y0, x0 = (s.start for s in outer)
             in_tile = _points_in_block(negatives, outer)
             tpoints = np.concatenate(
@@ -2077,7 +2071,7 @@ class TiledPromptableSegmentation3D:
         Returns:
             The object ids, the slices and the (y, x) points local to the outer block, in sorted order.
         """
-        outer = _outer_block_slices(self.tiling, self.halo, tile_id)
+        outer = tile_with_halo(self.tiling, self.halo, tile_id)
         prompts = sorted(
             prompt for prompt in self._negative_points
             if prompt[0] in object_ids and (frame_ids is None or prompt[1] in frame_ids)
@@ -2127,7 +2121,7 @@ class TiledPromptableSegmentation3D:
 
         for tile_id, prompts in tile_prompts.items():
             tpoints, tlabels, tframes, tobjects = zip(*prompts)
-            y0, x0 = (s.start for s in _outer_block_slices(self.tiling, self.halo, tile_id))
+            y0, x0 = (s.start for s in tile_with_halo(self.tiling, self.halo, tile_id))
             self._get_segmenter(tile_id).add_point_prompts(
                 frame_ids=list(tframes), points=np.asarray(tpoints) - np.array([y0, x0]),
                 point_labels=np.asarray(tlabels), object_id=list(tobjects), multiple_objects=multiple_objects,
@@ -2150,7 +2144,7 @@ class TiledPromptableSegmentation3D:
                 tile_boxes.setdefault(tid, []).append(clipped)
                 tile_ids.setdefault(tid, []).append(obj_id)
         for tile_id, tboxes in tile_boxes.items():
-            y0, x0 = (s.start for s in _outer_block_slices(self.tiling, self.halo, tile_id))
+            y0, x0 = (s.start for s in tile_with_halo(self.tiling, self.halo, tile_id))
             local_boxes = [b - np.array([y0, x0, y0, x0]) for b in tboxes]
             self._get_segmenter(tile_id).add_box_prompts(
                 frame_ids=frame_ids, boxes=np.array(local_boxes), object_id=tile_ids[tile_id],

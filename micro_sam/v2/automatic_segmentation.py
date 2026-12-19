@@ -16,7 +16,7 @@ import numpy as np
 
 import torch
 
-from .util import DEFAULT_MODEL, Devices
+from .util import DEFAULT_MODEL, Devices, check_tile_shape
 
 
 def get_predictor_and_segmenter(
@@ -99,67 +99,83 @@ def get_predictor_and_segmenter(
     return predictor, segmenter
 
 
-def _resolve_tiling(spatial_shape, tile_shape, halo, with_z_axis, embedding_path=None):
-    """Resolve the tiling for the headless entry points, in the axes their segmenter expects.
+def _resolve_tiling(spatial_shape, tile_shape, halo, prediction_path=None):
+    """Resolve the in-plane tiling for the headless entry points.
 
     Tiling is supported by every engine, so it is applied by default for images whose in-plane size
     exceeds the cutoff - the model resizes whatever it is given to its encoder patch, so running a
     large image in one piece shrinks the objects far below the scale the model was trained on. This
     shares `micro_sam.v2.util.resolve_default_tiling` with the annotation tools, so the CLI, the
     Python API and the GUI all tile the same image the same way, and all of them reuse the tiling of
-    already cached embeddings rather than recomputing them with different settings. Pass an all-zero
-    `tile_shape` and `halo` to run untiled regardless of the size.
+    already stored embeddings or decoder predictions rather than recomputing them with different settings.
+    Pass an all-zero `tile_shape` and `halo` to run untiled regardless of the size.
 
     Args:
         spatial_shape: The image shape without any channel axis, (y, x) or (z, y, x).
-        tile_shape: The requested tile shape, in the axes described by `with_z_axis`.
-        halo: The requested tile overlap, matching `tile_shape`'s axes.
-        with_z_axis: Whether the segmenter takes the full (z, y, x) rather than just the in-plane
-            (y, x). True for decoder-based inference on a volume, which chunks z as well.
-        embedding_path: Optional filepath of the cached embeddings, whose tiling is reused.
+        tile_shape: The requested tile shape. Only its in-plane entries (the last two) are used.
+        halo: The requested tile overlap. Only its in-plane entries (the last two) are used.
+        prediction_path: Optional filepath of stored embeddings or decoder predictions, whose tiling is reused.
 
     Returns:
-        The resolved tile shape and halo, None if the run stays untiled. Plus whether the result
+        The resolved in-plane tile shape and halo, None if the run stays untiled. Plus whether the result
         tiles in-plane, which decides the tiled or non-tiled segmenter.
 
     Raises:
         ValueError: If tiling is turned off with an all-zero tile shape but a real halo is given.
     """
-    from .util import resolve_default_tiling, DECODER_Z_BLOCK, DECODER_Z_HALO
+    from ..precompute_state import read_decoder_prediction_tiling
+    from ..util import read_cached_tiling
+    from .util import resolve_default_tiling
 
-    # Decide on the in-plane axes alone, then put the z entry back for the volumetric decoder.
-    in_plane_tile = None if tile_shape is None else tuple(tile_shape[-2:])
-    in_plane_halo = None if halo is None else tuple(halo[-2:])
-    in_plane_tile, in_plane_halo = resolve_default_tiling(spatial_shape, in_plane_tile, in_plane_halo, embedding_path)
-    is_tiled = in_plane_tile is not None
-
-    if not with_z_axis:
-        return in_plane_tile, in_plane_halo, is_tiled
-
-    # Without in-plane tiling, keep passing None so that the decoder selects its Z block.
-    if not is_tiled:
-        return None, None, False
-
-    if tile_shape is not None and len(tile_shape) == 3:  # The caller set the z chunk itself.
-        z_tile = int(tile_shape[0])
-        z_halo = 0 if (halo is None or len(halo) != 3) else int(halo[0])
-    else:  # The same Z block that the decoder selects without tiling.
-        n_slices = spatial_shape[0]
-        z_tile = min(DECODER_Z_BLOCK, n_slices)
-        z_halo = DECODER_Z_HALO if z_tile < n_slices else 0
-    return (z_tile, *in_plane_tile), (z_halo, *in_plane_halo), True
+    tile_shape = None if tile_shape is None else tuple(tile_shape[-2:])
+    halo = None if halo is None else tuple(halo[-2:])
+    # AIS stores only the decoder predictions, so their signature holds the tiling. APG also stores the
+    # embeddings, whose tiling `resolve_default_tiling` reads.
+    if tile_shape is None and prediction_path is not None and read_cached_tiling(prediction_path) is None:
+        stored = read_decoder_prediction_tiling(prediction_path)
+        # As for stored embeddings, a prediction without tiling does not switch off the default tiling.
+        if stored is not None and stored[0] is not None:
+            tile_shape = stored[0]
+            halo = stored[1] if halo is None else halo
+    tile_shape, halo = resolve_default_tiling(spatial_shape, tile_shape, halo, prediction_path)
+    return tile_shape, halo, tile_shape is not None
 
 
-def _postprocess(
-    segmenter, mode, spatial_shape, store, output, block_shape, halo, verbose, generate_kwargs,
+def postprocess_prediction(
+    segmenter,
+    mode: str,
+    spatial_shape: Tuple[int, ...],
+    store: Optional[Union[str, os.PathLike]] = None,
+    output=None,
+    block_shape: Optional[Tuple[int, ...]] = None,
+    halo: Optional[Tuple[int, ...]] = None,
+    **generate_kwargs,
 ):
-    """Convert the prediction of an AIS segmenter into the segmentation, in memory or block by block."""
+    """Convert the prediction of an AIS segmenter into the segmentation, in memory or block by block.
+
+    Args:
+        segmenter: The segmenter with its prediction, see
+            `micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`.
+        mode: The post-processing mode, 'sparse' or 'dense'.
+        spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
+        store: The Zarr path for the intermediate results of the block-wise post-processing, usually the path
+            of the decoder predictions. None keeps them in memory.
+        output: The container for the segmentation. By default a numpy array is allocated.
+        block_shape: The block shape for the block-wise post-processing. By default
+            `micro_sam.v2.postprocessing.default_block_shape` selects it; a small input is post-processed
+            in memory.
+        halo: The overlap of the blocks for the mode 'sparse'. By default it is derived from the parameters.
+        generate_kwargs: The arguments for the 'generate' method of the segmenter.
+
+    Returns:
+        The instance segmentation in uint32: 'output', or a new numpy array.
+    """
     from ..precompute_state import temporary_intermediates
     from .postprocessing import default_block_shape
 
     if block_shape is None:
         block_shape = default_block_shape(spatial_shape, containers=[] if output is None else [output])
-    kwargs = dict(mode=mode, output=output, verbose=verbose, **generate_kwargs)
+    kwargs = dict(mode=mode, output=output, **generate_kwargs)
     if block_shape is None:
         return segmenter.generate(**kwargs)
     if store is None:
@@ -211,7 +227,8 @@ def automatic_instance_segmentation(
         ndim: The number of spatial dimensions (2 or 3). By default inferred from the data: a
             trailing axis of size 2, 3 or 4 is read as channels, anything else as a volume. Pass 2
             to read a 3d array as a multi-channel image (channels-first or channels-last).
-        tile_shape: Shape of the tiles for tiled prediction, (y, x). For a 3d AIS or APG volume,
+        tile_shape: Shape of the tiles for tiled prediction, (y, x). The in-plane entries must be
+            multiples of 8, see `micro_sam.v2.util.check_tile_shape`. For a 3d AIS or APG volume,
             always the full (z, y, x) instead - it is chunked along z regardless of tiling, so the z
             entry sets that chunk too (its own default when tile_shape is None). For AIS the z entry is
             the Z block of the decoder, see `batched_inference.resolve_z_blocking`. For tiled APG it is the
@@ -243,7 +260,7 @@ def automatic_instance_segmentation(
             zarr array for a segmentation that does not fit in memory. Only AIS supports it.
         postprocessing_block_shape: The block shape for the block-wise post-processing of AIS. By default
             `micro_sam.v2.postprocessing.default_block_shape` selects it; a small input is post-processed
-            in memory.
+            in memory. Its in-plane entries must be multiples of 8.
         postprocessing_halo: The overlap of the post-processing blocks for the mode 'sparse'.
             By default it is derived from the post-processing parameters.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
@@ -279,13 +296,13 @@ def automatic_instance_segmentation(
         raise ValueError("Only the 'ais' engine can write the segmentation to an 'output' container.")
 
     # Tiling is decided from the image, which the caller has usually not read yet when it builds the
-    # segmenter, so swap in the tiling variant that matches. Only decoder-based inference on a volume
-    # takes the z axis too; AMG segments a volume slice by slice and stays in-plane.
-    requested_tile_shape = tile_shape
-    with_z_axis = ndim == 3 and is_decoder_based
+    # segmenter, so swap in the tiling variant that matches. The tiling is in-plane. Only decoder-based
+    # inference on a volume also takes a z entry, see below.
+    requested_tile_shape, requested_halo = tile_shape, halo
     tile_shape, halo, is_tiled = _resolve_tiling(
-        spatial_shape, tile_shape, halo, with_z_axis=with_z_axis, embedding_path=decoder_prediction_path,
+        spatial_shape, tile_shape, halo, prediction_path=decoder_prediction_path,
     )
+    check_tile_shape(postprocessing_block_shape, "postprocessing_block_shape")
     swapped = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
 
     # A generator built by hand (not through the factory) records no build config, so it cannot be
@@ -304,32 +321,31 @@ def automatic_instance_segmentation(
     segmenter = swapped
 
     if is_decoder_based:
+        # A tile shape with three entries also sets the Z block. Otherwise the segmenter selects it.
         z_block = z_halo = None
-        if ndim == 3 and tile_shape is not None:
-            # Without a Z block from the caller, the segmenter selects it.
-            if requested_tile_shape is not None and len(requested_tile_shape) == 3:
-                z_block, z_halo = int(tile_shape[0]), int(halo[0])
-            tile_shape, halo = tuple(tile_shape[1:]), tuple(halo[1:])
+        if ndim == 3 and is_tiled and requested_tile_shape is not None and len(requested_tile_shape) == 3:
+            z_block = int(requested_tile_shape[0])
+            z_halo = int(requested_halo[0]) if requested_halo is not None and len(requested_halo) == 3 else 0
 
         # A volume or a tiled image keeps the prediction on disk. A store that the caller did not select
         # is removed after the call.
         store, temporary_store = decoder_prediction_path, None
         if store is None and (ndim == 3 or tile_shape is not None):
             store = temporary_store = make_temp_embedding_path()
-        # Without a device selection, the device intent of the segmenter is used.
-        requested_devices = devices if devices is not None else device
         try:
             segmenter.initialize(
                 raw, ndim=ndim, tile_shape=tile_shape, halo=halo, z_block=z_block, z_halo=z_halo,
                 norm_bounds=norm_bounds if ndim == 3 else None, batch_size=batch_size,
-                devices=segmenter._inference_devices(requested_devices),
+                # Without a device selection, the segmenter uses its device intent.
+                devices=devices if devices is not None else device,
                 num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
                 verbose=verbose, save_path=store,
             )
             if takes_mode:
-                segmentation = _postprocess(
-                    segmenter, mode, spatial_shape, store, output, postprocessing_block_shape, postprocessing_halo,
-                    verbose, generate_kwargs,
+                segmentation = postprocess_prediction(
+                    segmenter, mode, spatial_shape, store=store, output=output,
+                    block_shape=postprocessing_block_shape, halo=postprocessing_halo, verbose=verbose,
+                    **generate_kwargs,
                 )
             else:
                 segmentation = segmenter.generate(**generate_kwargs)
@@ -390,7 +406,7 @@ def automatic_tracking(
         input_path: The input timeseries, a filepath (tif / container with `key`) or a (T, Y, X) array.
         output_path: Optional folder to save the tracking result in CTC format.
         key: The key for opening `input_path` with `elf.io.open_file` (container files or image stacks).
-        tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x). By default frames
+        tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x), in multiples of 8. By default frames
             exceeding the in-plane size threshold are tiled with the default tile shape.
         halo: Overlap of the tiles for tiled per-frame prediction. By default the default overlap
             is used whenever tiling is active.
@@ -421,7 +437,7 @@ def automatic_tracking(
 
     # Every frame has the same shape, so resolve the tiling and swap the segmenter once here rather
     # than per frame, then pass the resolved settings down.
-    tile_shape, halo, is_tiled = _resolve_tiling(timeseries.shape[1:], tile_shape, halo, with_z_axis=False)
+    tile_shape, halo, is_tiled = _resolve_tiling(timeseries.shape[1:], tile_shape, halo)
     segmenter = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
     n_frames = timeseries.shape[0]
     uses_decoder_postprocessing = (
