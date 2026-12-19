@@ -300,6 +300,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         if has_data and self._has_targets(annotator) and annotator.is_prediction_stale():
             # This function saves the result right after, so the training runs in the main thread.
             annotator._run_train_and_predict(background=False)
+        elif annotator.has_partial_prediction():
+            # After a preview of single slices, the other slices lack the prediction of the current classifier.
+            annotator._run_predict(background=False)
 
         # Replace the entry of this image in the training data, and save the training data for a later session.
         # This is also done without 'Keep Classifier', which only selects the training data that is used.
