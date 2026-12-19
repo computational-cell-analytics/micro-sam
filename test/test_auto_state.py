@@ -1,8 +1,8 @@
 """Tests for the SAM2 automatic-segmentation state caching ('autoseg_state').
 
 These are model-free: the segmenters are constructed directly (bypassing the model download and
-encoder pass) and populated with hand-built state, so the tests exercise `get_state`/`set_state`,
-the serialization helpers and the staleness guards without loading a SAM2 checkpoint.
+encoder pass) and populated with hand-built state, so the tests exercise `get_state`/`set_state`
+and the storage of the decoder predictions without loading a SAM2 checkpoint.
 """
 
 import pytest
@@ -24,11 +24,7 @@ from micro_sam.v2.instance_segmentation import (
 from micro_sam.precompute_state import (
     AUTOSEG_STATE_ATTRIBUTE,
     AUTOSEG_STATE_GROUP,
-    _autoseg_state_key,
     _has_autoseg_state,
-    _load_amg_state_v2,
-    _save_amg_state_v2,
-    _signature_matches,
     create_decoder_predictions,
     finish_decoder_predictions,
     open_decoder_predictions,
@@ -132,50 +128,12 @@ def test_ais_get_set_state_roundtrip():
     assert np.array_equal(restored._prediction, prediction)
 
 
-def test_amg_serialization_and_param_match(tmp_path):
-    m = np.zeros((16, 16), bool)
-    m[3:7, 3:7] = True
-    segmenter = _make_amg_segmenter([_rle_mask(m)], (16, 16))
-
+def test_decoder_predictions_are_stored_in_the_embedding_zarr(tmp_path):
     save_path = str(tmp_path / "embeddings.zarr")
-    key = _autoseg_state_key(None)
-    _save_amg_state_v2(segmenter, save_path, key)
-    loaded = _load_amg_state_v2(save_path, key)
+    embeddings = _open_embeddings(save_path, mode="a")
+    _create_dataset_with_data(embeddings, "features", data=np.zeros((1, 256, 8, 8), dtype="float32"))
+    embeddings.attrs["original_size"] = [[64, 64]]
 
-    assert loaded["params"] == segmenter._amg_params and len(loaded["masks"]) == 1
-    # The param dict is what '_cache_amg_state_v2' compares to decide whether to reuse the state.
-    assert loaded.get("params") == segmenter._amg_params
-    changed = _make_amg_segmenter([], (16, 16), params={**DEFAULT_AMG_PARAMS, "points_per_side": 64})
-    assert loaded.get("params") != changed._amg_params
-
-
-def test_signature_matches():
-    assert _signature_matches("a", "a")
-    assert not _signature_matches("a", "b")  # both known and different -> stale
-    assert _signature_matches(None, "a")  # cached unknown (legacy) -> reuse
-    assert _signature_matches("a", None)  # requested unknown -> reuse
-    assert _signature_matches(None, None)
-
-
-def test_amg_embedding_signature_roundtrip(tmp_path):
-    m = np.zeros((16, 16), bool)
-    m[3:7, 3:7] = True
-    segmenter = _make_amg_segmenter([_rle_mask(m)], (16, 16))
-    save_path = str(tmp_path / "embeddings.zarr")
-    key = _autoseg_state_key(None)
-    _save_amg_state_v2(segmenter, save_path, key, embedding_signature="sig-A")
-    loaded = _load_amg_state_v2(save_path, key)
-    assert loaded["embedding_signature"] == "sig-A"
-    assert _signature_matches(loaded.get("embedding_signature"), "sig-A")
-    assert not _signature_matches(loaded.get("embedding_signature"), "sig-B")  # embeddings changed -> stale
-
-
-def test_states_share_embedding_zarr_and_record_metadata(tmp_path):
-    save_path = str(tmp_path / "embeddings.zarr")
-    amg = _make_amg_segmenter([], (16, 16))
-
-    _save_amg_state_v2(amg, save_path, "state-0")
-    _save_amg_state_v2(amg, save_path, "state-1")
     signature = {"decoder": "a"}
     create_decoder_predictions(save_path, (5, 16, 16), signature)
     # The predictions are not valid before they are complete, and not for another signature.
@@ -187,71 +145,19 @@ def test_states_share_embedding_zarr_and_record_metadata(tmp_path):
     assert open_decoder_predictions(save_path, signature=signature).shape == (5, 16, 16)
     assert open_decoder_predictions(save_path, signature={"decoder": "b"}) is None
 
+    # One container holds the embeddings and the predictions.
     embeddings = _open_embeddings(save_path, mode="r")
-    assert set(embeddings.attrs[AUTOSEG_STATE_ATTRIBUTE]) == {"amg", "ais"}
-    state_root = embeddings[AUTOSEG_STATE_GROUP]
-    assert state_root["amg"].attrs["state_count"] == 2
-    assert state_root["ais"].attrs["state_count"] == 1
-    assert "state-0" in state_root["amg"] and "state" in state_root["ais"]
+    assert "features" in embeddings and "original_size" in embeddings.attrs
+    assert embeddings.attrs[AUTOSEG_STATE_ATTRIBUTE] == ["ais"]
+    group = embeddings[AUTOSEG_STATE_GROUP]["ais"]
+    assert group.attrs["state_count"] == 1
+    prediction = group["state"]["prediction"]
+    assert prediction.dtype == np.float32
+    assert prediction.chunks[0] == 1  # One chunk per channel, so that a read does not load all channels.
 
-    # Cache completeness is checked from group metadata, without deserializing masks or predictions.
-    assert _has_autoseg_state(save_path, "amg", state_count=2)
-    assert not _has_autoseg_state(save_path, "amg", state_count=3)
+    # The completeness check reads only the metadata of the group.
     assert _has_autoseg_state(save_path, "ais")
-
-
-def test_state_stored_inside_embedding_zarr_representations(tmp_path):
-    """The state lives in the SAME zarr container as the embeddings (no sidecar file). AMG is saved as
-    a pickle bitstream (a 1-D uint8 dataset); AIS as an individual float32 array. This is the storage
-    contract behind the h5 -> zarr migration."""
-    save_path = str(tmp_path / "embeddings.zarr")
-
-    # Mimic a precomputed embedding container: a 'features' dataset plus an identifying attr.
-    embeddings = _open_embeddings(save_path, mode="a")
-    _create_dataset_with_data(embeddings, "features", data=np.zeros((1, 256, 8, 8), dtype="float32"))
-    embeddings.attrs["original_size"] = [[64, 64]]
-
-    m = np.zeros((16, 16), bool)
-    m[3:7, 3:7] = True
-    _save_amg_state_v2(_make_amg_segmenter([_rle_mask(m)], (16, 16)), save_path, "state")
-
-    create_decoder_predictions(save_path, (5, 16, 16), {})
-    finish_decoder_predictions(save_path)
-
-    reopened = _open_embeddings(save_path, mode="r")
-    # One container holds the embeddings and both state modes (same filepath, no sidecar).
-    assert "features" in reopened
-    assert "original_size" in reopened.attrs  # embeddings stay identifiable after writing the state
-    root = reopened[AUTOSEG_STATE_GROUP]
-
-    amg_ds = root["amg"]["state"]
-    assert amg_ds.dtype == np.uint8 and len(amg_ds.shape) == 1  # a pickle bitstream, not decoded arrays
-
-    ais_ds = root["ais"]["state"]["prediction"]
-    assert ais_ds.dtype == np.float32 and tuple(ais_ds.shape) == (5, 16, 16)  # an individual array
-    assert ais_ds.chunks[0] == 1  # per-channel chunks so a read does not inflate one big chunk
-
-
-def test_amg_state_loads_per_slice_on_demand(tmp_path):
-    """Each slice's AMG state is a separate on-disk key, loaded one at a time. A volume's state is
-    streamed per slice (like the lazy per-slice embeddings), not materialized as one whole array."""
-    m0 = np.zeros((16, 16), bool)
-    m0[1:5, 1:5] = True
-    m1 = np.zeros((16, 16), bool)
-    m1[10:14, 10:14] = True
-    _save_amg_state_v2(_make_amg_segmenter([_rle_mask(m0)], (16, 16)), str(tmp_path / "e.zarr"), "state-0")
-    _save_amg_state_v2(_make_amg_segmenter([_rle_mask(m1)], (16, 16)), str(tmp_path / "e.zarr"), "state-1")
-    save_path = str(tmp_path / "e.zarr")
-
-    # Loading one slice returns only that slice's state, without touching the sibling slices.
-    state0 = _load_amg_state_v2(save_path, _autoseg_state_key(0))
-    restored = object.__new__(AutomaticMaskGenerationSegmenter)
-    restored.set_state(state0)
-    out = restored.generate(min_object_size=0, with_background=False)
-    assert out[3, 3] == 1 and out[12, 12] == 0  # slice-0 object present, slice-1 object not loaded
-
-    # A slice that was never cached loads as None (so it is computed on demand), not an error.
-    assert _load_amg_state_v2(save_path, _autoseg_state_key(5)) is None
+    assert not _has_autoseg_state(save_path, "ais", state_count=2)
 
 
 @pytest.mark.parametrize("model_type, shape, ndim, tile_shape, halo, expected", [

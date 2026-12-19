@@ -5190,20 +5190,22 @@ class AutoSegmentWidget(_WidgetBase):
         )
         return predictions[z] if isinstance(z, Integral) else predictions
 
-    def _run_ais(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
-        from micro_sam.v2.automatic_segmentation import postprocess_prediction
+    def _postprocess(self, state, prediction, settings, pbar_init=None, pbar_update=None):
+        from micro_sam.v2.automatic_segmentation import segment_from_prediction
         from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
 
-        prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
         # The segmenter only post-processes the prediction, so it needs no SAM2 model.
         segmenter = InstanceSegmentationWithDecoder(state.decoder)
-        segmenter.set_state({"prediction": prediction})
         # The layer needs the segmentation in memory. The intermediate results of the block-wise
         # post-processing go to the Zarr of the prediction.
-        return postprocess_prediction(
-            segmenter, settings["mode"], tuple(prediction.shape[1:]), store=settings["save_path"],
+        return segment_from_prediction(
+            segmenter, prediction, settings["mode"], store=settings["save_path"],
             verbose=False, pbar_init=pbar_init, pbar_update=pbar_update, **settings["postproc"],
         )
+
+    def _run_ais(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        prediction = self._get_prediction(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
+        return self._postprocess(state, prediction, settings, pbar_init=pbar_init, pbar_update=pbar_update)
 
     def __call__(self):
         if _job_running():
@@ -5347,8 +5349,8 @@ class AutoTrackWidget(AutoSegmentWidget):
                 tracking_pbar_init(total, description)
 
             try:
-                # One pass predicts all frames that have no stored prediction. The frame runs then read them.
-                self._get_prediction(
+                # One pass predicts all frames that have no stored prediction.
+                predictions = self._get_prediction(
                     state, raw, 2, range(len(raw)), settings, pbar_init=stage_pbar_init,
                     pbar_update=_progress_update(pbar_signals),
                 )
@@ -5359,7 +5361,7 @@ class AutoTrackWidget(AutoSegmentWidget):
                     pbar_signals.pbar_description.emit(
                         f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
                     )
-                    seg = self._run_ais(state, raw, 2, frame_id, settings)
+                    seg = self._postprocess(state, predictions[frame_id], settings)
                     _progress_update(pbar_signals)(1)
                     seg_max = int(seg.max())
                     if seg_max != 0:

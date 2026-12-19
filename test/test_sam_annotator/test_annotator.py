@@ -777,6 +777,7 @@ def _autoseg_widget_stand_in():
 
     widget = SimpleNamespace(volumetric=False, _prediction=None, _prediction_key=None)
     widget._get_prediction = MethodType(AutoSegmentWidget._get_prediction, widget)
+    widget._postprocess = MethodType(AutoSegmentWidget._postprocess, widget)
     return widget
 
 
@@ -1033,14 +1034,16 @@ def test_tracking_progress_counts_the_frames(monkeypatch, run_jobs_inline):
         pbar_init(len(z), "Predict volume")
         for _ in z:
             pbar_update(1)
+        return {frame_id: f"prediction-{frame_id}" for frame_id in z}
 
-    def segment(state, raw, ndim, frame_id, settings):
-        assert predicted_frames == [0, 1] and ndim == 2
+    def segment(state, prediction, settings):
+        # Each frame gets its prediction from the pass. The store is not read again.
+        assert predicted_frames == [0, 1] and prediction in ("prediction-0", "prediction-1")
         return np.zeros(raw.shape[1:], dtype="uint32")
 
     widget = SimpleNamespace(
         mode="sparse", _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
-        _get_prediction=predict, _run_ais=segment,
+        _get_prediction=predict, _postprocess=segment,
         _run_settings=lambda: {"mode": "sparse"},
         _empty_tracking_warning=lambda: None,
     )

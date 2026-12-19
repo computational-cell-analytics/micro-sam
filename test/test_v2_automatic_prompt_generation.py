@@ -1419,9 +1419,6 @@ def test_is_claimed_never_prunes_a_candidate_protected_by_the_halo_margin():
     assert segmenter._is_claimed({None: claim}, z_halo_candidate, max_overlap=0.1) is False
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monkeypatch):
     calls = {}
 
@@ -1463,9 +1460,6 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
     assert calls["params"]["propagation_waves"] == 4
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_generate_passes_spatial_shape_for_channel_last_image(monkeypatch):
     calls = {}
 
@@ -1619,9 +1613,6 @@ def _tile_crop(shape, tile_shape, halo, tile_id):
     return outer, padding
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings():
     shape, in_plane_tile, in_plane_halo = (6, 8, 12), (8, 8), (2, 2)
     volume = np.arange(np.prod(shape), dtype="float32").reshape(shape)
@@ -1653,9 +1644,6 @@ def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings
     assert blocks == {(0, 0), (1, 0), (0, 3), (1, 3)}
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings():
     shape, tile_shape, halo = (3, 8, 12), (8, 8), (2, 2)
     volume = np.arange(np.prod(shape), dtype="float32").reshape(shape)
@@ -1673,9 +1661,6 @@ def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings(
         np.testing.assert_array_equal(state["prediction"][0], np.pad(volume[1][crop], padding))
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings():
     shape, tile_shape, halo = (8, 12), (8, 8), (2, 2)
     image = np.arange(np.prod(shape), dtype="float32").reshape(shape)

@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import z5py
@@ -145,8 +147,8 @@ def test_generate_with_a_block_that_is_larger_than_the_image(tmp_path, mode):
     parameters = {"verbose": False}
     if mode == "sparse":
         parameters.update(n_iter=20, min_size=30, dt=1.0)
-    segmenter = object.__new__(InstanceSegmentationWithDecoder)
-    segmenter._is_initialized, segmenter._prediction, segmenter._model_type = True, prediction, "hvit_t"
+    segmenter = InstanceSegmentationWithDecoder(SimpleNamespace(model_type="hvit_t"))
+    segmenter.set_state({"prediction": prediction})
     expected = segmenter.generate(mode=mode, **parameters)
     assert expected.max() > 10
 

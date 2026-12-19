@@ -240,6 +240,8 @@ def test_stored_embeddings_are_loaded_without_decoder_predictions(image, tmp_pat
     # Stored embeddings without a prediction are only loaded.
     save_path = str(tmp_path / "embeddings.zarr")
     precompute_image_embeddings(predictor, image, save_path, verbose=False, **tiling)
+    default_path = str(tmp_path / "default.zarr")
+    shutil.copytree(save_path, default_path)
     n_calls = len(encoder_calls)
     prediction, loaded = embeddings_without_rerun(save_path)
     assert prediction is None
@@ -255,8 +257,6 @@ def test_stored_embeddings_are_loaded_without_decoder_predictions(image, tmp_pat
     assert open_decoder_predictions(save_path).shape == (5, *image.shape)
 
     # By default the function computes the prediction for stored embeddings.
-    default_path = str(tmp_path / "default.zarr")
-    precompute_image_embeddings(predictor, image, default_path, verbose=False, **tiling)
     prediction, _ = get_decoder_predictions(predictor, decoder, image, 2, default_path, with_embeddings=True, **tiling)
     assert np.allclose(prediction[:], reference[:], atol=1e-4)
 

@@ -4,6 +4,7 @@
 import os
 import pickle
 import inspect
+import warnings
 from contextlib import contextmanager
 from glob import glob
 from numbers import Integral
@@ -175,7 +176,7 @@ def _autoseg_state_key(i):
 
 def _get_autoseg_state_group(embeddings, mode, create=False):
     """Return the mode-specific state group from an open embedding Zarr."""
-    if mode not in ("amg", "ais"):
+    if mode != "ais":
         raise ValueError(f"Invalid automatic segmentation mode: {mode}")
 
     if create:
@@ -198,60 +199,6 @@ def _record_autoseg_state(embeddings, mode, group):
     modes = sorted(set(modes) | {mode})
     embeddings.attrs[AUTOSEG_STATE_ATTRIBUTE] = modes
     group.attrs["state_count"] = len(group)
-
-
-# Embedding metadata that defines the identity of the embeddings the state was computed from. If any
-# of these change (image, tiling, model, normalization) the cached state is stale and must not be
-# reused. 'micro_sam_version' is deliberately excluded (a version bump alone does not invalidate it).
-EMBEDDING_SIGNATURE_KEYS = ("data_signature", "tile_shape", "halo", "normalization", "model_name", "model_hash")
-
-
-def _embedding_signature(save_path):
-    """A stable signature of the embeddings at `save_path`, or None if it cannot be read.
-
-    Stamped into the cached automatic-segmentation state so it is not reused against embeddings that
-    were recomputed with different settings (e.g. tiling toggled) but the same image data.
-    """
-    if save_path is None:
-        return None
-    try:
-        attrs = dict(util._open_embeddings(save_path, mode="r").attrs)
-    except Exception:
-        return None
-    return "|".join(f"{key}={attrs.get(key)}" for key in EMBEDDING_SIGNATURE_KEYS)
-
-
-def _signature_matches(cached, requested):
-    """Whether a cached signature is compatible: equal, or unknown on either side (lenient)."""
-    return cached is None or requested is None or cached == requested
-
-
-def _save_amg_state_v2(segmenter, save_path, key, embedding_signature=None):
-    """Serialize an AMG state as a byte array inside the embedding Zarr."""
-    state = segmenter.get_state()
-    payload = np.frombuffer(pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL), dtype="uint8")
-
-    embeddings = util._open_embeddings(save_path, mode="a")
-    group = _get_autoseg_state_group(embeddings, "amg", create=True)
-    if key in group:
-        del group[key]
-    chunks = (min(len(payload), 1024 ** 2),)
-    dataset = util._create_dataset_with_data(group, key, data=payload, chunks=chunks)
-    if embedding_signature is not None:
-        dataset.attrs["embedding_signature"] = embedding_signature
-    _record_autoseg_state(embeddings, "amg", group)
-
-
-def _load_amg_state_v2(save_path, key):
-    """Load one AMG state from the embedding Zarr, without touching other slice states."""
-    embeddings = util._open_embeddings(save_path, mode="r")
-    group = _get_autoseg_state_group(embeddings, "amg")
-    if group is None or key not in group:
-        return None
-    dataset = group[key]
-    state = pickle.loads(np.asarray(dataset[:], dtype="uint8").tobytes())
-    state["embedding_signature"] = dataset.attrs.get("embedding_signature", None)
-    return state
 
 
 def decoder_prediction_signature(
@@ -284,6 +231,9 @@ def decoder_prediction_signature(
 
     return {
         "data_signature": util._compute_data_signature(input_) if data_signature is None else data_signature,
+        # The data signature is the digest of the bytes, so it does not change with the shape or the dtype.
+        "shape": as_list(input_.shape),
+        "dtype": str(input_.dtype),
         "model_name": getattr(sam_model, "model_name", None),
         "model_hash": getattr(sam_model, "_hash", None),
         "decoder": getattr(decoder, "checkpoint_hash", None),
@@ -464,9 +414,10 @@ def get_decoder_predictions(
             The entries must be multiples of 8, see `micro_sam.v2.util.check_tile_shape`.
         halo: The in-plane overlap of the tiles (y, x).
         z_block: The number of slices that the decoder processes together for a volume, see
-            `micro_sam.v2.batched_inference.resolve_z_blocking`. With None, stored predictions with each
-            Z block are valid, because the default depends on the free memory of the device.
-        z_halo: The number of context slices on each side of a Z block.
+            `micro_sam.v2.batched_inference.resolve_z_blocking`. With None for `z_block` and `z_halo`, stored
+            predictions with each Z block are valid, because the default depends on the free memory of the device.
+        z_halo: The number of context slices on each side of a Z block. If only `z_halo` is given, stored
+            predictions are valid only for the Z block that the decoder selects on this device.
         norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
             By default the bounds of the embeddings at `save_path`, or else the bounds of the volume.
         data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
@@ -525,10 +476,10 @@ def get_decoder_predictions(
     )
     expected = dict(signature)
     uses_z_block = ndim == 3 and not slice_wise
-    # A Z block from the caller is part of the expected signature. Otherwise the Z block is selected only
-    # if the decoder has to run, because it depends on the free memory of the device.
-    z_block_is_given = uses_z_block and z_block is not None
-    if z_block_is_given:
+    # A Z block or a Z halo from the caller is part of the expected signature. Otherwise the Z block is selected
+    # only if the decoder has to run, because it depends on the free memory of the device.
+    z_blocking_is_given = uses_z_block and (z_block is not None or z_halo is not None)
+    if z_blocking_is_given:
         z_block, z_halo = resolve_z_blocking(sam_model, input_.shape[0], z_block, z_halo, devices)
         expected.update(z_block=z_block, z_halo=z_halo)
     else:
@@ -554,7 +505,7 @@ def get_decoder_predictions(
     predictions = {key: stored(key) for key in keys}
     missing = [key for key in keys if predictions[key] is None]
     if uses_z_block and missing:
-        if not z_block_is_given:
+        if not z_blocking_is_given:
             z_block, z_halo = resolve_z_blocking(sam_model, input_.shape[0], z_block, z_halo, devices)
         signature.update(z_block=z_block, z_halo=z_halo)
 
@@ -647,175 +598,8 @@ def _has_autoseg_state(save_path, mode, state_count=1):
         return False
 
 
-def _cache_amg_state_v2(
-    model: torch.nn.Module,
-    raw: np.ndarray,
-    image_embeddings: Optional[dict],
-    save_path: Optional[Union[str, os.PathLike]],
-    model_type: Optional[str] = None,
-    i: Optional[int] = None,
-    state_index: Optional[int] = None,
-    is_tiled: Optional[bool] = None,
-    tile_shape: Optional[Tuple[int, int]] = None,
-    halo: Optional[Tuple[int, int]] = None,
-    points_per_side: int = 32,
-    pred_iou_thresh: float = 0.8,
-    stability_score_thresh: float = 0.9,
-    verbose: bool = True,
-    pbar_init: Optional[callable] = None,
-    pbar_update: Optional[callable] = None,
-    **kwargs,
-):
-    """Compute and cache, or load, the SAM2 grid-based (AMG) automatic-segmentation state.
-
-    The SAM2 counterpart of `cache_amg_state`. The state (the predicted masks) is stored in the
-    embedding Zarr under 'autoseg_state/amg'. A cached state is reused only if it was
-    computed with the same AMG parameters; otherwise it is recomputed and overwritten. Pass
-    'save_path=None' to compute in memory without caching.
-
-    Args:
-        model: The SAM2 model, loaded via `micro_sam.v2.util.get_sam2_model`.
-        raw: The image data.
-        image_embeddings: The (optionally precomputed) image embeddings. When None the segmenter
-            computes them from `raw`.
-        save_path: The embedding save path used to store the state, or None to skip caching.
-        model_type: The SAM2 model type, e.g. 'hvit_t'. Recorded in the cached state.
-        i: The slice index passed to the segmenter's `initialize` (for reusing volume embeddings).
-        state_index: The index used for the on-disk state (defaults to `i`). Set this to identify a
-            slice on disk when `i`/`image_embeddings` do not (e.g. a prebuilt single-slice embedding).
-        is_tiled: Whether to use the tiled segmenter. By default inferred from the embeddings.
-        tile_shape: The tile shape for the tiled segmenter.
-        halo: The tile overlap for the tiled segmenter.
-        points_per_side: The number of grid points sampled per image side.
-        pred_iou_thresh: The predicted-IoU filter threshold.
-        stability_score_thresh: The stability-score filter threshold.
-        verbose: Whether to run verbose.
-        pbar_init: Callback to initialize an external progress bar.
-        pbar_update: Callback to update an external progress bar.
-        kwargs: Additional keyword arguments for the AMG segmenter.
-
-    Returns:
-        The AMG segmenter with the (cached or freshly computed) state set.
-    """
-    from .v2.instance_segmentation import get_amg_segmenter
-
-    if is_tiled is None:
-        is_tiled = image_embeddings is not None and image_embeddings.get("input_size") is None
-
-    segmenter = get_amg_segmenter(
-        model, is_tiled=is_tiled, model_type=model_type, points_per_side=points_per_side,
-        pred_iou_thresh=pred_iou_thresh, stability_score_thresh=stability_score_thresh, **kwargs,
-    )
-
-    key_index = i if state_index is None else state_index
-    key, signature = None, None
-    if save_path is not None:
-        key = _autoseg_state_key(key_index)
-        signature = _embedding_signature(save_path)
-        state = _load_amg_state_v2(save_path, key)
-        if state is not None:
-            matches = state.get("params") == segmenter._amg_params
-            matches = matches and _signature_matches(state.get("embedding_signature"), signature)
-            if matches:
-                if verbose:
-                    print("Load the AMG state from", save_path, ":", key)
-                segmenter.set_state(state)
-                return segmenter
-
-    if verbose:
-        print("Precomputing the state for automatic mask generation.")
-
-    init_kwargs = {"tile_shape": tile_shape, "halo": halo} if is_tiled else {}
-    segmenter.initialize(
-        raw, image_embeddings=image_embeddings, i=i, verbose=verbose,
-        pbar_init=pbar_init, pbar_update=pbar_update, **init_kwargs,
-    )
-    if key is not None:
-        _save_amg_state_v2(segmenter, save_path, key, embedding_signature=signature)
-    return segmenter
-
-
-def _cache_amg_slice(segmenter, save_path, i, init_fn, embedding_signature=None):
-    """Load slice `i`'s AMG state from `save_path` if present and matching, else init and save.
-
-    Used by `micro_sam.v2.instance_segmentation.amg_3d_segmentation` to cache the per-slice
-    grid-prediction state of a volume. `init_fn(i)` runs the (expensive) `initialize` for the slice.
-    """
-    key = _autoseg_state_key(i)
-    state = _load_amg_state_v2(save_path, key)
-    if state is not None:
-        matches = state.get("params") == segmenter._amg_params
-        matches = matches and _signature_matches(state.get("embedding_signature"), embedding_signature)
-        if matches:
-            segmenter.set_state(state)
-            return
-    init_fn(i)
-    _save_amg_state_v2(segmenter, save_path, key, embedding_signature=embedding_signature)
-
-
-def _cache_amg_volume_state(
-    model: torch.nn.Module,
-    get_slice: callable,
-    n_slices: int,
-    image_embeddings: Optional[dict],
-    save_path: Union[str, os.PathLike],
-    model_type: Optional[str] = None,
-    is_tiled: Optional[bool] = None,
-    tile_shape: Optional[Tuple[int, int]] = None,
-    halo: Optional[Tuple[int, int]] = None,
-    verbose: bool = True,
-    pbar_init: Optional[callable] = None,
-    pbar_update: Optional[callable] = None,
-    **amg_kwargs,
-):
-    """Cache the per-slice AMG grid-prediction state for a whole volume with one shared segmenter.
-
-    Builds the AMG segmenter and reads the embedding signature once, then caches each slice via
-    `_cache_amg_slice`, reusing the shared 3d embeddings. This avoids rebuilding the segmenter and
-    re-reading the signature on every slice, which a loop over `_cache_amg_state_v2` would do.
-
-    Args:
-        model: The SAM2 model.
-        get_slice: Callable mapping a slice index to the 2d image for that slice. The image is only
-            used if `image_embeddings` is None; with embeddings the slice is taken from them.
-        n_slices: The number of slices in the volume.
-        image_embeddings: The precomputed 3d (video-style) embeddings for the volume.
-        save_path: The embedding save path used to store the per-slice state.
-        model_type: The SAM2 model type, recorded in the cached state.
-        is_tiled: Whether to use the tiled segmenter. By default inferred from the embeddings.
-        tile_shape: The tile shape for the tiled segmenter.
-        halo: The tile overlap for the tiled segmenter.
-        verbose: Whether to report progress. By default, set to 'True'.
-        pbar_init: Callback to initialize an external progress bar.
-        pbar_update: Callback to update an external progress bar.
-        amg_kwargs: Additional keyword arguments for the AMG segmenter.
-
-    Returns:
-        The AMG segmenter, with the last slice's state set.
-    """
-    from .v2.instance_segmentation import get_amg_segmenter
-
-    if is_tiled is None:
-        is_tiled = image_embeddings is not None and image_embeddings.get("input_size") is None
-
-    segmenter = get_amg_segmenter(model, is_tiled=is_tiled, model_type=model_type, **amg_kwargs)
-    signature = _embedding_signature(save_path)
-    init_kwargs = {"tile_shape": tile_shape, "halo": halo} if is_tiled else {}
-
-    def init_slice(i):
-        segmenter.initialize(get_slice(i), image_embeddings=image_embeddings, i=i, verbose=False, **init_kwargs)
-
-    _, pbar_init, pbar_update, pbar_close = util.handle_pbar(verbose, pbar_init, pbar_update)
-    pbar_init(n_slices, "Precompute automatic segmentation state")
-    for i in range(n_slices):
-        _cache_amg_slice(segmenter, save_path, i, init_slice, embedding_signature=signature)
-        pbar_update(1)
-    pbar_close()
-    return segmenter
-
-
 def _resolve_decoder(predictor, checkpoint_path, device):
-    """Return the segmentation decoder for the SAM2 model if one is available, else None (fall back to AMG).
+    """Return the segmentation decoder for the SAM2 model if one is available, else None.
 
     Uses `micro_sam.v2.instance_segmentation.get_decoder`: a decoder from a custom `checkpoint_path`
     (a joint checkpoint, or a model file with its '<name>_decoder' file next to it), or the registered
@@ -837,18 +621,6 @@ def _resolve_decoder(predictor, checkpoint_path, device):
     except Exception as e:
         print(f"Could not load a segmentation decoder for '{model_type}': {e}")
         return None
-
-
-def _cache_amg_state_for_file(predictor, model_type, image_data, embeddings, save_path, ndim, verbose):
-    """Cache the state of the grid-based mask generation (AMG) for one file."""
-    model = getattr(predictor, "model", predictor)
-    if ndim == 2:
-        _cache_amg_state_v2(model, image_data, embeddings, save_path, model_type=model_type, verbose=verbose)
-    else:  # Cache the state per slice, with the 3d embeddings and one segmenter.
-        _cache_amg_volume_state(
-            model, lambda i: image_data[i], image_data.shape[0], embeddings, save_path,
-            model_type=model_type, verbose=verbose,
-        )
 
 
 def precompute_state(
@@ -893,9 +665,10 @@ def precompute_state(
             the function reads a trailing axis of size 3 as the RGB channels of a 2D image.
         precompute_autoseg_state: Whether to also precompute the automatic-segmentation state in the
             embeddings (a longer start-up in exchange for a faster first automatic segmentation).
+            The state is the prediction of the segmentation decoder, so the model needs a decoder.
             Supported for SAM2 ('hvit_*') models.
-        prefer_decoder: Whether to use the decoder-based state (AIS) when the SAM2 model has a decoder,
-            instead of grid-based mask generation (AMG).
+        prefer_decoder: Whether to use the segmentation decoder. If False, the function computes only
+            the embeddings.
         batch_size: The number of tiles / slices per model call. By default it is selected per device
             from the free VRAM (SAM2; SAM1 uses a single tile / slice). Ignored by the families
             without batching (VFM encoders).
@@ -939,7 +712,6 @@ def precompute_state(
     }
 
     # Load the segmentation decoder (AIS) once.
-    # If no decoder is available, the function caches the state for AMG.
     decoder, decoder_resolved = None, False
 
     # Determine the input files and matching output embedding paths.
@@ -973,6 +745,11 @@ def precompute_state(
         if precompute_autoseg_state and prefer_decoder and not decoder_resolved:
             decoder = _resolve_decoder(predictor, checkpoint_path, device=None)
             decoder_resolved = True
+            if decoder is None:
+                warnings.warn(
+                    f"The model '{model_type}' has no segmentation decoder. "
+                    "The function computes only the embeddings, without the automatic-segmentation state."
+                )
 
         save_path = str(Path(out_path).with_suffix(".zarr"))
         # Use the tiling of the annotation tools, so that they can reuse these embeddings.
@@ -993,12 +770,7 @@ def precompute_state(
         if is_sam2 and file_ndim == 3 and file_tile_shape is not None:
             # The SAM2 embedding API takes all spatial axes; the encoder only tiles in-plane.
             file_tile_shape, file_halo = (spatial_shape[0], *file_tile_shape), (0, *file_halo)
-        embeddings = compute_embeddings(
+        compute_embeddings(
             predictor=predictor, input_=image_data, save_path=save_path, ndim=file_ndim, verbose=single,
             tile_shape=file_tile_shape, halo=file_halo, **compute_kwargs,
         )
-
-        if precompute_autoseg_state:
-            _cache_amg_state_for_file(
-                predictor, model_type, image_data, embeddings, save_path, file_ndim, verbose=single,
-            )

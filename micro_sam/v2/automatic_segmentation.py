@@ -184,6 +184,30 @@ def postprocess_prediction(
         return segmenter.generate(block_shape=block_shape, halo=halo, intermediates=intermediates, **kwargs)
 
 
+def segment_from_prediction(
+    segmenter, prediction, mode: str, store: Optional[Union[str, os.PathLike]] = None, **generate_kwargs,
+):
+    """Convert a decoder prediction into the segmentation, in memory or block by block.
+
+    The annotation tools and the headless functions use this function for a stored prediction,
+    so that they post-process it in the same way.
+
+    Args:
+        segmenter: The AIS segmenter, see `micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`.
+            The function sets the prediction as its state.
+        prediction: The prediction of the decoder with shape (5, [Z,] Y, X), in memory or on disk.
+        mode: The post-processing mode, 'sparse' or 'dense'.
+        store: The Zarr path for the intermediate results of the block-wise post-processing, usually the path
+            of the decoder predictions. None keeps them in memory.
+        generate_kwargs: The arguments for `postprocess_prediction` and the 'generate' method of the segmenter.
+
+    Returns:
+        The instance segmentation in uint32.
+    """
+    segmenter.set_state({"prediction": prediction})
+    return postprocess_prediction(segmenter, mode, tuple(prediction.shape[1:]), store=store, **generate_kwargs)
+
+
 def automatic_instance_segmentation(
     predictor,
     segmenter,
@@ -456,8 +480,9 @@ def automatic_tracking(
                 devices=segmenter._inference_devices(device), verbose=verbose,
             )
             for t in trange(n_frames, desc="Segment frames", disable=not verbose):
-                segmenter.set_state({"prediction": predictions[t]})
-                yield segmenter.generate(mode=mode, verbose=False, **generate_kwargs)
+                yield segment_from_prediction(
+                    segmenter, predictions[t], mode, store=store, verbose=False, **generate_kwargs,
+                )
     else:
         # None means "default" to the per-frame call, so keep an untiled run explicit.
         frame_tiling = (tile_shape, halo) if is_tiled else ((0, 0), (0, 0))

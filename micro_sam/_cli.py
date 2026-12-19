@@ -608,7 +608,7 @@ def inference_segmentation(
 
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
-    from .util import load_image_data, make_temp_embedding_path
+    from .util import load_image_data, make_temp_embedding_path, prepare_annotation_image
 
     if (view_decoder_predictions or decoder_prediction_path is not None) and engine == "amg":
         raise click.UsageError(
@@ -635,25 +635,27 @@ def inference_segmentation(
             "so the shell does not expand it, e.g. --pattern '*.tif'."
         )
 
-    # Only APG builds a different segmenter per dimensionality, and it is built before any input is read.
-    segmenter_ndim = ndim or 2
-    if engine == "apg" and ndim is None:
-        segmenter_ndim = load_image_data(input_paths[0], key=key).ndim
-
-    # Only an initial guess: 'automatic_instance_segmentation' swaps in the tiling variant that
-    # matches the image it reads, rebuilding it from the already loaded model and decoder.
-    try:
-        predictor, segmenter = get_predictor_and_segmenter(
-            model_type=model_type, checkpoint=checkpoint_path, device=device,
-            segmentation_mode=engine, is_tiled=tile_shape is not None, ndim=segmenter_ndim,
-        )
-    except NoDecoderError as e:
-        raise click.ClickException(str(e))
-
     has_one_input = len(input_paths) == 1
     output_paths = _resolve_output_paths(input_paths, output_path)
 
+    predictor, segmenter, segmenter_ndim = None, None, None
     for path, output_fpath in zip(tqdm(input_paths, desc="Run automatic segmentation"), output_paths):
+        image = load_image_data(path, key=key)
+        # Only APG builds a different segmenter per dimensionality. The image rule of the segmentation
+        # gives the dimensionality, so that a trailing RGB axis does not become the z axis.
+        input_ndim = prepare_annotation_image(image, ndim=ndim)[1] if engine == "apg" else 2
+        if segmenter is None or input_ndim != segmenter_ndim:
+            # The tiling is only an initial guess: 'automatic_instance_segmentation' swaps in the tiling variant
+            # that matches the image, rebuilding it from the already loaded model and decoder.
+            try:
+                predictor, segmenter = get_predictor_and_segmenter(
+                    model_type=model_type, checkpoint=checkpoint_path, device=device,
+                    segmentation_mode=engine, is_tiled=tile_shape is not None, ndim=input_ndim,
+                )
+            except NoDecoderError as e:
+                raise click.ClickException(str(e))
+            segmenter_ndim = input_ndim
+
         prediction_fpath, temporary_path = decoder_prediction_path, None
         if prediction_fpath is not None and not has_one_input:
             prediction_folder = os.path.splitext(prediction_fpath)[0]
@@ -665,11 +667,10 @@ def inference_segmentation(
         segmentation = automatic_instance_segmentation(
             predictor=predictor,
             segmenter=segmenter,
-            input_path=path,
+            input_path=image,
             output_path=output_fpath,
             model_type=model_type,
             checkpoint=checkpoint_path,
-            key=key,
             ndim=ndim,
             tile_shape=tile_shape,
             halo=halo,
@@ -942,7 +943,8 @@ def inference_object_classification(
 )
 @click.option(
     "--prefer_decoder", is_flag=True, default=True, flag_value=False,
-    help="Whether to use decoder-based state (AIS) when the model has a decoder, instead of grid-based AMG."
+    help="Whether to use the segmentation decoder for the automatic-segmentation state. "
+    "Without the decoder, the tool computes only the embeddings."
 )
 @click.option(
     "--batch_size", default="auto",

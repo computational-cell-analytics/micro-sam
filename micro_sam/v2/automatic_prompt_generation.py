@@ -30,15 +30,10 @@ import torch
 
 from sam2.utils.amg import calculate_stability_score
 
+import bioimage_py as bp
 from bioimage_cpp.utils import Blocking
 from bioimage_cpp.segmentation import label
 from bioimage_cpp.distance import distance_transform
-
-# Only the tiled stitching uses it, so a missing 'bioimage_py' must not break the import of this module.
-try:
-    import bioimage_py as bp
-except ImportError:
-    bp = None
 
 from .transforms.resize import resize_longest_side_and_pad_tensor
 from ..util import make_temp_embedding_path
@@ -2623,9 +2618,13 @@ class TiledAutomaticPromptGenerator:
         if save_path is None:
             save_path = temporary_path = make_temp_embedding_path()
         image_embeddings = None
+        # The image encoder needs an image predictor for a 2D input. A generator for volumes has the video predictor.
+        predictor = self._predictor
+        if ndim == 2 and hasattr(predictor, "propagate_in_video"):
+            predictor = get_sam2_image_predictor(predictor)
         try:
             prediction, image_embeddings = get_decoder_predictions(
-                self._predictor, self._decoder, image, ndim, save_path, tile_shape=tile_shape, halo=halo,
+                predictor, self._decoder, image, ndim, save_path, tile_shape=tile_shape, halo=halo,
                 norm_bounds=norm_bounds, with_embeddings=True, lazy_loading=True, batch_size=batch_size,
                 devices=self._inference_devices(devices), num_prefetch_workers=num_prefetch_workers,
                 num_write_workers=num_write_workers, verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update,
@@ -2672,8 +2671,6 @@ class TiledAutomaticPromptGenerator:
         """
         if self._image is None:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
-        if bp is None:
-            raise RuntimeError("Tiled automatic prompt generation requires 'bioimage_py'. Install bioimage-py.")
 
         params = dict(params)
         protected_margin = tuple(self._halo)
