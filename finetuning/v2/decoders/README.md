@@ -19,7 +19,6 @@ of a trained uSAM2 model. The encoder is frozen, only the decoder is updated.
 | `submit_checkpoint_evaluation.py` | Submit the parameter search and the test of a checkpoint as Slurm jobs |
 | `tune_decoder.py` | Search the post-processing parameters for a checkpoint |
 | `evaluate_decoder.py` | Score a checkpoint on the test data |
-| `tune_set.py` | Place the 3D tuning crops that are chosen from tiles (`evaluation/tuning_crops.json`) |
 
 ## Set-up
 
@@ -129,7 +128,7 @@ torch_em stores the training datasets in the checkpoints; they are not rebuilt w
 ### Search (`tune_decoder.py`)
 
 The search is the one of `finetuning/v2/evaluation/parameter_search.py` (`search`), once per setting: `2d` (flow,
-31 datasets), `3d` (flow, 14 datasets, 105 crops) and `dense` (multicut, 8 datasets, 21 crops). `TUNING_DATA.md`
+35 datasets), `3d` (flow, 14 datasets, 84 crops) and `dense` (multicut, 8 datasets, 61 crops). `TUNING_DATA.md`
 lists the tuning data and the scoring rules.
 
 - Stages, each on all tuning datasets of the setting; the best combination has the best mean relative score over

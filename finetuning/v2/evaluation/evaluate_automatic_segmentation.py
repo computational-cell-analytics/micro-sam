@@ -14,6 +14,7 @@ Usage examples:
     python evaluate_automatic_segmentation.py -d livecell -m hvit_b -e <exp> --mode ais
     python evaluate_automatic_segmentation.py -d gonuclear -m hvit_b -e <exp> --mode apg
     python evaluate_automatic_segmentation.py -d cremi -m hvit_b -e <exp> --mode ais --skip_tuning
+    python evaluate_automatic_segmentation.py -d dsb -m hvit_t_cells -e <exp>    # the weights of the model registry
 """
 
 import os
@@ -31,7 +32,7 @@ from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder
 from common import (
     DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS, build_model,
     check_data_download, check_experiment_variables, evaluate_samples, has_val_split, load_apg_overrides,
-    postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params,
+    postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params, registry_weight_paths,
     resolve_checkpoint_identity, result_is_current, use_tmpdir_for_embeddings,
 )
 
@@ -146,7 +147,7 @@ def run_evaluation(
     if result_is_current(save_path, dataset_name):
         print(f"Results already stored at '{save_path}'.")
         return pd.read_csv(save_path)
-    if checkpoint_id is not None and os.path.exists(legacy_path):
+    if checkpoint_id is not None and result_is_current(legacy_path, dataset_name):
         warnings.warn(
             f"Using legacy evaluation result '{legacy_path}'. It has no checkpoint checksum, so its "
             "weights cannot be verified."
@@ -175,7 +176,8 @@ def main():
     parser.add_argument("-e", "--experiment_folder", type=str, required=True)
     parser.add_argument(
         "-m", "--model_type", type=str, default="hvit_t", choices=MODEL_TYPES + REGISTRY_MODELS,
-        help="A backbone, or a registry model whose family selects the default parameters, e.g. 'hvit_s_em_mito'.",
+        help="A backbone, or a registry model, e.g. 'hvit_s_em_mito'. A registry model is evaluated with its weights "
+        "from the model registry (unless -c is given), and its family selects the default parameters.",
     )
     parser.add_argument("--mode", type=str, default="ais", choices=MODES, help="The segmentation mode to evaluate.")
     parser.add_argument("-c", "--checkpoint", type=str, default=None, help="Weights instead of the joint export.")
@@ -212,6 +214,12 @@ def main():
         "back. Defaults to TRAINING_SCALE_MIN_SHAPE_2D of the dataset.",
     )
     args = parser.parse_args()
+    if args.model_type in REGISTRY_MODELS and args.checkpoint is None:
+        # A registry model is evaluated with its own weights: its decoder, and for APG its SAM2 weights.
+        interactive_path, decoder_path = registry_weight_paths(args.model_type)
+        args.checkpoint = decoder_path
+        if args.mode == "apg" and args.interactive_checkpoint is None:
+            args.interactive_checkpoint = interactive_path
     check_experiment_variables(args.experiment_folder)
 
     check_data_download(args.dataset_name, args.input_path)

@@ -1,109 +1,285 @@
 {
- "rule": "The size bound of the slivers per dataset and split, measured by 'parameter_search.py prepare --sliver_sizes': 'min_size' is 0.1 of the median size of the ground-truth objects in all crops of the split (test: the test crops, val: the tuning crops of the parameter search). An object that touches a face of its crop and has fewer voxels is left out of the scoring, in the ground truth and in the segmentation (common.exclude_slivers); 'n_slivers' counts these objects in the ground truth.",
+ "rule": "The size bound of the slivers per dataset and split, measured by 'preprocess_data_for_evaluation.py --sliver_sizes': 'min_size' is 0.1 of the median size of the ground-truth objects in all crops of the split (test: the test crops, val: the tuning crops of the parameter search). An object that touches a face of its crop and has fewer voxels is left out of the scoring, in the ground truth and in the segmentation (common.exclude_slivers); 'n_slivers' counts these objects in the ground truth.",
  "datasets": {
-  "bbbc032": {
+  "acson_nuclei": {
    "test": {
-    "min_size": 4871.2,
-    "median_size": 48712.0,
-    "n_objects": 122,
-    "n_slivers": 18,
-    "n_crops": 18
+    "min_size": 5533.6,
+    "median_size": 55336.0,
+    "n_objects": 111,
+    "n_slivers": 25,
+    "n_crops": 37
    },
    "val": {
-    "min_size": 6.4,
-    "median_size": 64.0,
-    "n_objects": 5,
+    "min_size": 16601.0,
+    "median_size": 166010.5,
+    "n_objects": 4,
+    "n_slivers": 1,
+    "n_crops": 1
+   }
+  },
+  "aive_nucleus": {
+   "test": {
+    "min_size": 260762.0,
+    "median_size": 2607620.0,
+    "n_objects": 11,
+    "n_slivers": 0,
+    "n_crops": 11
+   },
+   "val": {
+    "min_size": 151880.4,
+    "median_size": 1518803.5,
+    "n_objects": 2,
+    "n_slivers": 0,
+    "n_crops": 2
+   }
+  },
+  "asem_mito": {
+   "test": {
+    "min_size": 9855.8,
+    "median_size": 98558.0,
+    "n_objects": 77,
+    "n_slivers": 15,
+    "n_crops": 19
+   },
+   "val": {
+    "min_size": 13034.4,
+    "median_size": 130343.5,
+    "n_objects": 24,
+    "n_slivers": 2,
+    "n_crops": 5
+   }
+  },
+  "bbbc032": {
+   "test": {
+    "min_size": 1563.8,
+    "median_size": 15638.0,
+    "n_objects": 65,
+    "n_slivers": 1,
+    "n_crops": 2
+   },
+   "val": {
+    "min_size": 162.8,
+    "median_size": 1628.0,
+    "n_objects": 2,
     "n_slivers": 0,
     "n_crops": 1
    }
   },
   "bbbc033": {
    "test": {
-    "min_size": 8262.8,
-    "median_size": 82628.0,
-    "n_objects": 26,
-    "n_slivers": 4,
+    "min_size": 10724.6,
+    "median_size": 107246.0,
+    "n_objects": 25,
+    "n_slivers": 3,
     "n_crops": 4
    }
   },
   "bbbc050": {
    "test": {
-    "min_size": 115.1,
-    "median_size": 1151.0,
-    "n_objects": 672,
-    "n_slivers": 81,
-    "n_crops": 76
+    "min_size": 189.9,
+    "median_size": 1899.0,
+    "n_objects": 437,
+    "n_slivers": 2,
+    "n_crops": 44
    },
    "val": {
-    "min_size": 184.0,
-    "median_size": 1840.0,
-    "n_objects": 1268,
-    "n_slivers": 57,
+    "min_size": 203.6,
+    "median_size": 2036.0,
+    "n_objects": 1377,
+    "n_slivers": 26,
     "n_crops": 121
    }
   },
   "blastospim": {
    "test": {
-    "min_size": 1041.0,
-    "median_size": 10410.5,
-    "n_objects": 980,
-    "n_slivers": 48,
-    "n_crops": 72
+    "min_size": 1064.0,
+    "median_size": 10640.0,
+    "n_objects": 568,
+    "n_slivers": 15,
+    "n_crops": 27
    },
    "val": {
-    "min_size": 1522.0,
-    "median_size": 15220.0,
-    "n_objects": 231,
-    "n_slivers": 5,
+    "min_size": 1524.9,
+    "median_size": 15249.0,
+    "n_objects": 244,
+    "n_slivers": 0,
     "n_crops": 10
    }
   },
   "cartocell": {
    "test": {
-    "min_size": 153.4,
-    "median_size": 1534.0,
-    "n_objects": 3901,
-    "n_slivers": 252,
-    "n_crops": 68
+    "min_size": 181.8,
+    "median_size": 1818.0,
+    "n_objects": 3611,
+    "n_slivers": 0,
+    "n_crops": 54
    },
    "val": {
-    "min_size": 148.8,
-    "median_size": 1488.5,
-    "n_objects": 410,
-    "n_slivers": 29,
-    "n_crops": 9
+    "min_size": 177.6,
+    "median_size": 1776.0,
+    "n_objects": 360,
+    "n_slivers": 0,
+    "n_crops": 6
    }
   },
   "celegans_atlas": {
    "test": {
-    "min_size": 85.0,
-    "median_size": 850.0,
-    "n_objects": 3102,
-    "n_slivers": 194,
-    "n_crops": 14
+    "min_size": 96.6,
+    "median_size": 966.0,
+    "n_objects": 3855,
+    "n_slivers": 17,
+    "n_crops": 18
    },
    "val": {
-    "min_size": 74.4,
-    "median_size": 744.0,
-    "n_objects": 1859,
-    "n_slivers": 145,
-    "n_crops": 10
+    "min_size": 89.5,
+    "median_size": 895.0,
+    "n_objects": 1622,
+    "n_slivers": 4,
+    "n_crops": 8
+   }
+  },
+  "cellmap_nucleus": {
+   "test": {
+    "min_size": 37171.1,
+    "median_size": 371711.0,
+    "n_objects": 37,
+    "n_slivers": 7,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 12686.9,
+    "median_size": 126869.0,
+    "n_objects": 33,
+    "n_slivers": 6,
+    "n_crops": 5
+   }
+  },
+  "cerebellum_fibsem_mito": {
+   "test": {
+    "min_size": 838.5,
+    "median_size": 8385.0,
+    "n_objects": 332,
+    "n_slivers": 22,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 572.6,
+    "median_size": 5725.5,
+    "n_objects": 8,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "cmito_adult": {
+   "test": {
+    "min_size": 48.1,
+    "median_size": 481.0,
+    "n_objects": 1017,
+    "n_slivers": 40,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 49.0,
+    "median_size": 490.0,
+    "n_objects": 87,
+    "n_slivers": 2,
+    "n_crops": 1
+   }
+  },
+  "cmito_dauer": {
+   "test": {
+    "min_size": 95.8,
+    "median_size": 958.0,
+    "n_objects": 2231,
+    "n_slivers": 114,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 141.0,
+    "median_size": 1410.0,
+    "n_objects": 262,
+    "n_slivers": 13,
+    "n_crops": 1
+   }
+  },
+  "cmito_l1": {
+   "test": {
+    "min_size": 127.5,
+    "median_size": 1274.5,
+    "n_objects": 278,
+    "n_slivers": 13,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 438.8,
+    "median_size": 4388.0,
+    "n_objects": 33,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "cmito_l2": {
+   "test": {
+    "min_size": 298.5,
+    "median_size": 2985.0,
+    "n_objects": 355,
+    "n_slivers": 18,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 427.9,
+    "median_size": 4279.0,
+    "n_objects": 28,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "cmito_l3": {
+   "test": {
+    "min_size": 201.5,
+    "median_size": 2015.0,
+    "n_objects": 469,
+    "n_slivers": 38,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 407.0,
+    "median_size": 4069.5,
+    "n_objects": 48,
+    "n_slivers": 3,
+    "n_crops": 1
    }
   },
   "cshaper": {
    "test": {
-    "min_size": 1003.1,
-    "median_size": 10031.0,
-    "n_objects": 2601,
-    "n_slivers": 411,
-    "n_crops": 105
+    "min_size": 1606.6,
+    "median_size": 16066.0,
+    "n_objects": 1567,
+    "n_slivers": 146,
+    "n_crops": 45
    },
    "val": {
-    "min_size": 643.5,
-    "median_size": 6435.0,
-    "n_objects": 2040,
-    "n_slivers": 286,
+    "min_size": 979.4,
+    "median_size": 9794.0,
+    "n_objects": 2633,
+    "n_slivers": 229,
     "n_crops": 54
+   }
+  },
+  "dauer_larva_nucleus": {
+   "test": {
+    "min_size": 2266.4,
+    "median_size": 22664.0,
+    "n_objects": 281,
+    "n_slivers": 25,
+    "n_crops": 7
+   },
+   "val": {
+    "min_size": 643.4,
+    "median_size": 6434.0,
+    "n_objects": 8,
+    "n_slivers": 1,
+    "n_crops": 1
    }
   },
   "densecell": {
@@ -115,43 +291,75 @@
     "n_crops": 1
    },
    "val": {
-    "min_size": 2632.8,
-    "median_size": 26328.0,
-    "n_objects": 45,
-    "n_slivers": 10,
+    "min_size": 5713.3,
+    "median_size": 57133.0,
+    "n_objects": 27,
+    "n_slivers": 6,
     "n_crops": 4
+   }
+  },
+  "densecell_mito": {
+   "test": {
+    "min_size": 958.3,
+    "median_size": 9583.0,
+    "n_objects": 15,
+    "n_slivers": 1,
+    "n_crops": 2
+   },
+   "val": {
+    "min_size": 376.9,
+    "median_size": 3768.5,
+    "n_objects": 10,
+    "n_slivers": 1,
+    "n_crops": 2
+   }
+  },
+  "donglai_wei_mito": {
+   "test": {
+    "min_size": 812.9,
+    "median_size": 8129.0,
+    "n_objects": 803,
+    "n_slivers": 70,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 1057.9,
+    "median_size": 10579.0,
+    "n_objects": 56,
+    "n_slivers": 6,
+    "n_crops": 1
    }
   },
   "embedseg_mouse_skull": {
    "test": {
-    "min_size": 2092.8,
-    "median_size": 20928.5,
-    "n_objects": 40,
-    "n_slivers": 7,
-    "n_crops": 2
+    "min_size": 3346.7,
+    "median_size": 33466.5,
+    "n_objects": 34,
+    "n_slivers": 5,
+    "n_crops": 1
    },
    "val": {
-    "min_size": 2239.1,
-    "median_size": 22391.0,
-    "n_objects": 31,
-    "n_slivers": 8,
+    "min_size": 2289.0,
+    "median_size": 22890.0,
+    "n_objects": 30,
+    "n_slivers": 7,
     "n_crops": 1
    }
   },
   "embedseg_organoid": {
    "test": {
-    "min_size": 4242.6,
-    "median_size": 42425.5,
-    "n_objects": 192,
+    "min_size": 4533.9,
+    "median_size": 45339.0,
+    "n_objects": 141,
     "n_slivers": 0,
     "n_crops": 11
    },
    "val": {
-    "min_size": 6851.2,
-    "median_size": 68512.0,
-    "n_objects": 99,
+    "min_size": 6936.3,
+    "median_size": 69363.0,
+    "n_objects": 91,
     "n_slivers": 0,
-    "n_crops": 11
+    "n_crops": 10
    }
   },
   "embedseg_platy_ish": {
@@ -172,253 +380,792 @@
   },
   "embedseg_platy_nuclei": {
    "test": {
-    "min_size": 125.7,
-    "median_size": 1257.0,
-    "n_objects": 390,
-    "n_slivers": 3,
-    "n_crops": 2
+    "min_size": 143.0,
+    "median_size": 1430.0,
+    "n_objects": 394,
+    "n_slivers": 0,
+    "n_crops": 1
    },
    "val": {
-    "min_size": 147.0,
-    "median_size": 1470.0,
-    "n_objects": 359,
-    "n_slivers": 2,
+    "min_size": 169.1,
+    "median_size": 1691.0,
+    "n_objects": 313,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "etchacell_nucleus": {
+   "test": {
+    "min_size": 185452.2,
+    "median_size": 1854522.0,
+    "n_objects": 47,
+    "n_slivers": 0,
+    "n_crops": 47
+   },
+   "val": {
+    "min_size": 90643.3,
+    "median_size": 906433.0,
+    "n_objects": 3,
+    "n_slivers": 0,
     "n_crops": 3
+   }
+  },
+  "fafb_nuclei": {
+   "test": {
+    "min_size": 6818.4,
+    "median_size": 68183.5,
+    "n_objects": 824,
+    "n_slivers": 136,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 7836.5,
+    "median_size": 78365.0,
+    "n_objects": 261,
+    "n_slivers": 41,
+    "n_crops": 5
    }
   },
   "gonuclear": {
    "test": {
-    "min_size": 508.1,
-    "median_size": 5081.0,
-    "n_objects": 4337,
-    "n_slivers": 534,
-    "n_crops": 18
+    "min_size": 599.3,
+    "median_size": 5993.0,
+    "n_objects": 4808,
+    "n_slivers": 453,
+    "n_crops": 28
    },
    "val": {
-    "min_size": 558.0,
-    "median_size": 5580.0,
-    "n_objects": 1032,
-    "n_slivers": 129,
+    "min_size": 672.9,
+    "median_size": 6729.0,
+    "n_objects": 966,
+    "n_slivers": 100,
     "n_crops": 10
+   }
+  },
+  "hemibrain_mito": {
+   "test": {
+    "min_size": 2670.0,
+    "median_size": 26700.0,
+    "n_objects": 258,
+    "n_slivers": 54,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 6626.4,
+    "median_size": 66264.0,
+    "n_objects": 14,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "human_liver_em": {
+   "test": {
+    "min_size": 3716.0,
+    "median_size": 37159.5,
+    "n_objects": 312,
+    "n_slivers": 39,
+    "n_crops": 12
+   },
+   "val": {
+    "min_size": 2155.2,
+    "median_size": 21552.0,
+    "n_objects": 18,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "human_liver_em_nucleus": {
+   "test": {
+    "min_size": 127352.1,
+    "median_size": 1273521.0,
+    "n_objects": 11,
+    "n_slivers": 2,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 117241.5,
+    "median_size": 1172415.0,
+    "n_objects": 1,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "human_organoids_nucleus": {
+   "test": {
+    "min_size": 40591.9,
+    "median_size": 405918.5,
+    "n_objects": 130,
+    "n_slivers": 23,
+    "n_crops": 60
+   },
+   "val": {
+    "min_size": 51851.4,
+    "median_size": 518514.0,
+    "n_objects": 10,
+    "n_slivers": 3,
+    "n_crops": 4
+   }
+  },
+  "kasthuri": {
+   "test": {
+    "min_size": 1635.3,
+    "median_size": 16353.0,
+    "n_objects": 183,
+    "n_slivers": 20,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 2309.6,
+    "median_size": 23096.0,
+    "n_objects": 23,
+    "n_slivers": 2,
+    "n_crops": 1
+   }
+  },
+  "lucchi": {
+   "test": {
+    "min_size": 7709.5,
+    "median_size": 77095.0,
+    "n_objects": 85,
+    "n_slivers": 14,
+    "n_crops": 12
+   },
+   "val": {
+    "min_size": 4920.0,
+    "median_size": 49200.0,
+    "n_objects": 15,
+    "n_slivers": 2,
+    "n_crops": 4
+   }
+  },
+  "macrophage_a431_mito": {
+   "test": {
+    "min_size": 5393.9,
+    "median_size": 53939.0,
+    "n_objects": 128,
+    "n_slivers": 15,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 3854.9,
+    "median_size": 38549.0,
+    "n_objects": 5,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "malecns_nuclei": {
+   "test": {
+    "min_size": 16306.4,
+    "median_size": 163064.0,
+    "n_objects": 356,
+    "n_slivers": 85,
+    "n_crops": 20
+   },
+   "val": {
+    "min_size": 35162.6,
+    "median_size": 351626.0,
+    "n_objects": 20,
+    "n_slivers": 6,
+    "n_crops": 1
+   }
+  },
+  "microns_nuclei": {
+   "test": {
+    "min_size": 12711.3,
+    "median_size": 127113.0,
+    "n_objects": 186,
+    "n_slivers": 36,
+    "n_crops": 32
+   },
+   "val": {
+    "min_size": 3638.6,
+    "median_size": 36386.0,
+    "n_objects": 37,
+    "n_slivers": 11,
+    "n_crops": 5
+   }
+  },
+  "mito_anf": {
+   "test": {
+    "min_size": 670.9,
+    "median_size": 6709.0,
+    "n_objects": 544,
+    "n_slivers": 49,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 939.4,
+    "median_size": 9394.0,
+    "n_objects": 31,
+    "n_slivers": 2,
+    "n_crops": 2
+   }
+  },
+  "mito_segem_intestine": {
+   "test": {
+    "min_size": 2370.3,
+    "median_size": 23703.0,
+    "n_objects": 217,
+    "n_slivers": 32,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 1406.7,
+    "median_size": 14067.0,
+    "n_objects": 19,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "mitoem_human": {
+   "test": {
+    "min_size": 1599.2,
+    "median_size": 15992.0,
+    "n_objects": 759,
+    "n_slivers": 69,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 1251.2,
+    "median_size": 12512.0,
+    "n_objects": 99,
+    "n_slivers": 9,
+    "n_crops": 5
+   }
+  },
+  "mitoem_rat": {
+   "test": {
+    "min_size": 2815.0,
+    "median_size": 28150.0,
+    "n_objects": 586,
+    "n_slivers": 61,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 1735.0,
+    "median_size": 17350.0,
+    "n_objects": 101,
+    "n_slivers": 8,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_beta": {
+   "test": {
+    "min_size": 1607.7,
+    "median_size": 16077.0,
+    "n_objects": 1643,
+    "n_slivers": 178,
+    "n_crops": 48
+   },
+   "val": {
+    "min_size": 1248.6,
+    "median_size": 12485.5,
+    "n_objects": 146,
+    "n_slivers": 17,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_jurkat": {
+   "test": {
+    "min_size": 1816.2,
+    "median_size": 18162.0,
+    "n_objects": 278,
+    "n_slivers": 31,
+    "n_crops": 15
+   },
+   "val": {
+    "min_size": 1363.6,
+    "median_size": 13636.0,
+    "n_objects": 21,
+    "n_slivers": 2,
+    "n_crops": 4
+   }
+  },
+  "mitoemv2_macro": {
+   "test": {
+    "min_size": 1553.1,
+    "median_size": 15531.0,
+    "n_objects": 457,
+    "n_slivers": 33,
+    "n_crops": 11
+   },
+   "val": {
+    "min_size": 4837.0,
+    "median_size": 48370.0,
+    "n_objects": 111,
+    "n_slivers": 16,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_mossy": {
+   "test": {
+    "min_size": 1760.8,
+    "median_size": 17608.0,
+    "n_objects": 781,
+    "n_slivers": 78,
+    "n_crops": 32
+   },
+   "val": {
+    "min_size": 2743.9,
+    "median_size": 27439.0,
+    "n_objects": 157,
+    "n_slivers": 16,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_podo": {
+   "test": {
+    "min_size": 4574.8,
+    "median_size": 45748.0,
+    "n_objects": 1110,
+    "n_slivers": 185,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 3496.2,
+    "median_size": 34962.0,
+    "n_objects": 368,
+    "n_slivers": 59,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_sperm": {
+   "test": {
+    "min_size": 8202.8,
+    "median_size": 82028.0,
+    "n_objects": 839,
+    "n_slivers": 66,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 7646.0,
+    "median_size": 76459.5,
+    "n_objects": 274,
+    "n_slivers": 20,
+    "n_crops": 5
+   }
+  },
+  "mitoemv2_stem": {
+   "test": {
+    "min_size": 523.4,
+    "median_size": 5234.0,
+    "n_objects": 1299,
+    "n_slivers": 72,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 478.4,
+    "median_size": 4784.0,
+    "n_objects": 971,
+    "n_slivers": 50,
+    "n_crops": 5
+   }
+  },
+  "mitolab_c_elegans": {
+   "test": {
+    "min_size": 254.6,
+    "median_size": 2546.0,
+    "n_objects": 229,
+    "n_slivers": 10,
+    "n_crops": 3
+   },
+   "val": {
+    "min_size": 215.8,
+    "median_size": 2157.5,
+    "n_objects": 72,
+    "n_slivers": 1,
+    "n_crops": 1
+   }
+  },
+  "mitolab_fly_brain": {
+   "test": {
+    "min_size": 902.4,
+    "median_size": 9023.5,
+    "n_objects": 104,
+    "n_slivers": 12,
+    "n_crops": 3
+   },
+   "val": {
+    "min_size": 1324.9,
+    "median_size": 13248.5,
+    "n_objects": 16,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "mitolab_glycolytic_muscle": {
+   "test": {
+    "min_size": 812.6,
+    "median_size": 8126.0,
+    "n_objects": 166,
+    "n_slivers": 15,
+    "n_crops": 8
+   },
+   "val": {
+    "min_size": 828.3,
+    "median_size": 8283.0,
+    "n_objects": 23,
+    "n_slivers": 1,
+    "n_crops": 1
+   }
+  },
+  "mitolab_hela_cell": {
+   "test": {
+    "min_size": 773.2,
+    "median_size": 7732.0,
+    "n_objects": 77,
+    "n_slivers": 6,
+    "n_crops": 3
+   },
+   "val": {
+    "min_size": 756.9,
+    "median_size": 7568.5,
+    "n_objects": 28,
+    "n_slivers": 1,
+    "n_crops": 1
+   }
+  },
+  "mitolab_salivary_gland": {
+   "test": {
+    "min_size": 2519.7,
+    "median_size": 25197.0,
+    "n_objects": 203,
+    "n_slivers": 26,
+    "n_crops": 16
+   },
+   "val": {
+    "min_size": 7052.7,
+    "median_size": 70527.0,
+    "n_objects": 2,
+    "n_slivers": 0,
+    "n_crops": 1
+   }
+  },
+  "mitonet_kidney": {
+   "test": {
+    "min_size": 3475.6,
+    "median_size": 34755.5,
+    "n_objects": 2390,
+    "n_slivers": 291,
+    "n_crops": 36
+   },
+   "val": {
+    "min_size": 3168.0,
+    "median_size": 31679.5,
+    "n_objects": 368,
+    "n_slivers": 46,
+    "n_crops": 5
    }
   },
   "morphonet_celegans": {
    "test": {
-    "min_size": 472.5,
-    "median_size": 4724.5,
-    "n_objects": 2584,
-    "n_slivers": 73,
+    "min_size": 475.4,
+    "median_size": 4754.0,
+    "n_objects": 2565,
+    "n_slivers": 52,
     "n_crops": 25
    }
   },
   "morphonet_patiria": {
    "test": {
-    "min_size": 565.7,
-    "median_size": 5657.0,
-    "n_objects": 489,
-    "n_slivers": 1,
-    "n_crops": 4
-   },
-   "val": {
-    "min_size": 554.1,
-    "median_size": 5540.5,
-    "n_objects": 166,
-    "n_slivers": 2,
-    "n_crops": 1
+    "min_size": 890.0,
+    "median_size": 8899.5,
+    "n_objects": 346,
+    "n_slivers": 15,
+    "n_crops": 2
    }
   },
   "mouse_embryo": {
    "test": {
-    "min_size": 347.8,
-    "median_size": 3477.5,
-    "n_objects": 3128,
-    "n_slivers": 275,
+    "min_size": 350.7,
+    "median_size": 3507.0,
+    "n_objects": 3101,
+    "n_slivers": 250,
     "n_crops": 81
    },
    "val": {
-    "min_size": 314.9,
-    "median_size": 3149.0,
-    "n_objects": 2152,
-    "n_slivers": 183,
+    "min_size": 391.1,
+    "median_size": 3910.5,
+    "n_objects": 3398,
+    "n_slivers": 126,
     "n_crops": 22
    }
   },
   "mouse_embryo_membrane": {
    "test": {
-    "min_size": 577.1,
-    "median_size": 5770.5,
-    "n_objects": 962,
-    "n_slivers": 259,
+    "min_size": 912.6,
+    "median_size": 9126.0,
+    "n_objects": 821,
+    "n_slivers": 165,
     "n_crops": 7
    },
    "val": {
-    "min_size": 930.7,
-    "median_size": 9307.0,
-    "n_objects": 699,
-    "n_slivers": 177,
+    "min_size": 1603.4,
+    "median_size": 16034.0,
+    "n_objects": 823,
+    "n_slivers": 56,
     "n_crops": 3
    }
   },
   "mucic_mda231": {
    "test": {
-    "min_size": 200.4,
-    "median_size": 2003.5,
-    "n_objects": 596,
+    "min_size": 200.8,
+    "median_size": 2007.5,
+    "n_objects": 594,
     "n_slivers": 0,
     "n_crops": 12
    },
    "val": {
     "min_size": 185.2,
     "median_size": 1852.0,
-    "n_objects": 373,
+    "n_objects": 371,
     "n_slivers": 0,
     "n_crops": 12
    }
   },
   "nis3d": {
    "test": {
-    "min_size": 240.3,
-    "median_size": 2403.0,
-    "n_objects": 261,
-    "n_slivers": 33,
-    "n_crops": 2
+    "min_size": 619.8,
+    "median_size": 6198.0,
+    "n_objects": 1745,
+    "n_slivers": 87,
+    "n_crops": 8
    },
    "val": {
-    "min_size": 455.6,
-    "median_size": 4556.0,
-    "n_objects": 295,
-    "n_slivers": 31,
+    "min_size": 570.6,
+    "median_size": 5706.5,
+    "n_objects": 188,
+    "n_slivers": 6,
+    "n_crops": 1
+   }
+  },
+  "nucmm_mouse": {
+   "test": {
+    "min_size": 125.6,
+    "median_size": 1256.0,
+    "n_objects": 769,
+    "n_slivers": 10,
+    "n_crops": 20
+   },
+   "val": {
+    "min_size": 157.6,
+    "median_size": 1575.5,
+    "n_objects": 70,
+    "n_slivers": 3,
+    "n_crops": 1
+   }
+  },
+  "nucmm_zebrafish": {
+   "test": {
+    "min_size": 25.6,
+    "median_size": 256.0,
+    "n_objects": 1402,
+    "n_slivers": 78,
     "n_crops": 4
+   },
+   "val": {
+    "min_size": 29.1,
+    "median_size": 291.0,
+    "n_objects": 187,
+    "n_slivers": 19,
+    "n_crops": 2
    }
   },
   "nucverse3d": {
    "test": {
-    "min_size": 329.8,
-    "median_size": 3297.5,
-    "n_objects": 3612,
-    "n_slivers": 463,
-    "n_crops": 54
+    "min_size": 614.1,
+    "median_size": 6141.5,
+    "n_objects": 2604,
+    "n_slivers": 188,
+    "n_crops": 34
    },
    "val": {
-    "min_size": 299.9,
-    "median_size": 2999.5,
-    "n_objects": 632,
-    "n_slivers": 73,
+    "min_size": 483.8,
+    "median_size": 4838.0,
+    "n_objects": 769,
+    "n_slivers": 54,
     "n_crops": 10
    }
   },
   "nus_organoids": {
    "test": {
-    "min_size": 398.1,
-    "median_size": 3981.0,
-    "n_objects": 201,
+    "min_size": 443.6,
+    "median_size": 4435.5,
+    "n_objects": 178,
     "n_slivers": 0,
-    "n_crops": 4
-   },
-   "val": {
-    "min_size": 400.0,
-    "median_size": 3999.5,
-    "n_objects": 168,
-    "n_slivers": 1,
     "n_crops": 3
    }
   },
   "parhyale_regen": {
    "test": {
-    "min_size": 200.7,
-    "median_size": 2007.0,
-    "n_objects": 1741,
+    "min_size": 201.0,
+    "median_size": 2010.0,
+    "n_objects": 1737,
     "n_slivers": 0,
     "n_crops": 6
    }
   },
-  "phmamm": {
+  "parlakgul_liver_eval": {
    "test": {
-    "min_size": 482.5,
-    "median_size": 4824.5,
-    "n_objects": 6188,
-    "n_slivers": 905,
-    "n_crops": 70
+    "min_size": 1816.9,
+    "median_size": 18169.0,
+    "n_objects": 40,
+    "n_slivers": 7,
+    "n_crops": 8
    },
    "val": {
-    "min_size": 652.6,
-    "median_size": 6526.0,
-    "n_objects": 976,
-    "n_slivers": 140,
+    "min_size": 5630.4,
+    "median_size": 56304.0,
+    "n_objects": 11,
+    "n_slivers": 1,
+    "n_crops": 4
+   }
+  },
+  "phmamm": {
+   "test": {
+    "min_size": 684.0,
+    "median_size": 6840.0,
+    "n_objects": 4745,
+    "n_slivers": 526,
+    "n_crops": 40
+   },
+   "val": {
+    "min_size": 1141.4,
+    "median_size": 11414.0,
+    "n_objects": 1202,
+    "n_slivers": 157,
     "n_crops": 10
+   }
+  },
+  "placenta_nucleus": {
+   "test": {
+    "min_size": 44866.5,
+    "median_size": 448665.0,
+    "n_objects": 18,
+    "n_slivers": 0,
+    "n_crops": 8
    }
   },
   "plantseg_ovules": {
    "test": {
-    "min_size": 863.2,
-    "median_size": 8632.0,
-    "n_objects": 25052,
-    "n_slivers": 5586,
-    "n_crops": 218
+    "min_size": 1628.4,
+    "median_size": 16284.0,
+    "n_objects": 16761,
+    "n_slivers": 2649,
+    "n_crops": 101
    },
    "val": {
-    "min_size": 1036.3,
-    "median_size": 10363.0,
-    "n_objects": 563,
-    "n_slivers": 135,
+    "min_size": 2081.0,
+    "median_size": 20810.0,
+    "n_objects": 731,
+    "n_slivers": 119,
     "n_crops": 2
    }
   },
   "plantseg_root": {
    "test": {
-    "min_size": 4217.1,
-    "median_size": 42171.0,
-    "n_objects": 1931,
-    "n_slivers": 619,
-    "n_crops": 98
+    "min_size": 8847.9,
+    "median_size": 88478.5,
+    "n_objects": 1402,
+    "n_slivers": 274,
+    "n_crops": 77
    },
    "val": {
-    "min_size": 4916.0,
-    "median_size": 49159.5,
-    "n_objects": 164,
-    "n_slivers": 58,
+    "min_size": 9728.1,
+    "median_size": 97281.0,
+    "n_objects": 170,
+    "n_slivers": 43,
     "n_crops": 10
+   }
+  },
+  "platynereis_nuclei": {
+   "test": {
+    "min_size": 2056.7,
+    "median_size": 20567.0,
+    "n_objects": 131,
+    "n_slivers": 22,
+    "n_crops": 2
+   },
+   "val": {
+    "min_size": 3292.1,
+    "median_size": 32920.5,
+    "n_objects": 30,
+    "n_slivers": 4,
+    "n_crops": 2
    }
   },
   "pnas_arabidopsis": {
    "test": {
-    "min_size": 675.9,
-    "median_size": 6759.0,
-    "n_objects": 43130,
-    "n_slivers": 6209,
-    "n_crops": 118
+    "min_size": 1066.8,
+    "median_size": 10668.0,
+    "n_objects": 29915,
+    "n_slivers": 2763,
+    "n_crops": 63
    },
    "val": {
-    "min_size": 680.2,
-    "median_size": 6802.0,
-    "n_objects": 5065,
-    "n_slivers": 743,
-    "n_crops": 20
+    "min_size": 1342.4,
+    "median_size": 13424.0,
+    "n_objects": 3536,
+    "n_slivers": 265,
+    "n_crops": 10
+   }
+  },
+  "snemi_mito": {
+   "test": {
+    "min_size": 1347.5,
+    "median_size": 13475.0,
+    "n_objects": 69,
+    "n_slivers": 7,
+    "n_crops": 4
+   },
+   "val": {
+    "min_size": 1154.0,
+    "median_size": 11540.5,
+    "n_objects": 64,
+    "n_slivers": 7,
+    "n_crops": 4
    }
   },
   "vibrio_cholerae": {
    "test": {
-    "min_size": 78.1,
-    "median_size": 781.0,
-    "n_objects": 2229,
-    "n_slivers": 175,
+    "min_size": 78.9,
+    "median_size": 789.0,
+    "n_objects": 2218,
+    "n_slivers": 165,
     "n_crops": 5
    }
   },
   "wing_disc": {
    "test": {
-    "min_size": 5036.7,
-    "median_size": 50367.0,
-    "n_objects": 231,
-    "n_slivers": 17,
+    "min_size": 9269.6,
+    "median_size": 92695.5,
+    "n_objects": 196,
+    "n_slivers": 18,
     "n_crops": 2
    },
    "val": {
-    "min_size": 2666.7,
-    "median_size": 26667.0,
-    "n_objects": 217,
-    "n_slivers": 14,
+    "min_size": 3271.9,
+    "median_size": 32719.0,
+    "n_objects": 181,
+    "n_slivers": 8,
     "n_crops": 2
+   }
+  },
+  "zheng_ca3_nuclei": {
+   "test": {
+    "min_size": 12914.3,
+    "median_size": 129143.0,
+    "n_objects": 185,
+    "n_slivers": 33,
+    "n_crops": 21
+   },
+   "val": {
+    "min_size": 19688.3,
+    "median_size": 196883.0,
+    "n_objects": 12,
+    "n_slivers": 1,
+    "n_crops": 1
    }
   }
  }

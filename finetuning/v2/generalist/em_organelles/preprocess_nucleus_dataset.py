@@ -9,8 +9,9 @@
   datasets -> <output>/<folder>/ (see BUILDERS) with build_info.json.
 - human_liver_eval: the human liver EM nucleus evaluation boxes -> <output>/human_liver_em_nucleus_boxes/.
 - dauer_larva_test, human_organoids_test: the in-domain test sets of the EM nucleus panel ->
-  <output>/dauer_larva_nucleus/ and <output>/human_organoids_nucleus_val/, with test/ and val/ (then run eval_crops).
-- eval_crops: the fixed evaluation crops of the EM nucleus panel -> finetuning/v2/evaluation/eval_crops.json.
+  <output>/dauer_larva_nucleus/ and <output>/human_organoids_nucleus_val/, with test/ and val/.
+
+The test crops of the evaluation are placed by finetuning/v2/evaluation/preprocess_data_for_evaluation.py.
 """
 import io
 import os
@@ -39,14 +40,9 @@ from skimage.measure import label
 from skimage.morphology import convex_hull_image, disk
 from skimage.transform import downscale_local_mean, resize
 
-from elf.io import open_file
-
 from torch_em.data.datasets.electron_microscopy.human_liver_em import _HttpFile
 
-from preprocess_mito_dataset import (
-    CELLMAP_ZIP, DATA_ROOT, EVAL_CROPS_PATH, get_cellmap_em_levels, import_evaluation_common,
-    load_cellmap_crop, update_eval_crops,
-)
+from preprocess_mito_dataset import CELLMAP_ZIP, DATA_ROOT, get_cellmap_em_levels, load_cellmap_crop
 
 
 IGNORE_LABEL = np.iinfo("uint32").max
@@ -122,96 +118,6 @@ HUMAN_LIVER_BOXES = {
     "test_b": {"bbox_xxyyzz": [14336, 18432, 3584, 7680, 290, 322], "role": "test"},
     "test_c": {"bbox_xxyyzz": [8192, 12288, 4608, 8704, 550, 582], "role": "test"},
     "tune": {"bbox_xxyyzz": [7168, 11264, 1024, 5120, 160, 176], "role": "tuning"},
-}
-
-EVAL_OBJECT_NAMES = {
-    "parlakgul_liver": "mitochondria", "cerebellum_fibsem_mito": "mitochondria",
-    "macrophage_a431_mito": "mitochondria", "mito_anf": "mitochondria", "snemi_mito": "mitochondria",
-    "donglai_wei_mito": "mitochondria",
-}
-EVAL_CROP_SHAPE = (32, 512, 512)
-EVAL_MIN_TILE_SHAPE = (16, 256, 256)
-# These volumes are smaller than the default tile in-plane: (crop shape, minimum tile shape).
-EVAL_TILE_SHAPES = {
-    "nucmm_zebrafish": ((64, 64, 64), (16, 64, 64)),
-    "nucmm_mouse": ((32, 192, 192), (16, 192, 192)),
-    "aive_nucleus": ((32, 512, 512), (16, 128, 128)),
-}
-EVAL_MAX_TILES_PER_VOLUME = 16
-EVAL_MIN_RELATIVE_COUNT = 0.2
-EVAL_NOTES = {
-    "malecns_nuclei": (
-        "Nucleus panel (out-of-domain): Drosophila male CNS FIB-SEM crops at 16 nm; automatic nucleus "
-        "segmentation, not filtered for glia or noise."
-    ),
-    "zheng_ca3_nuclei": (
-        "Nucleus panel (out-of-domain): mouse CA3 ssTEM crops at 72 x 72 x 45 nm; automatic nucleus "
-        "segmentation."
-    ),
-    "acson_nuclei": (
-        "Nucleus panel candidate (out-of-domain): rat white matter SBEM crops at 50 nm (DeepACSON); automatic nucleus "
-        "segmentation."
-    ),
-    "placenta_nucleus": (
-        "Nucleus panel (out-of-domain): the two human placenta array tomography volumes (S-BIAD3408, 80 nm "
-        "sections); manual nuclei of one CTB cell and an STB region, scored only where labelled."
-    ),
-    "dauer_larva_nucleus": (
-        "Nucleus panel (in-domain): boxes of the OpenOrganelle jrc_dauer-larva volume (ssTEM, 70 x 40 x 40 "
-        "nm), which the nucleus model never saw; automatic COSEM nucleus instances."
-    ),
-    "human_organoids_nucleus": (
-        "Nucleus panel (in-domain): the validation part of the four human organoid volumes (the last 10% "
-        "of the slices, manual instances), which selected the training checkpoint."
-    ),
-    "cellmap_nucleus": "Nucleus panel: the held-out jrc_mus-liver-zon-2 crop357 (32 nm, manual instances).",
-    "fafb_nuclei": "Nucleus panel: the four official FAFB test blocks (automatic FlyWire nucleus segmentation).",
-    "microns_nuclei": "Nucleus panel: the four official MICrONS test blocks (automatic minnie65 nucleus segmentation).",
-    "platynereis_nuclei": "Nucleus panel: Platynereis volume 03 inside its annotated box (manual instances).",
-    "nucmm_zebrafish": (
-        "Nucleus panel (out-of-domain): the scored NucMM-Z volumes (ssEM at about 0.5 um, 64^3), each crop a whole "
-        "volume; manual instances."
-    ),
-    "nucmm_mouse": (
-        "Nucleus panel (out-of-domain): the four NucMM-M val volumes (X-ray micro-CT at 0.72 um, 192^3, not EM); "
-        "manual instances."
-    ),
-    "aive_nucleus": (
-        "Nucleus panel (out-of-domain): AIVE datasets 2 and 3 below the tuning slab (the first 40 slices), one nucleus "
-        "per volume with the nucleoli folded in."
-    ),
-    "parlakgul_liver": (
-        "Mitochondria panel (out-of-domain): the eight Parlakgul liver boxes, scored below the tuning slab (the first "
-        "13 slices); semantic labels made instances by connected components."
-    ),
-    "cerebellum_fibsem_mito": (
-        "Mitochondria panel (out-of-domain): the Cerebellum FIB-SEM volume below the tuning slab (the first 106 "
-        "slices); student-labeled mitochondria instances, not necessarily proofread."
-    ),
-    "donglai_wei_mito": (
-        "Mitochondria panel (out-of-domain): internal data from Donglai Wei (not public), the MICrONS phase 1 volume "
-        "below the tuning slab (the first 150 slices). The labels are dense in the crops (checked by eye)."
-    ),
-    "snemi_mito": (
-        "Mitochondria panel (in-domain): the test split of the SNEMI Mito stack (z 70-99); the train and valid splits "
-        "are training data, the valid split tunes. Manual semantic labels, made instances by connected components."
-    ),
-    "macrophage_a431_mito": (
-        "Mitochondria panel (out-of-domain): the Macrophage / A431 fib_control block (z 848-975) below the tuning slab "
-        "(the first 26 slices); quick semantic MIB mitochondria labels, made instances by connected components."
-    ),
-    "mito_anf": (
-        "Mitochondria panel (out-of-domain): the two MitoANF boxes below their tuning slabs (the first 26 slices); "
-        "only the mitochondria of traced auditory nerve fibers are labeled (about half of the visible ones)."
-    ),
-    "human_liver_em_nucleus": (
-        "Nucleus panel (out-of-domain): three 4x downsampled human liver boxes (automated segmentation, every visible "
-        "nucleus labeled)."
-    ),
-    "etchacell_nucleus": (
-        "Nucleus panel (out-of-domain): the scored Etch a Cell ROIs (HeLa SBF-SEM, 4x downsampled in-plane, one "
-        "nucleus per ROI, filled from the consensus nuclear envelope labels)."
-    ),
 }
 
 
@@ -1347,84 +1253,10 @@ def preprocess_human_organoids_test(input_root, output_root):
                 write_test_h5(path, raw[part], label_data)
 
 
-def tile_starts(region, crop_shape, min_tile_shape):
-    axes = []
-    for sl, size, min_size in zip(region, crop_shape, min_tile_shape):
-        axes.append([s for s in range(sl.start, sl.stop, size) if min(size, sl.stop - s) >= min_size])
-    return [(z, y, x) for z in axes[0] for y in axes[1] for x in axes[2]]
-
-
-def count_tile(raw, labels, start, region, min_size, crop_shape, min_tile_shape):
-    window = tuple(slice(s, min(s + c, r.stop)) for s, c, r in zip(start, crop_shape, region))
-    planes = np.asarray(raw[window]).reshape(window[0].stop - window[0].start, -1)
-    if (planes.min(axis=1) == planes.max(axis=1)).any():
-        return None
-    tile = np.asarray(labels[window]).astype("int64")
-    tile[tile < 0] = 0
-    labeled = np.nonzero(tile.reshape(tile.shape[0], -1).any(axis=1))[0]
-    if len(labeled) == 0 or labeled[-1] - labeled[0] + 1 < min_tile_shape[0]:
-        return None
-    components = label(tile)
-    sizes = np.bincount(components.ravel())[1:]
-    return int((sizes >= min_size).sum())
-
-
-def place_crops(common, input_root, dataset_name):
-    raw_paths, label_paths, raw_key, label_key = common.get_data_paths(dataset_name, input_root, split="test")
-    min_size = common.GT_MIN_SIZE_3D.get(dataset_name, 0)
-    crop_shape, min_tile_shape = EVAL_TILE_SHAPES.get(dataset_name, (EVAL_CROP_SHAPE, EVAL_MIN_TILE_SHAPE))
-    counts = {}
-    for raw_path, label_path in zip(raw_paths, label_paths):
-        raw, labels = open_file(raw_path, "r")[raw_key], open_file(label_path, "r")[label_key]
-        roi = common.em_roi(dataset_name, label_path, "test")
-        roi = tuple(slice(None) for _ in labels.shape) if roi is None else roi
-        region = tuple(slice(*sl.indices(n)[:2]) for sl, n in zip(roi, labels.shape))
-        counts[os.path.basename(raw_path)] = {
-            start: count_tile(raw, labels, start, region, min_size, crop_shape, min_tile_shape)
-            for start in tile_starts(region, crop_shape, min_tile_shape)
-        }
-    valid = [n for tiles in counts.values() for n in tiles.values() if n is not None]
-    threshold = EVAL_MIN_RELATIVE_COUNT * float(np.median(valid))
-    starts, kept, n_tiles = {}, [], 0
-    for volume, tiles in counts.items():
-        n_tiles += len(tiles)
-        passing = sorted(
-            ((n, start) for start, n in tiles.items() if n is not None and n >= threshold), key=lambda t: -t[0]
-        )[:EVAL_MAX_TILES_PER_VOLUME]
-        starts[volume] = [list(start) for _, start in sorted(passing, key=lambda t: t[1])]
-        kept.extend(n for n, _ in passing)
-    note = (
-        f"{EVAL_NOTES[dataset_name]} {len(kept)} of {n_tiles} tiles are kept (at most {EVAL_MAX_TILES_PER_VOLUME} per "
-        f"volume, the ones with the most objects), holding {min(kept)}-{max(kept)} "
-        f"{EVAL_OBJECT_NAMES.get(dataset_name, 'nuclei')}."
-    )
-    print(f"{dataset_name}: {note}")
-    return {"crop_shape": list(crop_shape), "note": note, "starts": starts}
-
-
-def preprocess_eval_crops(input_root, crops_path, datasets, dry):
-    """Place the fixed evaluation crops of the EM nucleus panel and add them to eval_crops.json.
-
-    The crops follow the rule of the file. They are 32 x 512 x 512 tiles, capped by the test region, that tile the test
-    region without overlap. The annotation covers the test region. These tiles are dropped:
-    - tiles thinner than 16 slices or 256 px in plane.
-    - tiles with a constant raw plane.
-    - tiles whose labels span fewer than 16 slices, because the evaluation trims a crop to its labeled slices.
-    - tiles with fewer than 20% of the median object count of the dataset.
-
-    Of the remaining tiles, at most 16 per volume stay, the ones with the most objects. Objects are the connected
-    components of at least the ground-truth size floor, as the evaluation counts them. Tiles are read one at a time,
-    so no volume is loaded whole.
-    """
-    common = import_evaluation_common()
-    datasets = datasets or common.DATASETS_3D_EM_NUCLEUS
-    update_eval_crops({name: place_crops(common, input_root, name) for name in datasets}, crops_path, dry)
-
-
 def main():
     choices = [
         "betaseg", "human_organoids", "tumor_spheroid", "waenet", "cellmap", *BUILDERS, "human_liver_eval",
-        "dauer_larva_test", "human_organoids_test", "eval_crops",
+        "dauer_larva_test", "human_organoids_test",
     ]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", required=True, choices=choices, help="The dataset to preprocess.")
@@ -1438,9 +1270,6 @@ def main():
     parser.add_argument("--map_step", type=int, default=10, help="Map every n-th human liver slice.")
     parser.add_argument("--depth", type=int, default=32, help="The slices of a human liver window in 'select'.")
     parser.add_argument("--n_best", type=int, default=40, help="The human liver windows that 'select' prints.")
-    parser.add_argument("--eval_datasets", nargs="+", default=None, help="The nucleus evaluation sets for eval_crops.")
-    parser.add_argument("--crops_path", default=EVAL_CROPS_PATH, help="The eval_crops.json file to update.")
-    parser.add_argument("--dry", action="store_true", help="Print the evaluation crops without writing them.")
     args = parser.parse_args()
     if args.dataset == "betaseg":
         preprocess_betaseg(args.input_root, args.output_root, args.margin)
@@ -1460,10 +1289,8 @@ def main():
         )
     elif args.dataset == "dauer_larva_test":
         preprocess_dauer_larva_test(args.output_root)
-    elif args.dataset == "human_organoids_test":
-        preprocess_human_organoids_test(args.input_root, args.output_root)
     else:
-        preprocess_eval_crops(args.input_root, args.crops_path, args.eval_datasets, args.dry)
+        preprocess_human_organoids_test(args.input_root, args.output_root)
 
 
 if __name__ == "__main__":

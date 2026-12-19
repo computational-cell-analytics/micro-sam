@@ -12,7 +12,8 @@ The figure compares tracking with micro-sam2 (hvit_l) to the baselines. The scri
   with a point or a box as the first prompt.
 - 'interactive_tracking_qualitative' (panel d): one dividing lineage per domain in 3d, with time going up: the movie,
   the reference lineage and the lineage of micro-sam and micro-sam2 after the first point or box prompt.
-- 'beke_tracking' (panel e): the tracked nuclei of the Platynereis time-lapse of the Huisken lab (2.5 min).
+- 'beke_tracking' (panel e): the tracked nuclei of the Platynereis time-lapse of the Huisken lab (2.5 min), ten
+  lineage trees in colour and all other tracks in grey.
 - 'figure_5' (in 'figures/final'): panels a to e in one figure.
 
 Usage:
@@ -607,8 +608,13 @@ BEKE_Z_SCALE = 6 / BEKE_DOWNSAMPLE
 # The tifs have no voxel size, so the panel has no scale bar. Set the xy pixel size in um to draw one.
 BEKE_XY_UM = None
 BEKE_FIRST_TL, BEKE_TL_STEP, BEKE_MINUTES_PER_TIMEPOINT = 50, 5, 2.5
-# The first and last time point and two between them (TL50, TL190, TL335, TL475).
-BEKE_TIMEPOINTS = (0, 28, 57, 85)
+# Four time points in steps of 70 minutes (TL50, TL190, TL330, TL470).
+BEKE_TIMEPOINTS = (0, 28, 56, 84)
+# This many lineage trees are shown in colour, with thick paths; all other tracks are thin and grey.
+BEKE_HIGHLIGHT = 10
+BEKE_PATH_RADIUS, BEKE_GREY_PATH_RADIUS = 1.5, 0.4
+BEKE_GREY_PATH = np.array([0.66, 0.66, 0.66])
+BEKE_GREY_NUCLEUS = np.array([0.84, 0.84, 0.83])
 # the scene height of one time point in the stack
 BEKE_T_HEIGHT = 3.5
 BEKE_GREY = np.array([0.78, 0.78, 0.76])
@@ -677,6 +683,38 @@ def beke_track_colors(lineage):
     return out
 
 
+def beke_roots(lineage):
+    """The root of the lineage tree of each track."""
+    roots = {}
+    for i in lineage.index:
+        j = i
+        while lineage.at[j, "parent_id"] > 0:
+            j = lineage.at[j, "parent_id"]
+        roots[i] = j
+    return roots
+
+
+def beke_highlighted(lineage, tracks):
+    """The tracks of the lineage trees that are shown in colour: BEKE_HIGHLIGHT trees that start with the movie,
+    reach the last time point that is shown and divide, spread over the embryo (the tree with the most tracks first,
+    then always the one that starts furthest from the trees chosen so far)."""
+    roots = beke_roots(lineage)
+    start = {}
+    for root in sorted(set(roots.values())):
+        members = [i for i, r in roots.items() if r == root]
+        if lineage.at[root, "t_start"] > 0 or lineage.loc[members, "t_end"].max() < BEKE_TIMEPOINTS[-1]:
+            continue
+        if len(members) >= 3:
+            first = tracks[tracks.track_id == root].sort_values("t").iloc[0]
+            start[root] = (np.array([first.y, first.x]), len(members))
+    candidates = sorted(start, key=lambda r: (-start[r][1], r))
+    chosen = candidates[:1]
+    while len(chosen) < min(BEKE_HIGHLIGHT, len(candidates)):
+        rest = [r for r in candidates if r not in chosen]
+        chosen.append(max(rest, key=lambda r: min(np.linalg.norm(start[r][0] - start[c][0]) for c in chosen)))
+    return {i for i, root in roots.items() if root in chosen}
+
+
 def beke_paths(lineage, tracks, smooth=2.0):
     """The smoothed centroid path of each track, with the last point of the parent first."""
     from scipy import ndimage
@@ -735,9 +773,10 @@ def beke_crop_to_embryo(raw, segmentation, tracks, margin=10):
     return raw[:, :, y0:y1, x0:x1], segmentation[:, :, y0:y1, x0:x1], tracks
 
 
-def beke_render_stack(raw, segmentation, lineage, tracks, colors):
-    """The stack of raw cards with the outlines of the nuclei and the paths; returns the image positions of the card
-    corners and of the scale bar."""
+def beke_render_stack(raw, segmentation, lineage, tracks, colors, highlighted):
+    """The stack of raw cards with the paths: the paths of the highlighted tracks thick and in their colours, with
+    the outlines of their nuclei on the cards, all other paths thin and grey. Nothing casts a shadow. Returns the
+    image positions of the card corners and of the scale bar."""
     from skimage.segmentation import find_boundaries
     from plots_for_figure1 import d_backdrop, d_card, d_crop_white, d_project, d_screenshot, d_studio, d_view
     gap = 30 * BEKE_T_HEIGHT
@@ -749,17 +788,25 @@ def beke_render_stack(raw, segmentation, lineage, tracks, colors):
         image = np.stack([mip] * 3, -1) * 0.85
         edge = find_boundaries(labels, mode="inner")
         for i in np.unique(labels[edge]):
-            image[edge & (labels == i)] = colors[int(i)]
+            if int(i) in highlighted:
+                image[edge & (labels == i)] = colors[int(i)]
         cards.append(((image * 255).astype("uint8"), k * gap))
     levels = np.arange(len(BEKE_TIMEPOINTS)) * gap
+    # the grey paths first, the coloured ones over them
+    paths = sorted(beke_paths(lineage, tracks).items(), key=lambda item: item[0] in highlighted)
     tubes = [
-        beke_tube(np.c_[zyx[:, 2], -zyx[:, 1], np.interp(t, BEKE_TIMEPOINTS, levels) + 2], [colors[i] for _ in t], 1.0)
-        for i, (t, zyx) in beke_paths(lineage, tracks).items()
+        beke_tube(
+            np.c_[zyx[:, 2], -zyx[:, 1], np.interp(t, BEKE_TIMEPOINTS, levels) + 2],
+            [colors[i] if i in highlighted else BEKE_GREY_PATH for _ in t],
+            BEKE_PATH_RADIUS if i in highlighted else BEKE_GREY_PATH_RADIUS
+        ) for i, (t, zyx) in paths
     ]
     bounds = (0, w, -h, 0, 0, (len(BEKE_TIMEPOINTS) - 1) * gap + 4)
     size = (1800, 2200)
     view = d_view(22, -60)[0]
     plotter = d_studio(size, bounds, view, 900, 1.15)
+    # Without shadows: the paths would cast a curtain of them on the walls.
+    plotter.disable_shadows()
     for image, z in cards:
         d_card(plotter, image, (0, 0, z), 1.0, 2)
     for mesh in tubes:
@@ -775,8 +822,9 @@ def beke_render_stack(raw, segmentation, lineage, tracks, colors):
     return {"card_corners": corners[:-1], "stack_bar": corners[-1]}
 
 
-def beke_render_nuclei(segmentation, colors):
-    """The nuclei at the time points of the cards, with the same camera; y is flipped to match the cards."""
+def beke_render_nuclei(segmentation, colors, highlighted):
+    """The nuclei at the time points of the cards, with the same camera; y is flipped to match the cards. The nuclei
+    of the highlighted tracks have their colours, all others are light grey."""
     from plots_for_figure1 import d_colored_mesh, d_screenshot, d_studio, d_view
     _, _, h, w = segmentation.shape
     bounds = (0, w, 0, h, 0, segmentation.shape[1] * BEKE_Z_SCALE)
@@ -786,7 +834,8 @@ def beke_render_nuclei(segmentation, colors):
         ids = np.unique(labels)
         remap = np.zeros(int(ids.max()) + 1, "uint32")
         remap[ids] = np.arange(len(ids))
-        mesh = d_colored_mesh(remap[labels], np.array([BEKE_GREY] + [colors[int(i)] for i in ids[1:]]), BEKE_Z_SCALE)
+        shown = [colors[int(i)] if int(i) in highlighted else BEKE_GREY_NUCLEUS for i in ids[1:]]
+        mesh = d_colored_mesh(remap[labels], np.array([BEKE_GREY] + shown), BEKE_Z_SCALE)
         plotter = d_studio((1400, 1400), bounds, view, 700, 1.05)
         # Without shadows: no floor and no shadow pass.
         plotter.disable_shadows()
@@ -803,8 +852,9 @@ def render_beke():
     raw, segmentation = beke_load_volumes()
     raw, segmentation, tracks = beke_crop_to_embryo(raw, segmentation, tracks)
     colors = beke_track_colors(lineage)
-    layout = beke_render_stack(raw, segmentation, lineage, tracks, colors)
-    beke_render_nuclei(segmentation, colors)
+    highlighted = beke_highlighted(lineage, tracks)
+    layout = beke_render_stack(raw, segmentation, lineage, tracks, colors, highlighted)
+    beke_render_nuclei(segmentation, colors, highlighted)
     with open(os.path.join(BEKE_RENDERS, "layout.json"), "w") as f:
         json.dump(layout, f, indent=1)
 

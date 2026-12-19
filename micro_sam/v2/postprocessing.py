@@ -106,6 +106,32 @@ def watershed_heightmap(
     return np.ascontiguousarray(hmap, dtype="float32")
 
 
+def _seed_unseeded_regions(seeds: np.ndarray, fg_mask: np.ndarray) -> np.ndarray:
+    """Add each connected foreground region that touches the border and contains no seed as a seed of its own.
+
+    Only regions at the border of the image or volume are added: there an object can lose its seed because it is
+    cut and its centre lies outside. An unseeded region inside is mostly debris or a faint fragment (2026-12-15: 49 of
+    50 such regions in the medussa test images were false positives), so it stays background.
+
+    Args:
+        seeds: The labelled seeds, shape (*spatial).
+        fg_mask: The boolean foreground mask, same shape.
+
+    Returns:
+        The seeds with the unseeded border regions added, with labels after the existing ones.
+    """
+    regions = label(fg_mask)
+    seeded = np.unique(regions[seeds > 0])
+    faces = [np.take(regions, index, axis=axis) for axis in range(regions.ndim) for index in (0, -1)]
+    at_border = np.unique(np.concatenate([face.ravel() for face in faces]))
+    unseeded = (regions > 0) & ~np.isin(regions, seeded) & np.isin(regions, at_border)
+    if not unseeded.any():
+        return seeds
+    extra = label(unseeded).astype(seeds.dtype)
+    offset = seeds.dtype.type(seeds.max())
+    return np.where(unseeded, extra + offset, seeds).astype(seeds.dtype)
+
+
 def flow_instance_segmentation(
     foreground: np.ndarray,
     directed_distances: np.ndarray,
@@ -122,6 +148,7 @@ def flow_instance_segmentation(
     boundary: Optional[np.ndarray] = None,
     boundary_weight: Optional[float] = None,
     boundary_mask_threshold: Optional[float] = None,
+    fill_unseeded: bool = True,
 ) -> np.ndarray:
     """Instance segmentation from directed-distance predictions via flow following.
 
@@ -157,6 +184,10 @@ def flow_instance_segmentation(
         boundary_mask_threshold: Excludes the pixels with ``boundary > threshold`` from the first seeded watershed
             and assigns them afterwards by flooding from the resulting instances, so that no instance grows
             across a predicted boundary. None disables the exclusion.
+        fill_unseeded: Make each connected foreground region that touches the border of the image or volume and has
+            no seed one object of its own. An object that is cut by the border can have its centre, where its flow
+            converges, outside, so that its density stays below 'density_threshold' and it gets no seed. Unseeded
+            regions inside stay background. False keeps only the seeded objects.
 
     Returns:
         Instance segmentation, uint32 array, same spatial shape as foreground.
@@ -197,6 +228,8 @@ def flow_instance_segmentation(
     )
 
     seeds = label(density > density_threshold)
+    if fill_unseeded:
+        seeds = _seed_unseeded_regions(seeds, fg_mask)
     hmap = watershed_heightmap(foreground, directed_distances, foreground_weight)
     if boundary is not None and boundary_weight is not None and boundary_weight != 0:
         # The predicted boundary becomes a ridge, so the fronts of two touching objects meet on it.

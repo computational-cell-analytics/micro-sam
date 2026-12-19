@@ -43,6 +43,9 @@ LONG_SWEEPS = (
     "livecell", "pnas_arabidopsis", "dynamicnuclearnet", "orgline", "plantseg_root", "gonuclear", "tissuenet",
     "embedseg_organoid", "pannuke",
 )
+# The variable with the percentiles of the input normalization ('lower,upper'), see normalization_grid_search.py.
+# Unset means the percentiles of the training. A session belongs to one value of it.
+NORM_ENV = "EVAL_NORM_PERCENTILES"
 # With this variable set, the search runs on small grids, to check the pipeline.
 CHECK_ENV = "TUNE_DECODER_CHECK"
 CHECK_GRIDS = {
@@ -75,13 +78,23 @@ def resolve_checkpoint(checkpoint_path):
         return checkpoint_path, json.load(f)["checksum"]
 
 
+def checkpoint_family(staged):
+    """The model family of the encoder of a staged checkpoint, e.g. 'em_mito' for 'hvit_s_em_mito'.
+
+    The family selects the tuning data (`parameter_search.FAMILY_IN_DOMAIN`).
+    """
+    search, _ = import_search()
+    with open(staged + ".json") as f:
+        return search.model_family(json.load(f)["encoder_model_type"])
+
+
 def session_folder(staged, data):
     return os.path.join(TUNING_ROOT, os.path.basename(staged)[:-len(".pt")], data)
 
 
-def make_context(search, search_common, args, checksum):
-    """The context of `parameter_search.search` for one session."""
-    datasets = search.search_datasets(args.datasets, [args.data], "cells")
+def make_context(search, search_common, args, checksum, family="cells"):
+    """The context of `parameter_search.search` for one session, on the tuning data of the model family."""
+    datasets = search.search_datasets(args.datasets, [args.data], family)
     if not datasets[args.data]:
         raise SystemExit(f"No tuning dataset for '{args.data}'.")
     return {
@@ -122,6 +135,12 @@ def check_predictions(search_common, marker, dataset):
             f"The stored predictions of '{dataset}' belong to other tuning crops ({os.path.dirname(marker)}). "
             "Use a new session folder (-e), or remove these predictions and the sweeps of the dataset in the session."
         )
+    if stored.get("norm_percentiles") != os.environ.get(NORM_ENV):
+        raise SystemExit(
+            f"The stored predictions of '{dataset}' were made with {NORM_ENV}={stored.get('norm_percentiles')}, "
+            f"but this run has {NORM_ENV}={os.environ.get(NORM_ENV)} ({os.path.dirname(marker)}). Use one session "
+            "folder (-e) per normalization."
+        )
 
 
 def predict_command(args):
@@ -132,7 +151,7 @@ def predict_command(args):
     evaluation, _ = evaluate_decoder.import_evaluation()
     staged, checksum = resolve_checkpoint(args.checkpoint)
     args.experiment_folder = args.experiment_folder or session_folder(staged, args.data)
-    context = make_context(search, search_common, args, checksum)
+    context = make_context(search, search_common, args, checksum, checkpoint_family(staged))
 
     # A sweep skips a sample that fails with a warning. Here that would leave a hole in the stored predictions,
     # e.g. after running out of GPU memory, so it is an error.
@@ -140,7 +159,7 @@ def predict_command(args):
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
-    print(f"Checkpoint {staged} ({checksum}).")
+    print(f"Checkpoint {staged} ({checksum}), {NORM_ENV}={os.environ.get(NORM_ENV)}.")
     model = None
     for dataset in context["datasets"][args.data]:
         marker = os.path.join(cache_dir(context["experiment_folder"], checksum, dataset), COMPLETE)
@@ -170,7 +189,7 @@ def predict_command(args):
         with open(marker, "w") as f:
             json.dump({
                 "n_predictions": n_predictions, "subsample": options["subsample"], "checksum": checksum,
-                "crops": tuning_crops_id(search_common, dataset),
+                "crops": tuning_crops_id(search_common, dataset), "norm_percentiles": os.environ.get(NORM_ENV),
             }, f)
         print(f"{dataset}: {n_predictions} predictions ({time.time() - t0:.0f} s)", flush=True)
 
@@ -254,13 +273,15 @@ def search_command(args):
     search, search_common = import_search()
     staged, checksum = resolve_checkpoint(args.checkpoint)
     args.experiment_folder = args.experiment_folder or session_folder(staged, args.data)
-    context = make_context(search, search_common, args, checksum)
+    context = make_context(search, search_common, args, checksum, checkpoint_family(staged))
     print(f"Checkpoint {staged} ({checksum}), {args.data}: {context['datasets'][args.data]}", flush=True)
 
     claims = os.path.join(context["experiment_folder"], "queue", "claims")
     if args.retry_failed and os.path.isdir(claims):
+        # Only the claims of tasks (named by their index) are retried. A claim that is renamed here keeps a 'failed'
+        # marker, so it must not be renamed again at the next start: the name would grow until it is too long.
         for name in os.listdir(claims):
-            if os.path.exists(os.path.join(claims, name, "failed")):
+            if name.isdigit() and os.path.exists(os.path.join(claims, name, "failed")):
                 os.rename(os.path.join(claims, name), os.path.join(claims, f"{name}.failed.{time.time():.0f}"))
 
     runner = make_runner(search, context, staged, args.threads, args.slots, args.max_shards)
@@ -271,7 +292,7 @@ def search_command(args):
             "checkpoint": staged, "checksum": checksum, "data": args.data, "params": summary["params"],
             "min_size_per_dataset": summary.get("min_size_per_dataset", {}),
             "datasets": context["datasets"][args.data], "check": bool(os.environ.get(CHECK_ENV)),
-            "n_samples": args.n_samples, "summary": summary,
+            "norm_percentiles": os.environ.get(NORM_ENV), "n_samples": args.n_samples, "summary": summary,
         }, f, indent=1)
     os.replace(path + ".tmp", path)
     print(f"Written to {path}")

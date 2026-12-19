@@ -15,9 +15,10 @@ The figure compares 3d automatic and interactive segmentation of EM mitochondria
 The combined figure 'figure_6' puts the four plots together as panels a-e, as Figure 3, in 'figures/final'.
 
 'spheroid_exploded' (in 'automatic/qualitative') is not yet part of the combined figure: the cells and the nuclei of
-the whole FIB-SEM spheroid of the Beghin lab (the export in SPHEROID_SEGMENTATION), as an exploded view, the cells
-translucent in pastel colours and each nucleus solid inside its cell. Render it on a GPU node with
-'--render spheroid_exploded' first.
+the whole FIB-SEM spheroid of the Beghin lab (the export in SPHEROID_SEGMENTATION). On the left one slice of the raw
+and below it the same slice with its cells and the outlines of its nuclei; on the right the exploded view in the
+studio, the cells translucent and each nucleus solid inside its cell, with the rectangle of the slice around them.
+Render it on a GPU node with '--render spheroid_exploded' first.
 
 Usage:
 
@@ -99,7 +100,7 @@ AUTOMATIC_ROWS = [["em_mito", "em_nuclei"]]
 # fasting-liver volume. kasthuri is left out: it comes from the Kasthuri et al. 2015 data of the trained SNEMI Mito.
 # mito_anf replaces it out of domain; only its mitochondria of traced nerve fibers are labelled (user, 2026-11-06).
 # The nucleus sets of 2026-11-05 are in the tables by 'collect_em_organelle_results.py'.
-# etchacell_nucleus and placenta_nucleus score only the predictions on labelled nuclei (common.py).
+# etchacell_nucleus, placenta_nucleus and mito_anf score only the predictions on labelled objects (common.py).
 PANEL_DATASETS = {
     "em_mito": {
         "ID": ["mitoemv2", "mitoem", "lucchi", "asem_mito", "snemi_mito", "parlakgul_liver_eval"],
@@ -464,7 +465,8 @@ def crop_white(image, margin=8):
     return image[r0:rows.max() + margin, c0:columns.max() + margin], np.array([c0, r0])
 
 
-# The exploded view of the cells and nuclei of the whole FIB-SEM spheroid (Beghin lab), at s3 of the export.
+# The cells and nuclei of the whole FIB-SEM spheroid (Beghin lab): one slice of the raw and the same slice with its
+# cells and nuclei, and the exploded view of all cells in the studio. The 3d objects are at s3 of the export.
 SPHEROID_SEGMENTATION = (
     "/mnt/vast-nhr/projects/cidas/cca/data/beghin_data/PF_Dish_C_pin3new_Spheroid3_segmentation.ome.zarr"
 )
@@ -472,16 +474,32 @@ SPHEROID_EXPLODED_RENDERS = os.path.join(OUTPUT_DIR, "spheroid_exploded")
 SPHEROID_LEVEL = "s3"
 # The z spacing over the xy spacing at s3 (400 / 265.6 nm).
 SPHEROID_Z_SCALE = 400 / 265.6
+# The slice that is shown, as its index in the full resolution (s0 and s1 have every slice, s3 every fourth).
+SPHEROID_SLICE = 392
 # Each cell moves away from the centre of the spheroid by this share of its distance to it.
-SPHEROID_SPREAD = 1.2
-SPHEROID_CELL_OPACITY = 0.3
+SPHEROID_SPREAD = 0.8
+SPHEROID_CELL_OPACITY = 0.8
 SPHEROID_NUCLEUS_RGB = np.array([0.95, 0.95, 0.97])
-SPHEROID_RENDER_SIZE = (1800, 1800)
+# The nuclei on the slice are outlines in one colour, this many pixels of s1 wide to each side.
+SPHEROID_NUCLEUS_OUTLINE, SPHEROID_OUTLINE_WIDTH = (1.0, 1.0, 1.0), 7
+SPHEROID_RENDER_SIZE = (1800, 2100)
+# The exploded cells float this far above the floor of the studio, and the rectangle of the slice is this much
+# larger than them to each side, in voxels of s3.
+SPHEROID_FLOAT, SPHEROID_FRAME_MARGIN = 70.0, 14.0
+# The camera of the studio as (elevation, azimuth): it looks from -x and -y, so that the studio opens to the left,
+# towards the slices.
+SPHEROID_VIEW = (32, -125)
+# The width of the studio and the gaps of the plot, in inches; a slice has this share of the height of the studio.
+SPHEROID_STUDIO_WIDTH, SPHEROID_SLICE_GAP, SPHEROID_STACK_GAP, SPHEROID_SLICE_SHARE = 3.0, 0.28, 0.1, 0.465
+# The shares of the studio render that are cut at its top and at its bottom: empty wall and floor.
+SPHEROID_STUDIO_TRIM = (0.06, 0.05)
+SPHEROID_LINE_COLOR = "#1a1a1a"
 
 
 def spheroid_labels():
     """The cells and the nuclei of the spheroid without the objects that the export excludes: both for the nucleus
-    fragments and artifacts, only the nucleus for the cells whose nucleus is only a seed."""
+    fragments and artifacts, only the nucleus for the cells whose nucleus is only a seed. Also returns the group of
+    the export and the excluded ids of the cells and of the nuclei."""
     import zarr
     root = zarr.open_group(SPHEROID_SEGMENTATION, mode="r")
     cells, nuclei = root[f"cells/{SPHEROID_LEVEL}"][:], root[f"nuclei/{SPHEROID_LEVEL}"][:]
@@ -489,7 +507,7 @@ def spheroid_labels():
     nucleus_only = [e["id"] for e in root.attrs["excluded"] if e["exclude"] == "nucleus"]
     cells[np.isin(cells, both)] = 0
     nuclei[np.isin(nuclei, both + nucleus_only)] = 0
-    return cells, nuclei
+    return cells, nuclei, root, both, both + nucleus_only
 
 
 def spheroid_meshes(labels, colors):
@@ -503,23 +521,80 @@ def spheroid_meshes(labels, colors):
     }
 
 
+def render_spheroid_slices(root, colors, excluded_cells, excluded_nuclei):
+    """Save the slice of the raw (s1) and the same slice with its cells, filled in their colours, and the outlines
+    of its nuclei."""
+    import zarr
+    from scipy import ndimage
+    from skimage.segmentation import find_boundaries
+    raw = zarr.open_group(root.attrs["raw"], mode="r")
+    low, high = np.percentile(raw["s3"][:], [1, 99.5])
+    gray = np.clip((raw["s1"][SPHEROID_SLICE].astype("float32") - low) / (high - low), 0, 1)
+    cells, nuclei = root["cells/s1"][SPHEROID_SLICE], root["nuclei/s1"][SPHEROID_SLICE]
+    cells = np.where(np.isin(cells, excluded_cells), 0, cells)
+    nuclei = np.where(np.isin(nuclei, excluded_nuclei), 0, nuclei)
+    rgb = np.stack([gray] * 3, axis=-1)
+    overlay = rgb.copy()
+    inside = cells > 0
+    overlay[inside] = 0.5 * overlay[inside] + 0.5 * colors[cells[inside]]
+    edge = find_boundaries(cells, mode="inner") & inside
+    overlay[edge] = colors[cells[edge]] * 0.55
+    outline = find_boundaries(nuclei, mode="inner") & (nuclei > 0)
+    overlay[ndimage.binary_dilation(outline, iterations=SPHEROID_OUTLINE_WIDTH)] = SPHEROID_NUCLEUS_OUTLINE
+    Image.fromarray((rgb * 255).astype("uint8")).save(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_raw.png"))
+    Image.fromarray((overlay * 255).astype("uint8")).save(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_cells.png"))
+    return int(len(np.unique(cells)) - 1)
+
+
 def render_spheroid_exploded():
-    """Render the exploded view of the spheroid (GPU node): the cells in pastel colours that differ between
-    neighbours, translucent, and the nuclei solid; a nucleus moves with its cell (it has the id of its cell)."""
+    """Render the spheroid (GPU node): the slices (see 'render_spheroid_slices'), and the exploded view in the
+    studio as two renders with one camera, the empty studio and the cells on a transparent background. The cells
+    are translucent in colours that differ between neighbours and the nuclei solid; a nucleus moves with its cell
+    (it has the id of its cell). 'layout.json' has the rectangle of the slice around the cells in the renders."""
+    import json
     import pyvista as pv
-    from plots_for_figure1 import d_distinct_colors, d_near_pairs, d_screenshot, d_separate, d_view
+    from plots_for_figure1 import (
+        d_backdrop, d_distinct_colors, d_near_pairs, d_project, d_rectangle, d_screenshot, d_separate, d_studio, d_view
+    )
     os.makedirs(SPHEROID_EXPLODED_RENDERS, exist_ok=True)
-    cells, nuclei = spheroid_labels()
-    colors = d_distinct_colors(int(cells.max()), d_near_pairs(cells[::2, ::2, ::2])) * 0.55 + 0.45
-    cell_meshes = spheroid_meshes(d_separate(cells)[0], colors)
+    cells, nuclei, root, excluded_cells, excluded_nuclei = spheroid_labels()
+    # z points up in the scene: slice 0 of the volume is at the top.
+    cells, nuclei = cells[::-1].copy(), nuclei[::-1].copy()
+    colors = d_distinct_colors(int(cells.max()), d_near_pairs(cells[::2, ::2, ::2]))
+    layout = {"slice": SPHEROID_SLICE, "cells": int(len(np.unique(cells)) - 1)}
+    layout["slice_cells"] = render_spheroid_slices(root, colors, excluded_cells, excluded_nuclei)
+
+    cell_meshes = spheroid_meshes(d_separate(cells)[0], colors * 0.72 + 0.28)
     nucleus_meshes = spheroid_meshes(nuclei, np.tile(SPHEROID_NUCLEUS_RGB, (int(nuclei.max()) + 1, 1)))
     centre = np.mean([mesh.center for mesh in cell_meshes.values()], axis=0)
     shifts = {i: (np.asarray(mesh.center) - centre) * SPHEROID_SPREAD for i, mesh in cell_meshes.items()}
     parts = [(mesh.translate(shifts[i], inplace=False), SPHEROID_CELL_OPACITY) for i, mesh in cell_meshes.items()]
     parts += [(mesh.translate(shifts[i], inplace=False), 1.0) for i, mesh in nucleus_meshes.items() if i in shifts]
-    bounds = pv.merge([mesh for mesh, _ in parts]).bounds
-    middle = np.array([(bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2, (bounds[4] + bounds[5]) / 2])
+    # The cells float above the floor, centred over the origin.
+    b = pv.merge([mesh for mesh, _ in parts]).bounds
+    move = np.array([-(b[0] + b[1]) / 2, -(b[2] + b[3]) / 2, SPHEROID_FLOAT - b[4]])
+    parts = [(mesh.translate(move, inplace=False), opacity) for mesh, opacity in parts]
+    bounds = (b[0] + move[0], b[1] + move[0], b[2] + move[1], b[3] + move[1], 0, b[5] + move[2])
+    # The slice in the exploded cells: its height moves away from the centre as the cells do.
+    z_plane = (cells.shape[0] - 1 - SPHEROID_SLICE // 4) * SPHEROID_Z_SCALE
+    z_frame = centre[2] + (z_plane - centre[2]) * (1 + SPHEROID_SPREAD) + move[2]
+    m = SPHEROID_FRAME_MARGIN
+    frame = d_rectangle((bounds[0] - m, bounds[1] + m, bounds[2] - m, bounds[3] + m, z_frame, z_frame))
+
     width, height = SPHEROID_RENDER_SIZE
+    view = d_view(*SPHEROID_VIEW)[0]
+    plotter = d_studio(SPHEROID_RENDER_SIZE, bounds, view, 700, 1.18)
+    # Nothing casts a shadow in the empty studio, and shadow maps can draw dark bands along the edges of the walls.
+    plotter.disable_shadows()
+    d_backdrop(plotter, bounds, view, 150, 1400, 140)
+    Image.fromarray(d_screenshot(plotter, SPHEROID_RENDER_SIZE)).save(
+        os.path.join(SPHEROID_EXPLODED_RENDERS, "studio.png")
+    )
+    layout["frame"] = d_project(plotter, frame)
+    camera = plotter.camera
+    state = (camera.position, camera.focal_point, camera.up, camera.view_angle)
+    plotter.close()
+    # The cells are translucent and the studio has shadow maps, so the cells are a render of their own.
     plotter = pv.Plotter(off_screen=True, window_size=(2 * width, 2 * height), lighting="light kit")
     plotter.set_background("white")
     for mesh, opacity in parts:
@@ -527,24 +602,90 @@ def render_spheroid_exploded():
             mesh, scalars="rgb", rgb=True, smooth_shading=True, specular=0.25 if opacity < 1 else 0.4,
             specular_power=25, ambient=0.3, diffuse=0.8, show_scalar_bar=False, opacity=opacity
         )
-    plotter.camera.focal_point = middle
-    plotter.camera.position = middle + 1000 * d_view(25, -55)[0]
-    plotter.camera.up = (0, 0, 1)
-    plotter.camera.view_angle = 20
-    plotter.reset_camera(bounds=bounds)
-    image = d_screenshot(plotter, SPHEROID_RENDER_SIZE)
+    plotter.camera.position, plotter.camera.focal_point, plotter.camera.up, plotter.camera.view_angle = state
+    plotter.reset_camera_clipping_range()
+    Image.fromarray(d_screenshot(plotter, SPHEROID_RENDER_SIZE, True)).save(
+        os.path.join(SPHEROID_EXPLODED_RENDERS, "cells.png")
+    )
     plotter.close()
-    Image.fromarray(crop_white(image, margin=20)[0]).save(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png"))
+    with open(os.path.join(SPHEROID_EXPLODED_RENDERS, "layout.json"), "w") as f:
+        json.dump(layout, f, indent=1)
 
 
 def plot_spheroid_exploded(region=None):
-    """The exploded view of the spheroid alone, from its render."""
-    image = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png"))
-    width = 3.0
-    fig = fig2.new_figure(width * image.shape[0] / image.shape[1], region)
-    ax = fig.add_axes([(fig2.FIGURE_WIDTH - width) / 2 / fig2.FIGURE_WIDTH, 0, width / fig2.FIGURE_WIDTH, 1])
-    ax.imshow(image)
-    ax.axis("off")
+    """The spheroid alone, from its renders: on the left the raw slice with its index and below it the same slice
+    with its cells and the outlines of its nuclei; on the right the exploded cells with their nuclei in the studio,
+    with the rectangle of the slice around them and a wedge from it to the segmented slice."""
+    import json
+    from matplotlib.patches import ConnectionPatch, Rectangle
+    with open(os.path.join(SPHEROID_EXPLODED_RENDERS, "layout.json")) as f:
+        layout = json.load(f)
+    studio = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "studio.png")).astype(float)
+    cells = np.asarray(Image.open(os.path.join(SPHEROID_EXPLODED_RENDERS, "cells.png")).convert("RGBA")).astype(float)
+    alpha = cells[..., 3:] / 255
+    scene = (cells[..., :3] * alpha + studio * (1 - alpha)).astype("uint8")
+    # The studio from the top of its walls to the lower edge of the render (the floor is light), cut a little.
+    rows, columns = np.nonzero((scene < 250).any(-1))
+    r0, r1, c0, c1 = rows.min(), scene.shape[0], columns.min(), columns.max() + 1
+    r0, r1 = r0 + round(SPHEROID_STUDIO_TRIM[0] * (r1 - r0)), r1 - round(SPHEROID_STUDIO_TRIM[1] * (r1 - r0))
+    scene, covered = scene[r0:r1, c0:c1], alpha[r0:r1, c0:c1, 0] > 0.15
+    frame = np.array(layout["frame"]) - np.array([c0, r0])
+    # The slices are turned by half a turn: their right edge is then the edge of the volume towards them (x = 0),
+    # with the same corner on top as in the studio.
+    raw = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_raw.png"))[::-1, ::-1]
+    segmented = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_cells.png"))[::-1, ::-1]
+
+    studio_height = SPHEROID_STUDIO_WIDTH * scene.shape[0] / scene.shape[1]
+    slice_height = SPHEROID_SLICE_SHARE * studio_height
+    slice_width = slice_height * raw.shape[1] / raw.shape[0]
+    total = slice_width + SPHEROID_SLICE_GAP + SPHEROID_STUDIO_WIDTH
+    fig = fig2.new_figure(studio_height, region)
+    left = (fig2.FIGURE_WIDTH - total) / 2
+    stack = (studio_height - 2 * slice_height - SPHEROID_STACK_GAP) / 2
+
+    def add_image(x, y, width, height, image, zorder):
+        ax = fig.add_axes(
+            [x / fig2.FIGURE_WIDTH, y / studio_height, width / fig2.FIGURE_WIDTH, height / studio_height],
+            zorder=zorder
+        )
+        ax.imshow(image)
+        ax.set_xlim(0, image.shape[1])
+        ax.set_ylim(image.shape[0], 0)
+        ax.axis("off")
+        return ax
+
+    ax_studio = add_image(
+        left + slice_width + SPHEROID_SLICE_GAP, 0, SPHEROID_STUDIO_WIDTH, studio_height, scene, 0
+    )
+    ax_segmented = add_image(left, stack, slice_width, slice_height, segmented, 2)
+    ax_raw = add_image(left, stack + slice_height + SPHEROID_STACK_GAP, slice_width, slice_height, raw, 2)
+    height, width = raw.shape[:2]
+    for ax in (ax_segmented, ax_raw):
+        ax.add_patch(Rectangle((0, 0), width, height, fill=False, edgecolor=SPHEROID_LINE_COLOR, lw=0.9, clip_on=False))
+    ax_raw.text(
+        0.97, 0.965, f"z = {layout['slice']}", transform=ax_raw.transAxes, ha="right", va="top", fontsize=7,
+        fontstyle="italic", color="white"
+    )
+    # The rectangle of the slice around the cells, as a bold line: its two edges towards the camera in full, the two
+    # behind the cells only where no cell covers them. The corner (x0, y0) of the rectangle is in front.
+    for a, b in ((1, 2), (2, 3)):
+        points = frame[a] + np.linspace(0, 1, 3000)[:, None] * (frame[b] - frame[a])
+        columns, rows = np.round(points).astype(int).T
+        inside = (rows >= 0) & (rows < covered.shape[0]) & (columns >= 0) & (columns < covered.shape[1])
+        hidden = np.zeros(len(points), bool)
+        hidden[inside] = covered[rows[inside], columns[inside]]
+        points[hidden] = np.nan
+        ax_studio.plot(*points.T, color=SPHEROID_LINE_COLOR, lw=1.4, solid_capstyle="butt", zorder=3)
+    for a, b in ((3, 0), (0, 1)):
+        ax_studio.plot(
+            *zip(frame[a], frame[b]), color=SPHEROID_LINE_COLOR, lw=1.4, solid_capstyle="round", zorder=3
+        )
+    # The wedge: the two corners of the rectangle towards the slices, to the right corners of the segmented slice.
+    for k, corner in ((3, (width, 0)), (0, (width, height))):
+        fig.add_artist(ConnectionPatch(
+            tuple(frame[k]), corner, "data", "data", axesA=ax_studio, axesB=ax_segmented, color=SPHEROID_LINE_COLOR,
+            lw=0.6, zorder=1
+        ))
     return fig
 
 
@@ -584,7 +725,7 @@ def main():
         if name in args.only:
             fig2.save_figure(make_plot(name), name, kind, style)
     for name, (kind, style, plot) in STANDALONE_PLOTS.items():
-        if name in args.only and os.path.exists(os.path.join(SPHEROID_EXPLODED_RENDERS, "exploded.png")):
+        if name in args.only and os.path.exists(os.path.join(SPHEROID_EXPLODED_RENDERS, "layout.json")):
             fig2.save_figure(plot(), name, kind, style)
     if COMBINED_NAME in args.only:
         fig2.save_combined(*fig2.plot_figure(PLOTS, make_plot), name=COMBINED_NAME, dpi=fig3.COMBINED_DPI)

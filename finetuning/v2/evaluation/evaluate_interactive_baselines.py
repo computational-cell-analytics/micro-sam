@@ -10,6 +10,9 @@ Supported methods:
 The SAM2 engine itself, pretrained or jointly finetuned, is evaluated by
 evaluate_interactive_segmentation.py, which those two share.
 
+Each predicted mask is scored against its own ground-truth object, see 'common.write_object_scores'. In 3d the
+predicted masks are counted only inside the annotated region of a volume.
+
 Usage examples:
     python evaluate_interactive_baselines.py -d embedseg -e <exp> --method nninteractive -p box
     python evaluate_interactive_baselines.py -d livecell -e <exp> --method sam
@@ -38,13 +41,13 @@ import torch
 from bioimage_cpp.segmentation import label as relabel_components
 
 from micro_sam.prompt_generators import get_error_centers
+from micro_sam.util import object_overlaps, object_overlaps_path, save_object_overlaps
 from micro_sam.v1.evaluation.inference import _get_batched_prompts
 
 from common import (
-    CLICK_PROTOCOLS, DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASETS_EM,
+    INTERACTIVE_MAX_OBJECTS_3D, CLICK_PROTOCOLS, DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASETS_EM,
     check_data_download, check_experiment_variables, interactive_result_name, interactive_run_tag,
-    interactive_sample_ids_3d, load_data, n_samples,
-    run_dataset_evaluation,
+    interactive_sample_ids_3d, load_data, load_object_overlaps, n_samples, object_scores_done, write_object_scores,
 )
 
 METHODS = ["nninteractive", "sam3", "sam", "micro-sam", "microsam_vol"]
@@ -111,8 +114,14 @@ def _worst_slice_clicks(gt_mask, pred_mask):
     return z, pos, neg
 
 
-def _add_object(segmentation, areas, mask, gt_id):
-    """Add one predicted object to a segmentation. Where objects overlap, the smaller one is kept."""
+def _add_object(segmentation, areas, mask, gt_id, overlaps=None, gt_mask=None, valid_roi=None):
+    """Add one predicted object to a segmentation. Where objects overlap, the smaller one is kept.
+
+    With 'overlaps', a list, the counts of the object (see 'micro_sam.util.object_overlaps') are appended to it, so
+    that the mask is scored against its own object.
+    """
+    if overlaps is not None:
+        overlaps.append(object_overlaps(mask[None], gt_mask[None], valid_roi))
     area = mask.sum()
     existing = segmentation[mask]
     segmentation[mask] = np.where(areas[existing] > area, gt_id, existing)
@@ -120,10 +129,15 @@ def _add_object(segmentation, areas, mask, gt_id):
 
 
 def _empty_predictions(labels, n_iterations):
-    """Return the segmentations and object areas of all iterations, before any object is added."""
+    """Return the segmentations, object areas and object counts of all iterations, before any object is added."""
     segmentations = [np.zeros(labels.shape, dtype="uint32") for _ in range(n_iterations)]
     areas = [np.full(int(labels.max()) + 1, np.inf) for _ in range(n_iterations)]
-    return segmentations, areas
+    return segmentations, areas, [[] for _ in range(n_iterations)]
+
+
+def _stack_overlaps(overlaps):
+    """Return the counts of each iteration as one array of shape (n_objects, 3)."""
+    return [np.concatenate(o) if len(o) else np.zeros((0, 3), dtype="int64") for o in overlaps]
 
 
 def _load_nninteractive(checkpoint_path, device):
@@ -133,7 +147,7 @@ def _load_nninteractive(checkpoint_path, device):
     return session
 
 
-def _segment_nninteractive_iterative(volume, labels, session, start_with_box, n_iterations):
+def _segment_nninteractive_iterative(volume, labels, session, start_with_box, n_iterations, valid_roi=None):
     # set_image resets the session (nullifies target_buffer), so set_target_buffer must come after.
     session.set_image(volume[np.newaxis].astype("float32"))  # [1, Z, Y, X]
     buffer = np.zeros(volume.shape, dtype="float32")
@@ -141,7 +155,7 @@ def _segment_nninteractive_iterative(volume, labels, session, start_with_box, n_
 
     labels = _prompting_labels(labels)
     np.random.seed(PROMPT_SEED)
-    seg_per_iter, areas = _empty_predictions(labels, n_iterations)
+    seg_per_iter, areas, overlaps = _empty_predictions(labels, n_iterations)
     for gt_id in np.setdiff1d(np.unique(labels), [0]):
         gt_mask = labels == gt_id
         session.reset_interactions()
@@ -153,7 +167,7 @@ def _segment_nninteractive_iterative(volume, labels, session, start_with_box, n_
         else:
             session.add_point_interaction((z, prompt[1], prompt[0]), include_interaction=True)
         pred_mask = buffer > 0.5
-        _add_object(seg_per_iter[0], areas[0], pred_mask, gt_id)
+        _add_object(seg_per_iter[0], areas[0], pred_mask, gt_id, overlaps[0], gt_mask, valid_roi)
 
         for it in range(1, n_iterations):
             z, pos, neg = _worst_slice_clicks(gt_mask, pred_mask)
@@ -161,9 +175,9 @@ def _segment_nninteractive_iterative(volume, labels, session, start_with_box, n_
                 if click is not None:
                     session.add_point_interaction((z, int(click[1]), int(click[0])), include_interaction=include)
             pred_mask = buffer > 0.5
-            _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id)
+            _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id, overlaps[it], gt_mask, valid_roi)
 
-    return seg_per_iter
+    return seg_per_iter, _stack_overlaps(overlaps)
 
 
 def _cached_prediction_paths(prediction_root, sample_id, n_iterations):
@@ -172,13 +186,22 @@ def _cached_prediction_paths(prediction_root, sample_id, n_iterations):
     return [os.path.join(sample_dir, f"iteration{it:02d}.tif") for it in range(n_iterations)]
 
 
-def _write_cached_predictions(segs, paths):
-    """Write the predictions of one sample. Each file is renamed into place, so no partial file is left."""
+def _write_cached_predictions(segs, paths, overlaps):
+    """Write the predictions of one sample and the counts of its objects (see 'micro_sam.util.object_overlaps').
+
+    Each file is renamed into place, so no partial file is left. The counts are written after their prediction.
+    """
     os.makedirs(os.path.dirname(paths[0]), exist_ok=True)
-    for seg, path in zip(segs, paths):
+    for seg, path, counts in zip(segs, paths, overlaps):
         partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.tif"
         imageio.imwrite(partial_path, seg, compression="zlib")
         os.replace(partial_path, path)
+        save_object_overlaps(counts, path)
+
+
+def _is_cached(paths):
+    """Return whether the predictions and object counts of all iterations of a sample are written."""
+    return all(os.path.exists(object_overlaps_path(path)) for path in paths)
 
 
 def run_nninteractive_evaluation(
@@ -203,36 +226,38 @@ def run_nninteractive_evaluation(
         os.path.join(results_dir, f"{dataset_name}_nninteractive_{prompt_str}_iter{it:02d}.csv")
         for it in range(n_iterations)
     ]
-    if all(os.path.exists(p) for p in save_paths):
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
     prediction_root = os.path.join(experiment_folder, "predictions", "nninteractive", dataset_name, prompt_str)
     selected = interactive_sample_ids_3d(dataset_name, data_root, limit)
     sample_ids = selected if shard is None else selected[shard[0]::shard[1]]
-    samples = load_data(dataset_name, data_root, 3, sample_ids=set(sample_ids))
+    samples = load_data(
+        dataset_name, data_root, 3, sample_ids=set(sample_ids), drop_slivers=True,
+        max_objects=INTERACTIVE_MAX_OBJECTS_3D,
+    )
 
     # The model is loaded on the first sample that needs it, so that scoring from the cache loads no model.
     session = None
-    all_gt, all_valid_rois, missing = [], [], []
-    pred_paths_per_iter = [[] for _ in range(n_iterations)]
+    scored_ids, paths_per_sample, missing = [], [], []
     samples = tqdm(samples, total=len(sample_ids), desc="nninteractive")
     for sample_id, (raw, labels, valid_roi) in zip(sample_ids, samples):
         if labels.max() == 0:  # Nothing to prompt, and nothing to score, as in the micro-sam2 evaluation.
             continue
         paths = _cached_prediction_paths(prediction_root, sample_id, n_iterations)
-        if not all(os.path.exists(path) for path in paths):
+        if not _is_cached(paths):
             if score_only:
                 missing.append(sample_id)
                 continue
             if session is None:
                 session = _load_nninteractive(checkpoint_path, device)
-            segs = _segment_nninteractive_iterative(raw, labels, session, start_with_box, n_iterations)
-            _write_cached_predictions(segs, paths)
-        all_gt.append(labels)
-        all_valid_rois.append(valid_roi)
-        for it, path in enumerate(paths):
-            pred_paths_per_iter[it].append(path)
+            segs, overlaps = _segment_nninteractive_iterative(
+                raw, labels, session, start_with_box, n_iterations, valid_roi
+            )
+            _write_cached_predictions(segs, paths, overlaps)
+        scored_ids.append(sample_id)
+        paths_per_sample.append(paths)
 
     if shard is not None:
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(sample_ids)} sample(s).")
@@ -242,18 +267,7 @@ def run_nninteractive_evaluation(
             f"{len(missing)} sample(s) of '{dataset_name}' have no predictions yet: {missing}. Run their shards first."
         )
 
-    os.makedirs(results_dir, exist_ok=True)
-    for it, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        predictions = []
-        for path, valid_roi in zip(pred_paths_per_iter[it], all_valid_rois):
-            prediction = imageio.imread(path)
-            if valid_roi is not None:
-                prediction[~valid_roi] = 0
-            predictions.append(prediction)
-        results = run_dataset_evaluation(all_gt, predictions, dataset_name, save_path)
-        print(f"Iteration {it:02d}: {results}")
+    write_object_scores([load_object_overlaps(paths) for paths in paths_per_sample], save_paths, scored_ids)
 
 
 def _load_sam_v1(model_type, checkpoint, device):
@@ -328,7 +342,7 @@ def run_sam_v1_evaluation(
         ))
         for it in range(n_iterations)
     ]
-    if all(os.path.exists(p) for p in save_paths):
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
@@ -348,10 +362,9 @@ def run_sam_v1_evaluation(
     if score_only:
         missing = [
             path for path in image_paths
-            if not all(
-                os.path.exists(os.path.join(prediction_dir, f"iteration{it:02d}", os.path.basename(path)))
-                for it in range(n_iterations)
-            )
+            if not _is_cached([
+                os.path.join(prediction_dir, f"iteration{it:02d}", os.path.basename(path)) for it in range(n_iterations)
+            ])
         ]
         if missing:
             raise RuntimeError(
@@ -379,14 +392,13 @@ def run_sam_v1_evaluation(
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(predict_image_paths)} image(s).")
         return
 
-    os.makedirs(results_dir, exist_ok=True)
-    for it, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        pred_dir = os.path.join(prediction_dir, f"iteration{it:02d}")
-        pred_paths = [os.path.join(pred_dir, os.path.basename(path)) for path in image_paths]
-        results = run_dataset_evaluation(gt_paths, pred_paths, dataset_name, save_path)
-        print(f"Iteration {it:02d}: {results}")
+    overlaps = [
+        load_object_overlaps([
+            os.path.join(prediction_dir, f"iteration{it:02d}", os.path.basename(path)) for it in range(n_iterations)
+        ])
+        for path in image_paths
+    ]
+    write_object_scores(overlaps, save_paths, sample_ids=[os.path.basename(path)[:-4] for path in image_paths])
 
     shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -406,7 +418,7 @@ def _segment_sam3_2d(image, labels, model, processor, start_with_box, n_iteratio
 
     labels = _prompting_labels(labels)
     np.random.seed(PROMPT_SEED)
-    seg_per_iter, areas = _empty_predictions(labels, n_iterations)
+    seg_per_iter, areas, overlaps = _empty_predictions(labels, n_iterations)
     for gt_id in np.setdiff1d(np.unique(labels), [0]):
         gt_mask = labels == gt_id
         prompt = _first_prompt_2d(gt_mask, start_with_box)
@@ -430,26 +442,29 @@ def _segment_sam3_2d(image, labels, model, processor, start_with_box, n_iteratio
             )
             pred_mask = masks[0] > 0
             mask_input = low_res_masks[:1]
-            _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id)
-    return seg_per_iter
+            _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id, overlaps[it], gt_mask)
+    return seg_per_iter, _stack_overlaps(overlaps)
 
 
-def _save_object_checkpoint(path, segmentations, areas, last_id):
-    """Save the state of a volume after its object 'last_id': the segmentations and object areas of all iterations
-    and the random state. The file is renamed into place, so no partial file is left.
+def _save_object_checkpoint(path, segmentations, areas, overlaps, last_id):
+    """Save the state of a volume after its object 'last_id': the segmentations, object areas and object counts of
+    all iterations and the random state. The file is renamed into place, so no partial file is left.
     """
     _, keys, pos, has_gauss, gauss = np.random.get_state()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.npz"
     np.savez_compressed(
-        partial_path, segmentations=np.stack(segmentations), areas=np.stack(areas), last_id=last_id,
+        partial_path, segmentations=np.stack(segmentations), areas=np.stack(areas),
+        overlaps=np.stack(_stack_overlaps(overlaps)), last_id=last_id,
         rng_keys=keys, rng_pos=pos, rng_has_gauss=has_gauss, rng_gauss=gauss,
     )
     os.replace(partial_path, path)
 
 
 def _load_object_checkpoint(path, labels, n_iterations):
-    """Return the segmentations, object areas and last finished object of an interrupted volume, or None.
+    """Return the segmentations, object areas, object counts and last finished object of an interrupted volume.
+
+    Returns None if there is no checkpoint of this run.
 
     The random state is restored too, so the run goes on as if it had not been interrupted. A checkpoint of other
     labels or another number of iterations is not used.
@@ -459,6 +474,7 @@ def _load_object_checkpoint(path, labels, n_iterations):
     try:
         with np.load(path) as f:
             segmentations, areas, last_id = list(f["segmentations"]), list(f["areas"]), int(f["last_id"])
+            overlaps = [[counts] for counts in f["overlaps"]]
             state = ("MT19937", f["rng_keys"], int(f["rng_pos"]), int(f["rng_has_gauss"]), float(f["rng_gauss"]))
     except (OSError, KeyError, ValueError) as e:
         print(f"The checkpoint '{path}' cannot be read and is not used: {e}")
@@ -468,10 +484,10 @@ def _load_object_checkpoint(path, labels, n_iterations):
         print(f"The checkpoint '{path}' belongs to another run and is not used.")
         return None
     np.random.set_state(state)
-    return segmentations, areas, last_id
+    return segmentations, areas, overlaps, last_id
 
 
-def _segment_sam3_3d(volume, labels, predictor, start_with_box, n_iterations, checkpoint_path=None):
+def _segment_sam3_3d(volume, labels, predictor, start_with_box, n_iterations, checkpoint_path=None, valid_roi=None):
     """Prompt SAM3 for every object of a volume, with the protocol of the micro-sam2 evaluation.
 
     The first prompt is on the middle slice of the object, the 'center' correction clicks are on its worst slice,
@@ -486,11 +502,11 @@ def _segment_sam3_3d(volume, labels, predictor, start_with_box, n_iterations, ch
     n_frames, height, width = volume.shape
     labels = _prompting_labels(labels)
     np.random.seed(PROMPT_SEED)
-    seg_per_iter, areas = _empty_predictions(labels, n_iterations)
+    seg_per_iter, areas, overlaps = _empty_predictions(labels, n_iterations)
     last_id = 0
     checkpoint = _load_object_checkpoint(checkpoint_path, labels, n_iterations)
     if checkpoint is not None:
-        seg_per_iter, areas, last_id = checkpoint
+        seg_per_iter, areas, overlaps, last_id = checkpoint
         print(f"Going on after object {last_id} of {int(labels.max())} from '{checkpoint_path}'.")
     saved = time.time()
 
@@ -525,7 +541,7 @@ def _segment_sam3_3d(volume, labels, predictor, start_with_box, n_iterations, ch
                     clear_old_points=False,
                 )
             pred_mask = propagate(z)
-            _add_object(seg_per_iter[0], areas[0], pred_mask, gt_id)
+            _add_object(seg_per_iter[0], areas[0], pred_mask, gt_id, overlaps[0], gt_mask, valid_roi)
 
             for it in range(1, n_iterations):
                 z, pos, neg = _worst_slice_clicks(gt_mask, pred_mask)
@@ -537,13 +553,13 @@ def _segment_sam3_3d(volume, labels, predictor, start_with_box, n_iterations, ch
                         clear_old_points=False,
                     )
                     pred_mask = propagate(z)
-                _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id)
+                _add_object(seg_per_iter[it], areas[it], pred_mask, gt_id, overlaps[it], gt_mask, valid_roi)
             if checkpoint_path is not None and time.time() - saved > CHECKPOINT_SECONDS:
-                _save_object_checkpoint(checkpoint_path, seg_per_iter, areas, int(gt_id))
+                _save_object_checkpoint(checkpoint_path, seg_per_iter, areas, overlaps, int(gt_id))
                 saved = time.time()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    return seg_per_iter
+    return seg_per_iter, _stack_overlaps(overlaps)
 
 
 def run_sam3_evaluation(
@@ -567,7 +583,7 @@ def run_sam3_evaluation(
         os.path.join(results_dir, f"{dataset_name}_sam3{dim_suffix}_{prompt_str}_iter{it:02d}.csv")
         for it in range(n_iterations)
     ]
-    if all(os.path.exists(p) for p in save_paths):
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
@@ -578,37 +594,39 @@ def run_sam3_evaluation(
         total = n_samples(dataset_name, data_root)
         selected = list(range(total if limit is None else min(total, limit)))
     sample_ids = selected if shard is None else selected[shard[0]::shard[1]]
-    samples = load_data(dataset_name, data_root, ndim, sample_ids=set(sample_ids))
+    samples = load_data(
+        dataset_name, data_root, ndim, sample_ids=set(sample_ids), drop_slivers=True,
+        max_objects=INTERACTIVE_MAX_OBJECTS_3D if ndim == 3 else None,
+    )
 
     # The model is loaded on the first sample that needs it, so that scoring from the cache loads no model.
     model, processor, predictor = None, None, None
-    all_gt, all_valid_rois, missing = [], [], []
-    pred_paths_per_iter = [[] for _ in range(n_iterations)]
+    scored_ids, paths_per_sample, missing = [], [], []
     samples = tqdm(samples, total=len(sample_ids), desc=f"sam3-{ndim}d")
     for sample_id, (raw, labels, valid_roi) in zip(sample_ids, samples):
         if labels.max() == 0:  # Nothing to prompt, and nothing to score, as in the micro-sam2 evaluation.
             continue
         paths = _cached_prediction_paths(prediction_root, sample_id, n_iterations)
-        if not all(os.path.exists(path) for path in paths):
+        if not _is_cached(paths):
             if score_only:
                 missing.append(sample_id)
                 continue
             if ndim == 2:
                 if model is None:
                     model, processor = build_sam3_image_predictor()
-                segs = _segment_sam3_2d(raw, labels, model, processor, start_with_box, n_iterations)
+                segs, overlaps = _segment_sam3_2d(raw, labels, model, processor, start_with_box, n_iterations)
             else:
                 if predictor is None:
                     predictor = build_sam3_video_predictor()
                 checkpoint_path = os.path.join(os.path.dirname(paths[0]), "checkpoint.npz")
-                segs = _segment_sam3_3d(raw, labels, predictor, start_with_box, n_iterations, checkpoint_path)
-            _write_cached_predictions(segs, paths)
+                segs, overlaps = _segment_sam3_3d(
+                    raw, labels, predictor, start_with_box, n_iterations, checkpoint_path, valid_roi
+                )
+            _write_cached_predictions(segs, paths, overlaps)
             if ndim == 3 and os.path.exists(checkpoint_path):
                 os.remove(checkpoint_path)
-        all_gt.append(labels)
-        all_valid_rois.append(valid_roi)
-        for it, path in enumerate(paths):
-            pred_paths_per_iter[it].append(path)
+        scored_ids.append(sample_id)
+        paths_per_sample.append(paths)
 
     if shard is not None:
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(sample_ids)} sample(s).")
@@ -618,18 +636,7 @@ def run_sam3_evaluation(
             f"{len(missing)} sample(s) of '{dataset_name}' have no predictions yet: {missing}. Run their shards first."
         )
 
-    os.makedirs(results_dir, exist_ok=True)
-    for it, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        predictions = []
-        for path, valid_roi in zip(pred_paths_per_iter[it], all_valid_rois):
-            prediction = imageio.imread(path)
-            if valid_roi is not None:
-                prediction[~valid_roi] = 0
-            predictions.append(prediction)
-        results = run_dataset_evaluation(all_gt, predictions, dataset_name, save_path)
-        print(f"Iteration {it:02d}: {results}")
+    write_object_scores([load_object_overlaps(paths) for paths in paths_per_sample], save_paths, scored_ids)
 
 
 @lru_cache(maxsize=1)
@@ -638,11 +645,13 @@ def _load_sam_v1_once(model_type, checkpoint, device):
     return _load_sam_v1(model_type, checkpoint, device)
 
 
-def _segment_volume(raw, labels, model_type, checkpoint, device, options):
-    """Segment one volume with iterative prompts, in a worker process."""
+def _segment_volume(raw, labels, valid_roi, model_type, checkpoint, device, options):
+    """Segment one volume with iterative prompts, in a worker process. Returns the segmentations and object counts."""
     from micro_sam.v1.evaluation.multi_dimensional_segmentation import evaluate_interactive_volume_segmentation
     predictor = _load_sam_v1_once(model_type, checkpoint, device)
-    return evaluate_interactive_volume_segmentation(predictor, raw, labels, **options)
+    return evaluate_interactive_volume_segmentation(
+        predictor, raw, labels, return_object_overlaps=True, valid_roi=valid_roi, **options
+    )
 
 
 def run_microsam_volumetric_evaluation(
@@ -674,7 +683,7 @@ def run_microsam_volumetric_evaluation(
         ))
         for it in range(n_iterations)
     ]
-    if all(os.path.exists(p) for p in save_paths):
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
@@ -684,7 +693,10 @@ def run_microsam_volumetric_evaluation(
     )
     selected = interactive_sample_ids_3d(dataset_name, data_root, limit)
     sample_ids = selected if shard is None else selected[shard[0]::shard[1]]
-    loaded = load_data(dataset_name, data_root, 3, min_size=min_size, sample_ids=set(sample_ids))
+    loaded = load_data(
+        dataset_name, data_root, 3, min_size=min_size, sample_ids=set(sample_ids), drop_slivers=True,
+        max_objects=INTERACTIVE_MAX_OBJECTS_3D,
+    )
 
     # Skip the volumes without objects: there is nothing to prompt, and nothing to score.
     samples, todo, missing = [], [], []
@@ -692,12 +704,12 @@ def run_microsam_volumetric_evaluation(
         if labels.max() == 0:
             continue
         paths = _cached_prediction_paths(prediction_root, sample_id, n_iterations)
-        if not all(os.path.exists(path) for path in paths):
+        if not _is_cached(paths):
             if score_only:
                 missing.append(sample_id)
                 continue
-            todo.append((raw, labels, paths))
-        samples.append((labels, valid_roi, paths))
+            todo.append((raw, labels, valid_roi, paths))
+        samples.append((sample_id, paths))
 
     options = dict(
         start_prompt="box" if start_with_box else "points", start_slice=start_slice, n_iterations=n_iterations,
@@ -708,9 +720,9 @@ def run_microsam_volumetric_evaluation(
     if todo:
         # CUDA cannot run in a forked process, so the workers start with 'spawn'.
         with ProcessPoolExecutor(min(n_workers, len(todo)), mp_context=get_context("spawn")) as pool:
-            segs_per_volume = pool.map(segment, *zip(*[(raw, labels) for raw, labels, _ in todo]))
-            for segs, (_, _, paths) in tqdm(zip(segs_per_volume, todo), total=len(todo), desc="microsam_vol"):
-                _write_cached_predictions(segs, paths)
+            outputs = pool.map(segment, *zip(*[(raw, labels, valid_roi) for raw, labels, valid_roi, _ in todo]))
+            for (segs, overlaps), (*_, paths) in tqdm(zip(outputs, todo), total=len(todo), desc="microsam_vol"):
+                _write_cached_predictions(segs, paths, overlaps)
 
     if shard is not None:
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(sample_ids)} sample(s).")
@@ -720,19 +732,9 @@ def run_microsam_volumetric_evaluation(
             f"{len(missing)} sample(s) of '{dataset_name}' have no predictions yet: {missing}. Run their shards first."
         )
 
-    all_gt = [labels for labels, _, _ in samples]
-    os.makedirs(results_dir, exist_ok=True)
-    for it, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        predictions = []
-        for _, valid_roi, paths in samples:
-            prediction = imageio.imread(paths[it])
-            if valid_roi is not None:
-                prediction[~valid_roi] = 0
-            predictions.append(prediction)
-        results = run_dataset_evaluation(all_gt, predictions, dataset_name, save_path)
-        print(f"Iteration {it:02d}: {results}")
+    write_object_scores(
+        [load_object_overlaps(paths) for _, paths in samples], save_paths, [sample_id for sample_id, _ in samples]
+    )
 
 
 def main():

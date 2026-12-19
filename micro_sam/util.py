@@ -1000,6 +1000,57 @@ def load_image_data(path: str, key: Optional[str] = None, lazy_loading: bool = F
     return image_data
 
 
+def object_overlaps(
+    pred_masks: Union[np.ndarray, torch.Tensor],
+    gt_masks: Union[np.ndarray, torch.Tensor],
+    valid_roi: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Count the size of each ground-truth object, of its predicted mask, and of the overlap of the two.
+
+    Interactive segmentation predicts one mask per prompted object. These counts score each mask against its own
+    object, see `save_object_overlaps`. A segmentation that merges all masks would hide a mask where it overlaps
+    with another one.
+
+    Args:
+        pred_masks: The predicted masks, one per object, with the shape (n_objects, ...).
+        gt_masks: The ground-truth masks of the same objects, with the same shape.
+        valid_roi: Optional mask of the annotated region, with the spatial shape of the masks.
+            The predicted masks are counted only inside it.
+
+    Returns:
+        The counts, with the shape (n_objects, 3): the ground-truth size, the predicted size and the overlap.
+    """
+    def _flat(masks):
+        masks = masks.detach() if isinstance(masks, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(masks))
+        return masks.reshape(masks.shape[0], -1) > 0
+
+    gt = _flat(gt_masks)
+    pred = _flat(pred_masks).to(gt.device)
+    if pred.shape != gt.shape:
+        raise ValueError(f"The predicted masks {tuple(pred.shape)} and the ground truth {tuple(gt.shape)} differ.")
+    if valid_roi is not None:
+        pred = pred & torch.from_numpy(np.ascontiguousarray(valid_roi)).reshape(1, -1).to(gt.device)
+    counts = torch.stack([gt.sum(dim=1), pred.sum(dim=1), (gt & pred).sum(dim=1)], dim=1)
+    return counts.cpu().numpy().astype("int64")
+
+
+def object_overlaps_path(prediction_path: Union[str, os.PathLike]) -> str:
+    """Return the file with the object counts of a prediction file, see `save_object_overlaps`."""
+    return f"{os.path.splitext(str(prediction_path))[0]}.objects.npy"
+
+
+def save_object_overlaps(overlaps: np.ndarray, prediction_path: Union[str, os.PathLike]) -> None:
+    """Save the object counts of a prediction, from `object_overlaps`, next to the prediction file.
+
+    The file is written under a temporary name and then renamed, so that no reader sees a partial file.
+    """
+    path = object_overlaps_path(prediction_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.npy"
+    np.save(partial_path, np.asarray(overlaps, dtype="int64").reshape(-1, 3))
+    os.replace(partial_path, path)
+
+
 def segmentation_to_one_hot(segmentation: np.ndarray, segmentation_ids: Optional[np.ndarray] = None) -> torch.Tensor:
     """Convert the segmentation to one-hot encoded masks.
 
