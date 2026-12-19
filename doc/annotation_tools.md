@@ -58,7 +58,7 @@ The tool uses the following napari layers:
 The tool has the following menus:
 - The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Features`.
     - With tiling, an object that crosses a tile border is continued in the next tile, so the border does not cut it.
-    - With `cache automatic segmentation state` (on by default), the model predictions for the automatic segmentation are saved with the embeddings. For a 2d image, they are computed together with the embeddings.
+    - With `cache automatic segmentation state` (on by default), the model predictions for the automatic segmentation are saved with the embeddings. For a 2d image, they are computed together with the embeddings. If the embeddings are loaded from a file without these predictions, they are computed in the first run of the automatic segmentation.
 - The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `Prompt` dropdown) to switch the next point or scribble between positive and negative.
     - With `Batched`, several objects are segmented at once: one object per box or per positive point. A negative point corrects only the objects near to it. `Batched` is not available with scribble prompts.
     - For 3d data, `Apply to Volume` extends the segmentation of the current object through the whole volume. Otherwise only the current slice is segmented.

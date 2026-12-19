@@ -2988,7 +2988,9 @@ class EmbeddingWidget(_WidgetBase):
 
         # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
         # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
-        # in the ephemeral zarr of a tiled image (removed on reset). The predictions of a volume or a time
+        # in the ephemeral zarr of a tiled image (removed on reset). Embeddings that are loaded from the save
+        # path have no encoder pass, so their predictions are computed on the first run of the automatic
+        # segmentation and stored then. The predictions of a volume or a time
         # series are computed when the automatic segmentation needs them, because a slice and the full
         # volume use different predictions. An image without tiling and without a save path has no disk
         # location, so its predictions are computed on the first run and kept in memory.

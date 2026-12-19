@@ -434,6 +434,7 @@ def get_decoder_predictions(
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     data_signature: Optional[str] = None,
     with_embeddings: bool = False,
+    decode_cached: bool = True,
     lazy_loading: bool = False,
     batch_size: Optional[int] = None,
     devices: Optional[Union[str, torch.device, Sequence[Union[str, torch.device]]]] = None,
@@ -472,6 +473,10 @@ def get_decoder_predictions(
             By default it is computed from the input.
         with_embeddings: Whether to also compute the image embeddings, in the same encoder pass.
             They are stored at `save_path`, or loaded from it.
+        decode_cached: Whether to compute missing predictions that cannot come from the encoder pass of the
+            embeddings. This is the case if the embeddings are loaded from `save_path`: the image encoder then
+            has to run again for the predictions. If False, these predictions are not computed and
+            returned as None. Only used with `with_embeddings`.
         lazy_loading: Whether the embeddings are read from the Zarr on access. Only used with `with_embeddings`.
         batch_size: The number of tiles or slices per encoder call. None selects it from the free VRAM.
         devices: The device or devices for the inference.
@@ -484,7 +489,7 @@ def get_decoder_predictions(
     Returns:
         The predictions with shape (5, [Z,] Y, X): an on-disk array that is not loaded, or a numpy array
             without `save_path`. For a `state_index`, a dictionary from each slice index to its predictions
-            with shape (5, Y, X).
+            with shape (5, Y, X). A prediction is None if it was not computed, see `decode_cached`.
         The image embeddings as `micro_sam.v2.util.ImageEmbeddings`, or None without `with_embeddings`.
     """
     from .v2.batched_inference import _volume_normalization_bounds, encode_and_decode, resolve_z_blocking
@@ -579,7 +584,7 @@ def get_decoder_predictions(
             halo=halo if halo is None or ndim == 2 else (0, *halo),
             decoder=decoder if single_pass else None, prediction=create_in_store if single_pass else None,
             z_block=z_block if single_pass else None, z_halo=z_halo if single_pass else None,
-            slice_wise=slice_wise and single_pass, **inference_kwargs,
+            slice_wise=slice_wise and single_pass, decode_cached=decode_cached, **inference_kwargs,
         )
         finish(created)
         predictions.update(created)
@@ -587,6 +592,8 @@ def get_decoder_predictions(
         if save_path is not None:
             predictions = {key: stored(key) for key in keys}
         missing = [key for key in keys if predictions[key] is None]
+        if not decode_cached:
+            missing = []
 
     if missing:
         created = create(missing)

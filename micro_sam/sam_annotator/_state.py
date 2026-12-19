@@ -232,6 +232,8 @@ class AnnotatorState(metaclass=Singleton):
                 self.embedding_tmpdir = save_path
 
             # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
+            # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
+            # their predictions here: the automatic segmentation computes them on its first run.
             with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
             if with_predictions and save_path is None:
                 raise RuntimeError("Require a save path to precompute the automatic segmentation state")
@@ -250,7 +252,7 @@ class AnnotatorState(metaclass=Singleton):
                     self.predictor, self.decoder, image_data, ndim, save_path,
                     # A time series gets one prediction per frame, as the tracking tool reads them.
                     state_index=range(image_data.shape[0]) if slice_wise_autoseg and ndim == 3 else None,
-                    tile_shape=tile_shape, halo=halo, with_embeddings=True,
+                    tile_shape=tile_shape, halo=halo, with_embeddings=True, decode_cached=False,
                     lazy_loading=ndim == 3 or tile_shape is not None, batch_size=batch_size,
                     devices=inference_devices, pbar_init=pbar_init, pbar_update=pbar_update,
                 )

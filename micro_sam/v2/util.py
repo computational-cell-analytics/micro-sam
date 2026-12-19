@@ -1214,13 +1214,15 @@ def precompute_image_embeddings(
     z_block: Optional[int] = None,
     z_halo: Optional[int] = None,
     slice_wise: bool = False,
+    decode_cached: bool = True,
 ):
     """Compute the image embeddings (output of the encoder) for the input.
 
     If 'save_path' is given the embeddings will be loaded/saved in a zarr container.
 
     With a `decoder`, the segmentation decoder runs in the same encoder pass and writes its prediction to
-    `prediction`. If the embeddings are loaded from `save_path`, the encoder runs again for the prediction.
+    `prediction`. If the embeddings are loaded from `save_path`, the encoder runs again for the prediction,
+    unless `decode_cached` is False.
 
     Args:
         predictor: The SAM2 image or video predictor.
@@ -1260,6 +1262,9 @@ def precompute_image_embeddings(
         z_halo: The number of context slices on each side of a Z block.
         slice_wise: Whether the decoder processes each slice of a volume on its own,
             see `micro_sam.v2.batched_inference.encode_and_decode`.
+        decode_cached: Whether the encoder runs again for the decoder prediction if the embeddings are loaded
+            from `save_path`. If False, the function then only loads the embeddings and leaves `prediction`
+            unchanged. A function that is passed as `prediction` is not called.
 
     Returns:
         An `ImageEmbeddings` resource. Call `close()` when finished or use it as a context manager.
@@ -1323,9 +1328,14 @@ def precompute_image_embeddings(
             _write_normalization_bounds(f, norm_bounds)
 
     from micro_sam.util import handle_pbar
-    from micro_sam.v2.batched_inference import _compute_embeddings, _PredictionTarget
+    from micro_sam.v2.batched_inference import _compute_embeddings, _embedding_cache_is_complete, _PredictionTarget
 
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
+
+    if decoder is not None and not decode_cached:
+        # The stored embeddings are only loaded, so there is no encoder pass that the decoder can share.
+        if _embedding_cache_is_complete(f, save_path, tiled=in_plane_tile_shape is not None):
+            decoder = None
 
     target = None
     if decoder is not None:

@@ -212,6 +212,56 @@ def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkey
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("tile_shape,halo", [(None, None), ((128, 128), (32, 32))])
+def test_stored_embeddings_are_loaded_without_decoder_predictions(image, tmp_path, tile_shape, halo):
+    from micro_sam.precompute_state import get_decoder_predictions, open_decoder_predictions
+    from micro_sam.util import _get_sam_model
+    from micro_sam.v2.instance_segmentation import get_decoder
+    from micro_sam.v2.util import precompute_image_embeddings
+
+    predictor, _ = _get_sam_model(MODEL_TYPE, 2, "cpu", None, None, True)
+    decoder = get_decoder(MODEL_TYPE, device="cpu")
+    encoder_calls = []
+    predictor.model.image_encoder.register_forward_hook(lambda *args: encoder_calls.append(1))
+    tiling = dict(tile_shape=tile_shape, halo=halo)
+
+    def embeddings_without_rerun(save_path):
+        return get_decoder_predictions(
+            predictor, decoder, image, 2, save_path, with_embeddings=True, decode_cached=False, **tiling,
+        )
+
+    # Without stored embeddings, one encoder pass writes the embeddings and the prediction.
+    reference_path = str(tmp_path / "reference.zarr")
+    reference, embeddings = embeddings_without_rerun(reference_path)
+    assert reference.shape == (5, *image.shape)
+    n_calls = len(encoder_calls)
+    assert n_calls > 0
+
+    # Stored embeddings without a prediction are only loaded.
+    save_path = str(tmp_path / "embeddings.zarr")
+    precompute_image_embeddings(predictor, image, save_path, verbose=False, **tiling)
+    n_calls = len(encoder_calls)
+    prediction, loaded = embeddings_without_rerun(save_path)
+    assert prediction is None
+    assert open_decoder_predictions(save_path) is None
+    assert len(encoder_calls) == n_calls
+    assert np.allclose(np.asarray(loaded["features"]["0"] if tile_shape else loaded["features"]),
+                       np.asarray(embeddings["features"]["0"] if tile_shape else embeddings["features"]))
+
+    # The automatic segmentation then computes the prediction, and stores it with the embeddings.
+    prediction, _ = get_decoder_predictions(predictor, decoder, image, 2, save_path, **tiling)
+    assert len(encoder_calls) > n_calls
+    assert np.allclose(prediction[:], reference[:], atol=1e-4)
+    assert open_decoder_predictions(save_path).shape == (5, *image.shape)
+
+    # By default the function computes the prediction for stored embeddings.
+    default_path = str(tmp_path / "default.zarr")
+    precompute_image_embeddings(predictor, image, default_path, verbose=False, **tiling)
+    prediction, _ = get_decoder_predictions(predictor, decoder, image, 2, default_path, with_embeddings=True, **tiling)
+    assert np.allclose(prediction[:], reference[:], atol=1e-4)
+
+
+@pytest.mark.slow
 def test_apg_segmentation(image):
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
