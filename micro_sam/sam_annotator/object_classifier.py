@@ -128,7 +128,7 @@ class ObjectClassifier(_ClassifierBase):
         def compute():
             seg_ids, features = compute_object_features(
                 state.image_embeddings, segmentation, image=image, upsampler=upsampler,
-                classical_features=classical_features,
+                classical_features=classical_features, verbose=False,
             )
             return features, seg_ids
         return compute

@@ -12,6 +12,7 @@ from sklearn.ensemble import RandomForestClassifier
 
 from napari.utils.key_bindings import coerce_keybinding
 
+from micro_sam import util
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator import _widgets as widgets
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -232,6 +233,45 @@ def test_object_prediction_reports_no_objects(
     assert state.object_features.shape == (0, rf.n_features_in_)
     assert messages == [("error", "There are no objects to classify.")]
     assert not viewer.layers["prediction"].data.any()
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("classifier_cls", [ObjectClassifier, PixelClassifier])
+def test_job_creates_no_progress_bar_in_its_thread(make_napari_viewer_proxy, wait_for_job, monkeypatch, classifier_cls):
+    """A napari progress bar is a Qt widget. Creating it in the thread of the job crashes on macOS."""
+    shape = (3, 64, 64)
+    segmentation = np.zeros(shape, dtype="uint32")
+    segmentation[:, 8:24, 8:24], segmentation[:, 32:56, 32:56] = 1, 2
+
+    state = AnnotatorState()
+    state.image_shape, state.ndim = shape, 3
+    state.image_embeddings = {
+        "features": np.zeros((3, 1, 3, 8, 8), dtype="float32"), "input_size": (64, 64), "original_size": (64, 64),
+    }
+    viewer = make_napari_viewer_proxy()
+    viewer.add_labels(segmentation, name="segmentation")
+    annotator = classifier_cls(viewer)
+    annotator._update_image()
+
+    # Use a plain bar, so that a failure does not crash the test session.
+    threads = []
+
+    def create_bar(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return util._std_tqdm(*args, **kwargs)
+
+    monkeypatch.setattr(util, "tqdm", create_bar)
+    # The object features contain the area in addition to the embedding channels.
+    n_features = 4 if classifier_cls is ObjectClassifier else 3
+    annotator._set_rf(RandomForestClassifier(n_estimators=2, random_state=0).fit(np.zeros((2, n_features)), [1, 2]))
+    annotator._run_predict()
+    wait_for_job()
+
+    assert viewer.layers["prediction"].data.any()
+    assert all(thread is threading.main_thread() for thread in threads)
+    annotator._set_rf(None)
     viewer.close()
 
 

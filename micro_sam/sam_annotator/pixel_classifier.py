@@ -51,7 +51,7 @@ class PixelClassifier(_ClassifierBase):
         def compute():
             return compute_pixel_features(
                 state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
-                classical_features=classical_features,
+                classical_features=classical_features, verbose=False,
             )
         return compute
 
