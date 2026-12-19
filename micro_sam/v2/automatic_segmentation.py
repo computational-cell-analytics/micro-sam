@@ -351,6 +351,10 @@ def automatic_instance_segmentation(
         )
     if output is not None and not (is_decoder_based and takes_mode):
         raise ValueError("Only the 'ais' engine can write the segmentation to an 'output' container.")
+    if is_decoder_based and takes_mode:
+        # The check comes before the inference, which takes long.
+        from .postprocessing import check_postprocessing_mode
+        check_postprocessing_mode(mode)
 
     # Tiling is decided from the image, which the caller has usually not read yet when it builds the
     # segmenter, so swap in the tiling variant that matches. The tiling is in-plane. Only decoder-based
@@ -502,6 +506,10 @@ def automatic_tracking(
     uses_decoder_postprocessing = (
         getattr(segmenter, "_is_decoder_based", False) and getattr(segmenter, "_has_postprocessing_mode", True)
     )
+    if uses_decoder_postprocessing:
+        # The check comes before the inference, which takes long.
+        from .postprocessing import check_postprocessing_mode
+        check_postprocessing_mode(mode)
 
     store = None
     if uses_decoder_postprocessing:

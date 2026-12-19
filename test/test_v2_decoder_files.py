@@ -277,6 +277,18 @@ def test_apg_segmentation(image):
 
 
 @pytest.mark.slow
+def test_registry_model_has_the_registered_hash(checkpoints):
+    from micro_sam.v2.util import FINETUNED_HASHES, get_sam2_model, get_sam2_image_predictor
+
+    model = get_sam2_model(MODEL_TYPE, device="cpu")
+    assert model._hash == FINETUNED_HASHES[MODEL_TYPE]
+    # The embedding signature reads the hash from the predictor.
+    assert get_sam2_image_predictor(model)._hash == FINETUNED_HASHES[MODEL_TYPE]
+    # The same weights from a file have the same hash, so they share the cached embeddings.
+    assert get_sam2_model(MODEL_TYPE, device="cpu", checkpoint_path=checkpoints["alone"])._hash == model._hash
+
+
+@pytest.mark.slow
 def test_model_file_without_decoder(checkpoints):
     from micro_sam.v2.automatic_segmentation import get_predictor_and_segmenter
     from micro_sam.v2.instance_segmentation import NoDecoderError
