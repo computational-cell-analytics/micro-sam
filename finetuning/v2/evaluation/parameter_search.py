@@ -90,7 +90,7 @@ LM_GRID = {
     "foreground_weight": [0.0, 0.25, 0.5, 0.65, 0.75, 0.9],
 }
 
-# Dense (multicut) grid for EM data. Keys map to run_multicut arguments.
+# Dense (multicut) grid for EM data. Keys map to the parameters of multicut_segmentation.
 EM_GRID = {
     "beta": [0.5, 0.6, 0.7, 0.8],
     "density_threshold": [3.0, 5.0, 10.0],
@@ -525,7 +525,7 @@ def score_image_sparse_cached(
 
 
 def dense_boundary_and_distances(prediction, boundary_weight=None):
-    """Return the (boundary_map, in-plane distances) inputs to run_multicut for a dense prediction.
+    """Return the inputs of the multicut (boundary_map, in-plane distances) for a dense prediction.
 
     'boundary_weight' mixes the predicted boundary (channel 4) into the map, see `multicut_boundary_map`.
     """
@@ -536,7 +536,7 @@ def dense_boundary_and_distances(prediction, boundary_weight=None):
 
 
 def dense_oversegmentation(boundary_map, distances, density_threshold, sigma, n_iter, dt, n_threads):
-    """The expensive, beta-independent part of run_multicut: oversegmentation, RAG and edge features."""
+    """The expensive, beta-independent part of multicut_segmentation: oversegmentation, RAG and edge features."""
     from elf.segmentation.features import compute_rag, compute_boundary_mean_and_length, compute_z_edge_mask
     n_slices = boundary_map.shape[0]
     overseg = np.zeros(boundary_map.shape, dtype="uint64")

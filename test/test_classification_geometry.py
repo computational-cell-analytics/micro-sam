@@ -81,14 +81,31 @@ class _TileGroup(dict):
     """A dict that replaces the zarr group of the tiled embeddings. It keeps the tiling in 'attrs'."""
 
 
+class _Tile(np.ndarray):
+    """An array that replaces the dataset of a tile. It keeps the size and the padding of the tile in 'attrs'."""
+
+    def __array_finalize__(self, obj):
+        self.attrs = getattr(obj, "attrs", None)
+
+
 def _tiled_embeddings(shape, tile_shape, halo, n_slices=None):
-    n_tiles = Blocking([0, 0], list(shape), list(tile_shape)).number_of_blocks
+    from micro_sam.v2.batched_inference import padded_tile
+
+    tiling = Blocking([0, 0], list(shape), list(tile_shape))
     if n_slices is None:
         embedding = np.ones((1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
     else:  # The embeddings of a volume have a slice axis and SAM2 stores the shape of the volume with its z axis.
         embedding = np.ones((n_slices, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
-        shape = (n_slices, *shape)
-    features = _TileGroup({str(tile_id): embedding for tile_id in range(n_tiles)})
+
+    features = _TileGroup()
+    for tile_id in range(tiling.number_of_blocks):
+        # The embeddings of a tile come from the tile padded to its full size, as SAM2 computes them.
+        outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
+        tile = embedding.copy().view(_Tile)
+        size = [bb.stop - bb.start for bb in outer]
+        tile.attrs = {"original_size": size, "padding": [list(axis) for axis in padding]}
+        features[str(tile_id)] = tile
+    shape = shape if n_slices is None else (n_slices, *shape)
     features.attrs = {"shape": shape, "tile_shape": tile_shape, "halo": halo}
     return {"features": features, "input_size": None, "original_size": None}
 
@@ -200,3 +217,16 @@ def test_project_prediction_to_image_3d():
     prediction = project_prediction_to_image(probabilities.reshape(-1, 2), np.array([1, 2]), grid_shape, image_shape)
     assert prediction.shape == image_shape
     assert (prediction[0] == 1).all() and (prediction[1] == 2).all()
+
+
+def test_tile_size_without_padding():
+    """Tiles of SAM1 and of the other feature models have no 'padding' attribute, so they have no padding."""
+    from types import SimpleNamespace
+    from micro_sam.v2.util import tile_size
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [48, 64]}))
+    assert tuple(size) == (48, 64)
+    assert size.padding == ((0, 0), (0, 0)) and size.padded == (48, 64)
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [[48, 64]], "padding": [[0, 16], [8, 0]]}))
+    assert tuple(size) == (48, 64) and size.padded == (64, 72)

@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
+# Update the script before you run it.
 """Run one APG configuration on the crops of an `apg3d_manifest` subset, one crop per invocation.
 
 Each crop is scored and timed on its own so that a Slurm array can spread a subset over many MIG

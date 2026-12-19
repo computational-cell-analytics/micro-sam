@@ -1,3 +1,5 @@
+# NOTE: This script is outdated. The SAM2 entry uses the model 'hvit_b', which micro_sam.v2 does not support
+# any more. Update the script before you run it.
 """The post-hoc script of Figure 4: object and pixel classification examples for the qualitative plots.
 
 The script reproduces the few-shot classification of the paper with our torch-em loaders and micro-sam. The source is

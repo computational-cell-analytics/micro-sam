@@ -490,6 +490,7 @@ def annotator_tracking(
         decoder_path=decoder_path,
         device=device,
         precompute_autoseg_state=precompute_autoseg_state,
+        slice_wise_autoseg=True,
         use_cli=True,
     )
 
@@ -583,7 +584,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
             image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, ndim=3, checkpoint_path=self.checkpoint_path,
             decoder_path=self.decoder_path, device=self.device, batch_size=self.batch_size,
-            precompute_autoseg_state=self.precompute_autoseg_state,
+            precompute_autoseg_state=self.precompute_autoseg_state, slice_wise_autoseg=True,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         return tile_shape, halo

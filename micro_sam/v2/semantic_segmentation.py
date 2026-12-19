@@ -18,9 +18,14 @@ from micro_sam.v2.models.util import SemanticSAM2
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.util import (
-    autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z,
+    autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO,
     _build_sam2_backbone,
 )
+
+# The z tile and z halo for the tiled prediction of a volume. A tile with its halo on each side has
+# 4 + 2 * 2 = 8 slices, the depth of the training crop of the semantic model.
+DEFAULT_TILE_Z = 4
+DEFAULT_HALO_Z = 2
 
 
 def get_semantic_model(

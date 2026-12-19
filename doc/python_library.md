@@ -24,6 +24,11 @@ predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", se
 segmentation = automatic_instance_segmentation(predictor, segmenter, input_path="image.tif")
 ```
 
+`automatic_instance_segmentation` has these arguments for large inputs:
+- `decoder_prediction_path`: the Zarr path for the predictions of the segmentation decoder (AIS and APG). A later call for the same input, model and tiling reads them and does not run the model again.
+- `output`: a container for the segmentation, for example a zarr array, for a result that does not fit into memory (AIS).
+- `postprocessing_block_shape` and `postprocessing_halo`: the block shape and the overlap of the block-wise post-processing (AIS). By default, an input with more than `2**26` pixels is post-processed block by block.
+
 The functionality of the previous version for SAM1 models is in the `micro_sam.v1` subpackage, for example `micro_sam.v1.instance_segmentation` and `micro_sam.v1.training`.
 For a multi-GPU training example using this API, see the [LIVECell multi-GPU finetuning script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v1/specialists/training/light_microscopy/livecell_multi_gpu_finetuning.py).
 

@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: it writes a decoder file in the UNETR format, which 'get_decoder' rejects. Update the script
+# before you run it.
 """Export a jointly-trained SAM2 + UniSAM2 checkpoint into loadable micro-sam weights.
 
 The joint multi-GPU trainer (`micro_sam.v2.training.joint_sam2_trainer`) stores a single

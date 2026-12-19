@@ -21,7 +21,6 @@ def _cli(*args):
 
 class TestCLI(unittest.TestCase):
     model_type = "vit_t_lm" if util.VIT_T_SUPPORT else "vit_b_lm"
-    default_model_type = "vit_t" if util.VIT_T_SUPPORT else "vit_b"
     tmp_folder = "tmp-files"
 
     def setUp(self):
@@ -96,11 +95,10 @@ class TestCLI(unittest.TestCase):
         # Path to save automatic segmentation outputs.
         out_path = "output.tif"
 
-        # The default mode is AMG for the default model, and AIS for the 'micro-sam' model with a decoder.
-        for args in (["-m", self.default_model_type, "--points_per_side", "4"], ["-m", self.model_type]):
-            _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, *args)
-            self.assertTrue(os.path.exists(out_path))
-            os.remove(out_path)
+        # The default mode is AIS for the 'micro-sam' model with a decoder.
+        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type)
+        self.assertTrue(os.path.exists(out_path))
+        os.remove(out_path)
 
     @pytest.mark.skipif(platform.system() == "Windows", reason="CLI test is not working on windows.")
     def test_parse_shape_turns_tiling_off(self):
@@ -122,17 +120,10 @@ class TestCLI(unittest.TestCase):
 
         out_path = os.path.join(self.tmp_folder, "seg.tif")
 
-        emb_path = os.path.join(self.tmp_folder, "seg-embeddings.zarr")
-
-        # The first run writes the embeddings and the second run reads them. The parameters of the
-        # postprocessing are passed through in both forms, '--key=value' and '--key value'.
+        # The parameters of the postprocessing are passed through in both forms, '--key=value' and '--key value'.
         for args in (["--mode", "sparse", "--foreground_threshold=0.5"], ["--mode", "dense", "--beta", "0.6"]):
-            _cli(
-                "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-                "-n", "2", "-e", emb_path, *args
-            )
+            _cli("inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells", "-n", "2", *args)
             self.assertTrue(os.path.exists(out_path))
-            self.assertTrue(os.path.exists(emb_path))
             os.remove(out_path)
 
 

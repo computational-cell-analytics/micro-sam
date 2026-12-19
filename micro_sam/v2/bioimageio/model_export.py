@@ -1,7 +1,7 @@
 """Export micro-sam2 models to the BioImage.IO model format.
 
 An exported model does interactive segmentation with box, point or mask prompts. If the weights hold
-a UniSAM2 decoder, it also does automatic instance segmentation (AIS) when you give no prompts.
+a segmentation decoder, it also does automatic instance segmentation (AIS) when you give no prompts.
 """
 import os
 import tempfile
@@ -68,27 +68,27 @@ def _get_weights(model_type, checkpoint_path, decoder_path, tmp_dir):
     if isinstance(state, dict) and state.get("peft_kwargs") is not None:
         raise ValueError("The export does not support PEFT checkpoints. Merge the PEFT weights first.")
 
+    backbone = detect_sam2_backbone(model_state)
     # A joint checkpoint holds the decoder together with the SAM2 weights.
-    decoder_state = state.get("decoder_state") if isinstance(state, dict) else None
-    if decoder_path is not None:
-        decoder_state = load_checkpoint(decoder_path)
-        decoder_state = decoder_state.get("model_state", decoder_state)
-    if decoder_state is not None:
-        if "out_conv.weight" not in decoder_state:
-            raise ValueError("The decoder weights hold no UniSAM2 decoder.")
-        # The decoder reuses the SAM2 image encoder, so the encoder weights are saved only once.
-        encoder_state = {k: v for k, v in decoder_state.items() if k.startswith("encoder.inner.")}
-        for key, value in encoder_state.items():
-            if not torch.equal(value, model_state["image_encoder." + key[len("encoder.inner."):]]):
-                raise ValueError("The image encoder of the decoder weights differs from the SAM2 model.")
-        decoder_state = {k: v for k, v in decoder_state.items() if not k.startswith("encoder.inner.")}
+    decoder = load_checkpoint(decoder_path) if decoder_path is not None else state
+    with_decoder = isinstance(decoder, dict) and "decoder_state" in decoder
+    if decoder_path is not None and not with_decoder:
+        raise ValueError(f"'{decoder_path}' holds no segmentation decoder.")
 
     weights = {"model_state": model_state}
-    if decoder_state is not None:
-        weights["decoder_state"] = decoder_state
+    if with_decoder:
+        if "decoder_config" not in decoder:
+            raise ValueError("SAM2 no longer supports UNETR decoders. Supply a Hiera-U checkpoint.")
+        # The decoder holds no image encoder. It needs the features of the encoder that it was trained with.
+        if decoder["encoder_model_type"][:6] != backbone:
+            raise ValueError(
+                f"The decoder was trained for the image encoder of '{decoder['encoder_model_type']}', "
+                f"but the SAM2 model is '{backbone}'."
+            )
+        weights.update({name: decoder[name] for name in ("decoder_state", "decoder_config", "encoder_model_type")})
     weight_path = os.path.join(tmp_dir, f"{model_type}.pt")
     torch.save(weights, weight_path)
-    return weight_path, detect_sam2_backbone(model_state), decoder_state is not None
+    return weight_path, backbone, with_decoder
 
 
 def _to_image_tensor(image):
@@ -147,7 +147,7 @@ def _write_documentation(documentation, model_type, with_decoder, tmp_dir):
     if documentation is None:
         automatic = (
             "Automatic instance segmentation: give only the image. The model segments all objects with its "
-            "UniSAM2 decoder (AIS) and returns one mask per object.\n"
+            "segmentation decoder (AIS) and returns one mask per object.\n"
         ) if with_decoder else (
             "This model has no decoder for automatic instance segmentation, so you must give prompts.\n"
         )
@@ -349,7 +349,7 @@ def export_sam2_model(
     """Export a micro-sam2 model to the BioImage.IO model format.
 
     The exported model does interactive segmentation with box, point and mask prompts. If the weights
-    hold a UniSAM2 decoder, it also does automatic instance segmentation (AIS) when you give only the image.
+    hold a segmentation decoder, it also does automatic instance segmentation (AIS) when you give only the image.
     The package test runs box and point prompts. For weights with a decoder, the function also checks
     AIS through BioImage.IO before it saves the package.
 
@@ -363,7 +363,7 @@ def export_sam2_model(
         output_path: The path of the exported package, a zip file.
         checkpoint_path: The path of your SAM2 checkpoint. By default the weights of `model_type` are downloaded.
             A joint checkpoint with 'model_state' and 'decoder_state' also gives the decoder.
-        decoder_path: The path of your UniSAM2 decoder checkpoint.
+        decoder_path: The path of your decoder checkpoint, in the Hiera-U format of the decoder training.
         kwargs: Optional metadata: 'description', 'authors', 'cite', 'tags', 'license', 'documentation'
             (text or a file path), 'covers' (file paths), 'id', 'id_emoji', 'uploader' and 'version'.
 
