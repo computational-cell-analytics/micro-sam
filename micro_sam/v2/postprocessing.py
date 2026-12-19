@@ -33,6 +33,19 @@ DEFAULT_BLOCK_SHAPES = {2: (1024, 1024), 3: (64, 256, 256)}
 MAX_FLOW_HALO = (16, 128)
 
 
+def check_postprocessing_mode(mode: str) -> None:
+    """Check the postprocessing mode of the decoder-based instance segmentation.
+
+    Args:
+        mode: The postprocessing mode.
+
+    Raises:
+        ValueError: If the mode is neither 'sparse' nor 'dense'.
+    """
+    if mode not in ("sparse", "dense"):
+        raise ValueError(f"Invalid postprocessing mode '{mode}'. Choose 'sparse' or 'dense'.")
+
+
 def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
     """The default postprocessing parameters for one model, mode and dimensionality.
 

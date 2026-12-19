@@ -36,7 +36,7 @@ from micro_sam.v1.inference import _merge_segmentations
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
 from micro_sam.v2.postprocessing import (
-    create_intermediates, flow_instance_segmentation, multicut_segmentation,
+    check_postprocessing_mode, create_intermediates, flow_instance_segmentation, multicut_segmentation,
 )
 from micro_sam.util import AutoSegBase, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation
 from micro_sam.v2.batched_inference import padded_tile
@@ -873,6 +873,7 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
         Returns:
             The instance segmentation in uint32: 'output', or a new numpy array.
         """
+        check_postprocessing_mode(mode)
         if not self._is_initialized:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
         parameters.setdefault("model_type", self._model_type)

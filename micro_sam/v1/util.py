@@ -821,7 +821,7 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
         if key not in f.attrs or f.attrs[key] == val:
             continue
         # Different image data: surface as an error rather than silently overwriting it.
-        if key == "data_signature":
+        if key in ("data_signature", "data_shape", "data_dtype"):
             raise RuntimeError(
                 f"Embeddings file {save_path} is invalid due to mismatch in {key}: "
                 f"{f.attrs.get(key)} != {val}. Please recompute embeddings in a new file."

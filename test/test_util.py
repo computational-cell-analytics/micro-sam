@@ -308,6 +308,51 @@ class TestUtil(unittest.TestCase):
             # Another model still invalidates the embeddings.
             self.assertTrue(is_stale(precision="bf16", model_hash="other"))
 
+    def test_embeddings_of_another_shape_or_dtype_are_rejected(self):
+        from types import SimpleNamespace
+
+        from micro_sam.util import _get_embedding_signature
+        from micro_sam.v1.util import _check_saved_embeddings as check_v1
+        from micro_sam.v2.util import _check_saved_embeddings as check_v2
+        from micro_sam.v2.normalization import IMAGE_PREPROCESSING
+
+        predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
+        raw = np.arange(120, dtype="uint8").reshape(10, 12)
+        signature = _get_embedding_signature(raw, predictor, tile_shape=None, halo=None)
+        self.assertEqual(signature["data_shape"], [10, 12])
+        self.assertEqual(signature["data_dtype"], "uint8")
+        attrs = {"input_size": [10, 12], "normalization": IMAGE_PREPROCESSING, "precision": "fp32", **signature}
+
+        def checks(input_, attrs=attrs):
+            embeddings = SimpleNamespace(attrs=attrs)
+            return [
+                lambda: check_v1(input_, predictor, embeddings, "cache.zarr", None, None),
+                lambda: check_v2(input_, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING),
+            ]
+
+        # The bytes are the same in each case, so the data signature does not change.
+        for check in checks(raw.reshape(12, 10)):
+            with self.assertRaisesRegex(RuntimeError, "data_shape"):
+                check()
+        for check in checks(raw.view("int8")):
+            with self.assertRaisesRegex(RuntimeError, "data_dtype"):
+                check()
+
+        # Axes of size one do not change the embeddings.
+        for input_ in (raw, raw[..., None], raw[None]):
+            for check in checks(input_):
+                self.assertFalse(check())
+
+        # Embeddings from before the two entries stay valid.
+        old_attrs = {key: value for key, value in attrs.items() if key not in ("data_shape", "data_dtype")}
+        for check in checks(raw.reshape(12, 10), old_attrs):
+            self.assertFalse(check())
+
+        # The annotator passes the data signature without the data.
+        signature = _get_embedding_signature(None, predictor, tile_shape=None, halo=None, data_signature="x")
+        self.assertNotIn("data_shape", signature)
+        self.assertNotIn("data_dtype", signature)
+
     def test_read_cached_tiling(self):
         from types import SimpleNamespace
 
