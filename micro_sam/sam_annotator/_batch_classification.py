@@ -22,7 +22,7 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from .util import _sync_embedding_widget, _sync_tiling_widget
 from ..v2.util import ImageEmbeddings, resolve_default_tiling
-from ._batch import BatchAnnotatorTask, get_entry_name, load_batch_image
+from ._batch import BatchAnnotatorTask, get_entry_name, load_batch_image, write_label_image
 
 
 class ClassificationBatchTask(BatchAnnotatorTask):
@@ -292,7 +292,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         annotations = viewer.layers["annotations"].data
         self.annotations[index] = annotations.copy()
         path = os.path.join(self.output_folder, self._item_filename(entry, index, "annotations"))
-        imageio.imwrite(path, annotations, compression="zlib")
+        write_label_image(path, annotations)
 
         # Retrain if the annotations changed since the last run, so the saved classifier and prediction
         # include all annotations.
@@ -317,7 +317,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def save_item(self, viewer, entry, index):
         save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-        imageio.imwrite(save_path, viewer.layers["prediction"].data, compression="zlib")
+        write_label_image(save_path, viewer.layers["prediction"].data)
         self._save_rf()
 
     def _save_rf(self):

@@ -75,6 +75,18 @@ def load_batch_image(entry, ndim=None):
     return image, ndim
 
 
+def write_label_image(path, labels):
+    """Save a label image as a tif file with one page per slice or frame.
+
+    Without the explicit photometric tag, tifffile stores a stack with three or four slices as one RGB image.
+
+    Args:
+        path: The path of the tif file.
+        labels: The label image.
+    """
+    imageio.imwrite(path, labels, compression="zlib", photometric="minisblack")
+
+
 def _hide_embedding_widget(annotator):
     """Hide the docked annotator's embedding section during a batch session.
 

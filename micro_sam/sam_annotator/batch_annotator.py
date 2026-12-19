@@ -21,7 +21,9 @@ from ._titles import get_dock_title
 from ..util import prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
-from ._batch import BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch
+from ._batch import (
+    BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
+)
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
@@ -139,7 +141,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
 
     def save_item(self, viewer, entry, index):
         save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-        imageio.imwrite(save_path, viewer.layers["committed_objects"].data, compression="zlib")
+        write_label_image(save_path, viewer.layers["committed_objects"].data)
 
 
 def batch_annotator(

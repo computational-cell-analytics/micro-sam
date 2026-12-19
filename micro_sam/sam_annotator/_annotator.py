@@ -420,7 +420,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             self._viewer.layers["committed_objects"].data = np.zeros(self._shape, dtype="uint32")
         else:
             assert segmentation_result.shape == self._shape
-            self._viewer.layers["committed_objects"].data = segmentation_result
+            # A commit adds ids, which overflow in a smaller dtype.
+            self._viewer.layers["committed_objects"].data = segmentation_result.astype("uint32", copy=False)
         self._viewer.layers["committed_objects"].scale = scale
 
         self._viewer.layers["point_prompts"].scale = scale
