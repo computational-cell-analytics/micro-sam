@@ -216,6 +216,10 @@ class AnnotatorState(metaclass=Singleton):
         if isinstance(save_path, dict) and "features" in save_path:  # i.e. embeddings are precomputed
             self.image_embeddings = save_path
             self.embedding_path = None  # setting this to 'None' as we do not have embeddings cached.
+            # The SAM2 image predictor reads the embeddings from its own state. Tiled embeddings are set per tile.
+            if self.is_sam2 and ndim == 2 and save_path.get("input_size") is not None:
+                from micro_sam.v2.util import set_precomputed
+                set_precomputed(self.predictor, save_path)
 
         else:  # Otherwise, compute the image embeddings.
             # When no save path is given for a SAM2 volume or a tiled image, cache the embeddings to
