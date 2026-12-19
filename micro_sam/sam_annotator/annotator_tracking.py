@@ -1,11 +1,12 @@
 import os
-import copy
+import json
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import imageio.v3 as imageio
 
 import napari
+from napari.utils.notifications import show_warning
 from magicgui.widgets import ComboBox, Container
 
 import torch
@@ -18,7 +19,7 @@ from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..util import prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from ._batch import BatchAnnotatorTask, get_entry_name, run_batch
+from ._batch import BatchAnnotatorTask, get_entry_name, run_batch, write_label_image
 
 # Cyan (track) and Magenta (division)
 STATE_COLOR_CYCLE = [
@@ -490,6 +491,7 @@ def annotator_tracking(
         decoder_path=decoder_path,
         device=device,
         precompute_autoseg_state=precompute_autoseg_state,
+        slice_wise_autoseg=True,
         use_cli=True,
     )
 
@@ -549,13 +551,39 @@ class TrackingBatchTask(BatchAnnotatorTask):
         self.device = device
         self.precompute_autoseg_state = precompute_autoseg_state
         self.batch_size = batch_size
-        # The lineages of the saved videos. The saved tif file contains only the label map.
-        self.lineages = {}
 
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
             return f"tracks_{index:05}.tif"
         return get_entry_name(entry) + "_tracks.tif"
+
+    def _result_paths(self, entry, index):
+        # The tif file contains only the label map. The json file next to it contains the lineages.
+        save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
+        return save_path, os.path.splitext(save_path)[0] + ".json"
+
+    def _restore_result(self, viewer, entry, index):
+        """Load the saved tracks and lineages of a video, from this session or from an earlier one."""
+        save_path, lineage_path = self._result_paths(entry, index)
+        if not os.path.exists(save_path):
+            return
+        tracks = imageio.imread(save_path)
+        layer = viewer.layers["committed_objects"]
+        if tracks.shape != layer.data.shape:
+            raise ValueError(
+                f"The saved tracks in '{save_path}' have the shape {tracks.shape}, but the timeseries has the "
+                f"shape {layer.data.shape}. Use another output folder for this data."
+            )
+        layer.data = tracks.astype("uint32", copy=False)
+        if os.path.exists(lineage_path):
+            with open(lineage_path) as f:
+                lineages = json.load(f)["lineages"]
+            lineages = [{int(parent): children for parent, children in lineage.items()} for lineage in lineages]
+        else:
+            # A result from an older version has no lineage file. Each object becomes a track without division.
+            lineages = [{int(track_id): []} for track_id in np.unique(tracks) if track_id != 0]
+            show_warning(f"There is no lineage file for '{save_path}'. The divisions of its tracks are not available.")
+        AnnotatorState().committed_lineages = lineages
 
     def precompute(self, images):
         # The SAM2 video embeddings are computed lazily per video in start/advance. When an embedding
@@ -583,7 +611,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
             image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, ndim=3, checkpoint_path=self.checkpoint_path,
             decoder_path=self.decoder_path, device=self.device, batch_size=self.batch_size,
-            precompute_autoseg_state=self.precompute_autoseg_state,
+            precompute_autoseg_state=self.precompute_autoseg_state, slice_wise_autoseg=True,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         return tile_shape, halo
@@ -599,6 +627,8 @@ class TrackingBatchTask(BatchAnnotatorTask):
         annotator = AnnotatorTracking(viewer, reset_state=False)
         annotator._embedding_widget.fix_image_layer(self.image_layer)
         annotator._update_image()
+        self._restore_result(viewer, entry, index)
+        widgets._update_tracks_layer(viewer)
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=get_dock_title("batch_tracking"))
@@ -616,20 +646,21 @@ class TrackingBatchTask(BatchAnnotatorTask):
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         self._set_image_scale(entry)
         annotator._update_image()
-        # Restore the result and the lineages if this session saved the video before.
-        if index in self.lineages:
-            save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-            viewer.layers["committed_objects"].data = imageio.imread(save_path)
-            AnnotatorState().committed_lineages = copy.deepcopy(self.lineages[index])
+        self._restore_result(viewer, entry, index)
         widgets._update_tracks_layer(viewer)
 
     def has_unsaved_content(self, viewer):
         return viewer.layers["committed_objects"].data.sum() != 0
 
     def save_item(self, viewer, entry, index):
-        save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-        imageio.imwrite(save_path, viewer.layers["committed_objects"].data, compression="zlib")
-        self.lineages[index] = copy.deepcopy(AnnotatorState().committed_lineages)
+        save_path, lineage_path = self._result_paths(entry, index)
+        write_label_image(save_path, viewer.layers["committed_objects"].data)
+        lineages = [
+            {str(int(parent)): [int(child) for child in children] for parent, children in lineage.items()}
+            for lineage in AnnotatorState().committed_lineages
+        ]
+        with open(lineage_path, "w") as f:
+            json.dump({"lineages": lineages}, f)
 
 
 def batch_tracking_annotator(

@@ -157,9 +157,9 @@ Yes, you can use the annotator tool for:
 
 
 ### 2. Which model should I use for my data?
-We provide the original SAM2 models (`hvit_t`, `hvit_s`, `hvit_b` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells`, `hvit_b_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
+We provide the original SAM2 models (`hvit_t`, `hvit_s` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
 You should first try the `micro-sam2` model that best fits your segmentation task. If your segmentation problem does not meet these descriptions, or if these models don't work well, you can try one of the original SAM2 models for interactive segmentation, or finetune a model on your data.
-The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small), `b` (base) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
+The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
 You can find more information on model choice [here](#choosing-a-model).
 
 
@@ -171,6 +171,8 @@ Tiling is turned on by default for images that are larger than 768 pixels, with 
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
 
+The model sees each tile with its overlap in the same size, here 512 + 2 x 128 = 768 pixels, so each tile is magnified by the same factor. A tile at the image border is filled up to this size by reflecting the image.
+
 In interactive segmentation, `micro_sam` continues an object that crosses a tile border in the next tile: the next tile segments the object again from a point. Then the border does not cut the object. A part of an object in the next tile that is smaller than 50 pixels is not continued. In python, set `extend_over_tiles=False` to cut the objects at the tile borders, and `min_hand_off_size` to change the minimal size.
 
 
@@ -181,7 +183,7 @@ In interactive segmentation, `micro_sam` continues an object that crosses a tile
 
 
 ### 5. Can I use `micro_sam` on a CPU?
-Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series needs a GPU.
+Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series is slow without a GPU.
 
 
 ### 6. I generated some segmentations from another tool, can I use it as a starting point in `micro_sam`?
@@ -297,7 +299,7 @@ A model that you trained in the `interactive` mode has no decoder, so you can us
 
 
 ### 6. What is the background of the new APG (Automatic Prompt Generation) feature in `micro_sam`?
-APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg`, with `segmentation_mode="apg"` in python, and in the annotation tools. See [APG](#apg) for details.
+APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg` and with `segmentation_mode="apg"` in python. The annotation tools do not offer it. See [APG](#apg) for details.
 
 
 ### 7. I want to finetune only the Segment Anything model without the additional instance decoder.

@@ -221,8 +221,8 @@ class TestUtil(unittest.TestCase):
         from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING
         from micro_sam.v2.util import _check_saved_embeddings, _normalization_bounds_digest
 
-        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v2")
-        self.assertEqual(VIDEO_PREPROCESSING, "percentile_2_98_per_channel_torch_resize_v3")
+        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v3")
+        self.assertEqual(VIDEO_PREPROCESSING, "percentile_2_98_per_channel_torch_resize_v4")
 
         predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
         raw = np.arange(100).reshape(10, 10)
@@ -307,6 +307,51 @@ class TestUtil(unittest.TestCase):
             self.assertFalse(is_stale())
             # Another model still invalidates the embeddings.
             self.assertTrue(is_stale(precision="bf16", model_hash="other"))
+
+    def test_embeddings_of_another_shape_or_dtype_are_rejected(self):
+        from types import SimpleNamespace
+
+        from micro_sam.util import _get_embedding_signature
+        from micro_sam.v1.util import _check_saved_embeddings as check_v1
+        from micro_sam.v2.util import _check_saved_embeddings as check_v2
+        from micro_sam.v2.normalization import IMAGE_PREPROCESSING
+
+        predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
+        raw = np.arange(120, dtype="uint8").reshape(10, 12)
+        signature = _get_embedding_signature(raw, predictor, tile_shape=None, halo=None)
+        self.assertEqual(signature["data_shape"], [10, 12])
+        self.assertEqual(signature["data_dtype"], "uint8")
+        attrs = {"input_size": [10, 12], "normalization": IMAGE_PREPROCESSING, "precision": "fp32", **signature}
+
+        def checks(input_, attrs=attrs):
+            embeddings = SimpleNamespace(attrs=attrs)
+            return [
+                lambda: check_v1(input_, predictor, embeddings, "cache.zarr", None, None),
+                lambda: check_v2(input_, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING),
+            ]
+
+        # The bytes are the same in each case, so the data signature does not change.
+        for check in checks(raw.reshape(12, 10)):
+            with self.assertRaisesRegex(RuntimeError, "data_shape"):
+                check()
+        for check in checks(raw.view("int8")):
+            with self.assertRaisesRegex(RuntimeError, "data_dtype"):
+                check()
+
+        # Axes of size one do not change the embeddings.
+        for input_ in (raw, raw[..., None], raw[None]):
+            for check in checks(input_):
+                self.assertFalse(check())
+
+        # Embeddings from before the two entries stay valid.
+        old_attrs = {key: value for key, value in attrs.items() if key not in ("data_shape", "data_dtype")}
+        for check in checks(raw.reshape(12, 10), old_attrs):
+            self.assertFalse(check())
+
+        # The annotator passes the data signature without the data.
+        signature = _get_embedding_signature(None, predictor, tile_shape=None, halo=None, data_signature="x")
+        self.assertNotIn("data_shape", signature)
+        self.assertNotIn("data_dtype", signature)
 
     def test_read_cached_tiling(self):
         from types import SimpleNamespace
@@ -419,35 +464,76 @@ class TestUtil(unittest.TestCase):
 
     def test_resolve_inference_tiling(self):
         from micro_sam.v2.automatic_segmentation import _resolve_tiling
-        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z
+        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO
 
-        # 2d (and 3d AMG, which segments a volume slice by slice) stays in-plane.
-        self.assertEqual(
-            _resolve_tiling((2048, 2048), None, None, with_z_axis=False),
-            (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True),
-        )
-        self.assertEqual(_resolve_tiling((512, 512), None, None, with_z_axis=False), (None, None, False))
-        self.assertEqual(_resolve_tiling((2048, 2048), (0, 0), (0, 0), with_z_axis=False), (None, None, False))
+        self.assertEqual(_resolve_tiling((2048, 2048), None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True))
+        self.assertEqual(_resolve_tiling((512, 512), None, None), (None, None, False))
+        self.assertEqual(_resolve_tiling((2048, 2048), (0, 0), (0, 0)), (None, None, False))
 
-        # Decoder-based inference on a volume takes the full (z, y, x); the z entry is the chunk the
-        # untiled path would have picked for itself.
+        # The tiling is in-plane, also for a volume. The Z block of the decoder is not part of it.
         n_slices = 32
+        self.assertEqual(_resolve_tiling((n_slices, 2048, 2048), None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True))
+        self.assertEqual(_resolve_tiling((n_slices, 512, 512), None, None), (None, None, False))
+        # Only the in-plane entries of an explicit (z, y, x) are used.
         self.assertEqual(
-            _resolve_tiling((n_slices, 2048, 2048), None, None, with_z_axis=True),
-            ((DEFAULT_TILE_Z, *DEFAULT_TILE_SHAPE), (DEFAULT_HALO_Z, *DEFAULT_HALO), True),
+            _resolve_tiling((n_slices, 2048, 2048), (8, 256, 256), (2, 32, 32)), ((256, 256), (32, 32), True),
         )
-        # A volume shorter than the default z chunk is one block, so it needs no z halo.
-        self.assertEqual(
-            _resolve_tiling((2, 2048, 2048), None, None, with_z_axis=True),
-            ((2, *DEFAULT_TILE_SHAPE), (0, *DEFAULT_HALO), True),
+
+    def test_handle_pbar_uses_given_callbacks_without_verbose(self):
+        from micro_sam.util import handle_pbar
+
+        calls = []
+        _, pbar_init, pbar_update, pbar_close = handle_pbar(
+            False, lambda total, description: calls.append(("init", total)), lambda n: calls.append(("update", n)),
         )
-        # Without in-plane tiling the z chunking keeps deciding for itself, i.e. stays None.
-        self.assertEqual(_resolve_tiling((n_slices, 512, 512), None, None, with_z_axis=True), (None, None, False))
-        # An explicit (z, y, x) is kept as given.
-        self.assertEqual(
-            _resolve_tiling((n_slices, 2048, 2048), (8, 256, 256), (2, 32, 32), with_z_axis=True),
-            ((8, 256, 256), (2, 32, 32), True),
-        )
+        pbar_init(2, "Compute")
+        pbar_update(2)
+        pbar_close()
+        self.assertEqual(calls, [("init", 2), ("update", 2)])
+
+        # Without callbacks and without 'verbose' there is no progress.
+        pbar, pbar_init, pbar_update, pbar_close = handle_pbar(False, None, None)
+        self.assertIsNone(pbar)
+        pbar_init(2, "Compute")
+        pbar_update(2)
+        pbar_close()
+
+    def test_aligned_chunk(self):
+        from micro_sam.util import _aligned_chunk
+
+        expected = {384: 384, 512: 512, 600: 300, 1000: 500, 1016: 508, 1024: 512, 2048: 512, 32: 32}
+        for block, chunk in expected.items():
+            self.assertEqual(_aligned_chunk(block, 6000, 512), chunk)
+        # A block that is larger than the axis: the chunk divides the block and is not larger than the axis.
+        self.assertEqual(_aligned_chunk(1024, 600, 512), 512)
+        self.assertEqual(_aligned_chunk(64, 12, 64), 8)
+        self.assertEqual(_aligned_chunk(64, 40, 64), 32)
+        # Each in-plane tile shape that is a multiple of 8 has a divisor of a suitable size.
+        for tile in range(128, 4097, 8):
+            self.assertGreaterEqual(_aligned_chunk(tile, 6000, 512), 128)
+
+    def test_prediction_chunks(self):
+        from micro_sam.precompute_state import _prediction_chunks
+
+        self.assertEqual(_prediction_chunks((5, 6000, 6000), (1000, 1016)), (1, 500, 508))
+        self.assertEqual(_prediction_chunks((5, 12, 6000, 6000), (384, 1024)), (1, 1, 384, 512))
+        self.assertEqual(_prediction_chunks((5, 300, 2000), None), (1, 300, 512))
+
+    def test_tile_shape_must_be_a_multiple_of_8(self):
+        from micro_sam.precompute_state import get_decoder_predictions
+        from micro_sam.v2.util import check_tile_shape, resolve_default_tiling
+
+        for tile_shape in (None, (0, 0), (384, 1000), (5, 384, 512)):
+            check_tile_shape(tile_shape)
+        for tile_shape in ((769, 512), (512, 1042), (8, 1021, 512)):
+            with self.assertRaisesRegex(ValueError, "multiples of 8"):
+                check_tile_shape(tile_shape)
+
+        # The entry points reject the tile shape before they run a model.
+        with self.assertRaisesRegex(ValueError, "multiples of 8"):
+            resolve_default_tiling((2048, 2048), (769, 769), None)
+        with self.assertRaisesRegex(ValueError, "multiples of 8"):
+            get_decoder_predictions(None, None, np.zeros((64, 64)), 2, tile_shape=(1021, 1021), halo=(8, 8))
 
     def test_apply_nms_tiled_border_masks(self):
         from micro_sam.util import apply_nms

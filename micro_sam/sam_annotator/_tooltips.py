@@ -3,7 +3,7 @@
 tooltips = {
     "embedding": {
         "batch_size": "Number of slices or tiles per GPU step. Higher is faster, but uses more GPU memory.",
-        "cache_state": "Save the automatic segmentation state to disk for faster runs.",
+        "cache_state": "Keep the predictions for the automatic segmentation with the embeddings, for faster runs.",
         "custom_weights": (
             "Your own model weights. For automatic segmentation, use 'best.pt' "
             "or a model file with its '_decoder' file next to it."
@@ -17,7 +17,6 @@ tooltips = {
         "model_family_advanced": "The advanced model family, for example SAM1.",
         "model_size": "The model size. Larger is more accurate, but slower.",
         "advanced_model": "Show the advanced models (SAM1).",
-        "automatic_segmentation_mode": "The automatic segmentation mode.",
         "run_button": "Compute the embeddings, or load them from the save path.",
         "feature_pca": "Show the embeddings as an RGB image of their top 3 PCA components.",
         "feature_pca_upsampling": "Fast: bilinear upsampling. Sharp: AnyUp, sharper at boundaries, but slower.",
@@ -45,24 +44,11 @@ tooltips = {
         "apply_to_volume": "Segment the current slice or the full volume.",
         "min_object_size": "Minimum object size in pixels (per slice in 3d).",
         "run_button": "Run the automatic segmentation.",
-        "tile_z": "Slices per block in 3d. Less uses less memory.",
-        "halo_z": "Overlap slices between the 3d blocks.",
         # Settings for the SAM2 automatic segmentation modes.
-        "mode": "'apg': default on GPU. 'sparse': default on CPU. 'dense': multicut. All need a decoder.",
+        "mode": "'sparse': for cells and nuclei. 'dense': multicut, for neurites. Both need a decoder.",
         "foreground_threshold": "Threshold for the foreground.",
         "density_threshold": "Threshold for the seeds.",
-        "candidate_threshold": "Threshold for the APG prompts.",
-        "candidate_threshold_high": "Second APG prompt threshold for volumes.",
-        "min_candidate_size": "Minimum APG prompt size in pixels.",
-        "score_threshold": "Minimum mask score.",
-        "max_overlap": "Maximum overlap between masks.",
-        "multimasking": "Predict 3 masks per prompt and keep the best one.",
-        "refine_with_box_prompts": "Refine each mask with a box.",
-        "box_extension": "Pixels added to each refinement box.",
-        "prompt_batch_size": "Prompts per model step.",
-        "n_objects_per_pass": "Objects per pass through the volume.",
-        "early_stop_patience": "Stop after this many slices without the object. 0: no stop.",
-        "beta": "Boundary bias. Higher merges more objects.",
+        "beta": "Boundary bias. A higher value gives more objects.",
         "n_iter": "Number of flow steps.",
         "dt": "Flow step size.",
         "sigma": "Smoothing of the seed map.",

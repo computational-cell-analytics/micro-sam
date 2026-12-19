@@ -68,17 +68,8 @@ class TestInstanceSegmentation(unittest.TestCase):
         else:
             return predictor, image_embeddings
 
-    def _clear_gpu_memory(self):
-        device = util.get_device(None)
-        if device == "cuda":
-            import torch.cuda
-            torch.cuda.empty_cache()
-        elif device == "mps":
-            import torch.mps
-            torch.mps.empty_cache()
-
     def _test_instance_segmentation(
-        self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False, with_tiling=False, check_init=True,
+        self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False, with_tiling=False,
     ):
 
         if with_tiling:
@@ -106,26 +97,16 @@ class TestInstanceSegmentation(unittest.TestCase):
         self.assertTrue(np.array_equal(predicted, predicted2))
 
         # Check that serializing and reserializing the state works.
-        if check_init:
-            state = amg.get_state()
-            amg = amg_class(predictor, **create_kwargs)
-            amg.set_state(state)
-            predicted3 = amg.generate(**generate_kwargs)
-            self.assertTrue(np.array_equal(predicted, predicted3))
+        state = amg.get_state()
+        amg = amg_class(predictor, **create_kwargs)
+        amg.set_state(state)
+        predicted3 = amg.generate(**generate_kwargs)
+        self.assertTrue(np.array_equal(predicted, predicted3))
 
     def test_automatic_mask_generator(self):
         from micro_sam.v1.instance_segmentation import AutomaticMaskGenerator
         create_kwargs = dict(points_per_side=10, points_per_batch=16)
         self._test_instance_segmentation(AutomaticMaskGenerator, create_kwargs=create_kwargs)
-
-    def test_tiled_automatic_mask_generator(self):
-        from micro_sam.v1.instance_segmentation import TiledAutomaticMaskGenerator
-        self._clear_gpu_memory()  # Release all unoccupied cached memory, tiling requires a lot of memory.
-        create_kwargs = dict(points_per_side=8)
-        generate_kwargs = dict(pred_iou_thresh=0.75)
-        self._test_instance_segmentation(
-            TiledAutomaticMaskGenerator, create_kwargs=create_kwargs, generate_kwargs=generate_kwargs, with_tiling=True
-        )
 
     def test_instance_segmentation_with_decoder(self):
         from micro_sam.v1.instance_segmentation import InstanceSegmentationWithDecoder
@@ -146,14 +127,6 @@ class TestInstanceSegmentation(unittest.TestCase):
         from micro_sam.v1.instance_segmentation import AutomaticPromptGenerator
         generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
         self._test_instance_segmentation(AutomaticPromptGenerator, generate_kwargs=generate_kwargs, with_decoder=True)
-
-    def test_tiled_automatic_prompt_generator(self):
-        from micro_sam.v1.instance_segmentation import TiledAutomaticPromptGenerator
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            TiledAutomaticPromptGenerator, generate_kwargs=generate_kwargs,
-            with_decoder=True, with_tiling=True, check_init=False,
-        )
 
 
 def test_autoseg_base_hierarchy_and_contract():

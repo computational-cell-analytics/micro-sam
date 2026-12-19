@@ -10,7 +10,9 @@ from qtpy import QtWidgets
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator import _annotator, _widgets as widgets
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier
-from micro_sam.sam_annotator.object_classifier import ObjectClassifier, ObjectClassificationBatchTask
+from micro_sam.sam_annotator.object_classifier import (
+    ObjectClassifier, ObjectClassificationBatchTask, _accumulate_labels,
+)
 
 
 pytestmark = [
@@ -328,3 +330,18 @@ def test_resolve_feature_inputs_uses_selected_image_layer(annotator, monkeypatch
     image, resolved_upsampler, classical, ok = annotator._resolve_feature_inputs()
     assert ok and resolved_upsampler is None and classical == choices
     np.testing.assert_array_equal(image, target)
+
+
+def test_accumulate_labels():
+    """Each object gets the class that most of its annotated pixels have."""
+    segmentation = np.zeros((8, 32), dtype="uint32")
+    for object_id in range(1, 5):
+        segmentation[:, 8 * (object_id - 1):8 * object_id] = object_id
+    annotations = np.zeros((8, 32), dtype="uint32")
+    annotations[0, 0:2], annotations[1, 0:3] = 1, 2  # Object 1: the class 2 has more pixels.
+    annotations[0, 8:10], annotations[1, 8:10] = 3, 2  # Object 2: a tie, so the class with the lower id.
+    annotations[0, 24:26] = 1  # Object 4. Object 3 has no annotations.
+
+    np.testing.assert_array_equal(_accumulate_labels(segmentation, annotations, np.array([1, 2, 3, 4])), [2, 2, 0, 1])
+    # The labels follow the order of the ids. An id without object has no annotations.
+    np.testing.assert_array_equal(_accumulate_labels(segmentation, annotations, np.array([4, 7, 1])), [1, 0, 2])

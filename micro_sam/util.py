@@ -675,6 +675,11 @@ def _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature
         "micro_sam_version": __version__,
         "model_hash": getattr(predictor, "_hash", None),
     }
+    # The data signature is the digest of the bytes, so it does not change with the shape or the dtype.
+    # Axes of size one are left out: an image with the shape (Y, X, 1) has the same embeddings as (Y, X).
+    if input_ is not None:
+        signature["data_shape"] = [int(size) for size in input_.shape if size != 1]
+        signature["data_dtype"] = str(input_.dtype)
     return signature
 
 
@@ -865,6 +870,25 @@ def _progress_bar(*args, disable=False, **kwargs):
     return tqdm(*args, **kwargs)
 
 
+def _aligned_chunk(block: int, size: int, limit: int) -> int:
+    """Get the chunk length for an axis that parallel writers fill in blocks of the length `block`.
+
+    Each block must cover full chunks, so that two writers never share a chunk. The chunk is thus a divisor of
+    the block. It is also not larger than the axis: a container clips a larger chunk, and the block is then
+    no multiple of the clipped chunk. The in-plane tile shapes and block shapes are multiples of 8
+    (see `micro_sam.v2.util.check_tile_shape`), so a divisor of a suitable size exists.
+
+    Args:
+        block: The length of the blocks along the axis. It can be larger than the axis.
+        size: The length of the axis.
+        limit: The maximal chunk length.
+
+    Returns:
+        The largest divisor of the block that is not larger than the axis and the limit.
+    """
+    return max(divisor for divisor in range(1, min(block, size, limit) + 1) if block % divisor == 0)
+
+
 # Helper function for optional external progress bars.
 def handle_pbar(verbose, pbar_init, pbar_update):
     """@private"""
@@ -873,7 +897,15 @@ def handle_pbar(verbose, pbar_init, pbar_update):
     def noop(*args):
         pass
 
-    if verbose and pbar_init is None:  # we are verbose and don't have an external progress bar.
+    # External callbacks are used whenever they are given. 'verbose' only decides whether the function
+    # creates its own progress bar. A caller that passes callbacks wants the progress, and the callbacks of
+    # the annotation tools also check for a cancelled job.
+    if pbar_init is not None:
+        assert pbar_update is not None
+        pbar = None
+        pbar_close = noop
+
+    elif verbose:  # we are verbose and don't have an external progress bar.
         assert pbar_update is None  # avoid inconsistent state of callbacks
 
         # Create our own progress bar and callbacks
@@ -888,11 +920,6 @@ def handle_pbar(verbose, pbar_init, pbar_update):
 
         def pbar_close():
             pbar.close()
-
-    elif verbose and pbar_init is not None:  # external pbar -> we don't have to do anything
-        assert pbar_update is not None
-        pbar = None
-        pbar_close = noop
 
     else:  # we are not verbose, do nothing
         pbar = None

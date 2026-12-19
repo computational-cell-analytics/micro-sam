@@ -31,10 +31,9 @@ from segment_anything.predictor import SamPredictor
 
 import torch
 
-import elf.segmentation as seg_utils
-import elf.tracking.tracking_utils as track_utils
 from elf.tracking.motile_tracking import recolor_segmentation
 
+from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition
 from bioimage_cpp.graph import UndirectedGraph
 from bioimage_cpp.utils import segmentation_overlap
 from bioimage_cpp.segmentation import label, relabel_sequential
@@ -314,10 +313,26 @@ def _filter_z_extent(segmentation, min_z_extent):
     return segmentation
 
 
+def _overlap_edges(slice_segmentation):
+    """Compute the overlap between the objects of adjacent slices.
+
+    Returns:
+        The pairs of object ids (lower slice, upper slice), uint64 array of shape (n, 2).
+        The fraction of each lower object that the upper object covers.
+    """
+    uv_ids, overlaps = [], []
+    for z in range(slice_segmentation.shape[0] - 1):
+        table = segmentation_overlap(slice_segmentation[z], slice_segmentation[z + 1]).overlap_table(normalize_by="a")
+        table = table[(table["label_a"] != 0) & (table["label_b"] != 0)]
+        uv_ids.append(np.stack([table["label_a"], table["label_b"]], axis=1))
+        overlaps.append(table["fraction"])
+    if not uv_ids:
+        return np.zeros((0, 2), dtype="uint64"), np.zeros(0, dtype="float64")
+    return np.concatenate(uv_ids).astype("uint64"), np.concatenate(overlaps)
+
+
 def merge_instance_segmentation_3d(
     slice_segmentation: np.ndarray,
-    beta: float = 0.5,
-    with_background: bool = True,
     gap_closing: Optional[int] = None,
     min_z_extent: Optional[int] = None,
     verbose: bool = True,
@@ -327,15 +342,11 @@ def merge_instance_segmentation_3d(
     """Merge stacked 2d instance segmentations into a consistent 3d segmentation.
 
     Solves a multicut problem based on the overlap of objects to merge across z.
+    Label 0 is the background. It is not merged with an object.
 
     Args:
         slice_segmentation: The stacked segmentation across the slices.
             We assume that the segmentation is labeled consecutive across z.
-        beta: The bias term for the multicut. Higher values lead to a larger
-            degree of over-segmentation and vice versa. by default, set to '0.5'.
-        with_background: Whether this is a segmentation problem with background.
-            In that case all edges connecting to the background are set to be repulsive.
-            By default, set to 'True'.
         gap_closing: If given, gaps in the segmentation are closed with a binary closing
             operation. The value is used to determine the number of iterations for the closing.
         min_z_extent: Require a minimal extent in z for the segmented objects.
@@ -358,24 +369,17 @@ def merge_instance_segmentation_3d(
         pbar_init(1, "Merge segmentation")
 
     # Extract the overlap between slices.
-    edges = track_utils.compute_edges_from_overlap(slice_segmentation, verbose=False)
-    if len(edges) == 0:  # Nothing to merge.
+    uv_ids, overlaps = _overlap_edges(slice_segmentation)
+    if len(uv_ids) == 0:  # Nothing to merge.
         return slice_segmentation
-
-    uv_ids = np.array([[edge["source"], edge["target"]] for edge in edges], dtype=np.uint64)
-    overlaps = np.array([edge["score"] for edge in edges])
 
     n_nodes = int(slice_segmentation.max() + 1)
     graph = UndirectedGraph(n_nodes)
     graph.insert_edges(uv_ids)
 
-    costs = seg_utils.multicut.compute_edge_costs(overlaps)
-    # Set background weights to be maximally repulsive.
-    if with_background:
-        bg_edges = (uv_ids == 0).any(axis=1)
-        costs[bg_edges] = -8.0
-
-    node_labels = seg_utils.multicut.multicut_decomposition(graph, 1.0 - costs, beta=beta)
+    # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
+    costs = compute_edge_costs(overlaps)
+    node_labels = multicut_decomposition(graph, 1.0 - costs)
 
     segmentation = node_labels[slice_segmentation]
     if min_z_extent is not None and min_z_extent > 0:
@@ -426,7 +430,6 @@ def automatic_3d_segmentation(
     predictor: SamPredictor,
     segmentor: AutoSegBase,
     embedding_path: Optional[Union[str, os.PathLike]] = None,
-    with_background: bool = True,
     gap_closing: Optional[int] = None,
     min_z_extent: Optional[int] = None,
     tile_shape: Optional[Tuple[int, int]] = None,
@@ -446,7 +449,6 @@ def automatic_3d_segmentation(
         predictor: The Segment Anything predictor.
         segmentor: The instance segmentation class.
         embedding_path: The path to save pre-computed embeddings.
-        with_background: Whether the segmentation has background. By default, set to 'True'.
         gap_closing: If given, gaps in the segmentation are closed with a binary closing
             operation. The value is used to determine the number of iterations for the closing.
         min_z_extent: Require a minimal extent in z for the segmented objects.
@@ -474,8 +476,6 @@ def automatic_3d_segmentation(
     )
     segmentation = merge_instance_segmentation_3d(
         segmentation,
-        beta=0.5,
-        with_background=with_background,
         gap_closing=gap_closing,
         min_z_extent=min_z_extent,
         verbose=verbose,
@@ -814,11 +814,18 @@ def get_napari_track_data(
         n_threads = mp.cpu_count()
 
     def compute_props(t):
-        props = regionprops(segmentation[t])
         # Create the track data representation for napari, which expects:
         # track_id, timepoint, (z,) y, x
-        track_data = np.array([[prop.label, t] + list(prop.centroid) for prop in props])
-        return track_data
+        # The position is the centroid of the object. Only the foreground pixels are used to compute it.
+        frame = segmentation[t]
+        foreground = np.flatnonzero(frame)
+        if len(foreground) == 0:
+            return np.zeros((0, segmentation.ndim + 1), dtype="float64")
+        # The index of each object id keeps the arrays small also for large ids.
+        track_ids, index, counts = np.unique(frame.ravel()[foreground], return_inverse=True, return_counts=True)
+        coordinates = np.unravel_index(foreground, frame.shape)
+        centroid = [np.bincount(index, weights=axis_coordinates) / counts for axis_coordinates in coordinates]
+        return np.column_stack([track_ids, np.full(len(track_ids), t), *centroid]).astype("float64")
 
     with futures.ThreadPoolExecutor(n_threads) as tp:
         track_data = list(tp.map(compute_props, range(segmentation.shape[0])))

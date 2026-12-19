@@ -1,10 +1,7 @@
-import types
-
 import numpy as np
 
 import torch
 
-from micro_sam.v2.instance_segmentation import ResizeLongestSideWrapper
 from micro_sam.v2.prompt_based_segmentation import _crop_to_original_shape
 from micro_sam.v2.transforms.resize import (
     ResizeLongestSideTransforms,
@@ -80,30 +77,6 @@ def test_image_transform_coordinates_and_mask_crop():
     restored = transform.postprocess_masks(masks, orig_hw=(4, 8))
     assert restored.shape == (1, 1, 4, 8)
     assert torch.allclose(restored, torch.ones_like(restored))
-
-
-class EchoModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.encoder = types.SimpleNamespace(img_size=8)
-        self.seen = None
-
-    def forward(self, x):
-        self.seen = x
-        return x[:, :1].repeat(1, 4, 1, 1, 1)
-
-
-def test_automatic_wrapper_uses_resize_longest():
-    model = EchoModel()
-    wrapper = ResizeLongestSideWrapper(model, img_size=8)
-    x = torch.ones((1, 3, 2, 4, 8))
-    output = wrapper(x)
-
-    assert model.seen.shape == (1, 3, 2, 8, 8)
-    assert torch.all(model.seen[..., :4, :] == 1)
-    assert torch.all(model.seen[..., 4:, :] == 0)
-    assert output.shape == (1, 4, 2, 4, 8)
-    assert torch.allclose(output, torch.ones_like(output))
 
 
 def test_get_connected_components_areas():

@@ -13,9 +13,9 @@ def run_annotator_with_finetuned_model():
     im = imageio.imread("./data/DIC-C2DH-HeLa.zip.unzip/DIC-C2DH-HeLa/01/t083.tif")
 
     # Set the checkpoint and the path for caching the embeddings.
-    # The checkpoint of 'finetune_hela.py' has no decoder, so the annotator then offers only the automatic
-    # segmentation without a decoder (AMG). Use './checkpoints/sam2_hela_instance_segmentation/best.pt',
-    # the model of 'finetune_hela_instance_segmentation.py', to use its decoder for automatic segmentation.
+    # The checkpoint of 'finetune_hela.py' has no decoder, so the annotator then offers no automatic
+    # segmentation. Use './checkpoints/sam2_hela_instance_segmentation/best.pt', the model of
+    # 'finetune_hela_instance_segmentation.py', to use its decoder for automatic segmentation.
     checkpoint_path = "./checkpoints/sam2_hela/best.pt"
     embedding_path = "./embeddings/embeddings-finetuned.zarr"
 

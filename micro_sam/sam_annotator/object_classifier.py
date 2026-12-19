@@ -3,7 +3,6 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import imageio.v3 as imageio
-from skimage.measure import regionprops_table
 
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
@@ -36,22 +35,40 @@ INTERNAL_LABEL_LAYER_NAMES = {"annotations", "prediction"}
 
 
 def _accumulate_labels(segmentation, annotations, seg_ids):
+    """Assign each object the class that most of its annotated pixels have.
 
-    def majority_label(mask, annotation):
-        ids, counts = np.unique(annotation[mask], return_counts=True)
-        if len(ids) == 1 and ids[0] == 0:
-            return 0
-        if ids[0] == 0:
-            ids, counts = ids[1:], counts[1:]
-        return ids[np.argmax(counts)]
+    For a tie the object gets the class with the lowest id.
 
-    all_features = regionprops_table(
-        segmentation, intensity_image=annotations, properties=("label",),
-        extra_properties=[majority_label],
-    )
-    labels = dict(zip(all_features["label"], all_features["majority_label"].astype("int")))
+    Args:
+        segmentation: The segmentation.
+        annotations: The class annotations. The id 0 marks pixels without annotation.
+        seg_ids: The object ids that match the rows of the features.
+
+    Returns:
+        The class of each object in `seg_ids`. It is 0 for an object without annotation.
+    """
+    seg_ids = np.asarray(seg_ids)
+    labels = np.zeros(len(seg_ids), dtype="int")
+
+    # Only the annotated pixels count, which are few compared to the image.
+    annotated = (annotations != 0) & (segmentation != 0)
+    pairs = np.stack([segmentation[annotated], annotations[annotated]], axis=1).astype("int64")
+    if len(pairs) == 0 or len(seg_ids) == 0:
+        return labels
+    pairs, counts = np.unique(pairs, axis=0, return_counts=True)
+
+    # Sort by object, then by decreasing count, then by class. Then the first row of each object has its class.
+    pairs = pairs[np.lexsort((pairs[:, 1], -counts, pairs[:, 0]))]
+    first = np.concatenate([[True], pairs[1:, 0] != pairs[:-1, 0]])
+    object_ids, object_labels = pairs[first, 0], pairs[first, 1]
+
     # Match the rows of the features, which leave out the objects that vanish in the embedding resize.
-    return np.array([labels[seg_id] for seg_id in seg_ids], dtype="int")
+    sorter = np.argsort(seg_ids)
+    position = np.searchsorted(seg_ids, object_ids, sorter=sorter).clip(max=len(seg_ids) - 1)
+    rows = sorter[position]
+    found = seg_ids[rows] == object_ids
+    labels[rows[found]] = object_labels[found]
+    return labels
 
 
 def _train_rf(
@@ -188,6 +205,21 @@ class ObjectClassifier(_ClassifierBase):
     def _segmentation_layer_choices(self):
         return [(layer.name, layer) for layer in self._viewer.layers if self._is_segmentation_layer(layer)]
 
+    def _connect_segmentation_layer(self, *args):
+        # The features belong to the objects of the selected segmentation, so an edit of it clears them.
+        # napari emits 'paint' for the brush, the eraser and the fill bucket, and 'data' for new data.
+        layer = self.segmentation_selection.value
+        previous = self._connected_segmentation
+        if layer is previous:
+            return
+        if previous is not None:
+            previous.events.paint.disconnect(self._invalidate_features)
+            previous.events.data.disconnect(self._invalidate_features)
+        if layer is not None:
+            layer.events.paint.connect(self._invalidate_features)
+            layer.events.data.connect(self._invalidate_features)
+        self._connected_segmentation = layer
+
     def _reset_segmentation_layer_choices(self, *args):
         previous_selection = self.segmentation_selection.value
         self.segmentation_selection.reset_choices()
@@ -198,6 +230,7 @@ class ObjectClassifier(_ClassifierBase):
             self._select_default_segmentation_layer()
         if self.segmentation_selection.value is not previous_selection:
             self._invalidate_features()
+        self._connect_segmentation_layer()
 
     def _create_segmentation_layer_section(self):
         segmentation_selection = QtWidgets.QHBoxLayout()
@@ -208,6 +241,9 @@ class ObjectClassifier(_ClassifierBase):
         self.segmentation_selection.native.setToolTip(get_tooltip("classification", "segmentation"))
         self._select_default_segmentation_layer()
         self.segmentation_selection.changed.connect(self._invalidate_features)
+        self._connected_segmentation = None
+        self.segmentation_selection.changed.connect(self._connect_segmentation_layer)
+        self._connect_segmentation_layer()
         AnnotatorState().segmentation_selection = self.segmentation_selection
         segmentation_selection.addWidget(self.segmentation_selection.native)
         # Keep the choices in sync as layers are added, removed or reordered.

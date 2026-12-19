@@ -88,6 +88,22 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
                 self.assertNotIn(0, (ids_a[0], ids_b[0]))
                 self.assertNotEqual(ids_a[0], ids_b[0])
 
+    def test_merge_instance_segmentation_3d_without_background(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        # No slice has label 0. The object with the smallest id of a slice must be merged like the other object.
+        n_slices = 4
+        seg = np.zeros((n_slices, 32, 32), dtype="uint32")
+        for z in range(n_slices):
+            seg[z, :, :16] = 2 * z + 1
+            seg[z, :, 16:] = 2 * z + 2
+
+        merged_seg = merge_instance_segmentation_3d(seg, verbose=False)
+
+        self.assertEqual(len(np.unique(merged_seg[:, :, :16])), 1)
+        self.assertEqual(len(np.unique(merged_seg[:, :, 16:])), 1)
+        self.assertEqual(len(np.unique(merged_seg)), 2)
+
     @unittest.skipIf(Trackastra is None, "Requires trackastra")
     def test_track_across_frames(self):
         from micro_sam.v1.multi_dimensional_segmentation import track_across_frames, get_napari_track_data

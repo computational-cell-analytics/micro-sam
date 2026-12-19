@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
+# Update the script before you run it.
 """Check the volumetric APG refinement against a real model and a real crop.
 
 The unit tests pin the mechanism against a fake predictor: which prompts are assembled, which gate

@@ -579,12 +579,15 @@ def _compute_vfm_tiled(encoder, input_, tile_shape, halo, f, pbar_init, pbar_upd
                         features, ds_name, data=np.zeros(shape, dtype="float32"), chunks=(1, 1) + feats.shape
                     )
                     ds.attrs["original_size"] = list(tile_input.shape[:2])
+                    # These encoders do not pad their tiles, see `micro_sam.v2.util.tile_size`.
+                    ds.attrs["padding"] = [[0, 0], [0, 0]]
                     ds.attrs["input_size"] = list(input_size)
                     datasets[ds_name] = ds
                 datasets[ds_name][z] = feats[None]
             else:
                 ds = _create_dataset_with_data(features, ds_name, data=feats[None])  # (1, C, h, w)
                 ds.attrs["original_size"] = list(tile_input.shape[:2])
+                ds.attrs["padding"] = [[0, 0], [0, 0]]
                 ds.attrs["input_size"] = list(input_size)
             pbar_update(1)
 

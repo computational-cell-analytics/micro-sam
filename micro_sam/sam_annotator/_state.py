@@ -19,7 +19,6 @@ from segment_anything import SamPredictor
 import micro_sam
 import micro_sam.util as util
 from micro_sam.util import _get_sam_model
-from micro_sam.precompute_state import cache_autoseg_state
 
 
 # The tracking state belongs to the annotations, not to the embeddings.
@@ -50,6 +49,8 @@ class AnnotatorState(metaclass=Singleton):
     # Path to an ephemeral on-disk embedding cache created when no save path is given (SAM2 volumes /
     # tiled images), so embeddings stream from disk instead of filling RAM. Removed on reset / exit.
     embedding_tmpdir: Optional[str] = None
+    # Path to an ephemeral Zarr for the decoder predictions, see `decoder_prediction_path`. Removed on reset / exit.
+    prediction_tmpdir: Optional[str] = None
     data_signature: Optional[str] = None
     # The un-resolved device request, forwarded to every batched backend so inference stays on the
     # selected device. None means 'auto', i.e. fan out over all visible GPUs.
@@ -57,10 +58,7 @@ class AnnotatorState(metaclass=Singleton):
     # Whether the tool showed the one-time CPU info popup this session (not reset on recompute).
     cpu_info_shown: Optional[bool] = None
 
-    # The cached state for automatic segmentation: the decoder predictions (AIS), loaded on demand
-    # for SAM2. The segmenter itself is owned by the automatic segmentation widget.
     # decoder: for direct prediction of instance segmentation
-    autoseg_state: Optional[Dict] = None
     decoder: Optional[nn.Module] = None
 
     # current_track_id, lineage, committed_lineages:
@@ -150,6 +148,7 @@ class AnnotatorState(metaclass=Singleton):
         pbar_init=None,
         pbar_update=None,
         use_cli=False,
+        slice_wise_autoseg=False,
     ):
         # 4 is a 3d timeseries, (T, Z, Y, X). The encoder embeds its planes like the slices of one volume.
         assert ndim in (2, 3, 4)
@@ -179,7 +178,7 @@ class AnnotatorState(metaclass=Singleton):
             self.predictor = predictor
             self.decoder = decoder
 
-        # For SAM2, load a UniSAM2 decoder so the automatic segmentation widget can run in decoder
+        # For SAM2, load the segmentation decoder so the automatic segmentation widget can run in decoder
         # mode. This mirrors the v1 decoder-from-checkpoint behavior. The decoder comes from 'decoder_path',
         # from 'checkpoint_path' (a joint checkpoint, or a model file with its '<name>_decoder' file next to it),
         # or for a finetuned model from the download console (e.g. 'hvit_t_cells') from the model registry.
@@ -189,11 +188,8 @@ class AnnotatorState(metaclass=Singleton):
 
             decoder_source = decoder_path if decoder_path is not None else checkpoint_path
 
-            # Reuse the image encoder of the interactive predictor, so that no base backbone is downloaded
-            # or built. The strict load in 'get_unisam2_model' still redefines its weights from the checkpoint.
             # The 2d image predictor holds the SAM2 model under '.model', the 3d video predictor is one.
             sam2_model = getattr(self.predictor, "model", self.predictor)
-            encoder = getattr(sam2_model, "image_encoder", sam2_model.model_type[:6])
 
             if decoder_source is not None or (model_type in FINETUNED_MODELS and has_registered_decoder(model_type)):
                 try:
@@ -201,7 +197,6 @@ class AnnotatorState(metaclass=Singleton):
                     # the same device as the predictor (torch.load does not accept 'auto').
                     self.decoder = get_decoder(
                         sam2_model.model_type, checkpoint=decoder_source, device=util.get_device(device),
-                        encoder=encoder,
                     )
                 except NoDecoderError as e:
                     # Trained for interactive segmentation only: there is no automatic segmentation, and the
@@ -209,7 +204,7 @@ class AnnotatorState(metaclass=Singleton):
                     print(e)
                     self.decoder = None
                 except Exception as e:
-                    print(f"Could not load a UniSAM2 decoder from '{decoder_source}': {e}")
+                    print(f"Could not load a segmentation decoder from '{decoder_source}': {e}")
                     self.decoder = None
 
         # The inference devices follow the un-resolved request, not the resolved model placement:
@@ -221,6 +216,10 @@ class AnnotatorState(metaclass=Singleton):
         if isinstance(save_path, dict) and "features" in save_path:  # i.e. embeddings are precomputed
             self.image_embeddings = save_path
             self.embedding_path = None  # setting this to 'None' as we do not have embeddings cached.
+            # The SAM2 image predictor reads the embeddings from its own state. Tiled embeddings are set per tile.
+            if self.is_sam2 and ndim == 2 and save_path.get("input_size") is not None:
+                from micro_sam.v2.util import set_precomputed
+                set_precomputed(self.predictor, save_path)
 
         else:  # Otherwise, compute the image embeddings.
             # When no save path is given for a SAM2 volume or a tiled image, cache the embeddings to
@@ -229,10 +228,19 @@ class AnnotatorState(metaclass=Singleton):
             # the consumers stream slices or tiles one at a time. It is removed on 'reset_state' and at
             # process exit. Small non-tiled 2d stays in memory (a single image is cheap).
             needs_disk_cache = self.is_sam2 and (ndim >= 3 or tile_shape is not None)
+            # The temporary decoder predictions belong to the embeddings that are replaced now.
+            self._cleanup_tmpdir("prediction_tmpdir")
             if needs_disk_cache and not isinstance(save_path, str):
-                self._cleanup_embedding_tmpdir()
+                self._cleanup_tmpdir("embedding_tmpdir")
                 save_path = util.make_temp_embedding_path()
                 self.embedding_tmpdir = save_path
+
+            # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
+            # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
+            # their predictions here: the automatic segmentation computes them on its first run.
+            with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
+            if with_predictions and save_path is None:
+                raise RuntimeError("Require a save path to precompute the automatic segmentation state")
 
             if ndim == 4:
                 # The encoder computes the planes that a track needs when the tracker reads them.
@@ -241,6 +249,16 @@ class AnnotatorState(metaclass=Singleton):
                     self.predictor, FlatPlanes(image_data), save_path=save_path,
                     group_size=image_data.shape[1], batch_size=batch_size,
                     pbar_init=pbar_init, pbar_update=pbar_update,
+                )
+            elif with_predictions:
+                from micro_sam.precompute_state import get_decoder_predictions
+                _, self.image_embeddings = get_decoder_predictions(
+                    self.predictor, self.decoder, image_data, ndim, save_path,
+                    # A time series gets one prediction per frame, as the tracking tool reads them.
+                    state_index=range(image_data.shape[0]) if slice_wise_autoseg and ndim == 3 else None,
+                    tile_shape=tile_shape, halo=halo, with_embeddings=True, decode_cached=False,
+                    lazy_loading=ndim == 3 or tile_shape is not None, batch_size=batch_size,
+                    devices=inference_devices, pbar_init=pbar_init, pbar_update=pbar_update,
                 )
             else:
                 self.image_embeddings = self.compute_image_embeddings(
@@ -284,36 +302,35 @@ class AnnotatorState(metaclass=Singleton):
         else:
             self.data_signature = util._compute_data_signature(image_data)
 
-        # Precompute the automatic-segmentation state (if specified). This is the AIS state, the
-        # decoder predictions every automatic segmentation mode in the annotator runs off, so there
-        # is nothing to precompute for a model without a decoder.
-        if precompute_autoseg_state and self.decoder is not None and ndim < 4:
-            if save_path is None:
-                raise RuntimeError("Require a save path to precompute the automatic segmentation state")
+    def embedding_tiling(self) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """Get the in-plane tile shape and halo of the image embeddings. Both are None without tiling."""
+        embeddings = self.image_embeddings
+        # Tiled embeddings store the sizes per tile, so they have no input size of their own.
+        if embeddings is None or embeddings.get("input_size") is not None:
+            return None, None
+        attrs = embeddings["features"].attrs
+        return tuple(int(value) for value in attrs["tile_shape"]), tuple(int(value) for value in attrs["halo"])
 
-            self._precompute_autoseg_state(
-                image_data, ndim, save_path, model_type, pbar_init=pbar_init, pbar_update=pbar_update,
-            )
+    def decoder_prediction_path(self, cache: bool, on_disk: bool) -> Optional[str]:
+        """Select the Zarr for the decoder predictions of the automatic segmentation.
 
-    def _precompute_autoseg_state(
-        self, image_data, ndim, save_path, model_type, pbar_init=None, pbar_update=None,
-    ):
-        resolved_model_type = getattr(self.predictor, "model_type", model_type)
+        Args:
+            cache: Whether the predictions are kept with embeddings in a Zarr that the user selected.
+            on_disk: Whether the predictions must be on disk. This is the case for a volume, a time series
+                and a tiled image. The prediction of an image without tiling can stay in memory.
 
-        # The decoder drives the bar per tile / slice / z-block, but labels it as if it were the
-        # actual run. Relabel it with a single clear description while keeping the real unit total,
-        # so the precompute phase (after the embeddings) reads meaningfully.
-        def relabel_pbar_init(total, _description):
-            pbar_init(total, "Precompute automatic segmentation state")
-        init_cb = relabel_pbar_init if pbar_init is not None else None
-
-        # AIS: the decoder over the whole image / volume (per tile / z-block).
-        device = next(self.decoder.parameters()).device
-        return cache_autoseg_state(
-            "ais", self.decoder, image_data, self.image_embeddings, save_path, ndim=ndim,
-            model_type=resolved_model_type, device=device, devices=self.inference_devices,
-            pbar_init=init_cb, pbar_update=pbar_update,
-        )
+        Returns:
+            The path of the embedding Zarr, if it is temporary or if 'cache' is set. Otherwise the path of a
+            temporary Zarr for the predictions, or None if the predictions stay in memory.
+        """
+        path = self.embedding_path if isinstance(self.embedding_path, str) else None
+        if path is not None and (cache or path == self.embedding_tmpdir):
+            return path
+        if not on_disk:
+            return None
+        if self.prediction_tmpdir is None:
+            self.prediction_tmpdir = util.make_temp_embedding_path()
+        return self.prediction_tmpdir
 
     # Get the name of the image layer used to compute the embeddings.
     # If the 'image_name' attribute exists we can just use it.
@@ -385,12 +402,16 @@ class AnnotatorState(metaclass=Singleton):
             miss_vars = ", ".join(miss_vars)
             raise RuntimeError(f"Invalid state: the variables {miss_vars} have to be initialized for tracking.")
 
-    def _cleanup_embedding_tmpdir(self):
-        """Remove the ephemeral on-disk embedding cache, if one was created for this image."""
-        if self.embedding_tmpdir is not None:
+    def _cleanup_tmpdir(self, name):
+        if getattr(self, name) is not None:
             import shutil
-            shutil.rmtree(self.embedding_tmpdir, ignore_errors=True)
-            self.embedding_tmpdir = None
+            shutil.rmtree(getattr(self, name), ignore_errors=True)
+            setattr(self, name, None)
+
+    def _cleanup_embedding_tmpdir(self):
+        """Remove the ephemeral on-disk caches for the embeddings and the decoder predictions of this image."""
+        self._cleanup_tmpdir("embedding_tmpdir")
+        self._cleanup_tmpdir("prediction_tmpdir")
 
     def reset_state(self, keep_annotations: bool = False):
         """Reset state, clear all attributes.
@@ -408,7 +429,6 @@ class AnnotatorState(metaclass=Singleton):
         self.image_name = None
         self.embedding_path = None
         self.inference_devices = None
-        self.autoseg_state = None
         self.decoder = None
         self.current_track_id = None
         self.lineage = None
