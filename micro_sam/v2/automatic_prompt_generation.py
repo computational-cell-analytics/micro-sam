@@ -2719,6 +2719,10 @@ class TiledAutomaticPromptGenerator:
                 tile_overlap=self._halo,
                 beta=self._beta,
                 with_background=True,
+                # The default metric "max" merges touching objects across a seam through small overlaps.
+                overlap_metric="geometric",
+                # An object that only one tile segments would otherwise end in a straight line at the seam.
+                complete_from_halo=True,
                 num_workers=num_workers,
                 job_type="local",
             )
