@@ -10,8 +10,6 @@ from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation,
 
 
 DATA_CACHE = os.path.join(util.get_cache_directory(), "sample_data")
-EMBEDDING_CACHE = os.path.join(util.get_cache_directory(), "embeddings")
-os.makedirs(EMBEDDING_CACHE, exist_ok=True)
 
 # There are three choices for the automatic segmentation ('segmentation_mode'):
 # 1. AIS (automatic instance segmentation): The decoder of the micro-sam2 model predicts the foreground,
@@ -27,7 +25,6 @@ def cell_segmentation(model_type):
     """Segment HeLa cells with the automatic segmentation of micro-sam2.
     """
     image = imageio.imread(fetch_hela_2d_example_data(DATA_CACHE))
-    embedding_path = os.path.join(EMBEDDING_CACHE, f"embeddings-hela2d-{model_type}.zarr")
 
     # Step 1: Get the 'predictor' and 'segmenter' to run the automatic segmentation.
     predictor, segmenter = get_predictor_and_segmenter(
@@ -42,7 +39,6 @@ def cell_segmentation(model_type):
         predictor=predictor,  # The predictor of the micro-sam2 model.
         segmenter=segmenter,  # The segmenter, which derives the instance segmentation.
         input_path=image,  # The filepath to the image, or the image as an array.
-        embedding_path=embedding_path,  # The filepath where the embeddings are (or will be) stored.
         ndim=2,  # The number of spatial dimensions.
     )
 
@@ -57,7 +53,6 @@ def cell_segmentation_with_tiling(model_type):
     """Segment the cells in a large image with tiling.
     """
     image = imageio.imread(fetch_wholeslide_example_data(DATA_CACHE))
-    embedding_path = os.path.join(EMBEDDING_CACHE, f"whole-slide-embeddings-{model_type}.zarr")
 
     # Step 1: Get the 'predictor' and 'segmenter' to run the automatic segmentation with tiling.
     predictor, segmenter = get_predictor_and_segmenter(model_type=model_type, segmentation_mode="ais", is_tiled=True)
@@ -67,7 +62,6 @@ def cell_segmentation_with_tiling(model_type):
         predictor=predictor,
         segmenter=segmenter,
         input_path=image,
-        embedding_path=embedding_path,
         ndim=2,
         tile_shape=(1024, 1024),  # The tile shape for tiled prediction.
         halo=(256, 256),  # The overlap between tiles.
@@ -86,7 +80,6 @@ def segmentation_in_3d(model_type):
     from micro_sam.sample_data import fetch_nucleus_3d_example_data
 
     image = imageio.imread(fetch_nucleus_3d_example_data(DATA_CACHE))
-    embedding_path = os.path.join(EMBEDDING_CACHE, f"embeddings-3d-{model_type}.zarr")
 
     # Step 1: Get the 'predictor' and 'segmenter' to run the automatic segmentation.
     # APG needs to know the number of dimensions, because it propagates its prompts through the volume.
@@ -94,7 +87,7 @@ def segmentation_in_3d(model_type):
 
     # Step 2: Get the instance segmentation for the volume.
     instances = automatic_instance_segmentation(
-        predictor=predictor, segmenter=segmenter, input_path=image, embedding_path=embedding_path, ndim=3,
+        predictor=predictor, segmenter=segmenter, input_path=image, ndim=3,
     )
 
     # Show the results.

@@ -206,7 +206,7 @@ def get_sam2_train_model(
     3D (T=Z, video) batches in a single training run.
 
     Args:
-        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_l".
         device: Target device. Auto-selects if None.
         checkpoint_path: The checkpoint to start from, see `read_start_weights`. By default the weights of
             `model_type`. The backbone of the checkpoint replaces the backbone of `model_type`.

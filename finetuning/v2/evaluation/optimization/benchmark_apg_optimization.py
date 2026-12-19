@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the model loading and the prediction functions of 'finetuning/v2/evaluation/common.py'.
+# Update the script before you run it.
 """Run a small, deterministic APG optimization benchmark on ten validation datasets.
 
 The benchmark is deliberately bounded: one invocation evaluates one parameter configuration on

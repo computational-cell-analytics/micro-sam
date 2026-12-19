@@ -160,7 +160,7 @@ def train_sam2(
 
     Args:
         name: Checkpoint/log folder name.
-        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_l".
         train_loader: DataLoader yielding (x, y) tuples with integer instance labels.
             x: (B,C,H,W) for 2D or (B,C,Z,H,W) for 3D in [0, 1].
                 `default_sam2_loader` normalizes the images to this range.
@@ -173,9 +173,9 @@ def train_sam2(
         checkpoint_path: Custom checkpoint path. Downloads default weights if None.
         peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
         device: Training device. Auto-selects if None.
-        lr: Learning rate. SAM2 OG fine-tuning uses 1e-5 (tiny) or 5e-6 (b+).
+        lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
-            SAM2 OG fine-tuning uses 6e-6 (tiny) or 3e-6 (b+), i.e. ~0.6x the base lr.
+            The original SAM2 training uses 6e-6 for the tiny model.
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a separate checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
@@ -497,7 +497,7 @@ def train_sam2_multi_gpu(
 
     Args:
         name: Checkpoint/log folder name.
-        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 variant - one of "hvit_t", "hvit_s", "hvit_l".
         input_path: Root path to the generalist training data.
         batch_size: Batch size per GPU for 3D groups.
         batch_size_2d: Batch size per GPU for 2D groups (falls back to batch_size).
@@ -510,9 +510,9 @@ def train_sam2_multi_gpu(
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
         peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
-        lr: Learning rate. SAM2 OG fine-tuning uses 1e-5 (tiny) or 5e-6 (b+).
+        lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
-            SAM2 OG fine-tuning uses 6e-6 (tiny) or 3e-6 (b+), i.e. ~0.6x the base lr.
+            The original SAM2 training uses 6e-6 for the tiny model.
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
@@ -1071,13 +1071,22 @@ def _init_sam2_decoder(model, model_type, skip_output_head=False, checkpoint_pat
     from micro_sam.v2.instance_segmentation import find_decoder_checkpoint
     from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, _download_finetuned_sam2_model
 
+    def read_state(path, source):
+        state = load_checkpoint(path)
+        if isinstance(state, dict) and "decoder_config" in state:
+            raise ValueError(
+                f"The decoder of '{source}' is a Hiera-U decoder. The training supports only UNETR decoders. "
+                "Start the training from a base model, for example 'hvit_t', or from a checkpoint with a UNETR decoder."
+            )
+        return read_unisam2_state(state)
+
     if checkpoint_path is not None:
         source = checkpoint_path
-        state = read_unisam2_state(load_checkpoint(checkpoint_path))
+        state = read_state(checkpoint_path, source)
         decoder_path = find_decoder_checkpoint(checkpoint_path) if state is None else None
         if decoder_path is not None:
             source = decoder_path
-            state = read_unisam2_state(load_checkpoint(decoder_path))
+            state = read_state(decoder_path, source)
         if state is None:
             print(f"'{checkpoint_path}' has no decoder, so the decoder starts from random weights.")
             return
@@ -1086,7 +1095,7 @@ def _init_sam2_decoder(model, model_type, skip_output_head=False, checkpoint_pat
             raise ValueError(f"'{model_type}' has no registered decoder to initialize the decoder from.")
         _, _, decoder_path = _download_finetuned_sam2_model(model_type)
         source = model_type
-        state = read_unisam2_state(load_checkpoint(decoder_path))
+        state = read_state(decoder_path, source)
         if state is None:
             raise ValueError(f"The registered decoder of '{model_type}' holds no decoder weights.")
 
@@ -1338,7 +1347,7 @@ def train_joint_sam2(
 
     Args:
         name: Checkpoint / log folder name.
-        model_type: SAM2 model to start from: a base backbone ("hvit_t", "hvit_s", "hvit_b", "hvit_l")
+        model_type: SAM2 model to start from: a base backbone ("hvit_t", "hvit_s", "hvit_l")
             or a finetuned model, e.g. "hvit_t_cells", whose decoder initializes the automatic branch.
         input_path: Root path to the generalist training data. Pass either this or the loaders.
         train_loader: The training loader for your own data. Pass it together with `val_loader`.
@@ -1730,7 +1739,7 @@ def train_joint_sam2_multi_gpu(
 
     Args:
         name: Checkpoint / log folder name.
-        model_type: SAM2 encoder variant - one of "hvit_t", "hvit_s", "hvit_b", "hvit_l".
+        model_type: SAM2 encoder variant - one of "hvit_t", "hvit_s", "hvit_l".
         input_path: Root path to the generalist training data.
         batch_size: Batch size per GPU for 3D groups (both branches).
         batch_size_2d: Batch size per GPU for 2D groups. Defaults to ``batch_size``.
