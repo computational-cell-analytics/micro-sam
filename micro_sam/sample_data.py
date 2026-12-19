@@ -35,9 +35,6 @@ def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> 
     Returns:
         The folder that contains the downloaded data.
     """
-    # This sample dataset is currently not provided to napari by the micro-sam
-    # plugin, because images are not all the same shape and cannot be combined
-    # into a single layer
     save_directory = Path(save_directory)
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())

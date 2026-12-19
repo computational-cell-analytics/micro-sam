@@ -30,7 +30,10 @@ tooltips = {
         "settings": "Early stop and slice range for the volume segmentation.",
     },
     "unified_segment": {
-        "apply_to_volume": "Segment the current slice or the full volume.",
+        "apply_to_volume": (
+            "Segment the current slice or the full volume. In a volume, a single negative point beyond the prompted "
+            "slices ends the object. To correct the mask there, add a positive point in the same slice."
+        ),
         "batched": "Segment one object per positive point and per box. A negative point corrects the near objects.",
         "batched_scribble_disabled": "Not available with scribble prompts. Remove the scribbles to use it.",
         "segment_button": "Segment the object from the prompts. Shortcut: S.",
@@ -73,6 +76,8 @@ tooltips = {
         "export_button": "Export the tracks (CTC, GEFF or TrackMate XML).",
     },
     "batch_annotator": {
+        "input": "The images to annotate: all images in a folder, or the image layers selected in napari.",
+        "layers": "Select the image layers in the napari layer list (Ctrl or Shift + click).",
         "folder": "Folder with the images.",
         "output_folder": "Folder for the results.",
         "continue_annotation": "Start at the first image without a result. Clear to start at the first image.",

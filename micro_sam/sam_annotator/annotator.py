@@ -134,7 +134,7 @@ class Annotator(_AnnotatorBase):
             viewer: The napari viewer.
             ndim: The number of spatial dimensions (2 or 3). If None, auto-detected from the image.
             reset_state: Whether to reset the annotator state.
-            image_layer: The image layer to select. If None, the first image layer of the viewer is selected.
+            image_layer: The image layer to select. If None, the widget selects the first image layer of the viewer.
 
         Raises:
             ValueError: If ndim is invalid or doesn't match the image shape.

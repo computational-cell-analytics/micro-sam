@@ -293,18 +293,23 @@ def test_stop_annotations_bound_the_volume_propagation(monkeypatch):
     assert segmenter.predict_calls[0]["z_range"] == (2, 5)
 
 
-def test_a_stop_between_prompted_slices_is_ignored(monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_lone_negative_point_between_prompted_slices_is_a_correction(monkeypatch, batched):
     point_layer = Points(
         data=np.array([[2.0, 10.0, 12.0], [4.0, 5.0, 5.0], [6.0, 10.0, 12.0]]),
         properties={"label": np.array(["positive", "negative", "positive"])},
     )
 
     segmenter, messages = run_volume_segmentation(
-        monkeypatch, point_layer, empty_shape_layer(), batched=False, shape=(8, 32, 32)
+        monkeypatch, point_layer, empty_shape_layer(), batched=batched, shape=(8, 32, 32)
     )
 
     assert segmenter.predict_calls[0]["z_range"] is None
-    assert any("[4]" in message for message in messages)
+    corrections = [call for call in segmenter.point_calls if call["frame_ids"] == 4]
+    if batched:  # A negative point corrects only the objects of its slice, and this slice has none.
+        assert corrections == [] and any("[4]" in message for message in messages)
+    else:
+        assert [call["point_labels"].tolist() for call in corrections] == [[0]] and messages == []
 
 
 def test_bound_z_range_by_stops_keeps_the_user_range():

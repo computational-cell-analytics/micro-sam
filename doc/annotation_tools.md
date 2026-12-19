@@ -17,7 +17,7 @@ The plugin menu contains the following tools:
 - [Tracking Annotator](#tracking-annotator): interactive and automatic tracking of cells in a timeseries.
 - [Object Classifier](#object-classifier): classification of segmented objects.
 - [Pixel Classifier](#pixel-classifier): semantic segmentation by classifying every pixel.
-- [Batch Annotator](#batch-annotator): interactive annotation of all images in a folder with one of the tools above, one after the other.
+- [Batch Annotator](#batch-annotator): interactive annotation of the images in a folder or of several image layers, with one of the tools above.
 
 The plugin menu also contains sample data, and `Set cache directory` for choosing where the models and embeddings are stored.
 
@@ -55,6 +55,8 @@ The tool uses the following napari layers:
 - `auto_segmentation`: label layer with the results of the automatic segmentation.
 - `committed_objects`: label layer with the objects that you have already segmented.
 
+The tool removes prompts that lie completely outside of the image when you run the segmentation.
+
 The tool has the following menus:
 - The embedding menu, for selecting the image and the model, and computing the image embeddings with `Compute Embeddings`. The `Embedding Settings` contain the settings for saving the embeddings to a file and loading them from it, for tiled embeddings of large images, for custom model weights and for the device, and `Show Features`.
     - With tiling, an object that crosses a tile border is continued in the next tile, so the border does not cut it.
@@ -62,6 +64,7 @@ The tool has the following menus:
 - The menu for interactive segmentation. `Segment Object` (or `S`) segments the object from the current prompts and shows it in `current_object`. Press `T` (or use the `Prompt` dropdown) to switch the next point or scribble between positive and negative.
     - With `Batched`, several objects are segmented at once: one object per box or per positive point. A negative point corrects only the objects near to it. `Batched` is not available with scribble prompts.
     - For 3d data, `Apply to Volume` extends the segmentation of the current object through the whole volume. Otherwise only the current slice is segmented.
+    - A slice in which a single negative point is the only prompt has a special meaning for `Apply to Volume`. Above or below all slices with other prompts, the point ends the object, and its slice stays empty. If the object continues there and you want to correct its mask, add a positive point in the same slice. Between slices with other prompts, the point corrects the object. With `Batched`, the tool ignores such a point between these slices.
 - The menu for automatic segmentation. `Automatic Segmentation` segments all objects and shows them in `auto_segmentation`. It uses AIS, the segmentation with the decoder (see [APG](#apg)). The `Mode` selects the post-processing: `sparse` or `dense`. Use `sparse` for cells and nuclei in light microscopy and `dense` for neurites in electron microscopy. Automatic segmentation needs a model with a decoder, for example one of the `micro-sam2` models. The other automatic segmentation methods, AMG and APG, are available in the [CLI](#using-the-command-line-interface-cli) and in python.
     - The `Advanced Settings` are post-processing parameters. The model predictions are computed only once, so changing them and running again is fast. For 3d data, the first run for the volume and the first run for each slice compute the predictions.
     - For 3d data, `Apply to Volume` segments the whole volume. Otherwise only the current slice is segmented.
@@ -119,12 +122,21 @@ You can export the trained classifier and apply it to other images with `micro_s
 
 ## Batch Annotator
 
-The batch annotator runs one of the other tools for all images in a folder, one image after the other. This makes it convenient to annotate many images without having to restart the tool for every image. It can be started by
+The batch annotator runs one of the other tools for several images, one image after the other. The images are the files in a folder or image layers in napari. You can annotate many images and do not have to restart the tool for every image. It can be started by
 - clicking `Batch Annotator` in the plugin menu after starting `napari`.
 - running `$ micro_sam annotator batch -i <FOLDER> -o <OUTPUT_FOLDER> --task <TASK>` in the command line.
 - calling `micro_sam.sam_annotator.batch_annotator` or `micro_sam.sam_annotator.image_folder_annotator` in a python script. Check out [examples/image_series_annotator.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/image_series_annotator.py) for details.
 
 You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
+
+You can also annotate images that are open in napari:
+1. Set `Input` to `Selected Layers`.
+2. Select the image layers in the layer list (`Ctrl` or `Shift` + click). Select only 2d or only 3d images.
+3. Select the folder for the results in `Output Folder`.
+4. Click `Annotate Images`.
+
+The tool starts with the lowest selected layer in the layer list. It hides the selected layers, and it uses the layer names for the result files. This input has no segmentation folder. For object classification, select the labels layer of each image in the `Segmentation` dropdown. To try this, open the sample data `Image series example data`.
+
 `Next Image` (or `N`) saves the result of the current image and opens the next one. `Previous Image` (or `Shift + N`) saves the result of the current image and opens the previous image with its saved result. For the classification tasks, `Keep Classifier` trains the classifier on the annotations of all images so far. Clear it to train on the annotations of the current image alone.
 Images that already have a result in the output folder are skipped, so you can continue an annotation session later. For the classification tasks, the output folder also keeps the training data, so the classifier of a later session continues to train on the annotations of the earlier sessions. The tool saves the training data of each image, also while `Keep Classifier` is cleared. For segmentation, uncheck `Continue Annotation` to start again at the first image, for example to review the results.
 

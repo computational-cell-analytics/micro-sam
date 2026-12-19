@@ -5,13 +5,9 @@ categories: ["Segmentation", "Annotation"]
 contributions:
   commands:
     # Commands for sample data.
-    # We don't provide the sample data for image series via napari for now,
-    # because the image series annotator cannot be called for image layers in napari (yet),
-    # but it has to be called with the path to the folder where the images are stored.
-    # So providing the sample data in napari would be confusing.
-    # - id: micro_sam.sample_data_image_series
-    #   python_name: micro_sam.sample_data:sample_data_image_series
-    #   title: Load image series sample data from micro_sam plugin
+    - id: micro_sam.sample_data_image_series
+      python_name: micro_sam.sample_data:sample_data_image_series
+      title: Load image series sample data from micro_sam plugin
     - id: micro_sam.sample_data_wholeslide
       python_name: micro_sam.sample_data:sample_data_wholeslide
       title: Load WholeSlide sample data from micro_sam plugin
@@ -52,9 +48,9 @@ contributions:
       title: Set cache directory
 
   sample_data:
-    # - command: micro_sam.sample_data_image_series
-    #   display_name: Image series example data
-    #   key: micro_sam-image-series
+    - command: micro_sam.sample_data_image_series
+      display_name: Image series example data
+      key: micro_sam-image-series
     - command: micro_sam.sample_data_wholeslide
       display_name: WholeSlide example data
       key: micro_sam-wholeslide

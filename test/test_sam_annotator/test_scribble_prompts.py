@@ -33,9 +33,9 @@ def test_positive_and_negative_scribbles_are_resampled():
 
 
 def test_scribble_sampling_is_resolution_independent_and_capped():
-    low_res = _PromptShapesLayer(data=[np.array([[0.0, 0.0], [0.0, 256.0]])], shape_type=["path"], labels=["positive"])
+    low_res = _PromptShapesLayer(data=[np.array([[0.0, 0.0], [0.0, 255.0]])], shape_type=["path"], labels=["positive"])
     high_res = _PromptShapesLayer(
-        data=[np.array([[0.0, 0.0], [0.0, 2048.0]])],
+        data=[np.array([[0.0, 0.0], [0.0, 2040.0]])],
         shape_type=["path"],
         labels=["positive"],
     )
@@ -837,3 +837,73 @@ def test_collect_frame_prompts_splits_rectangles_from_mask_shapes():
 
     assert len(rect_boxes) == 1 and len(poly_masks) == 1
     assert len(prompts.boxes) == 2  # every shape contributes a box, the polygon also a mask
+
+
+def _rectangle(z, y0, x0, y1, x1):
+    return np.array([[z, y0, x0], [z, y0, x1], [z, y1, x1], [z, y1, x0]], dtype="float64")
+
+
+def test_remove_prompts_outside_image():
+    """The function removes only prompts completely outside of the volume. The other prompts keep their properties."""
+    points = point_layer_3d(
+        [[1.0, -5.0, 4.0], [1.0, 15.0, 23.0], [1.0, 16.0, 4.0], [1.0, 0.0, 0.0], [4.0, 5.0, 5.0], [-1.0, 5.0, 5.0]],
+        ["positive", "negative", "positive", "positive", "positive", "negative"],
+    )
+    points.selected_data = {1}
+    shapes = shape_layer_3d(
+        [
+            _rectangle(1, -8, -8, -2, -2),
+            _rectangle(1, -8, 4, 6, 12),
+            np.array([[2.0, 4.0, 30.0], [2.0, 8.0, 40.0]]),
+            np.array([[2.0, 4.0, 4.0], [2.0, 8.0, 40.0]]),
+        ],
+        ["rectangle", "rectangle", "path", "path"], ["positive", "positive", "positive", "negative"],
+    )
+    viewer = SimpleNamespace(layers={
+        "current_object": SimpleNamespace(data=np.zeros((4, 16, 24), dtype="uint32")),
+        "point_prompts": points, "prompts": shapes,
+    })
+
+    assert annotator_util.remove_prompts_outside_image(viewer) == 6
+
+    np.testing.assert_array_equal(points.data, [[1, 15, 23], [1, 0, 0]])
+    assert points.properties["label"].tolist() == ["negative", "positive"]
+    assert set(points.selected_data) == {0}
+    assert shapes.shape_type == ["rectangle", "path"]
+    assert shapes.properties["label"].tolist() == ["positive", "negative"]
+    assert annotator_util.remove_prompts_outside_image(viewer) == 0
+
+
+def test_prompts_partly_outside_the_image_are_clipped():
+    points = point_layer_3d(np.zeros((0, 3)), [])
+    shapes = shape_layer_3d(
+        [_rectangle(1, -8, 4, 6, 40), np.array([[1.0, -20.0, 8.0], [1.0, 12.0, 8.0]])],
+        ["rectangle", "path"], ["positive", "positive"],
+    )
+
+    prompts = annotator_util.collect_frame_prompts(points, shapes, (16, 24), i=1)
+
+    np.testing.assert_array_equal(prompts.boxes, [[0, 4, 6, 24]])
+    assert prompts.have_scribbles
+    rounded = np.round(prompts.points)
+    assert np.all((rounded >= 0) & (rounded < (16, 24)))
+
+
+def test_layer_validation_drops_prompts_outside_image(monkeypatch):
+    """A single click next to the image counts as no prompt, so the tools do not run the model."""
+    from micro_sam.sam_annotator import _widgets
+
+    viewer = SimpleNamespace(layers={
+        "current_object": SimpleNamespace(data=np.zeros((4, 16, 16), dtype="uint32")),
+        "point_prompts": point_layer_3d([[1.0, -5.0, 4.0]], ["positive"]), "prompts": empty_shapes(),
+    })
+    infos, errors = [], []
+    annotator = SimpleNamespace(_require_layers=lambda: None)
+    monkeypatch.setattr(_widgets, "AnnotatorState", lambda: SimpleNamespace(annotator=annotator))
+    monkeypatch.setattr(_widgets, "show_info", infos.append)
+    monkeypatch.setattr(_widgets, "_generate_message", lambda kind, message: errors.append(message) or True)
+
+    assert _widgets._validate_layers(viewer)
+    assert len(viewer.layers["point_prompts"].data) == 0
+    assert "removed 1 prompt(s)" in infos[0]
+    assert "No prompts were given" in errors[0]

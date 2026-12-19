@@ -805,8 +805,35 @@ class PromptableSegmentation3D:
             anchors[object_id] = min(anchors.get(object_id, frame_id), frame_id)
         return anchors
 
-    def _replay_prompts(self, snapshot, object_ids):
-        """Replay these objects' successful predictor operations onto a fresh state.
+    def _correction_keys(self):
+        """Return the (object_id, frame_id) keys with only negative points, for objects with positive prompts."""
+        cued = {*self._pushed_boxes, *self._pushed_masks}
+        cued.update(key for key, points in self._pushed_points.items() if any(label == 1 for *_, label in points))
+        cued_objects = {object_id for object_id, _ in cued}
+        return {key for key in self._pushed_points if key not in cued and key[0] in cued_objects}
+
+    def _plan_propagation(self):
+        """Return the objects of each propagation pass and the keys of the corrections that need a second pass.
+
+        SAM2 segments a slice that it did not track yet from the prompts of this slice alone, without the memory
+        of the other slices. Negative points alone then give an empty mask, which also removes the object from
+        the slices around it. So this function propagates the positive prompts before it adds such a correction.
+        """
+        groups = {}
+        for object_id, frame_id in self._anchor_per_object().items():
+            groups.setdefault(frame_id, []).append(object_id)
+
+        corrections = self._correction_keys()
+        # Several groups always start from a fresh state. One group keeps the slices that it tracked before.
+        if corrections and len(groups) == 1:
+            object_index = self.inference_state["obj_id_to_idx"]
+            tracked = self.inference_state["frames_tracked_per_obj"]
+            if all(frame_id in tracked[object_index[object_id]] for object_id, frame_id in corrections):
+                corrections = set()
+        return list(groups.values()), corrections
+
+    def _replay_prompts(self, snapshot, object_ids, skip_keys=()):
+        """Replay these objects' successful predictor operations onto a fresh state, except those in 'skip_keys'.
 
         The snapshot is taken before the first replay, because resetting the state also clears the
         history this reads, and a later group's prompts would be gone by then. Preserving operation
@@ -817,7 +844,7 @@ class PromptableSegmentation3D:
         skip_output = getattr(self.predictor, "skip_prompt_output", None)
         with (skip_output() if skip_output is not None else contextlib.nullcontext()):
             for operation in snapshot:
-                if operation.object_id in object_ids:
+                if operation.object_id in object_ids and (operation.object_id, operation.frame_id) not in skip_keys:
                     self._apply_prompt_operation(operation)
 
     def _apply_prompt_operation(self, operation):
@@ -926,10 +953,14 @@ class PromptableSegmentation3D:
     def get_progress_total(self, z_range=None):
         """Return the number of slice propagation steps for the requested z range.
 
-        Objects conditioned on different slices take one propagation pass each, see 'propagate_prompts'.
+        Objects conditioned on different slices take one propagation pass each. A correction on a slice that
+        SAM2 did not track yet takes a second pass, see 'propagate_prompts'.
         """
         slices = int(self.volume.shape[0]) if z_range is None else int(z_range[1] - z_range[0] + 1)
-        return slices * max(1, len(set(self._anchor_per_object().values())))
+        groups, corrections = self._plan_propagation()
+        corrected_objects = {object_id for object_id, _ in corrections}
+        n_corrected = sum(not corrected_objects.isdisjoint(object_ids) for object_ids in groups)
+        return slices * max(1, len(groups) + n_corrected)
 
     def _broadcast(self, value, n):
         """Broadcast a scalar frame/object id to a length-'n' list (or validate a length-1 or -'n'
@@ -1268,6 +1299,9 @@ class PromptableSegmentation3D:
         would never be propagated backwards at all. So objects that share an anchor are propagated
         together and the rest get a state of their own.
 
+        A slice with only negative points is a correction. If SAM2 did not track this slice yet, this function
+        propagates the other prompts first. Then it adds the correction and propagates the prompts again.
+
         SAM2 builds its memory from the sigmoid of the logits, not from the thresholded masks. So
         thresholding the returned logits at 't' gives the masks of 'mask_threshold=t', except on the
         slices that early stopping skipped. SAM2 sets all logits of a slice to -1024 where it predicts
@@ -1294,10 +1328,8 @@ class PromptableSegmentation3D:
             update_progress=update_progress, early_stop_patience=early_stop_patience, z_range=z_range,
             mask_threshold=mask_threshold, return_logits=return_logits, verbose=verbose,
         )
-        groups = {}
-        for object_id, frame in self._anchor_per_object().items():
-            groups.setdefault(frame, []).append(object_id)
-        if len(groups) <= 1:
+        groups, corrections = self._plan_propagation()
+        if len(groups) <= 1 and not corrections:
             return self._propagate_both_directions(**propagate_kwargs)
 
         # The active maps intentionally omit replaced prompts. Reconstruct from successful calls so
@@ -1305,12 +1337,24 @@ class PromptableSegmentation3D:
         snapshot = tuple(operation.copied() for operation in self._prompt_history)
         prompt_signatures = set(self._prompt_signatures)
         video_segments = {}
-        for object_ids in groups.values():
-            self._replay_prompts(snapshot, set(object_ids))
-            for frame, per_object in self._propagate_both_directions(**propagate_kwargs).items():
+        for object_ids in groups:
+            self._replay_prompts(snapshot, set(object_ids), skip_keys=corrections)
+            group_segments = self._propagate_both_directions(**propagate_kwargs)
+            # A correction on a slice that the propagation did not reach has no object to correct.
+            group_corrections = [
+                operation for operation in snapshot if operation.object_id in object_ids
+                and (operation.object_id, operation.frame_id) in corrections and operation.frame_id in group_segments
+            ]
+            for operation in group_corrections:
+                self._apply_prompt_operation(operation)
+            if group_corrections:
+                group_segments = self._propagate_both_directions(**propagate_kwargs)
+            for frame, per_object in group_segments.items():
                 video_segments.setdefault(frame, {}).update(per_object)
 
-        self._replay_prompts(snapshot, set().union(*groups.values()))
+        # One group keeps its tracked state, so that the next prompts correct it.
+        if len(groups) > 1:
+            self._replay_prompts(snapshot, set().union(*groups))
         self._prompt_signatures = prompt_signatures
         return video_segments
 
