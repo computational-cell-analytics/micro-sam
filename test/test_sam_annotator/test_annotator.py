@@ -21,7 +21,7 @@ from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
         ((3, 2048, 1024), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
         ((768, 768), 2, [], None, None),
         ((4, 128, 2048), 3, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
-        ((2048, 2048), 2, ["--tile_shape", "420", "420", "--overlap", "64", "64"], (420, 420), (64, 64)),
+        ((2048, 2048), 2, ["--tile_shape", "416", "416", "--overlap", "64", "64"], (416, 416), (64, 64)),
     ],
 )
 def test_cli_annotator_default_tiling(
