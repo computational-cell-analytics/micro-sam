@@ -1,9 +1,11 @@
 """Plots for Figure 2 of the micro-sam2 paper.
 
 The figure compares 2d automatic and interactive instance segmentation of micro-sam2 (hvit_l) with the baselines.
+micro-sam2 segments automatically with its Hiera-U decoder (AIS), with the parameters of its grid search.
 The script writes these plots to 'figures/figure2/<automatic|interactive>/<quantitative|qualitative>':
 - 'automatic_2d': the mSA of each method per modality, for the in-domain and the out-of-domain datasets.
-- 'interactive_2d': the mSA over the correction iterations, with a point or a box as the first prompt.
+- 'interactive_2d': the mean IoU per object over the correction iterations, with a point or a box as the first
+  prompt.
 - 'automatic_2d_qualitative': one test image per modality and domain, with the reference and the predictions.
 - 'interactive_2d_qualitative': the crops of one object per modality and domain, segmented from one prompt.
 - 'figure_2' (in 'figures/final'): the four plots in one figure, as panels a to d.
@@ -14,9 +16,11 @@ Usage:
     python plots_for_figure2.py --only automatic_2d_qualitative interactive_2d_qualitative
 
 The inputs are:
-- RESULTS_CSV and INTERACTIVE_CSV: the scores from the scripts in 'finetuning/v2/evaluation'.
+- RESULTS_CSV and INTERACTIVE_CSV: the final scores, collected by 'hiera_u/collect_figure2_results.py'.
 - QUALITATIVE_PREDICTIONS: the predictions for the automatic qualitative plot. To make them, write the script with
   '--write_prediction_script run.sh' and run it on a GPU node.
+- HIERA_U_PREDICTIONS: the predictions of micro-sam2 for the automatic qualitative plot, and their images and
+  labels, from 'hiera_u/predict_figure2_samples.py' (also in the script of '--write_prediction_script').
 - SINGLE_PROMPT_RUNS: the single-prompt predictions for the interactive qualitative plot, from
   'run_posthoc_scripts.py first_prompt'.
 
@@ -55,11 +59,12 @@ SMALL_FONT_SIZE = MAX_FONT_SIZE - 0.5
 
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-RESULTS_CSV = os.path.join(ROOT, "figures", "cells_automatic_segmentation_2d_results.csv")
-INTERACTIVE_CSV = os.path.join(ROOT, "figures", "cells_interactive_segmentation_2d_results.csv")
+RESULTS_CSV = os.path.join(ROOT, "hiera_u", "cells_automatic_segmentation_2d_results.csv")
+INTERACTIVE_CSV = os.path.join(ROOT, "hiera_u", "cells_interactive_segmentation_2d_results.csv")
 OUTPUT_DIR = os.path.join(ROOT, "figures", "figure2")
 EXPERIMENTS = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments"
 QUALITATIVE_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_2d", "out")
+HIERA_U_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_2d", "out_hiera_u")
 SINGLE_PROMPT_RUNS = os.path.join(EXPERIMENTS, "qualitative_single_prompt_{dataset}")
 EVALUATION = os.path.join(ROOT, "..", "..", "..", "..", "finetuning", "v2", "evaluation")
 
@@ -75,7 +80,7 @@ METHODS = {
     "CellposeSAM": ("cellpose", ("cpsam",), None),
     "CellViT++": ("cellvitpp", ("sam_h_x40_amp",), None),
     "SAM3": ("sam3", ("sam3.1",), None),
-    "micro-sam2": ("micro-sam2", ("hvit_l",), "apg"),
+    "micro-sam2": ("micro-sam2", ("hvit_l",), "ais"),
 }
 
 PANELS = {
@@ -101,8 +106,8 @@ PANEL_METHODS = {
     ],
 }
 
-# micro-sam shows only AIS, its default mode, in the automatic plot.
-FIGURE_MODES = {"micro-sam": "ais"}
+# micro-sam shows only AIS, its default mode, in the automatic plot. The final results of micro-sam2 are AIS only.
+FIGURE_MODES = {"micro-sam": "ais", "micro-sam2": "ais"}
 
 MODES = ["ais", "apg"]
 MODE_METHODS = ["micro-sam", "micro-sam2"]
@@ -153,6 +158,13 @@ VALUE_STEP = 0.05
 VALUE_ROOM = 0.01
 # The room for the mean rank after the longest bar, and the number of bars that show their mean rank.
 RANK_ROOM = 0.1
+# The value and the rank of a bar may reach into the gap to the next panel, up to LABEL_CLEARANCE inches before it.
+# After the last panel they may pass the end of the axis by LABEL_OVERHANG inches.
+LABEL_CLEARANCE = 0.05
+LABEL_OVERHANG = 0.05
+
+# The Nature figure guide asks to avoid background gridlines, so the plots have none.
+GRID_LINES = False
 
 BAR_HEIGHT = 0.72
 FOUNDATION_MODELS = {"SAM", "SAM2", "SAM3"}
@@ -370,7 +382,8 @@ def plot_domain(ax, results, domain, methods, value_max, positions, tick_step, r
     ax.set_xlim(0, value_max)
     ax.set_xticks(np.arange(0, value_max + 1e-6, tick_step))
     ax.xaxis.set_major_formatter(tick_formatter(tick_step))
-    ax.grid(axis="x", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
+    if GRID_LINES:
+        ax.grid(axis="x", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
     ax.set_axisbelow(True)
     ax.tick_params(axis="y", length=0)
     ax.tick_params(axis="x", labelsize=MAX_FONT_SIZE)
@@ -398,6 +411,8 @@ TICK_WIDTH = 0.3
 NOT_APPLICABLE_COLOR = "#f7f7f7"
 NOT_APPLICABLE_TEXT_COLOR = "#717171"
 SCORE_LABEL = "Mean segmentation accuracy ↑"
+# The interactive runs are scored per object: the IoU of each mask with its own object, averaged over the objects.
+INTERACTIVE_SCORE_LABEL = "Mean IoU ↑"
 SUB_BAR_TINT = 0.55
 # The tint of the sub-bars of single modes, in place of SUB_BAR_TINT, e.g. one tint per model size.
 MODE_TINTS = {}
@@ -463,6 +478,18 @@ def draw_title(fig, left, right, y, title):
     )
 
 
+def value_label_width(fig, ranks):
+    """Return the width of the value of a bar, with its mean rank if 'ranks', in inches."""
+    renderer = fig.canvas.get_renderer()
+    width = 0.0
+    for label in ["0.000"] + (["(0.0)"] if ranks else []):
+        text = fig.text(0, 0, label, fontsize=SMALL_FONT_SIZE)
+        width += text.get_window_extent(renderer).width / fig.dpi
+        text.remove()
+    # The rank stands 1.5 points after the value.
+    return width + (1.5 / 72 if ranks else 0)
+
+
 def plot_row(
     fig, results, cells, methods, panels, starred, bottom, height, n_columns, scope, right_margin, grid, title_line,
     ranks, group_gap,
@@ -506,7 +533,17 @@ def plot_row(
         shared = shared[shared["method"].isin(shown)]
         highest = shared.groupby(["modality", "domain", "method", "mode"])["score"].mean().max()
         room = VALUE_ROOM + (RANK_ROOM if ranks else 0)
-        value_max = np.ceil(round((highest + room) / VALUE_STEP, 6)) * VALUE_STEP
+        # The axis is long enough for the labels of the longest bar of every panel: a label starts 0.01 after its
+        # bar and may leave its panel by 'overhang' inches.
+        needed = highest + room
+        text_width = value_label_width(fig, ranks)
+        for modality, longest in shared.groupby(["modality", "domain", "method", "mode"])["score"].mean().groupby(
+            "modality"
+        ).max().items():
+            is_last = scope.index(modality) == n_columns - 1
+            overhang = LABEL_OVERHANG if is_last else gap - LABEL_CLEARANCE
+            needed = max(needed, (longest + 0.01) / (1 - max(text_width - overhang, 0) / width))
+        value_max = np.ceil(round(needed / VALUE_STEP, 6)) * VALUE_STEP
         left = label_width + column * (width + gap)
         ax = fig.add_axes([
             left / FIGURE_WIDTH, bottom / height_of(fig), width / FIGURE_WIDTH, height / height_of(fig),
@@ -663,7 +700,7 @@ INTERACTIVE_METHODS = {
 PROMPT_NAMES = {"box": "Box", "point": "Point"}
 
 
-def load_interactive(category, structure, datasets, path=INTERACTIVE_CSV, methods=None, metric="msa"):
+def load_interactive(category, structure, datasets, path=INTERACTIVE_CSV, methods=None, metric="miou"):
     """Load the scores of the interactive methods for one modality, per dataset, first prompt and iteration.
 
     Args:
@@ -893,7 +930,8 @@ def plot_interactive_by_domain(
             if not pending:
                 ax.set_yticks(np.arange(first_tick(low, step), high + 1e-6, step))
                 ax.yaxis.set_major_formatter(tick_formatter(step))
-            ax.grid(axis="y", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
+            if GRID_LINES:
+                ax.grid(axis="y", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
             ax.set_axisbelow(True)
             if in_shared_row:
                 shared_axes.append((ax, step))
@@ -918,8 +956,11 @@ def plot_interactive_by_domain(
             axis_low = min(ax.get_ylim()[0] for ax, _ in shared_axes)
             axis_top = max(ax.get_ylim()[1] for ax, _ in shared_axes)
             for ax, step in shared_axes:
+                # A raised axis gets wider tick steps, so that the tick labels do not crowd.
+                step = next(s for s in INTERACTIVE_TICK_STEPS if s >= step and (axis_top - axis_low) / s <= MAX_TICKS)
                 ax.set_ylim(axis_low, axis_top)
-                ax.set_yticks(np.arange(first_tick(axis_low, step), axis_top - 0.5 * step + 1e-6, step))
+                ax.yaxis.set_major_formatter(tick_formatter(step))
+                set_raised_ticks(ax, axis_low, axis_top, step)
         x = (FIGURE_WIDTH - right_margin + INTERACTIVE_DOMAIN_OFFSET) / FIGURE_WIDTH
         low, high = (bottom + 0.05) / height, (bottom + panel_height - 0.05) / height
         fig.add_artist(plt.Line2D([x, x], [low, high], color=GROUP_COLOR, linewidth=0.6))
@@ -937,7 +978,9 @@ def plot_interactive_by_domain(
             -OWN_LABEL_OFFSET / (lower.width * FIGURE_WIDTH), ((upper.y1 + lower.y0) / 2 - lower.y0) / lower.height
         )
         add_score_arrow(ax, ax.yaxis.label, score_labels[name][-1], fontsize=MAX_FONT_SIZE)
-    middle = 0.5 * (height - LEGEND_HEIGHT) / height
+    # The shared score label is centered on the panels, from the top of the first row to the bottom of the last.
+    boxes = [ax.get_position() for ax in fig.axes]
+    middle = (max(box.y1 for box in boxes) + min(box.y0 for box in boxes)) / 2
     score_x = INTERACTIVE_SCORE_X if score_gap is None else grid[0] - score_gap
     score = fig.text(
         score_x / FIGURE_WIDTH, middle, shared_label[:-2], rotation=90, ha="left", va="center", fontsize=MAX_FONT_SIZE,
@@ -990,6 +1033,17 @@ def add_panel_legend(ax, methods, starred, left=False, wide=False):
     return legend
 
 
+def set_raised_ticks(ax, low, top, step):
+    """Set the value ticks of 'step' on an axis raised to 'top' for the legend.
+
+    The scores are at most 1, so the ticks and the axis line end there, also where the panel reaches higher.
+    """
+    ticks = np.arange(first_tick(low, step), top - 0.5 * step + 1e-6, step)
+    ax.set_yticks(ticks[ticks <= 1 + 1e-6])
+    if top > 1:
+        ax.spines["left"].set_bounds(low, 1)
+
+
 def make_room_above(ax, legend, highest, step):
     """Raise the top of the value axis until the highest point 'highest' stays under the legend.
 
@@ -999,13 +1053,16 @@ def make_room_above(ax, legend, highest, step):
     fig.canvas.draw()
     box = legend.get_window_extent().transformed(ax.transAxes.inverted())
     low, high = ax.get_ylim()
-    # Leave a small gap under the legend.
-    share = box.y0 - 0.03
+    # Leave a small gap under the legend, which holds the markers of the highest curve in a low panel.
+    axis_height = ax.get_window_extent().height / fig.dpi
+    share = box.y0 - max(0.03, 0.07 / axis_height)
     top = low + (highest - low) / share
     if top > high:
         top = np.ceil(round(top / AXIS_PRECISION, 6)) * AXIS_PRECISION
+        step = next(s for s in INTERACTIVE_TICK_STEPS if s >= step and (top - low) / s <= MAX_TICKS)
         ax.set_ylim(low, top)
-        ax.set_yticks(np.arange(first_tick(low, step), top - 0.5 * step + 1e-6, step))
+        set_raised_ticks(ax, low, top, step)
+        ax.yaxis.set_major_formatter(tick_formatter(step))
 
 
 def save_figure(fig, name, kind, style="quantitative", dpi=None):
@@ -1098,7 +1155,7 @@ AUTOMATIC_QUALITATIVE = [
     ("vicar", 47, "label_free_cells", "ID"),
     ("yeastsam", 42, "label_free_cells", "OOD"),
     ("tissuenet", 1151, "fluorescence_cells", "ID"),
-    ("hpa", 1, "fluorescence_cells", "OOD"),
+    ("hpa", 7, "fluorescence_cells", "OOD"),
     ("cellbindb", 10, "fluorescence_nuclei", "ID"),
     ("arvidsson", 9, "fluorescence_nuclei", "OOD"),
     ("cpm17", 2, "histopathology_nuclei", "ID"),
@@ -1106,7 +1163,10 @@ AUTOMATIC_QUALITATIVE = [
 ]
 
 QUALITATIVE_METHODS = ["CellposeSAM", "micro-sam2"]
-PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "micro-sam2": "microsam2_apg"}
+PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "micro-sam2": "microsam2_hiera_u"}
+# The files that are not in QUALITATIVE_PREDICTIONS: the prediction of micro-sam2, and the image and the labels of
+# the final evaluation protocol that it was made and scored with.
+PREDICTION_FOLDERS = {name: HIERA_U_PREDICTIONS for name in ("image", "labels", "microsam2_hiera_u")}
 
 # The layout of the automatic qualitative plot, in inches.
 QUALITATIVE_LABEL_WIDTH = 0.2
@@ -1131,12 +1191,14 @@ REFERENCE_NAME = "Reference"
 
 def load_segmentation(dataset, sample, name):
     """Return the labels ('labels') or the prediction of a method (see PREDICTION_NAMES) of a sample."""
-    return tifffile.imread(os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"{name}_{sample}.tif"))
+    folder = PREDICTION_FOLDERS.get(name, QUALITATIVE_PREDICTIONS)
+    return tifffile.imread(os.path.join(folder, dataset, f"{name}_{sample}.tif"))
 
 
 def load_image(dataset, sample):
     """Return the image of a sample as RGB in [0, 1]."""
-    image = tifffile.imread(os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"image_{sample}.tif"))
+    folder = PREDICTION_FOLDERS.get("image", QUALITATIVE_PREDICTIONS)
+    image = tifffile.imread(os.path.join(folder, dataset, f"image_{sample}.tif"))
     return to_rgb(image, load_segmentation(dataset, sample, "labels").shape, dataset in RED_TO_MAGENTA)
 
 
@@ -1292,23 +1354,18 @@ def plot_automatic_qualitative(methods_of, region=None, aspect=1.0, grid=None, s
 def write_prediction_script(path):
     """Write the shell script that makes the predictions for the automatic qualitative plot."""
     python = "micromamba run -n super python"
-    args = {
-        "CellposeSAM": "evaluate_automatic_baselines.py --method cellpose -m cpsam",
-        "micro-sam2": (
-            "evaluate_automatic_segmentation.py -m hvit_l --mode apg --skip_tuning "
-            "-c /user/archit/u12090/.cache/micro_sam/models/hvit_l_cells_decoder "
-            "--interactive_checkpoint /user/archit/u12090/.cache/micro_sam/models/hvit_l_cells"
-        ),
-    }
+    args = {"CellposeSAM": "evaluate_automatic_baselines.py --method cellpose -m cpsam"}
     lines = ["#!/bin/bash", "export HF_HUB_OFFLINE=1", f"cd {os.path.abspath(EVALUATION)}"]
     experiments = os.path.join(os.path.dirname(QUALITATIVE_PREDICTIONS), "experiments")
     for dataset, sample, modality, *_ in AUTOMATIC_QUALITATIVE:
         env = f"SAMPLES={sample} OUT_DIR={os.path.join(QUALITATIVE_PREDICTIONS, dataset)}"
-        for method in [method for method in PANEL_METHODS[modality] if method in QUALITATIVE_METHODS]:
+        for method in [method for method in PANEL_METHODS[modality] if method in args]:
             lines.append(
                 f"{env} {python} {os.path.join(ROOT, 'run_posthoc_scripts.py')} predict_samples "
                 f"{PREDICTION_NAMES[method]} {args[method]} -d {dataset} -e {experiments}"
             )
+    # micro-sam2: the Hiera-U decoder of the final tests, on all images in one run.
+    lines.append(f"{python} {os.path.join(ROOT, 'hiera_u', 'predict_figure2_samples.py')} {HIERA_U_PREDICTIONS}")
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"Wrote {len(lines) - 3} prediction runs to '{path}'.")
@@ -1542,7 +1599,8 @@ def check_inputs(names):
     if "automatic_2d_qualitative" in names:
         for dataset, sample, *_ in AUTOMATIC_QUALITATIVE:
             paths += [
-                os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"{name}_{sample}.tif") for name in ["image", "labels"]
+                os.path.join(PREDICTION_FOLDERS.get(name, QUALITATIVE_PREDICTIONS), dataset, f"{name}_{sample}.tif")
+                for name in ["image", "labels", *PREDICTION_NAMES.values()]
             ]
     if "interactive_2d_qualitative" in names:
         paths += [
@@ -1618,6 +1676,7 @@ def make_plot(name, region=None, compact=False):
         }
         return plot_interactive_by_domain(
             results, modalities, titles, region=region,
+            score_labels={modality: INTERACTIVE_SCORE_LABEL for modality in modalities},
             panel_height=COMBINED_PANEL_HEIGHT if compact else PANEL_HEIGHT,
             legend_panel=("OOD", "histopathology_nuclei"), grid=COMBINED_GRID if compact else None,
             title_line=compact, shared_rows=True, show_titles=not compact, score_gap=0.32 if compact else None,

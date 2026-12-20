@@ -9,12 +9,12 @@ The figure compares 3d automatic and interactive segmentation of EM mitochondria
 - 'interactive_3d': the score over the correction iterations, with a point or a box as the first prompt.
 - 'interactive_3d_qualitative': two mitochondria volumes (in and out of domain) and one nucleus volume (in domain),
   two objects each in 3d, segmented by nnInteractive and micro-sam2 from the first point and the first box, in the
-  layout of panel d of Figure 3. The room of the fourth volume holds panel e: the nuclei that micro-sam2 segments
-  automatically in a FIB-SEM spheroid of the Beghin lab, in 3d and on one slice of the raw.
+  layout of panel d of Figure 3. The room of the fourth volume holds panel e: the cells and nuclei that micro-sam2
+  segments automatically in a FIB-SEM spheroid of the Beghin lab ('spheroid_exploded', see below).
 
 The combined figure 'figure_6' puts the four plots together as panels a-e, as Figure 3, in 'figures/final'.
 
-'spheroid_exploded' (in 'automatic/qualitative') is not yet part of the combined figure: the cells and the nuclei of
+'spheroid_exploded' (in 'automatic/qualitative') is panel e, also saved on its own: the cells and the nuclei of
 the whole FIB-SEM spheroid of the Beghin lab (the export in SPHEROID_SEGMENTATION). On the left one slice of the raw
 and below it the same slice with its cells and the outlines of its nuclei; on the right the exploded view in the
 studio, the cells translucent and each nucleus solid inside its cell, with the rectangle of the slice around them.
@@ -27,8 +27,7 @@ Usage:
     python plots_for_figure6.py --only figure_6
     python plots_for_figure6.py --render spheroid_exploded  # on a GPU node, then --only spheroid_exploded
 
-The inputs are the EM organelle tables in 'figures', see 'collect_em_organelle_results.py' and
-'collect_em_interactive_results.py' in the control folder of the baselines_2d experiment, and the regions,
+The inputs are the final EM organelle tables in 'hiera_u', see 'hiera_u/collect_figure6_results.py', and the regions,
 predictions and renders of 'predict_region.py' and 'render_regions.py' in QUALITATIVE.
 """
 
@@ -48,6 +47,8 @@ from plot_style import set_style
 ROOT = os.path.dirname(os.path.abspath(__file__))
 FIGURES = os.path.join(ROOT, "figures")
 OUTPUT_DIR = os.path.join(FIGURES, "figure6")
+# The final tables, collected by 'hiera_u/collect_figure6_results.py'.
+RESULTS = os.path.join(ROOT, "hiera_u")
 QUALITATIVE = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments/qualitative_em"
 
 # The (results table, interactive table, structure, title) of each organelle. Both plots show the datasets of
@@ -64,13 +65,13 @@ PANELS = {
 }
 SCORE_LABEL = "Mean segmentation accuracy ↑"
 
-# The 'method', 'model' and 'mode' values of each automatic method in the 3d results. micro-sam shows AIS, its
-# default mode (see fig2.FIGURE_MODES), and micro-sam2 AIS and APG.
+# The 'method', 'model' and 'mode' values of each automatic method in the 3d results. micro-sam and micro-sam2 (the
+# Hiera-U decoders) run in AIS mode.
 METHODS = {
     "MitoNet": ("mitonet", ("MitoNet_v1",), None),
     "NucleoNet": ("nucleonet", ("NucleoNet_base_v2",), None),
-    "micro-sam": ("micro-sam", ("vit_l_em_organelles",), "apg"),
-    "micro-sam2": ("micro-sam2", ("hvit_s",), "apg"),
+    "micro-sam": ("micro-sam", ("vit_l_em_organelles",), "ais"),
+    "micro-sam2": ("micro-sam2", ("hvit_s",), "ais"),
 }
 PANEL_METHODS = {
     "em_mito": ["MitoNet", "micro-sam", "micro-sam2"],
@@ -93,6 +94,11 @@ INTERACTIVE_METHODS = {
 }
 
 AUTOMATIC_ROWS = [["em_mito", "em_nuclei"]]
+# The font size of the small legend of the interactive plot, in points.
+INTERACTIVE_LEGEND_FONT_SIZE = 6
+# The height of a bar row of the automatic plot in the combined figure, in inches. With one bar per method the panels
+# have four rows, and the rows of Figure 3 (fig2.FIGURE_ROW_HEIGHT) would make them lower than their domain names.
+COMBINED_ROW_HEIGHT = 0.15
 
 
 # The six in-domain and six out-of-domain datasets of each organelle (user, 2026-11-05 and 2026-11-06). They set the
@@ -131,8 +137,6 @@ POOLED = {
     ],
     "cmito": ["cmito_l1", "cmito_l2", "cmito_l3", "cmito_adult", "cmito_dauer"],
 }
-# The interactive evaluation scores at most this many crops of a 3d dataset (INTERACTIVE_MAX_CROPS_3D in common.py).
-INTERACTIVE_MAX_CROPS = 8
 
 
 def panel_datasets(name):
@@ -140,11 +144,19 @@ def panel_datasets(name):
     return PANEL_DATASETS[name]
 
 
-def crop_counts(name, interactive=False):
+def crop_counts(name):
     """Return the number of scored crops of each dataset of an organelle, from its automatic table."""
-    table = pd.read_csv(os.path.join(FIGURES, PANELS[name][0])).drop_duplicates("dataset")
-    counts = dict(zip(table["dataset"], table["n_samples"]))
-    return {d: min(n, INTERACTIVE_MAX_CROPS) for d, n in counts.items()} if interactive else counts
+    table = pd.read_csv(os.path.join(RESULTS, PANELS[name][0])).drop_duplicates("dataset")
+    return dict(zip(table["dataset"], table["n_samples"]))
+
+
+def object_counts(name):
+    """Return the number of scored objects of each dataset of an organelle, from its interactive table.
+
+    The interactive runs are scored per object, so the objects weight the sub-volumes of a pooled dataset.
+    """
+    table = pd.read_csv(os.path.join(RESULTS, PANELS[name][1])).drop_duplicates("dataset")
+    return dict(zip(table["dataset"], table["n_objects"]))
 
 
 def pool(results, counts):
@@ -170,20 +182,20 @@ def pool(results, counts):
 
 
 def plot_automatic(region=None, compact=False):
-    """Plot the automatic results of both organelles, with micro-sam2 in AIS and APG.
+    """Plot the automatic results of both organelles.
 
     With 'compact', the plot uses the sizes of the combined figure, as in plots_for_figure3.py.
     """
     results = {}
     for name, (table, _, structure, _) in PANELS.items():
         rows = pool(
-            fig2.load_modes("EM", structure, path=os.path.join(FIGURES, table), methods=METHODS), crop_counts(name)
+            fig2.load_modes("EM", structure, path=os.path.join(RESULTS, table), methods=METHODS), crop_counts(name)
         )
         results[name] = fig2.one_mode(fig2.select_datasets(rows, panel_datasets(name)), fig2.FIGURE_MODES)
     panels = {name: (title, SCORE_LABEL, PANEL_METHODS[name]) for name, (_, _, _, title) in PANELS.items()}
     return fig2.plot_automatic(
         results, AUTOMATIC_ROWS, panels, STARRED_METHODS, domain_offset=0.27, ranks=True, region=region,
-        row_height=fig2.FIGURE_ROW_HEIGHT if compact else fig2.BAR_ROW_HEIGHT,
+        row_height=COMBINED_ROW_HEIGHT if compact else fig2.BAR_ROW_HEIGHT,
         grid=fig3.COMBINED_GRID if compact else None, title_line=compact,
         group_gap=fig2.COMBINED_GROUP_GAP if compact else fig2.GROUP_GAP,
         row_gap=fig2.COMBINED_ROW_GAP if compact else None,
@@ -193,22 +205,25 @@ def plot_automatic(region=None, compact=False):
 def plot_interactive(region=None, compact=False):
     """Plot the interactive results of both organelles over the correction iterations.
 
-    The legend spans the out-of-domain mitochondria panel in two rows (user, 2026-11-10); its curves stay low. The value
-    axes end at 1, the highest mSA: the shared row would otherwise be raised over the nucleus curves for the legend.
+    The interactive runs are scored per object, so both organelles show the mean IoU (fig2.INTERACTIVE_SCORE_LABEL).
+    The legend stands small in the lower right corner of the in-domain nucleus panel, under the curves of its box
+    half, where the panel is free (user, 2026-12-20). The value axes end at 1, the highest IoU.
     """
     results = {}
     for name, (_, table, structure, _) in PANELS.items():
         datasets = panel_datasets(name)
         members = [m for d in sum(datasets.values(), []) for m in POOLED.get(d, [d])]
         rows = fig2.load_interactive(
-            "EM", structure, {"all": members}, path=os.path.join(FIGURES, table), methods=INTERACTIVE_METHODS,
+            "EM", structure, {"all": members}, path=os.path.join(RESULTS, table), methods=INTERACTIVE_METHODS,
         )
-        rows = pool(rows, crop_counts(name, interactive=True))
+        rows = pool(rows, object_counts(name))
         results[name] = fig2.select_datasets(rows, datasets).dropna(subset=["score"])
     titles = {name: title for name, (_, _, _, title) in PANELS.items()}
+    score_labels = {name: fig2.INTERACTIVE_SCORE_LABEL for name in PANELS}
     fig = fig2.plot_interactive_by_domain(
         results, list(PANELS), titles, INTERACTIVE_STARRED_METHODS, methods=INTERACTIVE_METHODS,
-        legend_panel=("OOD", "em_mito"), legend_wide=True, shared_rows=True, prompts_on_top=compact, region=region,
+        score_labels=score_labels,
+        shared_rows=True, prompts_on_top=compact, region=region,
         panel_height=fig2.COMBINED_PANEL_HEIGHT if compact else fig2.PANEL_HEIGHT,
         grid=fig3.COMBINED_GRID if compact else None, title_line=compact, show_titles=not compact,
         score_gap=0.32 if compact else None, row_gap=fig2.COMBINED_ROW_GAP if compact else None,
@@ -220,12 +235,37 @@ def plot_interactive(region=None, compact=False):
             ticks = ax.get_yticks()
             ax.set_ylim(low, 1)
             ax.set_yticks(ticks[ticks <= 1 + 1e-6])
+    # The in-domain nucleus panel is the upper right one.
+    panel = max(fig.axes, key=lambda ax: (round(ax.get_position().y0, 3), ax.get_position().x0))
+    legend = fig2.add_panel_legend(panel, list(INTERACTIVE_METHODS), INTERACTIVE_STARRED_METHODS)
+    # The prompt names stand at the bottom of the panels of the plot on its own, so the legend stays above them.
+    legend.set_bbox_to_anchor((0.995, 0.03 if compact else 0.09), transform=panel.transAxes)
+    for text in legend.get_texts():
+        text.set_fontsize(INTERACTIVE_LEGEND_FONT_SIZE)
+    # The row of the legend gets a lower value axis where the legend would reach the curves of the box half.
+    figure = fig.figure if getattr(fig, "figure", None) is not None else fig
+    figure.canvas.draw()
+    share = legend.get_window_extent().transformed(panel.transAxes.inverted()).y1 + 0.04
+    rows = results["em_nuclei"]
+    rows = rows[(rows["domain"] == "ID") & (rows["prompt"] == "box")]
+    lowest = rows.groupby(["method", "iteration"])["score"].mean().min()
+    low, high = panel.get_ylim()
+    if low + share * (high - low) > lowest:
+        low = np.floor((lowest - share * high) / (1 - share) / fig2.AXIS_PRECISION) * fig2.AXIS_PRECISION
+        row = [ax for ax in fig.axes if abs(ax.get_position().y0 - panel.get_position().y0) < 1e-6]
+        for ax in row:
+            ticks = ax.get_yticks()
+            step = ticks[1] - ticks[0]
+            ax.set_ylim(low, high)
+            ax.set_yticks(np.arange(np.ceil(low / step - 1e-6) * step, ticks[-1] + 1e-6, step))
     return fig
 
 
 # The region of each organelle in the qualitative plot: (dataset, domain, the micro-sam2 prediction, the baseline).
 # micro-sam2 tiles the mitochondria into 384x384 tiles with a halo of 64, which gives them the scale of the test
 # crops, and does not tile the nuclei, which are large in a slice already (user, 2026-11-01). micro-sam is left out.
+# The renders and their scores are the ones of the earlier micro-sam2 decoders in APG mode, not of the Hiera-U
+# decoders of panel a.
 AUTOMATIC_QUALITATIVE = {
     "em_mito": ("cmito_l2", "OOD", "microsam2_apg_t384h64", "MitoNet"),
     "em_nuclei": ("cellmap_nucleus", "ID", "microsam2_apg", "NucleoNet"),
@@ -284,8 +324,8 @@ def label_panel(ax, name):
 def plot_automatic_qualitative(region=None):
     """Plot a column per organelle with the panels of its region in two rows, in the panel size of Figure 3.
 
-    The upper row has the region in 3d with its xy, xz and yz planes, and the reference objects; the lower row the
-    objects of the baseline and of micro-sam2, at the scale of the reference.
+    The upper row has the region as a block in the studio with its xy, xz and yz planes, and the reference objects;
+    the lower row the objects of the baseline and of micro-sam2, at the scale of the reference.
     """
     starts, column_width = fig2.column_grid(fig3.COMBINED_IMAGE_GRID, len(AUTOMATIC_QUALITATIVE))
     gap = fig3.QUALITATIVE_GAP
@@ -295,9 +335,10 @@ def plot_automatic_qualitative(region=None):
     fig = fig2.new_figure(height, region)
     upper, lower = size + gap, 0.0
     for start, (dataset, domain, prediction, baseline) in zip(starts, AUTOMATIC_QUALITATIVE.values()):
-        volume = load_region_render(dataset, "volume")
+        # The region as a block in the studio, as the volumes of Figure 3 ('hiera_u/render_figure6_volumes.py').
+        volume = load_region_render(dataset, "volume_studio")
         volume_width = fig3.PLANE_SPLIT * width
-        fig3.render_axes(fig, start, upper, volume_width, size, fig3.trim([volume], fig3.TRACING_PAD)[0], framed=False)
+        fig3.render_axes(fig, start, upper, volume_width, size, volume)
         fig3.plot_planes(
             fig, start + volume_width + gap, upper, width - volume_width - gap, size, dataset, None,
             volume=region_planes(dataset),
@@ -336,14 +377,8 @@ INTERACTIVE_QUALITATIVE = {
     "em_nuclei": [("fafb_nuclei", 19, (10, 15), "ID")],
 }
 # The out-of-domain nucleus block of the interactive qualitative plot gives its room to panel e (user, 2026-11-10):
-# the nuclei that micro-sam2 segments automatically in a FIB-SEM spheroid of the Beghin lab, which has no reference.
-# The renders are from 'render_section' in 'explore_beghin_em_data.py': the 3d nuclei with the outline of one slice,
-# and the nuclei that cross the slice, cut at it and standing on its raw. 'layout.json' holds the corners of both.
-SPHEROID_RENDERS = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "user_study", "v2", "beghin_lab", "renders",
-    "section",
-)
-SPHEROID_GAP = 0.08
+# the cells and nuclei that micro-sam2 segments automatically in a FIB-SEM spheroid of the Beghin lab, which has no
+# reference, as the exploded view of 'draw_spheroid_exploded'.
 # The distance of the panel letter left of the images, in inches.
 SPHEROID_LETTER_OFFSET = 0.1
 INTERACTIVE_PAIRS = os.path.join(QUALITATIVE, "interactive")
@@ -403,53 +438,27 @@ def tracing_layout(compact):
 
 
 def plot_spheroid(fig, compact):
-    """Plot panel e in the room of the second block of the nucleus column: the 3d nuclei of the spheroid with the
-    outline of a slice, and the nuclei of the slice on its raw, joined by lines from the right corners of the outline
-    to the top and the bottom corner of the slice, like a pyramid."""
-    import json
-    from matplotlib.patches import ConnectionPatch, Polygon
-
-    layout = json.load(open(os.path.join(SPHEROID_RENDERS, "layout.json")))
-    studio, studio_offset = crop_white(load_rgb(os.path.join(SPHEROID_RENDERS, "section_studio.png")))
-    section, section_offset = crop_white(load_rgb(os.path.join(SPHEROID_RENDERS, "section_nuclei_on_raw.png")))
-    outline = np.array(layout["studio"]["plane_outline"]) - studio_offset
-    corners = np.array(layout["section"]["card_corners"]) - section_offset
-
+    """Plot panel e in the room of the second block of the nucleus column: the exploded spheroid of the Beghin lab
+    with its cells and nuclei (see 'draw_spheroid_exploded'), as large as the room allows (user, 2026-12-20; before,
+    the panel showed the nuclei alone, from SPHEROID_RENDERS)."""
     height = fig2.height_of(fig)
     header = fig2.ZOOM_HEADER_NO_TITLES if compact else fig2.ZOOM_HEADER
     left, column_width, row_height = tracing_layout(compact)
     top = height - header - fig2.ZOOM_CAPTION - row_height - fig2.ZOOM_DOMAIN_GAP
     bottom = top - row_height
     x = left + fig3.TRACING_LABEL_WIDTH
-    # Both images also take most of the gap above the block (user, 2026-11-10: a bit bigger), unless they would be
-    # wider than the column.
-    ratios = [image.shape[1] / image.shape[0] for image in (studio, section)]
+    # The drawing also takes most of the gap above the block, unless it would be wider than the column.
     room = row_height + fig2.ZOOM_DOMAIN_GAP - 0.02
-    image_height = min(room, (left + column_width - x - SPHEROID_GAP) / sum(ratios))
-    widths = [image_height * ratio for ratio in ratios]
-    y = bottom + (room - image_height) / 2
-
-    def axes_at(x0, width):
-        ax = fig.add_axes([x0 / fig2.FIGURE_WIDTH, y / height, width / fig2.FIGURE_WIDTH, image_height / height])
-        ax.axis("off")
-        return ax
-
-    ax_studio = axes_at(x, widths[0])
-    ax_section = axes_at(x + widths[0] + SPHEROID_GAP, widths[1])
-    ax_studio.imshow(studio)
-    ax_section.imshow(section)
-    ax_studio.add_patch(Polygon(outline, closed=True, fill=False, edgecolor=fig3.TEXT_COLOR, lw=0.5, clip_on=False))
-    right = outline[np.argsort(outline[:, 0])[-2:]]
-    upper, lower = right[np.argmin(right[:, 1])], right[np.argmax(right[:, 1])]
-    top_corner, bottom_corner = corners[np.argmin(corners[:, 1])], corners[np.argmax(corners[:, 1])]
-    for point_a, point_b in ((upper, top_corner), (lower, bottom_corner)):
-        fig.add_artist(ConnectionPatch(
-            point_a, point_b, "data", "data", axesA=ax_studio, axesB=ax_section, color=fig3.TEXT_COLOR, lw=0.4,
-        ))
+    scene, _, _, raw, _, _ = load_spheroid_exploded()
+    full_width, full_height, _, _ = spheroid_exploded_size(scene, raw)
+    scale = min(room / full_height, (left + column_width - x) / full_width)
+    width, drawn_height, _, _ = spheroid_exploded_size(scene, raw, scale)
+    y = bottom + (room - drawn_height) / 2
+    draw_spheroid_exploded(fig, x + (left + column_width - x - width) / 2, y, scale)
     # The letter of panel e stands next to the spheroid, without a dataset name or a caption (user, 2026-11-10).
     if compact:
         fig.text(
-            (x - SPHEROID_LETTER_OFFSET) / fig2.FIGURE_WIDTH, (y + image_height) / height, "e", ha="left",
+            (x - SPHEROID_LETTER_OFFSET) / fig2.FIGURE_WIDTH, (y + drawn_height) / height, "e", ha="left",
             va="top", fontsize=fig2.PANEL_LABEL_SIZE, fontweight="bold", color=fig3.TEXT_COLOR,
         )
 
@@ -612,12 +621,10 @@ def render_spheroid_exploded():
         json.dump(layout, f, indent=1)
 
 
-def plot_spheroid_exploded(region=None):
-    """The spheroid alone, from its renders: on the left the raw slice with its index and below it the same slice
-    with its cells and the outlines of its nuclei; on the right the exploded cells with their nuclei in the studio,
-    with the rectangle of the slice around them and a wedge from it to the segmented slice."""
+def load_spheroid_exploded():
+    """Return the images of the exploded spheroid from its renders: the scene in the studio, the mask of its cells,
+    the rectangle of the slice in the scene, the raw slice, the segmented slice and the index of the slice."""
     import json
-    from matplotlib.patches import ConnectionPatch, Rectangle
     with open(os.path.join(SPHEROID_EXPLODED_RENDERS, "layout.json")) as f:
         layout = json.load(f)
     studio = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "studio.png")).astype(float)
@@ -634,18 +641,35 @@ def plot_spheroid_exploded(region=None):
     # with the same corner on top as in the studio.
     raw = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_raw.png"))[::-1, ::-1]
     segmented = load_rgb(os.path.join(SPHEROID_EXPLODED_RENDERS, "slice_cells.png"))[::-1, ::-1]
+    return scene, covered, frame, raw, segmented, layout["slice"]
 
-    studio_height = SPHEROID_STUDIO_WIDTH * scene.shape[0] / scene.shape[1]
+
+def spheroid_exploded_size(scene, raw, scale=1.0):
+    """Return the width and the height of the exploded spheroid drawing in inches, and the size of its slices."""
+    studio_height = scale * SPHEROID_STUDIO_WIDTH * scene.shape[0] / scene.shape[1]
     slice_height = SPHEROID_SLICE_SHARE * studio_height
     slice_width = slice_height * raw.shape[1] / raw.shape[0]
-    total = slice_width + SPHEROID_SLICE_GAP + SPHEROID_STUDIO_WIDTH
-    fig = fig2.new_figure(studio_height, region)
-    left = (fig2.FIGURE_WIDTH - total) / 2
-    stack = (studio_height - 2 * slice_height - SPHEROID_STACK_GAP) / 2
+    total = slice_width + scale * (SPHEROID_SLICE_GAP + SPHEROID_STUDIO_WIDTH)
+    return total, studio_height, slice_width, slice_height
+
+
+def draw_spheroid_exploded(fig, left, bottom, scale=1.0):
+    """Draw the exploded spheroid into 'fig' with its lower left corner at ('left', 'bottom') in inches: on the left
+    the raw slice with its index and below it the same slice with its cells and the outlines of its nuclei; on the
+    right the exploded cells with their nuclei in the studio, with the rectangle of the slice around them and a wedge
+    from it to the segmented slice. 'scale' shrinks the drawing and its lines."""
+    from matplotlib.patches import ConnectionPatch, Rectangle
+    scene, covered, frame, raw, segmented, slice_index = load_spheroid_exploded()
+    total, studio_height, slice_width, slice_height = spheroid_exploded_size(scene, raw, scale)
+    studio_width, slice_gap, stack_gap = (
+        scale * SPHEROID_STUDIO_WIDTH, scale * SPHEROID_SLICE_GAP, scale * SPHEROID_STACK_GAP
+    )
+    figure_height = fig2.height_of(fig)
+    stack = bottom + (studio_height - 2 * slice_height - stack_gap) / 2
 
     def add_image(x, y, width, height, image, zorder):
         ax = fig.add_axes(
-            [x / fig2.FIGURE_WIDTH, y / studio_height, width / fig2.FIGURE_WIDTH, height / studio_height],
+            [x / fig2.FIGURE_WIDTH, y / figure_height, width / fig2.FIGURE_WIDTH, height / figure_height],
             zorder=zorder
         )
         ax.imshow(image)
@@ -654,17 +678,17 @@ def plot_spheroid_exploded(region=None):
         ax.axis("off")
         return ax
 
-    ax_studio = add_image(
-        left + slice_width + SPHEROID_SLICE_GAP, 0, SPHEROID_STUDIO_WIDTH, studio_height, scene, 0
-    )
+    ax_studio = add_image(left + slice_width + slice_gap, bottom, studio_width, studio_height, scene, 0)
     ax_segmented = add_image(left, stack, slice_width, slice_height, segmented, 2)
-    ax_raw = add_image(left, stack + slice_height + SPHEROID_STACK_GAP, slice_width, slice_height, raw, 2)
+    ax_raw = add_image(left, stack + slice_height + stack_gap, slice_width, slice_height, raw, 2)
     height, width = raw.shape[:2]
     for ax in (ax_segmented, ax_raw):
-        ax.add_patch(Rectangle((0, 0), width, height, fill=False, edgecolor=SPHEROID_LINE_COLOR, lw=0.9, clip_on=False))
+        ax.add_patch(Rectangle(
+            (0, 0), width, height, fill=False, edgecolor=SPHEROID_LINE_COLOR, lw=0.9 * scale, clip_on=False
+        ))
     ax_raw.text(
-        0.97, 0.965, f"z = {layout['slice']}", transform=ax_raw.transAxes, ha="right", va="top", fontsize=7,
-        fontstyle="italic", color="white"
+        0.97, 0.965, f"z = {slice_index}", transform=ax_raw.transAxes, ha="right", va="top",
+        fontsize=7 if scale == 1 else 6, fontstyle="italic", color="white"
     )
     # The rectangle of the slice around the cells, as a bold line: its two edges towards the camera in full, the two
     # behind the cells only where no cell covers them. The corner (x0, y0) of the rectangle is in front.
@@ -675,17 +699,25 @@ def plot_spheroid_exploded(region=None):
         hidden = np.zeros(len(points), bool)
         hidden[inside] = covered[rows[inside], columns[inside]]
         points[hidden] = np.nan
-        ax_studio.plot(*points.T, color=SPHEROID_LINE_COLOR, lw=1.4, solid_capstyle="butt", zorder=3)
+        ax_studio.plot(*points.T, color=SPHEROID_LINE_COLOR, lw=1.4 * scale, solid_capstyle="butt", zorder=3)
     for a, b in ((3, 0), (0, 1)):
         ax_studio.plot(
-            *zip(frame[a], frame[b]), color=SPHEROID_LINE_COLOR, lw=1.4, solid_capstyle="round", zorder=3
+            *zip(frame[a], frame[b]), color=SPHEROID_LINE_COLOR, lw=1.4 * scale, solid_capstyle="round", zorder=3
         )
     # The wedge: the two corners of the rectangle towards the slices, to the right corners of the segmented slice.
     for k, corner in ((3, (width, 0)), (0, (width, height))):
         fig.add_artist(ConnectionPatch(
             tuple(frame[k]), corner, "data", "data", axesA=ax_studio, axesB=ax_segmented, color=SPHEROID_LINE_COLOR,
-            lw=0.6, zorder=1
+            lw=0.6 * scale, zorder=1
         ))
+
+
+def plot_spheroid_exploded(region=None):
+    """The exploded spheroid alone, see 'draw_spheroid_exploded'."""
+    scene, _, _, raw, _, _ = load_spheroid_exploded()
+    total, studio_height, _, _ = spheroid_exploded_size(scene, raw)
+    fig = fig2.new_figure(studio_height, region)
+    draw_spheroid_exploded(fig, (fig2.FIGURE_WIDTH - total) / 2, 0)
     return fig
 
 
@@ -697,7 +729,7 @@ PLOTS = {
     "interactive_3d_qualitative": ("interactive", "qualitative", plot_interactive_qualitative),
 }
 COMBINED_NAME = "figure_6"
-# The plots that are not yet part of the combined figure, and the renders behind them.
+# The plots that are also saved on their own, and the renders behind them.
 STANDALONE_PLOTS = {"spheroid_exploded": ("automatic", "qualitative", plot_spheroid_exploded)}
 RENDERS = {"spheroid_exploded": render_spheroid_exploded}
 

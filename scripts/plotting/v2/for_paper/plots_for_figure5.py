@@ -44,8 +44,9 @@ import plots_for_figure2 as fig2
 from plot_style import MAX_FONT_SIZE, METHOD_COLORS, TEXT_COLOR, set_style
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-AUTOMATIC_CSV = os.path.join(ROOT, "figures", "cells_automatic_tracking_results.csv")
-INTERACTIVE_CSV = os.path.join(ROOT, "figures", "cells_interactive_tracking_results.csv")
+# The final tables, collected by 'hiera_u/collect_figure5_results.py': micro-sam2 is the Hiera-U decoder in AIS mode.
+AUTOMATIC_CSV = os.path.join(ROOT, "hiera_u", "cells_automatic_tracking_results.csv")
+INTERACTIVE_CSV = os.path.join(ROOT, "hiera_u", "cells_interactive_tracking_results.csv")
 OUTPUT_DIR = os.path.join(ROOT, "figures", "figure5")
 
 # DET is left out: it stays within 0.02 of TRA everywhere.
@@ -115,11 +116,10 @@ def load_automatic(metric):
         parts = []
         for method, (table_method, model) in AUTOMATIC_METHODS.items():
             part = rows[(rows["method"] == table_method) & (rows["model"] == model)]
-            # Only micro-sam2 shows its two modes; micro-sam shows AIS, its default.
-            mode = part["mode"].fillna("") if method == "micro-sam2" else ""
+            # Every method has one bar: micro-sam and micro-sam2 (the Hiera-U decoder) run in AIS mode.
             parts.append(pd.DataFrame({
                 "dataset": part["dataset"], "domain": part["domain"], "score": part[metric], "method": method,
-                "mode": mode,
+                "mode": "",
             }))
         results[name] = pd.concat(parts, ignore_index=True)
     return results
@@ -142,7 +142,7 @@ def plot_automatic(region=None):
     3D+t out of domain (there is no 3D+t data in domain of micro-sam2), so that the grid has no empty panel.
     """
     methods = list(AUTOMATIC_METHODS)
-    n_bars = {"micro-sam2": 2}
+    n_bars = {}
     y = fig2.method_positions(methods, n_bars, fig2.GROUP_GAP)
     half = np.array([fig2.BAR_HEIGHT * n_bars.get(method, 1) / 2 for method in methods])
     panel_height = ((y + half).max() - (y - half).min() + 0.48) * fig2.BAR_ROW_HEIGHT * AUTOMATIC_SHRINK
@@ -462,7 +462,9 @@ def plot_interactive_qualitative(region=None, right=None, beke=False):
     return fig
 
 
-# One movie per column of panel a, where micro-sam2 has fewer tracking errors than CellposeSAM.
+# One movie per column of panel a, where micro-sam2 has fewer tracking errors than CellposeSAM. The renders and
+# their scores are the ones of the earlier micro-sam2 decoder in APG mode (QUALITATIVE_METHODS), not of the Hiera-U
+# decoder of panel a.
 AUTOMATIC_QUALITATIVE = [
     (
         "DynamicNuclearNet", "3T3_nuc_s2_p1_1c", "DynamicNuclearNet_3T3_nuc_s2_p1_1c_stretch1.4", "ID",
@@ -605,8 +607,9 @@ BEKE_RENDERS = os.path.join(OUTPUT_DIR, "beke")
 BEKE_DOWNSAMPLE = 2
 # The z spacing over the xy spacing: the estimate 6 of the export, for the downsampled volumes.
 BEKE_Z_SCALE = 6 / BEKE_DOWNSAMPLE
-# The tifs have no voxel size, so the panel has no scale bar. Set the xy pixel size in um to draw one.
-BEKE_XY_UM = None
+# The xy pixel size of the downsampled volumes in um, for the scale bar: the tifs have no voxel size, the 0.406 um
+# of the full frames are the value of the Huisken lab scripts (segment_huisken_timelapse.py). None leaves the bar out.
+BEKE_XY_UM = 0.406 * BEKE_DOWNSAMPLE
 BEKE_FIRST_TL, BEKE_TL_STEP, BEKE_MINUTES_PER_TIMEPOINT = 50, 5, 2.5
 # Four time points in steps of 70 minutes (TL50, TL190, TL330, TL470).
 BEKE_TIMEPOINTS = (0, 28, 56, 84)

@@ -49,16 +49,18 @@ METHOD_COLORS = {
 TEXT_COLOR = "#212427"
 
 
-# Nature Methods asks for Arial or Helvetica, and for all text between 5 and 7 pt. Liberation Sans has the letter
-# widths of Arial and an open license; it is read from FONT_DIR when it is there, else DejaVu Sans is used.
-FONT_DIR = os.path.expanduser("~/.local/share/fonts/liberation")
+# Nature Methods asks for Arial or Helvetica, and for all text between 5 and 7 pt. Arial is read from the first of
+# FONT_DIRS (the 'arial*.ttf' files of the 'mscorefonts' package of conda-forge). Liberation Sans, with the letter
+# widths of Arial and an open license, is used when Arial is not there, and DejaVu Sans when both are missing.
+FONT_DIRS = [os.path.expanduser(f"~/.local/share/fonts/{name}") for name in ("arial", "liberation")]
 MAX_FONT_SIZE = 7
 
 
 def set_style():
     """Set the matplotlib style that all plots of the paper share."""
-    for path in glob(os.path.join(FONT_DIR, "*.ttf")):
-        font_manager.fontManager.addfont(path)
+    for font_dir in FONT_DIRS:
+        for path in glob(os.path.join(font_dir, "*.ttf")):
+            font_manager.fontManager.addfont(path)
     available = {font.name for font in font_manager.fontManager.ttflist}
     plt.rcParams.update({
         "font.family": "sans-serif",

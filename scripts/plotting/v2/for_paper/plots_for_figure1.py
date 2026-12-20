@@ -58,8 +58,16 @@ from micro_sam.v2.transforms.labels import DirectedPerObjectBoundaryDistanceTran
 
 
 PNG_DPI = 600
-# the fonts that render the text: Liberation Sans has the widths of Arial (see plot_style.py)
-FONT_DIR = os.path.expanduser("~/.local/share/fonts/liberation")
+# the fonts that render the text: Arial, or Liberation Sans with the widths of Arial without it (see plot_style.py)
+FONT_DIRS = [os.path.expanduser(f"~/.local/share/fonts/{name}") for name in ("arial", "liberation")]
+FONT_FILES = {
+    "arial": ("arial.ttf", "arialbd.ttf"), "liberation": ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"),
+}
+FONT_NAMES = {"arial": "Arial", "liberation": "Liberation Sans"}
+# the first folder that has its fonts
+FONT_DIR = next(
+    (d for d in FONT_DIRS if os.path.exists(os.path.join(d, FONT_FILES[os.path.basename(d)][0]))), FONT_DIRS[-1]
+)
 # the smallest and the largest text in the figure, 5 pt and 7 pt in mm, as Nature Methods asks
 MIN_TEXT, MAX_TEXT = 5 * 25.4 / 72, 7 * 25.4 / 72
 # the layout of the figure in mm
@@ -108,7 +116,7 @@ def fmt(value):
 
 @lru_cache
 def font(bold):
-    name = "LiberationSans-Bold.ttf" if bold else "LiberationSans-Regular.ttf"
+    name = FONT_FILES[os.path.basename(FONT_DIR)][int(bold)]
     return ImageFont.truetype(os.path.join(FONT_DIR, name), 1000)
 
 
@@ -3926,7 +3934,7 @@ def d_fonts():
     for name in os.listdir(FONT_DIR):
         if name.endswith(".ttf"):
             font_manager.fontManager.addfont(os.path.join(FONT_DIR, name))
-    matplotlib.rcParams["font.family"] = "Liberation Sans"
+    matplotlib.rcParams["font.family"] = FONT_NAMES[os.path.basename(FONT_DIR)]
     matplotlib.rcParams["font.size"] = 7
 
 
