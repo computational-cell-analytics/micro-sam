@@ -195,11 +195,11 @@ NORMALIZED = (np.float32(0), np.float32(1))
 def load_hiera_u(device):
     """The segmenter with the SAM2 model and the Hiera-U decoder of HIERA_U_CHECKPOINT."""
     from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.instance_segmentation import get_decoder, get_unisam2_segmentation_generator
+    from micro_sam.v2.instance_segmentation import get_decoder, get_ais_segmenter
     decoder = get_decoder("hvit_t_cells", checkpoint=HIERA_U_CHECKPOINT, device=device)
     print(f"Hiera-U: {HIERA_U_CHECKPOINT}, encoder {decoder.encoder_model_type}")
     model = get_sam2_model(decoder.encoder_model_type, device=device)
-    return get_unisam2_segmentation_generator(decoder, model=model, device=device)
+    return get_ais_segmenter(decoder, model=model, device=device)
 
 
 def load_hiera_u_params():
