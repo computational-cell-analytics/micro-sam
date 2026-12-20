@@ -10,6 +10,7 @@ into instance segmentation maps. Two strategies are provided:
 """
 
 import math
+import inspect
 from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
@@ -31,6 +32,9 @@ MAX_IN_MEMORY_VOXELS = 2 ** 26
 DEFAULT_BLOCK_SHAPES = {2: (1024, 1024), 3: (64, 256, 256)}
 # The halo of 'sparse' covers the distance that a flow particle travels, up to these values (z, in-plane).
 MAX_FLOW_HALO = (16, 128)
+# The parameters that None switches off, see `_resolve_parameters`.
+SPARSE_OPTIONAL = ("spacing", "boundary_weight", "boundary_mask_threshold")
+DENSE_OPTIONAL = ("boundary_weight",)
 
 
 def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
@@ -125,6 +129,24 @@ def watershed_heightmap(
         distances /= ((maximum - minimum) + 1e-9)
     hmap = foreground_weight * (1.0 - np.clip(foreground, 0, 1)) + (1.0 - foreground_weight) * distances
     return np.ascontiguousarray(hmap, dtype="float32")
+
+
+def postprocessing_parameter_names(model_type: str, mode: str, is_volume: bool = False) -> set:
+    """Get the names of the parameters that the post-processing for a mode accepts.
+
+    Args:
+        model_type: The model the prediction comes from, see `default_postprocessing`.
+        mode: 'sparse' (`flow_instance_segmentation`) or 'dense' (`multicut_segmentation`).
+        is_volume: Whether the prediction is a volume.
+
+    Returns:
+        The parameter names.
+    """
+    function, optional = (
+        (multicut_segmentation, DENSE_OPTIONAL) if mode == "dense" else (flow_instance_segmentation, SPARSE_OPTIONAL)
+    )
+    names = set(inspect.signature(function).parameters) - {"prediction", "parameters"}
+    return names | set(default_postprocessing(model_type, mode, is_volume)) | set(optional)
 
 
 def _resolve_parameters(parameters, defaults, optional=()):
@@ -458,7 +480,7 @@ def flow_instance_segmentation(
     ndim = len(spatial_shape)
     parameters = _resolve_parameters(
         parameters, default_postprocessing(model_type, "sparse", is_volume=ndim == 3),
-        optional=("spacing", "boundary_weight", "boundary_mask_threshold"),
+        optional=SPARSE_OPTIONAL,
     )
     if block_shape is not None:
         return _blockwise_flow_segmentation(
@@ -674,7 +696,7 @@ def multicut_segmentation(
     """
     _spatial_shape(prediction)
     parameters = _resolve_parameters(
-        parameters, default_postprocessing(model_type, "dense"), optional=("boundary_weight",),
+        parameters, default_postprocessing(model_type, "dense"), optional=DENSE_OPTIONAL,
     )
     boundary_weight = parameters.pop("boundary_weight")
     progress = _progress(verbose, pbar_init, pbar_update)

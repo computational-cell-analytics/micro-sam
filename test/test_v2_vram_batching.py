@@ -7,6 +7,7 @@ from micro_sam.v2.util import FALLBACK_BACKBONE, VRAM_BATCH_SIZES, _backbone_of,
 ENCODER_COST = {
     "hvit_t": (0.82, 0.53),
     "hvit_s": (0.86, 0.53),
+    "hvit_b": (1.08, 0.61),
     "hvit_l": (1.81, 0.78),
 }
 

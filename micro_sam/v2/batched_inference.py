@@ -285,6 +285,8 @@ def _release_probe_memory(device: torch.device) -> None:
     if device.type == "cuda":
         with torch.cuda.device(device):
             torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
 
 
 def _release_fragmented_cuda_cache(device: torch.device) -> None:
@@ -587,8 +589,8 @@ def resolve_z_blocking(
     The decoder processes a volume in blocks of `z_block` slices. Each block gets `z_halo` context slices
     on each side. The defaults are `DECODER_Z_BLOCK` and `DECODER_Z_HALO`, the values of the decoder training.
     If `z_block` is None and a device has too little free memory for the default, the function
-    selects a smaller Z block. The free memory is the free VRAM of a CUDA device and the available system
-    memory for the CPU and for MPS.
+    selects a smaller Z block. A given `z_halo` is kept. The free memory is the free VRAM of a CUDA device
+    and the available system memory for the CPU and for MPS.
 
     Args:
         model: The SAM2 model. It selects the devices if `devices` is None.
@@ -604,7 +606,7 @@ def resolve_z_blocking(
     Raises:
         ValueError: If `z_block` is not positive or `z_halo` is negative.
     """
-    select_block = z_block is None
+    select_block, small_halo = z_block is None, SMALL_Z_HALO if z_halo is None else z_halo
     z_block, z_halo = clamp_z_blocking(n_slices, z_block, z_halo)
     if not select_block or n_slices <= SMALL_Z_BLOCK:
         return z_block, z_halo
@@ -616,12 +618,30 @@ def resolve_z_blocking(
             warnings.warn(
                 f"The free memory of the device '{device}' ({free:.1f} GiB) is below the estimate of "
                 f"{required:.1f} GiB for a Z block of {z_block} slices. "
-                f"The decoder uses a Z block of {SMALL_Z_BLOCK} slices and a Z halo of {SMALL_Z_HALO} slices.",
+                f"The decoder uses a Z block of {SMALL_Z_BLOCK} slices and a Z halo of {small_halo} slices.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            return clamp_z_blocking(n_slices, SMALL_Z_BLOCK, SMALL_Z_HALO)
+            return clamp_z_blocking(n_slices, SMALL_Z_BLOCK, small_halo)
     return z_block, z_halo
+
+
+def _blocks_share_chunks(container, block_shape: Sequence[Optional[int]]) -> bool:
+    """Check whether two blocks can lie in the same chunk of a container.
+
+    Args:
+        container: The container. A numpy array has no chunks.
+        block_shape: The shape of the blocks for the last axes of the container. None is a block over the full axis.
+    """
+    # The shard is the unit that a writer replaces in a sharded zarr array.
+    chunks = getattr(container, "shards", None) or getattr(container, "chunks", None)
+    if chunks is None:
+        return False
+    n_axes = len(block_shape)
+    return any(
+        block is not None and block < size and block % chunk != 0
+        for block, size, chunk in zip(block_shape, container.shape[-n_axes:], chunks[-n_axes:])
+    )
 
 
 class _PredictionTarget:
@@ -669,6 +689,31 @@ class _PredictionTarget:
             self._decoders = {}
             _release_model_replicas(model_devices)
 
+    def limit_write_workers(self, num_write_workers: int, tile_shape: Optional[Sequence[int]] = None) -> int:
+        """Use a single writer if parallel writers could overwrite each other in a chunk of the prediction.
+
+        Args:
+            num_write_workers: The requested number of threads that write results.
+            tile_shape: The in-plane tile shape, or None without tiling.
+
+        Returns:
+            The number of threads that can write to the prediction without data loss.
+        """
+        if num_write_workers <= 1:
+            return num_write_workers
+        block_shape = (self.z_block, *((None, None) if tile_shape is None else tile_shape))
+        for container in (self.prediction.values() if self.slice_wise else [self.prediction]):
+            spatial_block = block_shape[-(len(container.shape) - 1):]
+            if _blocks_share_chunks(container, spatial_block):
+                warnings.warn(
+                    f"The blocks {spatial_block} of the prediction are not aligned with the chunks of the output. "
+                    "A single thread writes the results, because parallel writers would lose data.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return 1
+        return num_write_workers
+
     @torch.no_grad()
     def decode(
         self,
@@ -706,6 +751,64 @@ class _PredictionTarget:
         prediction = prediction.detach().cpu().float().numpy()
         _release_fragmented_cuda_cache(device)
         return prediction
+
+    def decode_z_block(
+        self,
+        device: torch.device,
+        levels: Sequence[torch.Tensor],
+        image: torch.Tensor,
+        original_size: Tuple[int, int],
+        begin: int,
+        end: int,
+        max_slices: int,
+    ) -> Tuple[np.ndarray, int]:
+        """Decode one Z block, in smaller blocks if the device runs out of memory.
+
+        Args:
+            device: The device of the features.
+            levels: The encoder features of the block with its context slices, see `decode`.
+            image: The image tensor of the block with its context slices, see `decode`.
+            original_size: The shape (Y, X) of the images before the resize.
+            begin: The first slice of the block in `levels` and `image`.
+            end: The end of the block in `levels` and `image`.
+            max_slices: The largest number of slices to decode together, without the context.
+
+        Returns:
+            The prediction in float32, with shape (5, end - begin, Y, X).
+            The largest number of slices that fits in the memory.
+        """
+        if end - begin <= max_slices:
+            # A block that holds the full volume has no halo, but its parts need context.
+            halo = self.z_halo or SMALL_Z_HALO
+            context = slice(max(0, begin - halo), min(image.shape[0], end + halo))
+            try:
+                prediction = self.decode(
+                    device, [level[context] for level in levels], image[context], original_size,
+                    n_z=context.stop - context.start,
+                )[0]
+                return prediction[:, begin - context.start:end - context.start], max_slices
+            except Exception as exc:
+                if end - begin == 1 or not _is_oom_error(exc):
+                    raise
+            # The retry is outside of the handler, because the exception keeps the failed tensors alive.
+            _release_probe_memory(device)
+            max_slices = math.ceil((end - begin) / 2)
+            warnings.warn(
+                f"The decoder ran out of memory on {device} for {end - begin} slices; "
+                f"retrying with {max_slices} slices.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        predictions = []
+        while begin < end:
+            stop = min(begin + max_slices, end)
+            prediction, max_slices = self.decode_z_block(
+                device, levels, image, original_size, begin, stop, max_slices,
+            )
+            predictions.append(prediction)
+            begin = stop
+        return np.concatenate(predictions, axis=1), max_slices
 
     def decode_images(self, device: torch.device, results: List[Dict]) -> None:
         """Decode the images of one encoder batch and add the 'prediction' to each result.
@@ -899,7 +1002,7 @@ def _run_stream_pipeline(
     One thread per device processes one stream at a time. It encodes the slices in batches and keeps the encoder
     features of the current window on the device. It decodes a Z block when all slices of the block and of its
     halo are in the window. Then it removes the slices that the next block does not need.
-    So each slice of a stream is encoded once.
+    So each slice of a stream is encoded once. A Z block that runs out of memory is decoded in smaller blocks.
 
     Loading runs on `num_prefetch_workers` threads and writing on `num_write_workers` threads.
     If a worker raises, all workers stop and the first error is raised on the calling thread.
@@ -978,7 +1081,7 @@ def _run_stream_pipeline(
             prefetch()
             yield [z for z, _ in batch], [future.result() for _, future in batch]
 
-    def process(model, device, stream, batch_size):
+    def process(model, device, stream, batch_size, max_slices):
         window = {}
         block_begin = stream.begin
         for z_values, items in load_batches(stream, batch_size):
@@ -1003,20 +1106,21 @@ def _run_stream_pipeline(
                 # so that the decoder call has their memory.
                 for z in [z for z in window if z < block_end - z_halo]:
                     del window[z]
-                prediction = target.decode(device, levels, image, original_size, n_z=context_end - context_begin)[0]
+                prediction, max_slices[0] = target.decode_z_block(
+                    device, levels, image, original_size, block_begin - context_begin, block_end - context_begin,
+                    max_slices[0],
+                )
                 del levels, image
 
-                inner = slice(block_begin - context_begin, block_end - context_begin)
                 emit(
-                    write_prediction_fn, stream, block_begin, block_end, prediction[:, inner],
-                    steps=block_end - block_begin,
+                    write_prediction_fn, stream, block_begin, block_end, prediction, steps=block_end - block_begin,
                 )
                 block_begin = block_end
 
     def consumer(worker_id):
         model, device = model_devices[worker_id]
-        # A list, so that `load_batches` sees the reduction after a batch ran out of memory.
-        batch_size = [int(batch_sizes[worker_id])]
+        # Lists, so that a reduction after running out of memory holds for the next batches, blocks and streams.
+        batch_size, max_slices = [int(batch_sizes[worker_id])], [z_block]
         try:
             while not stop_event.is_set():
                 try:
@@ -1024,7 +1128,7 @@ def _run_stream_pipeline(
                 except queue.Empty:
                     break
                 with torch.inference_mode():
-                    process(model, device, stream, batch_size)
+                    process(model, device, stream, batch_size, max_slices)
         except _PipelineAborted:
             pass
         except Exception as exc:  # noqa
@@ -1215,6 +1319,8 @@ def _compute_tiled_2d(
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, n_tiles, batch_size, devices, reserved_gib=reserved_gib,
     )
+    if target is not None:
+        num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
     feature_sizes = predictor._bb_feat_sizes
 
     def load_tile(tile_id):
@@ -1552,6 +1658,8 @@ def _compute_3d(
     pbar_init(len(jobs), "Compute Image Embeddings 3D" if store else "Predict volume")
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, 1, devices)
+    if target is not None:
+        num_write_workers = target.limit_write_workers(num_write_workers)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
     )
@@ -1750,6 +1858,8 @@ def _compute_tiled_3d(
         norm_bounds = _volume_normalization_bounds(input_)
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
+    if target is not None:
+        num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
         predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
     )

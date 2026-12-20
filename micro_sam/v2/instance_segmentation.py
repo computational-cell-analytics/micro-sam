@@ -108,14 +108,28 @@ class _LazyRLEMask(dict):
     compact RLE and decoding to a binary mask only when 'segmentation' is read (e.g. inside
     `mask_data_to_segmentation`'s loop) keeps the peak at a single full-resolution mask at a time.
     All other fields (area, bbox, ...) are plain dict entries and are read without decoding.
+    The optional entry 'crop' holds the slices that crop the decoded mask.
     """
 
     def __getitem__(self, key):
         value = super().__getitem__(key)
-        if key == "segmentation" and isinstance(value, dict):
+        if key != "segmentation":
+            return value
+        if isinstance(value, dict):
             from sam2.utils.amg import rle_to_mask
-            return rle_to_mask(value)
-        return value
+            value = rle_to_mask(value)
+        return value[self["crop"]] if "crop" in self else value
+
+
+def _crop_masks(masks: List[Dict[str, Any]], crop: Tuple[slice, slice]) -> List[Dict[str, Any]]:
+    """Crop the masks of a padded tile to the image, so that their area does not count the padding."""
+    cropped = []
+    for mask in masks:
+        mask = _LazyRLEMask(mask, crop=crop)
+        mask["area"] = int(np.count_nonzero(mask["segmentation"]))
+        if mask["area"] > 0:
+            cropped.append(mask)
+    return cropped
 
 
 class AutomaticMaskGenerationSegmenter(AutoSegBase):
@@ -508,14 +522,16 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
             # The masks of a tile cover the padded tile, see `_initialize_from_tiled_embeddings`.
             bb, padding, _, _ = padded_tile(self._tiling, self._tile_shape, self._halo, tile_id)
             size = TileSize([clipped.stop - clipped.start for clipped in bb], padding)
+            if tuple(size) != size.padded:
+                masks = _crop_masks(masks, size.crop)
             this_seg = mask_data_to_segmentation(
                 masks=masks,
-                shape=size.padded,
+                shape=tuple(size),
                 min_object_size=min_object_size,
                 max_object_size=max_object_size,
                 with_background=with_background,
                 merge_exclusively=False,
-            )[size.crop]
+            )
 
             # Offset the per-tile instance ids so that they stay unique across tiles.
             max_id = int(this_seg.max())

@@ -15,18 +15,20 @@ MODEL_TYPE = "hvit_t_cells"
 def test_sam2_registry():
     from micro_sam.v2 import util
 
-    backbones = {"hvit_t", "hvit_s", "hvit_l"}
+    backbones = {"hvit_t", "hvit_s", "hvit_b", "hvit_l"}
     assert set(util.SUPPORTED_MODELS) == set(util.CFG_PATHS) == set(util.URLS) == set(util.HASHES) == backbones
     finetuned = {f"{name}_cells" for name in backbones} | {"hvit_s_em_mito", "hvit_s_em_nuclei"}
     assert set(util.get_model_names()) == finetuned
-    files = finetuned | {f"{name}_decoder" for name in finetuned}
+    with_decoder = finetuned - {"hvit_b_cells"}
+    files = finetuned | {f"{name}_decoder" for name in with_decoder}
     assert set(util.FINETUNED_URLS) == set(util.FINETUNED_HASHES) == files
-    for name in finetuned:
+    assert util.registry_files("hvit_b_cells") == ["hvit_b_cells"]
+    for name in with_decoder:
         assert util.registry_files(name) == [name, f"{name}_decoder"]
 
 
 @pytest.mark.parametrize("width,depth,expected", [
-    (96, 12, "hvit_t"), (96, 16, "hvit_s"), (144, 48, "hvit_l"), (112, 24, None),
+    (96, 12, "hvit_t"), (96, 16, "hvit_s"), (112, 24, "hvit_b"), (144, 48, "hvit_l"), (112, 12, None),
 ])
 def test_sam2_backbone_detection(width, depth, expected):
     from micro_sam.v2.util import detect_sam2_backbone

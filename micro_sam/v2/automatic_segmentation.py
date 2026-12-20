@@ -10,6 +10,7 @@ CLI / front-end entry points and delegates all inference to the backend engines 
 """
 
 import os
+import inspect
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -139,6 +140,38 @@ def _resolve_tiling(spatial_shape, tile_shape, halo, prediction_path=None):
             halo = stored[1] if halo is None else halo
     tile_shape, halo = resolve_default_tiling(spatial_shape, tile_shape, halo, prediction_path)
     return tile_shape, halo, tile_shape is not None
+
+
+def _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs):
+    """Check the names of the post-processing parameters, so that a wrong name fails before the inference."""
+    from .automatic_prompt_generation import AutomaticPromptGenerator, TiledAutomaticPromptGenerator
+    from .instance_segmentation import amg_3d_segmentation
+    from .postprocessing import postprocessing_parameter_names
+
+    if not generate_kwargs:
+        return
+    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
+    if is_decoder_based and getattr(segmenter, "_has_postprocessing_mode", True):
+        names = postprocessing_parameter_names(segmenter._model_type, mode, is_volume=ndim == 3)
+    else:
+        # The tiled APG passes its parameters on to the generator of each tile.
+        is_tiled_apg = isinstance(segmenter, TiledAutomaticPromptGenerator)
+        parameters = inspect.signature(
+            AutomaticPromptGenerator.generate if is_tiled_apg else segmenter.generate
+        ).parameters
+        if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
+            return
+        names = set(parameters)
+        if not is_decoder_based and ndim == 3:
+            names |= set(inspect.signature(amg_3d_segmentation).parameters)
+        names -= {"self", "volume", "segmenter", "kwargs"}
+
+    unknown = sorted(set(generate_kwargs) - names)
+    if unknown:
+        raise TypeError(
+            f"Unknown post-processing parameters: {', '.join(unknown)}. "
+            f"See `{type(segmenter).__name__}.generate` for the valid parameters."
+        )
 
 
 def postprocess_prediction(
@@ -343,6 +376,7 @@ def automatic_instance_segmentation(
         )
         tile_shape, halo, is_tiled = None, None, False
     segmenter = swapped
+    _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs)
 
     if is_decoder_based:
         # A tile shape with three entries also sets the Z block. Otherwise the segmenter selects it.
@@ -463,6 +497,7 @@ def automatic_tracking(
     # than per frame, then pass the resolved settings down.
     tile_shape, halo, is_tiled = _resolve_tiling(timeseries.shape[1:], tile_shape, halo)
     segmenter = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
+    _check_generate_kwargs(segmenter, mode, 2, generate_kwargs)
     n_frames = timeseries.shape[0]
     uses_decoder_postprocessing = (
         getattr(segmenter, "_is_decoder_based", False) and getattr(segmenter, "_has_postprocessing_mode", True)

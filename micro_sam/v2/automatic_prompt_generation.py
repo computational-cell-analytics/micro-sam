@@ -728,6 +728,20 @@ def _record_mask(record: Dict[str, Any]) -> np.ndarray:
     return mask.numpy() if hasattr(mask, "numpy") else np.asarray(mask)
 
 
+def _size_in_image(record: Dict[str, Any], image_region: Optional[tuple]) -> int:
+    """The number of pixels of a record inside of the image, see `merge_by_score`."""
+    mask = _record_mask(record)
+    if image_region is None:
+        return int(mask.sum())
+    box = record.get("bounding_box", (slice(None),) * mask.ndim)
+    local = tuple(
+        slice(max(0, (region.start or 0) - (side.start or 0)),
+              None if region.stop is None else max(0, region.stop - (side.start or 0)))
+        for region, side in zip(image_region, box)
+    )
+    return int(mask[local].sum())
+
+
 def _largest_component(mask: np.ndarray) -> np.ndarray:
     """The largest connected component of a binary mask, with diagonal neighbours connected."""
     components = label(mask, connectivity=mask.ndim)
@@ -740,7 +754,7 @@ def _largest_component(mask: np.ndarray) -> np.ndarray:
 def merge_by_score(
     records: List[Dict[str, Any]], shape: tuple, max_overlap: float = 0.3, min_size: int = 50,
     max_size_factor: Optional[float] = None, keep_largest_component: bool = False,
-    return_matches: bool = False, return_reasons: bool = False,
+    return_matches: bool = False, return_reasons: bool = False, image_region: Optional[tuple] = None,
 ) -> Union[np.ndarray, tuple]:
     """Merge prediction records in descending score order, each claiming only unclaimed pixels.
 
@@ -772,6 +786,9 @@ def merge_by_score(
             'too small', 'too large', a 'duplicate' when a better-scoring mask already claims more
             than 'max_overlap' of it, 'truncated below min size' when too few of its pixels are free,
             or 'kept'. This is what the merge does, reported rather than recomputed.
+        image_region: The slices of the image in the output, for a tile that is padded at the image border.
+            'min_size' and 'max_size_factor' then count only the pixels in the image. The padding mirrors
+            the image, so it would enlarge the objects at the border. By default the output is the image.
 
     Returns:
         The instance segmentation, uint32 array. If `return_matches`, additionally a mapping from
@@ -785,19 +802,18 @@ def merge_by_score(
         raise ValueError("Every merge score must be finite.")
     max_size = None
     if max_size_factor is not None and records:
-        areas = np.array([int(_record_mask(record).sum()) for record in records])
-        max_size = max_size_factor * np.median(areas)
+        max_size = max_size_factor * np.median([_size_in_image(record, image_region) for record in records])
     full_box = tuple(slice(None) for _ in shape)
     matches = {}
     reasons = ["" for _ in records]
     for index in sorted(range(len(records)), key=lambda candidate: (-scores[candidate], candidate)):
         record = records[index]
         mask = _record_mask(record)
-        area = int(mask.sum())
-        if area < min_size:
+        area, size = int(mask.sum()), _size_in_image(record, image_region)
+        if size < min_size:
             reasons[index] = "too small"
             continue
-        if max_size is not None and area > max_size:
+        if max_size is not None and size > max_size:
             reasons[index] = "too large"
             continue
         # A view, so painting the fresh pixels below writes straight into the output.
@@ -811,8 +827,7 @@ def merge_by_score(
         fresh = mask & (target == 0)
         if keep_largest_component:
             fresh = _largest_component(fresh)
-        n_gained = int(fresh.sum())
-        if n_gained < min_size:
+        if _size_in_image({**record, "segmentation": fresh}, image_region) < min_size:
             reasons[index] = "truncated below min size"
             continue
         target[fresh] = next_id
@@ -955,6 +970,8 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
         # Set by 'TiledAutomaticPromptGenerator' to this block's full spatial halo before propagating,
         # so pruning never drops a candidate the halo-overlap multicut might need; None elsewhere.
         self._pruning_protected_margin: Optional[tuple] = None
+        # Set by 'TiledAutomaticPromptGenerator' to the slices of the image in this padded block; None elsewhere.
+        self._image_region: Optional[tuple] = None
         self._scoring_predictor_pool = None
         # The embedding cache is keyed on these, which a SAM2 image predictor does not carry itself.
         sam2_model = getattr(predictor, "model", None)
@@ -1491,7 +1508,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
         # merge is not measured with it.
         merge_kwargs = {
             "max_overlap": max_overlap, "min_size": min_size, "max_size_factor": max_size_factor,
-            "keep_largest_component": len(shape) == 2,
+            "keep_largest_component": len(shape) == 2, "image_region": getattr(self, "_image_region", None),
         }
         if not return_context:
             return merge_by_score(records, shape, **merge_kwargs), None
@@ -1800,6 +1817,8 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
         points, point_labels, frames = prompts["points"], prompts["point_labels"], prompts["frames"]
         slice_shape = tuple(self._prediction.shape[-2:])
         min_size = default_prompt_generation(self._model_type, is_volume=False)["min_size"]
+        block_region = getattr(self, "_image_region", None)
+        image_region = None if block_region is None else block_region[-2:]
         # A refinement round re-prompts through 'self._predictor', so those slices keep to it and to
         # this process. Without one a slice is scored independently and the slices spread over the
         # devices, each worker prompting the replica on its own.
@@ -1824,7 +1843,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             if not refining:
                 _, kept = merge_by_score(
                     records, _records_shape(records), max_overlap=max_overlap,
-                    min_size=min_size, return_matches=True,
+                    min_size=min_size, return_matches=True, image_region=image_region,
                 )
                 return [
                     finish(self._anchor_candidate(int(frame), records[record_index]), records[record_index])
@@ -1836,7 +1855,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             segmentation, matches = merge_by_score(
                 records, slice_shape, max_overlap=max_overlap,
                 min_size=min_size,
-                return_matches=True,
+                return_matches=True, image_region=image_region,
             )
             context = {
                 "frame": int(frame), "segmentation": segmentation, "records": records,
@@ -2343,6 +2362,7 @@ def _process_worker(model_builder: Callable[[str], tuple], device: str, task_que
                 task["state"], offload_to_cpu=task["offload_to_cpu"], cache_all_slices=task["cache_all_slices"],
             )
             generator._pruning_protected_margin = task["protected_margin"]
+            generator._image_region = task["image_region"]
             result_queue.put(("ok", generator.generate(**task["params"])))
         except Exception as exc:  # surfaced in the parent instead of hanging it on an empty queue
             result_queue.put(("err", repr(exc)))
@@ -2753,6 +2773,7 @@ class TiledAutomaticPromptGenerator:
                         state, offload_to_cpu=self._offload_to_cpu, cache_all_slices=self._cache_all_slices,
                     )
                     generator._pruning_protected_margin = protected_margin
+                    generator._image_region = crop
                     result = generator.generate(**params)
                     if stream is not None:
                         # Block until this tile's queued GPU work is done before it is handed off:
@@ -2787,7 +2808,7 @@ class TiledAutomaticPromptGenerator:
             result_queue = self._manager.Queue()
             try:
                 self._task_queues[worker_id].put({
-                    "state": state, "protected_margin": protected_margin, "params": params,
+                    "state": state, "protected_margin": protected_margin, "image_region": crop, "params": params,
                     "offload_to_cpu": self._offload_to_cpu, "cache_all_slices": self._cache_all_slices,
                     "result_queue": result_queue,
                 })

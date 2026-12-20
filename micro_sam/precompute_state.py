@@ -2,6 +2,7 @@
 """
 
 import os
+import math
 import pickle
 import inspect
 import warnings
@@ -369,6 +370,23 @@ def read_decoder_prediction_tiling(save_path, state_index=None):
     )
 
 
+def _check_prediction_tile_shape(tile_shape, save_path):
+    """Check the tile shape, and name the stored embeddings in the error if the tile shape comes from them."""
+    from .v2.util import check_tile_shape
+
+    try:
+        check_tile_shape(tile_shape)
+    except ValueError:
+        cached = util.read_cached_tiling(save_path)
+        if cached is None or cached[0] is None or tuple(cached[0]) != tuple(tile_shape):
+            raise
+        valid = tuple(8 * math.ceil(size / 8) for size in tile_shape)
+        raise ValueError(
+            f"The embeddings at '{save_path}' have the tile shape {tuple(tile_shape)}. The segmentation decoder "
+            f"needs multiples of 8. Compute the embeddings again, for example with the tile shape {valid}."
+        ) from None
+
+
 def get_decoder_predictions(
     predictor,
     decoder: torch.nn.Module,
@@ -444,11 +462,9 @@ def get_decoder_predictions(
         The image embeddings as `micro_sam.v2.util.ImageEmbeddings`, or None without `with_embeddings`.
     """
     from .v2.batched_inference import _volume_normalization_bounds, encode_and_decode, resolve_z_blocking
-    from .v2.util import (
-        DECODER_OUTPUT_CHANNELS, check_tile_shape, load_normalization_bounds, precompute_image_embeddings,
-    )
+    from .v2.util import DECODER_OUTPUT_CHANNELS, load_normalization_bounds, precompute_image_embeddings
 
-    check_tile_shape(tile_shape)
+    _check_prediction_tile_shape(tile_shape, save_path)
     slice_wise = state_index is not None
     if slice_wise and ndim != 3:
         raise ValueError("Predictions per slice require a volume or a time series.")

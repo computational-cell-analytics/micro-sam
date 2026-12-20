@@ -13,7 +13,7 @@ from micro_sam._model_settings import DEFAULT_POSTPROCESSING
 from micro_sam.v2.postprocessing import default_postprocessing, multicut_segmentation
 from micro_sam.v2.util import ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
-    _set_image_predictor_from_backbone, InstanceSegmentationWithDecoder,
+    _set_image_predictor_from_backbone, AutomaticMaskGenerationSegmenter, InstanceSegmentationWithDecoder,
     TiledAutomaticMaskGenerationSegmenter, amg_3d_segmentation,
     get_instance_segmentation_generator, get_decoder, retile_instance_segmentation_generator,
 )
@@ -323,6 +323,37 @@ def test_automatic_3d_ais_forwards_norm_bounds():
     # The bounds of a larger volume reach the encoder, so that a block is not normalized by its own bounds.
     norm_bounds = (np.array([100.0]), np.array([900.0]))
     assert _stage_3d_ais(norm_bounds=norm_bounds)["norm_bounds"] is norm_bounds
+
+
+@pytest.mark.parametrize("engine, ndim, mode, valid", [
+    ("ais", 2, "sparse", {"foreground_threshold": 0.5, "num_workers": 2}),
+    ("ais", 3, "sparse", {"spacing": (4, 1, 1)}),
+    ("ais", 3, "dense", {"beta": 0.6, "boundary_weight": None}),
+    ("amg", 2, "sparse", {"min_object_size": 10}),
+    ("amg", 3, "sparse", {"min_object_size": 10, "gap_closing": 2}),
+    ("apg", 2, "sparse", {"candidate_threshold": 0.5}),
+])
+@pytest.mark.parametrize("is_tiled", [False, True])
+def test_unknown_parameters_fail_before_the_inference(engine, ndim, mode, valid, is_tiled):
+    from micro_sam.v2.automatic_prompt_generation import AutomaticPromptGenerator, TiledAutomaticPromptGenerator
+    from micro_sam.v2.automatic_segmentation import _check_generate_kwargs, automatic_instance_segmentation
+
+    classes = {
+        "ais": (InstanceSegmentationWithDecoder, InstanceSegmentationWithDecoder),
+        "amg": (AutomaticMaskGenerationSegmenter, TiledAutomaticMaskGenerationSegmenter),
+        "apg": (AutomaticPromptGenerator, TiledAutomaticPromptGenerator),
+    }
+    segmenter = object.__new__(classes[engine][is_tiled])
+    segmenter._model_type = "hvit_t_cells"
+    segmenter.initialize = lambda *args, **kwargs: pytest.fail("The inference ran.")
+
+    _check_generate_kwargs(segmenter, mode, ndim, valid)
+    tiling = {"tile_shape": (8, 8), "halo": (0, 0)} if is_tiled else {}
+    with pytest.raises(TypeError, match="Unknown post-processing parameters: embedding_path"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((2, 16, 16)[-ndim:], dtype="uint8"), ndim=ndim,
+            mode=mode, verbose=False, embedding_path="embeddings.zarr", **valid, **tiling,
+        )
 
 
 def test_precompute_3d_embeddings_uses_in_plane_tiles_internally(monkeypatch):

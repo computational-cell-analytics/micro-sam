@@ -386,6 +386,9 @@ class TestZBlocking(unittest.TestCase):
         with mock.patch.object(batched_inference, "_free_memory_gib", return_value=8.0):
             with self.assertWarns(RuntimeWarning):
                 self.assertEqual(batched_inference.resolve_z_blocking(model, 32), small)
+            # The Z halo from the caller is kept. Only the Z block gets smaller.
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32, z_halo=5), (small[0], 5))
             # A Z block from the caller is used as it is.
             self.assertEqual(batched_inference.resolve_z_blocking(model, 32, z_block=10), (10, DECODER_Z_HALO))
             # A volume that fits in one small block has nothing to select.
@@ -400,6 +403,68 @@ class TestZBlocking(unittest.TestCase):
         free = _free_memory_gib("cpu")
         self.assertIsNotNone(free)
         self.assertGreater(free, 0)
+
+
+class TestPredictionTarget(unittest.TestCase):
+    """The writers of the prediction and the retry of the decoder after it runs out of memory."""
+
+    def test_unaligned_chunks_get_a_single_writer(self):
+        import zarr
+
+        def limit(chunks, tile_shape, z_block=None, shape=(5, 8, 64, 64), **kwargs):
+            prediction = zarr.create_array({}, shape=shape, chunks=chunks, dtype="float32", **kwargs)
+            target = batched_inference._PredictionTarget(None, prediction, 1024, z_block=z_block)
+            return target.limit_write_workers(4, tile_shape)
+
+        self.assertEqual(limit((5, 2, 16, 16), (32, 32), z_block=4), 4)
+        # One block covers the full axis, so its chunk can have any size.
+        self.assertEqual(limit((5, 8, 48, 48), (64, 64), z_block=8), 4)
+        self.assertEqual(limit((5, 48, 48), (64, 64), shape=(5, 64, 64)), 4)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 2, 48, 48), (32, 32), z_block=4), 1)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 8, 16, 16), None, z_block=4), 1)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 16, 16), (32, 32), shape=(5, 64, 64), shards=(5, 64, 64)), 1)
+
+        # A numpy array has no chunks.
+        target = batched_inference._PredictionTarget(None, np.zeros((5, 64, 64), dtype="float32"), 1024)
+        self.assertEqual(target.limit_write_workers(4, (24, 24)), 4)
+
+    def test_decoder_retries_with_smaller_z_blocks(self):
+        n_slices, depths = 8, []
+
+        def decode(device, levels, image, original_size, n_z=None):
+            depths.append(n_z)
+            if n_z > 5:
+                raise RuntimeError("CUDA out of memory.")
+            return np.broadcast_to(image[:, 0].numpy()[None, None], (1, 5, n_z, 4, 4)).copy()
+
+        image = torch.arange(n_slices, dtype=torch.float32)[:, None, None, None].expand(n_slices, 3, 4, 4)
+        for z_halo, begin, end in ((1, 1, 7), (0, 0, 8)):
+            target = batched_inference._PredictionTarget(None, None, 1024, z_block=end - begin, z_halo=z_halo)
+            target.decode = decode
+            with self.assertWarnsRegex(RuntimeWarning, "ran out of memory"):
+                prediction, max_slices = target.decode_z_block(
+                    torch.device("cpu"), [image], image, (4, 4), begin, end, end - begin,
+                )
+            # Each slice comes from its own position, without the context slices.
+            np.testing.assert_array_equal(prediction[0, :, 0, 0], np.arange(begin, end))
+            self.assertEqual(prediction.shape, (5, end - begin, 4, 4))
+            self.assertLess(max_slices, end - begin)
+
+            # The next block uses the reduced size from the start.
+            depths.clear()
+            target.decode_z_block(torch.device("cpu"), [image], image, (4, 4), begin, end, max_slices)
+            self.assertLessEqual(max(depths), 5)
+
+    def test_decoder_raises_other_errors(self):
+        target = batched_inference._PredictionTarget(None, None, 1024, z_block=4, z_halo=1)
+        target.decode = mock.Mock(side_effect=RuntimeError("boom"))
+        image = torch.zeros(4, 3, 4, 4)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            target.decode_z_block(torch.device("cpu"), [image], image, (4, 4), 0, 4, 4)
+        self.assertEqual(target.decode.call_count, 1)
 
 
 class TestPaddedTiles(unittest.TestCase):

@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 from shutil import rmtree
+from unittest import mock
 from urllib.parse import urlparse
 
 import zarr
@@ -489,6 +490,18 @@ class TestUtil(unittest.TestCase):
             resolve_default_tiling((2048, 2048), (769, 769), None)
         with self.assertRaisesRegex(ValueError, "multiples of 8"):
             get_decoder_predictions(None, None, np.zeros((64, 64)), 2, tile_shape=(1021, 1021), halo=(8, 8))
+
+    def test_prediction_tile_shape_of_stored_embeddings(self):
+        from micro_sam.precompute_state import _check_prediction_tile_shape
+
+        save_path = os.path.join(self.tmp_folder, "embeddings.zarr")
+        with mock.patch("micro_sam.util.read_cached_tiling", return_value=((420, 420), (64, 64))):
+            _check_prediction_tile_shape((512, 512), save_path)
+            with self.assertRaisesRegex(ValueError, r"Compute the embeddings again.*\(424, 424\)"):
+                _check_prediction_tile_shape((420, 420), save_path)
+            # This tile shape does not come from the stored embeddings.
+            with self.assertRaisesRegex(ValueError, "must be multiples of 8"):
+                _check_prediction_tile_shape((300, 300), save_path)
 
     def test_apply_nms_tiled_border_masks(self):
         from micro_sam.util import apply_nms

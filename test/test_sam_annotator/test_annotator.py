@@ -366,17 +366,24 @@ class TestAnnotatorClass:
         viewer.close()
 
     def test_sam2_model_sizes(self, qapp):
-        from micro_sam.sam_annotator._widgets import EmbeddingWidget
+        from micro_sam.sam_annotator._widgets import ClassificationEmbeddingWidget, EmbeddingWidget
 
-        widget = EmbeddingWidget()
-        sizes = ["tiny", "small", "large"]
-        for family, expected in (
-            ("Natural Images", sizes), ("Microscopy", sizes),
-            ("Mitochondria (EM)", ["small"]), ("Nuclei (EM)", ["small"]),
+        # Only the classification tools offer the base size, which has no segmentation decoder.
+        for widget, sizes in (
+            (EmbeddingWidget(), ["tiny", "small", "large"]),
+            (EmbeddingWidget(is_timeseries=True), ["tiny", "small", "large"]),
+            (ClassificationEmbeddingWidget(), ["tiny", "small", "base", "large"]),
         ):
-            widget.model_family_dropdown.setCurrentText(family)
-            dropdown = widget.model_size_dropdown
-            assert [dropdown.itemText(i) for i in range(dropdown.count())] == expected
+            for family, expected in (
+                ("Natural Images", sizes), ("Microscopy", sizes),
+                ("Mitochondria (EM)", ["small"]), ("Nuclei (EM)", ["small"]),
+            ):
+                widget.model_family_dropdown.setCurrentText(family)
+                dropdown = widget.model_size_dropdown
+                assert [dropdown.itemText(i) for i in range(dropdown.count())] == expected
+
+        widget.set_model_family_size("Microscopy", "base")
+        assert widget.model_type == "hvit_b_cells"
 
     def test_reset_inputs_keeps_optional_paths_unset(self, qapp):
         """Clearing inputs restores safe defaults without creating a blank custom checkpoint path."""

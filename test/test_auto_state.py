@@ -116,6 +116,29 @@ def test_tiled_amg_get_set_state_roundtrip():
     assert np.array_equal(out_original, out_restored)
 
 
+def test_tiled_amg_measures_the_objects_inside_of_the_image():
+    # The padding mirrors the image, so in the padded tile the object at the upper border has 28 pixels.
+    image = np.zeros((2, 16, 16), dtype=bool)
+    image[0, :4, 6:10] = True
+    image[1, 6:10, 6:10] = True
+    border, inner = (np.pad(mask, 4, mode="reflect") for mask in image)
+    in_padding = np.zeros((24, 24), dtype=bool)
+    in_padding[:3, :3] = True
+    assert (border.sum(), inner.sum()) == (28, 16)
+
+    def segment(masks, **kwargs):
+        segmenter = _make_tiled_amg_segmenter([[_rle_mask(mask) for mask in masks]], (16, 16), (16, 16), (4, 4))
+        return segmenter.generate(**{"with_background": False, **kwargs})
+
+    # Both objects have 16 pixels in the image, so a size filter treats them in the same way.
+    expected = image.any(axis=0)
+    assert np.array_equal(segment([border, inner, in_padding], max_object_size=20) > 0, expected)
+    assert np.array_equal(segment([border, inner, in_padding], min_object_size=16) > 0, expected)
+    assert segment([border, inner, in_padding], min_object_size=20).max() == 0
+    for with_background in (False, True):
+        assert segment([in_padding], with_background=with_background).max() == 0
+
+
 def test_ais_get_set_state_roundtrip():
     prediction = np.random.RandomState(0).rand(5, 16, 16).astype("float32")
     segmenter = InstanceSegmentationWithDecoder(None)

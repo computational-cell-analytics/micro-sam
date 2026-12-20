@@ -32,20 +32,26 @@ prepare_annotation_image = util.prepare_annotation_image
 
 
 def _validate_sam2_model_type(model_type: str, tool: str) -> None:
-    """Check that the model is a Segment Anything 2 model.
+    """Check that the segmentation and tracking tools support the model.
 
-    Only the classification tools support other models.
+    Only the classification tools support other models and the backbones without a segmentation decoder.
 
     Args:
         model_type: The name of the model.
         tool: The name of the annotation tool, for example 'segmentation' or 'tracking'.
 
     Raises:
-        ValueError: If the model is not a Segment Anything 2 model.
+        ValueError: If the tool does not support the model.
     """
+    from ..v2.util import CLASSIFICATION_BACKBONES
+
     if not model_type.startswith("hvit_"):
         raise ValueError(
             f"The {tool} annotator does not support the model '{model_type}'. Use a (µ)SAM2 model ('hvit_*')."
+        )
+    if model_type.startswith(CLASSIFICATION_BACKBONES):
+        raise ValueError(
+            f"The {tool} annotator does not support the model '{model_type}'. Only the classification tools support it."
         )
 
 

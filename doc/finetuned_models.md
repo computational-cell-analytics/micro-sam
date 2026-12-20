@@ -10,6 +10,7 @@ If you are using the [CLI](#using-the-command-line-interface-cli) or the [python
 We provide the following models (`Model` dropdown name in brackets):
 - The original SAM2 models (`Natural Images`): `hvit_t`, `hvit_s` and `hvit_l`. The letter after `hvit` is the size of the image encoder: tiny, small or large. These models support interactive segmentation and automatic mask generation (AMG), but not AIS or APG, because they have no decoder.
 - The `micro-sam2` models for cells and nuclei in light microscopy and neurites in electron microscopy, in 2D and 3D (`Microscopy`): `hvit_t_cells`, `hvit_s_cells` and `hvit_l_cells`.
+- The base size, `hvit_b` and `hvit_b_cells`, is only available in the object and pixel classification tools, because it has no decoder.
 - The `micro-sam2` model for mitochondria in electron microscopy (`Mitochondria (EM)`): `hvit_s_em_mito`.
 - The `micro-sam2` model for nuclei in electron microscopy (`Nuclei (EM)`): `hvit_s_em_nuclei`.
 

@@ -313,6 +313,40 @@ def test_merge_by_score_keeps_the_largest_component_of_a_truncated_mask():
     assert np.array_equal(segmentation == 2, low & (np.arange(16) >= 8)[None])  # only the larger right piece
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_merge_by_score_measures_the_objects_inside_of_the_image(ndim):
+    # The output is an image of 16 x 16 pixels with a padding of 4 pixels.
+    shape, region = (24, 24), (slice(4, 20), slice(4, 20))
+    boxes = {
+        "border": (slice(0, 8), slice(8, 12)),  # 32 pixels, 16 in the image
+        "inner": (slice(12, 16), slice(8, 12)),  # 16 pixels
+        "padding": (slice(0, 3), slice(0, 24)),  # 72 pixels, none in the image
+    }
+    if ndim == 3:
+        shape, region = (1, *shape), (slice(None), *region)
+        boxes = {name: (slice(0, 1), *box) for name, box in boxes.items()}
+
+    def merge(names, **kwargs):
+        records = [{
+            "segmentation": np.ones([side.stop - side.start for side in boxes[name]], dtype=bool),
+            "bounding_box": boxes[name], "predicted_iou": 0.9, "stability_score": 0.9,
+        } for name in names]
+        return merge_by_score(records, shape, return_reasons=True, **kwargs)
+
+    names = ["border", "inner", "padding"]
+    assert merge(names, min_size=20)[1] == ["kept", "too small", "kept"]
+    assert merge(names, min_size=20, image_region=region)[1] == ["too small"] * 3
+    segmentation, reasons = merge(names, min_size=16, image_region=region)
+    assert reasons == ["kept", "kept", "too small"]
+    # The mask is still painted in the padding, because the refinement prompts are derived from it.
+    assert (segmentation[boxes["border"]] == 1).all()
+
+    names = ["inner", "inner", "border"]
+    size_kwargs = {"min_size": 1, "max_overlap": 1.0, "max_size_factor": 1.5}
+    assert merge(names, **size_kwargs)[1][-1] == "too large"
+    assert merge(names, image_region=region, **size_kwargs)[1][-1] == "kept"
+
+
 def test_merge_by_score_reasons_do_not_change_the_segmentation():
     shape = (16, 16)
     first = np.zeros(shape, dtype=bool)
@@ -1430,6 +1464,7 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
 
         def generate(self, **params):
             calls["margin"] = self._pruning_protected_margin
+            calls["image_region"] = self._image_region
             calls["params"] = params
             return np.zeros((4, 4, 4), dtype="uint32")
 
@@ -1457,6 +1492,7 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
 
     assert calls["state"] == {"block_id": 0}
     assert calls["margin"] == (1, 1, 2)
+    assert calls["image_region"] == (slice(None),) * 3
     assert calls["params"]["propagation_waves"] == 4
 
 

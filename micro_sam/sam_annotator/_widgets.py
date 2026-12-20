@@ -366,6 +366,9 @@ class CheckableComboBox(QtWidgets.QComboBox):
 
 # Base class for a widget with convenience functionality for adding parameters.
 class _WidgetBase(QtWidgets.QWidget):
+    # The sizes of the 'Natural Images' and 'Microscopy' models that have a segmentation decoder.
+    sam2_sizes = ("t", "s", "l")
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setLayout(QtWidgets.QVBoxLayout())
@@ -624,7 +627,7 @@ class _WidgetBase(QtWidgets.QWidget):
         self.model_size_mapping = {self._model_size_map[k]: f"hvit_{k}" for k in sizes}
 
         # We ensure an assorted order of model sizes ('tiny' to 'large').
-        self.model_size_options.sort(key=lambda x: ["tiny", "small", "large"].index(x))
+        self.model_size_options.sort(key=lambda x: ["tiny", "small", "base", "large"].index(x))
 
     def _update_model_type(self):
         # Sync the selected family. Both the available sizes and the model-type suffix depend on it.
@@ -692,8 +695,8 @@ class _WidgetBase(QtWidgets.QWidget):
         }
 
         self.model_family_config = {
-            "Natural Images": {"suffix": "", "sizes": ["t", "s", "l"]},
-            "Microscopy": {"suffix": "_cells", "sizes": ["t", "s", "l"]},
+            "Natural Images": {"suffix": "", "sizes": self.sam2_sizes},
+            "Microscopy": {"suffix": "_cells", "sizes": self.sam2_sizes},
             "Mitochondria (EM)": {"suffix": "_em_mito", "sizes": ["s"]},
             "Nuclei (EM)": {"suffix": "_em_nuclei", "sizes": ["s"]},
         }
@@ -701,6 +704,7 @@ class _WidgetBase(QtWidgets.QWidget):
         self._model_size_map = {
             "t": "tiny",
             "s": "small",
+            "b": "base",
             "l": "large",
         }
 
@@ -778,14 +782,13 @@ class _WidgetBase(QtWidgets.QWidget):
             self.model_family_dropdown.blockSignals(False)
 
     def _validate_model_support(self):
-        # The segmentation and tracking annotators support only SAM2. The classification widget overrides this.
-        if not self.model_type.startswith("hvit_"):
-            tool = "tracking" if getattr(self, "is_timeseries", False) else "segmentation"
-            return _generate_message(
-                "error",
-                f"The {tool} annotator does not support the model '{self.model_type}'. "
-                "Use a (µ)SAM2 model ('hvit_*').",
+        # The segmentation and tracking annotators do not support each model. The classification widget overrides this.
+        try:
+            vutil._validate_sam2_model_type(
+                self.model_type, "tracking" if getattr(self, "is_timeseries", False) else "segmentation",
             )
+        except ValueError as e:
+            return _generate_message("error", str(e))
         return False
 
     def _validate_vfm_requirements(self):
@@ -3070,6 +3073,7 @@ class ClassificationEmbeddingWidget(EmbeddingWidget):
     # The classification tools have no automatic segmentation, so the state-caching option is hidden.
     supports_state_caching = False
 
+    sam2_sizes = ("t", "s", "b", "l")
     size_order = ["tiny", "small", "base", "large", "huge", "giant"]
 
     # The classifiers only run the image encoder and a lightweight classifier on top, so they stay

@@ -226,20 +226,26 @@ DEFAULT_BASE_MODEL = "hvit_t"
 CFG_PATHS = {
     "hvit_t": "configs/sam2.1/sam2.1_hiera_t.yaml",
     "hvit_s": "configs/sam2.1/sam2.1_hiera_s.yaml",
+    "hvit_b": "configs/sam2.1/sam2.1_hiera_b+.yaml",
     "hvit_l": "configs/sam2.1/sam2.1_hiera_l.yaml",
 }
 
 SUPPORTED_MODELS = list(CFG_PATHS)
 
+# The backbones without a segmentation decoder. Only the classification tools offer them.
+CLASSIFICATION_BACKBONES = ("hvit_b",)
+
 URLS = {
     "hvit_t": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
     "hvit_s": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt",
+    "hvit_b": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt",
     "hvit_l": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt",
 }
 
 HASHES = {
     "hvit_t": "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69",
     "hvit_s": "6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38",
+    "hvit_b": "a2345aede8715ab1d5d31b4a509fb160c5a4af1970f199d9054ccfb746c004c5",
     "hvit_l": "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318",
 }
 
@@ -283,17 +289,17 @@ def clamp_z_blocking(n_slices: int, z_block: Optional[int] = None, z_halo: Optio
 # Encoder batch size per free-VRAM band in GiB, then per backbone, measured end to end. A device
 # uses the largest band it reaches, see BAND_TOLERANCE.
 VRAM_BATCH_SIZES = {
-    4: {"hvit_t": 2, "hvit_s": 2, "hvit_l": 1},
-    6: {"hvit_t": 2, "hvit_s": 2, "hvit_l": 2},
-    8: {"hvit_t": 4, "hvit_s": 4, "hvit_l": 4},
-    10: {"hvit_t": 4, "hvit_s": 4, "hvit_l": 4},
-    12: {"hvit_t": 4, "hvit_s": 4, "hvit_l": 4},
-    16: {"hvit_t": 8, "hvit_s": 8, "hvit_l": 8},
-    24: {"hvit_t": 8, "hvit_s": 8, "hvit_l": 8},
-    32: {"hvit_t": 16, "hvit_s": 16, "hvit_l": 16},
-    40: {"hvit_t": 16, "hvit_s": 16, "hvit_l": 16},
-    48: {"hvit_t": 16, "hvit_s": 16, "hvit_l": 16},
-    80: {"hvit_t": 32, "hvit_s": 32, "hvit_l": 32},
+    4: {"hvit_t": 2, "hvit_s": 2, "hvit_b": 2, "hvit_l": 1},
+    6: {"hvit_t": 2, "hvit_s": 2, "hvit_b": 2, "hvit_l": 2},
+    8: {"hvit_t": 4, "hvit_s": 4, "hvit_b": 4, "hvit_l": 4},
+    10: {"hvit_t": 4, "hvit_s": 4, "hvit_b": 4, "hvit_l": 4},
+    12: {"hvit_t": 4, "hvit_s": 4, "hvit_b": 4, "hvit_l": 4},
+    16: {"hvit_t": 8, "hvit_s": 8, "hvit_b": 8, "hvit_l": 8},
+    24: {"hvit_t": 8, "hvit_s": 8, "hvit_b": 8, "hvit_l": 8},
+    32: {"hvit_t": 16, "hvit_s": 16, "hvit_b": 16, "hvit_l": 16},
+    40: {"hvit_t": 16, "hvit_s": 16, "hvit_b": 16, "hvit_l": 16},
+    48: {"hvit_t": 16, "hvit_s": 16, "hvit_b": 16, "hvit_l": 16},
+    80: {"hvit_t": 32, "hvit_s": 32, "hvit_b": 32, "hvit_l": 32},
 }
 
 # The backbone assumed for an unknown model name, the most memory-hungry one in the table.
@@ -498,6 +504,7 @@ FINETUNED_MODELS = [
     # Generalist cell models.
     "hvit_t_cells",
     "hvit_s_cells",
+    "hvit_b_cells",
     "hvit_l_cells",
     # Electron microscopy models for mitochondria and nuclei.
     "hvit_s_em_mito",
@@ -518,6 +525,7 @@ FINETUNED_URLS = {
     "hvit_t_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/f6xpF3BiKWM283j/download",
     "hvit_s_cells": "https://owncloud.gwdg.de/index.php/s/oFWEPBQQqOwxq07/download",
     "hvit_s_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/7f4mAfpx3x3YgeG/download",
+    "hvit_b_cells": "https://owncloud.gwdg.de/index.php/s/IgyXnqw3YuGXP3L/download",
     "hvit_l_cells": "https://owncloud.gwdg.de/index.php/s/MBLqZEMuaC94toI/download",
     "hvit_l_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/9Q2pyKzeLLH9P8K/download",
     "hvit_s_em_mito": "https://owncloud.gwdg.de/index.php/s/I4WsyC5AGhzkO3F/download",
@@ -531,6 +539,7 @@ FINETUNED_HASHES = {
     "hvit_t_cells_decoder": "xxh128:b316de3b00401fbc63559a9ef646555b",
     "hvit_s_cells": "xxh128:bf42e744511ed46c35e21935a5b03e49",
     "hvit_s_cells_decoder": "xxh128:9d69e627b078442041a2fc229cc9a8c4",
+    "hvit_b_cells": "xxh128:7854c938a67af3bd46339e821b38f5b0",
     "hvit_l_cells": "xxh128:3ca5cba0d9622b228615d6aaa1de5d08",
     "hvit_l_cells_decoder": "xxh128:4b7a0fab243696a706055f81bba81a14",
     "hvit_s_em_mito": "xxh128:126d208c5014e9579d989f780bee3591",
@@ -545,7 +554,7 @@ def models():
 
     Mirrors `micro_sam.v1.util.models`: finetuned SAM2 checkpoints and their Hiera-U decoders are
     registered with their xxh128 hashes and download URLs and fetched via pooch. The base SAM2
-    backbones (hvit_t/s/l) are downloaded separately, see `_get_checkpoint`.
+    backbones (hvit_t/s/b/l) are downloaded separately, see `_get_checkpoint`.
 
     Returns:
         The pooch registry for the finetuned SAM2 models.
@@ -687,7 +696,7 @@ def _build_sam2_backbone(model_cfg, checkpoint_path, device, input_type):
 
 
 # The (embedding dimension, number of blocks) of the Hiera trunk of each SAM2 backbone.
-BACKBONE_SIGNATURES = {(96, 12): "hvit_t", (96, 16): "hvit_s", (144, 48): "hvit_l"}
+BACKBONE_SIGNATURES = {(96, 12): "hvit_t", (96, 16): "hvit_s", (112, 24): "hvit_b", (144, 48): "hvit_l"}
 
 
 def strip_wrapper_prefixes(state: dict) -> dict:
