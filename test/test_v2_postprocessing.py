@@ -95,7 +95,7 @@ def test_none_switches_an_optional_parameter_off(monkeypatch):
     """An explicit None for a boundary parameter is not replaced by the default of the model."""
     from micro_sam.v2 import postprocessing
 
-    defaults = postprocessing.default_postprocessing("hvit_t_cells", "sparse")
+    defaults = postprocessing.default_postprocessing("hvit_s_cells", "sparse")
     assert defaults["boundary_mask_threshold"] == 0.5
 
     seen = []
@@ -107,8 +107,8 @@ def test_none_switches_an_optional_parameter_off(monkeypatch):
     monkeypatch.setattr(postprocessing, "_seeded_watershed", record)
     prediction = np.random.default_rng(0).random((5, 16, 16)).astype("float32")
 
-    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0)
-    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0, boundary_mask_threshold=None)
+    flow_instance_segmentation(prediction, model_type="hvit_s_cells", min_size=0)
+    flow_instance_segmentation(prediction, model_type="hvit_s_cells", min_size=0, boundary_mask_threshold=None)
     # The boundary is read only if a boundary parameter uses it. The default weight of the model is zero.
     assert seen == [(True, 0.5), (False, None)]
 

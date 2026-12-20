@@ -50,7 +50,9 @@ def check_postprocessing_mode(mode: str) -> None:
         raise ValueError(f"Invalid postprocessing mode '{mode}'. Choose 'sparse' or 'dense'.")
 
 
-def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
+def default_postprocessing(
+    model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False, preset: Optional[str] = None,
+) -> dict:
     """The default postprocessing parameters for one model, mode and dimensionality.
 
     Args:
@@ -59,17 +61,21 @@ def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse"
         mode: 'sparse' (`flow_instance_segmentation`) or 'dense' (`multicut_segmentation`).
         is_volume: Whether to use the '3d' table of the 'sparse' mode instead of the '2d' one. The 'dense'
             mode has one table for both.
+        preset: A named parameter set to use instead of the default one. The 'dense' mode has the preset 'tem'
+            for neurites in serial-section TEM volumes. By default the default set is used.
 
     Returns:
         The default parameter dict for that model, mode and dimensionality.
     """
     family, backbone = parameter_family(model_type), model_type[:6]
-    params = DEFAULT_POSTPROCESSING.get(family, {}).get(backbone, {}).get(mode)
+    key = mode if preset is None else f"{mode}_{preset}"
+    params = DEFAULT_POSTPROCESSING.get(family, {}).get(backbone, {}).get(key)
     if params is None:
+        name = mode if preset is None else f"{mode} ('{preset}' preset)"
         raise ValueError(
-            f"No default {mode} postprocessing parameters for model type '{model_type}'. They exist for "
+            f"No default {name} postprocessing parameters for model type '{model_type}'. They exist for "
             + ", ".join(
-                f"{family_name}: {sorted(b for b, modes in table.items() if mode in modes)}"
+                f"{family_name}: {sorted(b for b, modes in table.items() if key in modes)}"
                 for family_name, table in DEFAULT_POSTPROCESSING.items()
             ) + "."
         )
@@ -697,6 +703,7 @@ def multicut_segmentation(
     output=None,
     *,
     model_type: str = DEFAULT_MODEL,
+    preset: Optional[str] = None,
     block_shape: Optional[Tuple[int, ...]] = None,
     oversegmentation=None,
     num_workers: int = 8,
@@ -725,6 +732,9 @@ def multicut_segmentation(
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
             for each parameter below that is not given, see `default_postprocessing`. None also selects the
             default, except for 'boundary_weight': None switches it off, also if the model has a default for it.
+        preset: A named set of defaults to use instead of the default one. 'tem' is for neurites in
+            serial-section TEM volumes: it merges more and does not use the predicted boundary.
+            The parameters below that are given still replace the values of the preset.
         block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
             of the chunk shape of each on-disk container. None selects the in-memory path.
         oversegmentation: The container for the over-segmentation in uint32. By default a numpy array is
@@ -749,7 +759,7 @@ def multicut_segmentation(
     """
     _spatial_shape(prediction)
     parameters = _resolve_parameters(
-        parameters, default_postprocessing(model_type, "dense"), optional=DENSE_OPTIONAL,
+        parameters, default_postprocessing(model_type, "dense", preset=preset), optional=DENSE_OPTIONAL,
     )
     boundary_weight = parameters.pop("boundary_weight")
     progress = _progress(verbose, pbar_init, pbar_update)

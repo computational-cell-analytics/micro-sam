@@ -45,6 +45,33 @@ def test_defaults_are_selected_by_model_family():
         default_postprocessing("hvit_t_em_mito", "sparse")
 
 
+def test_dense_tem_preset_replaces_the_dense_defaults(monkeypatch):
+    """The 'tem' preset selects its own multicut parameters, and a given parameter still replaces its value."""
+    from micro_sam.v2 import postprocessing
+
+    for backbone, modes in DEFAULT_POSTPROCESSING["cells"].items():
+        assert default_postprocessing(f"{backbone}_cells", "dense", preset="tem") == modes["dense_tem"]
+        assert modes["dense_tem"] != modes["dense"]
+    for model_type, mode, preset in (("hvit_s_em_mito", "dense", "tem"), ("hvit_s_cells", "dense", "sem")):
+        with pytest.raises(ValueError):
+            default_postprocessing(model_type, mode, preset=preset)
+
+    seen = []
+
+    def record(parameters, defaults, optional=()):
+        seen.append(dict(defaults, **parameters))
+        raise RuntimeError("resolved")
+
+    monkeypatch.setattr(postprocessing, "_resolve_parameters", record)
+    prediction = np.zeros((5, 2, 16, 16), dtype="float32")
+    for kwargs in ({}, {"preset": "tem"}, {"preset": "tem", "beta": 0.3}):
+        with pytest.raises(RuntimeError, match="resolved"):
+            multicut_segmentation(prediction, model_type="hvit_s_cells", verbose=False, **kwargs)
+    tables = DEFAULT_POSTPROCESSING["cells"]["hvit_s"]
+    assert seen == [tables["dense"], tables["dense_tem"], dict(tables["dense_tem"], beta=0.3)]
+    assert "preset" in postprocessing.postprocessing_parameter_names("hvit_s_cells", "dense")
+
+
 def test_multicut_segmentation_reports_slice_progress_to_callbacks(capsys):
     rng = np.random.default_rng(0)
     prediction = rng.random((5, 3, 16, 16)).astype("float32")

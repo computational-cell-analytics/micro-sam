@@ -151,66 +151,83 @@ ND_SEGMENT_SETTINGS = {
 
 # Defaults per model family and backbone, see `micro_sam.v2.postprocessing.default_postprocessing`.
 # 'dense' is for neurite EM volumes, so only the cells models have it.
-# The defaults of 'cells' / 'hvit_t' are from the parameter search for the Hiera-U decoder (2026-11, on the
-# checkpoint of epoch 29). They use the boundary prediction of the decoder ('boundary_weight' and
-# 'boundary_mask_threshold'). The defaults of the other models are from the 2026-10 searches for the UNETR decoder
-# and are not tuned for the Hiera-U decoder yet. Their dense search scored label zero as an object.
+# All defaults are from the parameter searches for the Hiera-U decoders (2026-12), on the checkpoints
+# hvit_t_cells (epoch 57), hvit_s_cells (epoch 70), hvit_l_cells (epoch 76), hvit_s_em_mito (epoch 89) and
+# hvit_s_em_nuclei (epoch 61). 'sparse' is the winner of the search over the 2d or 3d tuning datasets of the family,
+# scored with the seeds for unseeded border objects ('fill_unseeded' of `flow_instance_segmentation`). 'dense' is
+# the winner over the six neurite tuning volumes (cremi, fafb, hemibrain, zebrafinch_j0126, liconn, xpress).
+# 'dense_tem' is the 'tem' preset of 'dense' for neurites in serial-section TEM volumes: the winner over the two
+# serial-section TEM tuning volumes (cremi, fafb). It merges more than 'dense' and has no boundary weight.
+# The searches normalized the input between other percentiles than the 2nd and 98th of the library for the cells
+# models (1st and 99.5th) and the nuclei model (0th and 98th).
 DEFAULT_POSTPROCESSING = {
     "cells": {
         "hvit_t": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.5, "density_threshold": 50.0, "min_size": 50,
-                    "sigma": 0.25, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
-                    "boundary_weight": 0.0, "boundary_mask_threshold": 0.5,
+                    "foreground_threshold": 0.5, "density_threshold": 30.0, "min_size": 25,
+                    "sigma": 0.15, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.75,
+                    "boundary_weight": 0.25,
                 },
                 "3d": {
-                    "foreground_threshold": 0.5, "density_threshold": 80.0, "min_size": 500,
+                    "foreground_threshold": 0.5, "density_threshold": 120.0, "min_size": 500,
                     "sigma": 0.5, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
                     "boundary_weight": 1.0,
                 },
             },
             "dense": {
-                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 25, "dt": 0.5, "boundary_weight": 0.25,
+                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5, "boundary_weight": 0.25,
             },
+            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.25, "n_iter": 25, "dt": 1.0},
         },
         "hvit_s": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.6, "density_threshold": 20.0, "min_size": 25,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.75,
+                    "foreground_threshold": 0.5, "density_threshold": 20.0, "min_size": 25,
+                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.65,
+                    "boundary_weight": 0.0, "boundary_mask_threshold": 0.5,
                 },
                 "3d": {
-                    "foreground_threshold": 0.5, "density_threshold": 100.0, "min_size": 200,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.65,
+                    "foreground_threshold": 0.4, "density_threshold": 120.0, "min_size": 500,
+                    "sigma": 0.5, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.65,
+                    "boundary_weight": 1.0,
                 },
             },
-            "dense": {"beta": 0.5, "density_threshold": 3.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5},
+            "dense": {
+                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 12, "dt": 1.0, "boundary_weight": 0.25,
+            },
+            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
         },
         "hvit_l": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.5, "density_threshold": 40.0, "min_size": 25,
-                    "sigma": 0.15, "n_iter": 800, "dt": 2.0, "foreground_weight": 0.9,
+                    "foreground_threshold": 0.5, "density_threshold": 50.0, "min_size": 50,
+                    "sigma": 0.0324, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
+                    "boundary_weight": 0.0, "boundary_mask_threshold": 0.5,
                 },
                 "3d": {
-                    "foreground_threshold": 0.5, "density_threshold": 80.0, "min_size": 500,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.9,
+                    "foreground_threshold": 0.5, "density_threshold": 120.0, "min_size": 500,
+                    "sigma": 0.5, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.9,
+                    "boundary_weight": 1.0,
                 },
             },
-            "dense": {"beta": 0.4, "density_threshold": 3.0, "sigma": 1.0, "n_iter": 100, "dt": 0.5},
+            "dense": {
+                "beta": 0.5, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0, "boundary_weight": 0.25,
+            },
+            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
         },
     },
     "em_mito": {
         "hvit_s": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.3, "density_threshold": 60.0, "min_size": 500,
-                    "sigma": 1.0, "n_iter": 100, "dt": 2.0, "foreground_weight": 0.5,
+                    "foreground_threshold": 0.4, "density_threshold": 125.0, "min_size": 100,
+                    "sigma": 0.15, "n_iter": 200, "dt": 2.0, "foreground_weight": 0.5,
+                    "boundary_weight": 0.0, "boundary_mask_threshold": 0.3,
                 },
                 "3d": {
-                    "foreground_threshold": 0.3, "density_threshold": 80.0, "min_size": 1000,
-                    "sigma": 0.09, "n_iter": 50, "dt": 0.5, "foreground_weight": 0.0,
+                    "foreground_threshold": 0.4, "density_threshold": 240.0, "min_size": 2000,
+                    "sigma": 0.15, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.0,
                 },
             },
         },
@@ -219,12 +236,13 @@ DEFAULT_POSTPROCESSING = {
         "hvit_s": {
             "sparse": {
                 "2d": {
-                    "foreground_threshold": 0.4, "density_threshold": 20.0, "min_size": 200,
-                    "sigma": 1.0, "n_iter": 50, "dt": 1.0, "foreground_weight": 1.0,
+                    "foreground_threshold": 0.2, "density_threshold": 65.0, "min_size": 50,
+                    "sigma": 1.0, "n_iter": 100, "dt": 2.0, "foreground_weight": 0.0,
                 },
                 "3d": {
-                    "foreground_threshold": 0.3, "density_threshold": 80.0, "min_size": 2000,
-                    "sigma": 0.5, "n_iter": 50, "dt": 1.0, "foreground_weight": 0.65,
+                    "foreground_threshold": 0.5, "density_threshold": 160.0, "min_size": 4000,
+                    "sigma": 1.0, "n_iter": 50, "dt": 2.0, "foreground_weight": 0.0,
+                    "boundary_weight": 0.25, "boundary_mask_threshold": 0.5,
                 },
             },
         },
