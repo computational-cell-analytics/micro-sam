@@ -309,6 +309,41 @@ def _stage_3d_ais(segmenter=None, **kwargs):
     return calls
 
 
+def test_generate_rejects_an_unknown_mode_for_a_stored_prediction():
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    segmenter.set_state({"prediction": np.zeros((5, 8, 8), dtype="float32")})
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        segmenter.generate(mode="desne")
+
+
+def test_automatic_ais_rejects_an_unknown_mode_before_the_inference():
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    segmenter.initialize = lambda *args, **kwargs: pytest.fail("The inference ran.")
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((8, 8), dtype="uint8"), ndim=2,
+            mode="desne", verbose=False,
+        )
+
+
+def test_automatic_tracking_rejects_an_unknown_mode_before_the_inference(monkeypatch):
+    from micro_sam.v2 import automatic_segmentation
+
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation._require_trackastra", lambda: None)
+    monkeypatch.setattr(
+        "micro_sam.precompute_state.get_decoder_predictions", lambda *args, **kwargs: pytest.fail("The inference ran."),
+    )
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    # The mode is checked before the parameter names: an unknown name otherwise gives a TypeError.
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        automatic_segmentation.automatic_tracking(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"),
+            mode="desne", verbose=False, not_a_parameter=1,
+        )
+
+
 def test_automatic_3d_ais_splits_the_tile_shape_into_z_block_and_tiles():
     calls = _stage_3d_ais(tile_shape=(1, 8, 8), halo=(0, 1, 1))
     assert (calls["z_block"], calls["z_halo"]) == (1, 0)

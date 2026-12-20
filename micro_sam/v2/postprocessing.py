@@ -37,6 +37,19 @@ SPARSE_OPTIONAL = ("spacing", "boundary_weight", "boundary_mask_threshold")
 DENSE_OPTIONAL = ("boundary_weight",)
 
 
+def check_postprocessing_mode(mode: str) -> None:
+    """Check the postprocessing mode of the decoder-based instance segmentation.
+
+    Args:
+        mode: The postprocessing mode.
+
+    Raises:
+        ValueError: If the mode is neither 'sparse' nor 'dense'.
+    """
+    if mode not in ("sparse", "dense"):
+        raise ValueError(f"Invalid postprocessing mode '{mode}'. Choose 'sparse' or 'dense'.")
+
+
 def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
     """The default postprocessing parameters for one model, mode and dimensionality.
 
@@ -141,7 +154,11 @@ def postprocessing_parameter_names(model_type: str, mode: str, is_volume: bool =
 
     Returns:
         The parameter names.
+
+    Raises:
+        ValueError: If the mode is neither 'sparse' nor 'dense'.
     """
+    check_postprocessing_mode(mode)
     function, optional = (
         (multicut_segmentation, DENSE_OPTIONAL) if mode == "dense" else (flow_instance_segmentation, SPARSE_OPTIONAL)
     )

@@ -675,6 +675,11 @@ def _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature
         "micro_sam_version": __version__,
         "model_hash": getattr(predictor, "_hash", None),
     }
+    # The data signature is the digest of the bytes, so it does not change with the shape or the dtype.
+    # Axes of size one are left out: an image with the shape (Y, X, 1) has the same embeddings as (Y, X).
+    if input_ is not None:
+        signature["data_shape"] = [int(size) for size in input_.shape if size != 1]
+        signature["data_dtype"] = str(input_.dtype)
     return signature
 
 

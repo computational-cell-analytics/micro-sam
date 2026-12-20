@@ -143,15 +143,18 @@ def _resolve_tiling(spatial_shape, tile_shape, halo, prediction_path=None):
 
 
 def _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs):
-    """Check the names of the post-processing parameters, so that a wrong name fails before the inference."""
+    """Check the post-processing mode and parameter names, so that a wrong value fails before the inference."""
     from .automatic_prompt_generation import AutomaticPromptGenerator, TiledAutomaticPromptGenerator
     from .instance_segmentation import amg_3d_segmentation
-    from .postprocessing import postprocessing_parameter_names
+    from .postprocessing import check_postprocessing_mode, postprocessing_parameter_names
 
+    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
+    uses_mode = is_decoder_based and getattr(segmenter, "_has_postprocessing_mode", True)
+    if uses_mode:
+        check_postprocessing_mode(mode)
     if not generate_kwargs:
         return
-    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
-    if is_decoder_based and getattr(segmenter, "_has_postprocessing_mode", True):
+    if uses_mode:
         names = postprocessing_parameter_names(segmenter._model_type, mode, is_volume=ndim == 3)
     else:
         # The tiled APG passes its parameters on to the generator of each tile.

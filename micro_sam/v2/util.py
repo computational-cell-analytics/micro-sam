@@ -831,11 +831,12 @@ def get_sam2_model(
     if input_type not in ("images", "videos"):
         raise ValueError(f"'{input_type}' is not a valid input type.")
 
-    model_hash = None
+    # The cached embeddings of other weights with the same model name must not be reused.
     if checkpoint_path is None:
         checkpoint_path = _get_registry_checkpoint(model_type)
+        # The registered checksum identifies the weights, also if new weights replace them under the same name.
+        model_hash = FINETUNED_HASHES.get(model_type, HASHES.get(model_type))
     else:
-        # The cached embeddings of other weights with the same model name must not be reused.
         from micro_sam.util import _compute_hash
         model_hash = _compute_hash(checkpoint_path)
 
@@ -1082,7 +1083,7 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
         if f.attrs[key] == val:
             continue
         # Different image data: surface as an error rather than silently overwriting it.
-        if key == "data_signature":
+        if key in ("data_signature", "data_shape", "data_dtype"):
             raise RuntimeError(
                 f"Embeddings file {save_path} is invalid due to mismatch in {key}: "
                 f"{f.attrs.get(key)} != {val}. Please recompute embeddings in a new file."
