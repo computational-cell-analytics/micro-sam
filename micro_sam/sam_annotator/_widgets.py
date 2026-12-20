@@ -1,6 +1,5 @@
 """Implements the widgets used in the annotation plugins."""
 
-import gc
 import os
 import math
 import json
@@ -1191,6 +1190,8 @@ def _start_job(widget, work, on_done=None, viewer=None):
             return
         released.append(True)
         state.job = None
+        # A cancel must not stop the computations that run later in the main thread.
+        CANCEL_JOB.clear()
         app.aboutToQuit.disconnect(CANCEL_JOB.set)
         # The user can close the window while the job runs.
         try:
@@ -1272,9 +1273,6 @@ def clear(viewer: "napari.viewer.Viewer") -> None:
     """
     vutil.clear_annotations(viewer)
 
-    # Perform garbage collection.
-    gc.collect()
-
 
 @magic_factory(call_button="Clear Annotations [Shift + C]")
 def clear_volume(
@@ -1299,9 +1297,6 @@ def clear_volume(
     if state.interactive_segmenter is not None:
         state.interactive_segmenter.reset_predictor()
 
-    # Perform garbage collection.
-    gc.collect()
-
 
 @magic_factory(call_button="Clear Annotations [Shift + C]")
 def clear_track(
@@ -1320,20 +1315,25 @@ def clear_track(
         i = vutil.current_slice(viewer, viewer.layers["current_object"])
         vutil.clear_annotations_slice(viewer, i=i)
 
-    # Perform garbage collection.
-    gc.collect()
-
 
 def _mask_matched_objects(seg, prev_seg, preservation_threshold):
-    prev_ids = np.unique(prev_seg)
+    """Find the committed objects that match a new object, and return the mask of both.
+
+    A committed object matches the new object with the largest overlap, if their intersection over union
+    reaches the threshold. So a small rest of a committed object does not match a large new object.
+    """
     ovlp = segmentation_overlap(prev_seg, seg)
 
     mask_ids, prev_mask_ids = [], []
-    for prev_id in prev_ids:
-        ovlp_table = ovlp.overlaps_for_label_a(prev_id)
-        seg_ids, overlaps = ovlp_table["label"], ovlp_table["count"]
-        if seg_ids[0] != 0 and overlaps[0] >= preservation_threshold:
-            mask_ids.append(seg_ids[0])
+    for prev_id in ovlp.labels_a:
+        if prev_id == 0:
+            continue
+        best = ovlp.best_overlap_for_label_a(prev_id, ignore_zero=True)
+        if not best.found:
+            continue
+        union = ovlp.count_a(prev_id) + ovlp.count_b(best.label) - best.count
+        if best.count / union >= preservation_threshold:
+            mask_ids.append(best.label)
             prev_mask_ids.append(prev_id)
 
     preserve_mask = np.logical_or(np.isin(seg, mask_ids), np.isin(prev_seg, prev_mask_ids))
@@ -1346,50 +1346,33 @@ def _commit_impl(viewer, layer, preserve_mode, preservation_threshold):
     # Check whether all layers exist as expected or create new ones automatically.
     state.annotator._require_layers(layer_choices=[layer, "committed_objects"])
 
-    # Cast the dtype of the segmentation we work with correctly.
-    # Otherwise we run into type conversion errors later.
-    dtype = viewer.layers["committed_objects"].data.dtype
-    seg = viewer.layers[layer].data.astype(dtype)
-    shape = seg.shape
-
-    # We parallelize these operations because they take quite long for large volumes.
+    committed = viewer.layers["committed_objects"].data
+    seg = viewer.layers[layer].data
 
     # Compute the max id in the commited objects.
-    # id_offset = int(viewer.layers["committed_objects"].data.max())
-    full_shape = viewer.layers["committed_objects"].data.shape
-    id_offset = int(
-        elf.parallel.max(
-            viewer.layers["committed_objects"].data,
-            block_shape=util.get_block_shape(full_shape),
-        )
-    )
+    # We parallelize this operation because it takes quite long for large volumes.
+    id_offset = int(elf.parallel.max(committed, block_shape=util.get_block_shape(committed.shape)))
 
-    # Compute the mask for the current object.
-    # mask = seg != 0
-    mask = np.zeros(seg.shape, dtype="bool")
-    mask = elf.parallel.apply_operation(seg, 0, np.not_equal, out=mask, block_shape=util.get_block_shape(shape))
-    if preserve_mode != "none":
-        prev_seg = viewer.layers["committed_objects"].data
-        # The mode 'pixels' corresponds to a naive implementation where only committed pixels are preserved.
-        preserve_mask = prev_seg != 0
-        # If the preserve mask is empty we don't need to do anything else here, because we don't have prev objects.
-        if preserve_mask.sum() != 0:
-            # In the mode 'objects' we preserve committed objects instead, by comparing the overlaps
-            # of already committed and newly committed objects.
-            if preserve_mode == "objects":
-                preserve_mask = _mask_matched_objects(seg, prev_seg, preservation_threshold)
-            mask[preserve_mask] = 0
+    # Compute the mask of the pixels that the commit writes.
+    mask = seg != 0
+    if preserve_mode == "pixels":
+        # A naive implementation where only committed pixels are preserved.
+        np.logical_and(mask, committed == 0, out=mask)
+    elif preserve_mode == "objects" and id_offset > 0:
+        # We preserve committed objects instead, by comparing the overlaps
+        # of already committed and newly committed objects.
+        mask[_mask_matched_objects(seg, committed, preservation_threshold)] = False
 
-    # Write the current object to committed objects.
-    seg[mask] += id_offset
-    viewer.layers["committed_objects"].data[mask] = seg[mask]
+    # Write the new objects to the committed objects in place. Their ids continue after the committed ids.
+    np.add(seg, id_offset, out=committed, where=mask, casting="unsafe")
     viewer.layers["committed_objects"].refresh()
 
     # If this is a SAM2 promptable segmentation workflow, reset the prompts after the user clicks commit.
     if state.interactive_segmenter is not None:
         state.interactive_segmenter.reset_predictor()
 
-    return id_offset, seg, mask
+    # The committed objects contain the new ids at the mask.
+    return id_offset, committed, mask
 
 
 def _get_auto_segmentation_options(state, object_ids):
@@ -1615,7 +1598,8 @@ def commit(
             them by a new commit. Supports the modes 'objects', which preserves on the object level,
             'pixels', which preserves on the pixel-level and is the default, or 'none', which does not
             preserve commited objects.
-        preservation_threshold: The overlap threshold for preserving objects. This is only used if
+        preservation_threshold: The threshold for preserving objects. A committed object is preserved if its
+            intersection over union with a new object reaches the threshold. This is only used if
             preservation_mode is set to 'objects'.
         commit_path: Select a file path where the committed results and prompts will be saved.
             This feature is not implemented yet and will be supported in a future release.
@@ -1642,9 +1626,6 @@ def commit(
         )
         viewer.layers["auto_segmentation"].refresh()
         _select_layer(viewer, "committed_objects")
-
-    # Perform garbage collection
-    gc.collect()
 
 
 @magic_factory(
@@ -1678,17 +1659,26 @@ def commit_track(
             them by a new commit. Supports the modes 'objects', which preserves on the object level,
             'pixels', which preserves on the pixel-level and is the default, or 'none', which does not
             preserve commited objects.
-        preservation_threshold: The overlap threshold for preserving objects. This is only used if
+        preservation_threshold: The threshold for preserving objects. A committed object is preserved if its
+            intersection over union with a new object reaches the threshold. This is only used if
             preservation_mode is set to 'objects'.
         commit_path: Select a file path where the committed results and prompts will be saved.
-            This feature is still experimental.
+            This feature is not implemented yet and will be supported in a future release.
     """
+    # Saving committed results to file is not supported yet.
+    if commit_path is not None:
+        raise NotImplementedError(
+            "Saving committed results to 'commit_path' is not supported yet and will be added in a future release."
+        )
+
     # Commit the segmentation layer.
     id_offset, seg, mask = _commit_impl(viewer, layer, preserve_mode, preservation_threshold)
 
     # Update the lineages: the ones of the automatic tracking, or the single one of the interactive tracking.
+    # A commit without new pixels, for example with an empty layer, does not add a lineage.
     state = AnnotatorState()
-    if layer == "auto_segmentation":
+    has_new_objects = bool(mask.any())
+    if has_new_objects and layer == "auto_segmentation":
         if state.auto_lineages is None:
             # A segmentation without tracking: every object is a track of its own, without divisions.
             lineage = {int(object_id): [] for object_id in np.unique(seg[mask]) if object_id != 0}
@@ -1699,21 +1689,11 @@ def commit_track(
                 {parent + id_offset: [child + id_offset for child in children] for parent, children in lineage.items()}
                 for lineage in state.auto_lineages
             )
-    else:
+    elif has_new_objects:
         state.committed_lineages.append({
             parent + id_offset: [child + id_offset for child in children]
             for parent, children in state.lineage.items()
         })
-
-    if commit_path is not None:
-        _commit_to_file(
-            commit_path,
-            viewer,
-            layer,
-            seg,
-            mask,
-            extra_attrs={"committed_lineages": state.committed_lineages},
-        )
 
     if layer == "current_object":
         vutil.clear_annotations(viewer)
@@ -1731,26 +1711,27 @@ def commit_track(
     if layer == "current_object":
         _reset_tracking_state(viewer)
 
-    # Perform garbage collection.
-    gc.collect()
-
 
 def _update_tracks_layer(viewer):
     """Create, update or remove the tracks layer, so that it matches the committed lineages."""
     layer_name = "tracks"
     lineages = AnnotatorState().committed_lineages
-    if not lineages:
+    committed = viewer.layers["committed_objects"]
+    track_data = None
+    if lineages:
+        track_data, parent_graph = get_napari_track_data(committed.data, lineages)
+    # napari cannot show a tracks layer without track data.
+    if track_data is None or len(track_data) == 0:
         if layer_name in viewer.layers:
             viewer.layers.remove(layer_name)
         return
-    segmentation = viewer.layers["committed_objects"].data
-    track_data, parent_graph = get_napari_track_data(segmentation, lineages)
     if layer_name in viewer.layers:
         layer = viewer.layers[layer_name]
         layer.data = track_data
         layer.graph = parent_graph
+        layer.scale = committed.scale
     else:
-        viewer.add_tracks(track_data, name=layer_name, graph=parent_graph)
+        viewer.add_tracks(track_data, name=layer_name, graph=parent_graph, scale=committed.scale)
 
 
 @magic_factory(
@@ -4555,8 +4536,9 @@ class InteractiveSegmentationWidget(_WidgetBase):
         if object_id is not None:
             current = self._viewer.layers["current_object"].data.copy()
             # The same prompts with a new id: the last run used the wrong id, so restore its object first.
+            # Runs without prompts always have the same signature, so they do not count.
             last_run = self._last_id_run
-            if last_run is not None and last_run[0] != object_id and last_run[1] == signature:
+            if last_run is not None and signature and last_run[0] != object_id and last_run[1] == signature:
                 previous_id, _, previous_mask = last_run
                 current[current == previous_id] = 0
                 current[previous_mask & (current == 0)] = previous_id
@@ -4713,8 +4695,6 @@ class InteractiveSegmentationWidget(_WidgetBase):
         if state.interactive_segmenter is not None:
             state.interactive_segmenter.reset_predictor()
 
-        gc.collect()
-
 
 class InteractiveTrackingWidget(_WidgetBase):
     """Merged interactive widget for the tracking annotator.
@@ -4806,7 +4786,6 @@ class InteractiveTrackingWidget(_WidgetBase):
         state = AnnotatorState()
         if state.interactive_segmenter is not None:
             state.interactive_segmenter.reset_predictor()
-        gc.collect()
 
 
 #

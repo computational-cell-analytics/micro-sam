@@ -65,8 +65,13 @@ class PixelClassifier(_ClassifierBase):
             n_components=n_components, random_state=random_state,
         )
 
-    def _predict(self, rf, features, aux):
-        return predict_pixel_classifier(rf, features, aux, AnnotatorState().image_shape)
+    def _predict(self, rf, features, aux, z=None):
+        image_shape = AnnotatorState().image_shape
+        if z is not None:
+            # The rows of the features follow the grid, which has one plane per slice.
+            features = features.reshape(aux[0], -1, features.shape[1])[z]
+            aux, image_shape = aux[1:], image_shape[1:]
+        return predict_pixel_classifier(rf, features, aux, image_shape)
 
 
 def pixel_classifier(

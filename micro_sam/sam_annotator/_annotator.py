@@ -420,7 +420,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             self._viewer.layers["committed_objects"].data = np.zeros(self._shape, dtype="uint32")
         else:
             assert segmentation_result.shape == self._shape
-            self._viewer.layers["committed_objects"].data = segmentation_result
+            # A commit adds ids, which overflow in a smaller dtype.
+            self._viewer.layers["committed_objects"].data = segmentation_result.astype("uint32", copy=False)
         self._viewer.layers["committed_objects"].scale = scale
 
         self._viewer.layers["point_prompts"].scale = scale
@@ -493,7 +494,11 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         raise NotImplementedError
 
     def _predict(self, rf, features, aux):
-        """Predict with the classifier and return an image-shaped prediction, or None on failure."""
+        """Predict with the classifier and return an image-shaped prediction, or None on failure.
+
+        A tool with `supports_apply_to_volume` also takes the argument `z`: it then predicts only this
+        slice of a volume and returns the prediction of the slice.
+        """
         raise NotImplementedError
 
     def _prepare_predict(self):
@@ -575,6 +580,17 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if self._should_predict_only():
             return self._run_predict(apply_to_volume)
         return self._run_train_and_predict(apply_to_volume)
+
+    def _reset_prediction_state(self):
+        # The classifier whose prediction the layer shows for the whole image, and the classifier
+        # that replaced single slices of the layer since then.
+        self._full_prediction_rf = None
+        self._partial_prediction_rf = None
+
+    def has_partial_prediction(self):
+        """Whether the prediction layer shows the current classifier only in the slices of its previews."""
+        rf = self._get_rf()
+        return rf is not None and self._partial_prediction_rf is rf
 
     def _current_slice(self):
         # The z index currently shown in the viewer (for 3d per-slice operations).
@@ -795,6 +811,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         scale = None if state.image_scale is None else tuple(state.image_scale)[:self._ndim]
         self._viewer.layers["annotations"].data = np.zeros(self._shape, dtype="uint32")
         self._viewer.layers["prediction"].data = np.zeros(self._shape, dtype="uint32")
+        self._reset_prediction_state()
         if scale is not None:
             self._viewer.layers["annotations"].scale = scale
             self._viewer.layers["prediction"].scale = scale
@@ -1276,6 +1293,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._predict_only = False
         self._rf_settings = None
         self._warned_skipped = []
+        self._reset_prediction_state()
 
         # Add the layers for annotations and prediction. Initialize with a dummy shape, which is reset
         # to the correct shape once an image is set.
@@ -1366,7 +1384,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
         Args:
             train: Whether to train a new classifier on the annotations. Otherwise the current classifier predicts.
-            apply_to_volume: Whether to show the prediction for the whole volume or only for the current slice.
+            apply_to_volume: Whether to predict the whole volume or only the current slice.
             background: Whether to run in a background job. The batch tasks train in the main thread,
                 because they save the result right after.
 
@@ -1386,6 +1404,10 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         predict = self._prepare_predict()
         if predict is None:
             return None
+        # The slice of the preview. The user can change the slice while the job runs.
+        z = None
+        if self.supports_apply_to_volume and not apply_to_volume and self._ndim == 3:
+            z = self._current_slice()
         fit, trained_annotations = None, None
         if train:
             fit = self._prepare_training()
@@ -1415,7 +1437,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 n_features = getattr(rf, "n_features_in_", None)
                 if n_features is not None and n_features != features.shape[1]:
                     return features, aux, "The classifier does not match the features. Use the model of the classifier."
-                prediction = predict(rf, features, aux)
+                prediction = predict(rf, features, aux) if z is None else predict(rf, features, aux, z)
                 update()
                 return features, aux, (rf, prediction)
             finally:
@@ -1433,7 +1455,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 self._trained_annotations = trained_annotations
                 if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
                     self._set_predict_only(True)
-            self._show_prediction(rf, prediction, aux, apply_to_volume=apply_to_volume)
+            self._show_prediction(rf, prediction, z)
 
         if not background:
             return show(run())
@@ -1443,21 +1465,25 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         """Train the classifier on the annotations and show its prediction. See `_run_classification`."""
         return self._run_classification(True, apply_to_volume, background)
 
-    def _run_predict(self, apply_to_volume=True):
+    def _run_predict(self, apply_to_volume=True, background=True):
         """Predict with the current classifier and show the prediction. See `_run_classification`."""
-        return self._run_classification(False, apply_to_volume)
+        return self._run_classification(False, apply_to_volume, background)
 
-    def _show_prediction(self, rf, prediction, aux, apply_to_volume=True):
+    def _show_prediction(self, rf, prediction, z=None):
+        """Show the prediction of the whole image, or of the slice `z` of a volume."""
         if prediction is None:
             return None
         layer = self._viewer.layers["prediction"]
-        if apply_to_volume or prediction.ndim < 3:
+        if z is None:
             layer.data = prediction
+            self._full_prediction_rf, self._partial_prediction_rf = rf, None
         else:
-            data = layer.data if layer.data.shape == prediction.shape else np.zeros_like(prediction)
-            z = self._current_slice()
-            data[z] = prediction[z]
+            data = layer.data if layer.data.shape == self._shape else np.zeros(self._shape, dtype="uint32")
+            data[z] = prediction
             layer.data = data
+            # The other slices keep their content, which can come from an older classifier.
+            if self._full_prediction_rf is not rf:
+                self._partial_prediction_rf = rf
         # Each predicted class gets a class row, e.g. a class whose annotations were restored with napari's redo.
         self._ensure_classes(rf.classes_)
 
@@ -1482,6 +1508,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             layer.refresh()
         if whole or not self._viewer.layers["annotations"].data.any():
             self._set_predict_only(True)
+        # The user removed the prediction, so a batch does not predict it again when it saves the image.
+        if whole or not self._viewer.layers["prediction"].data.any():
+            self._reset_prediction_state()
 
     def _load_rf(self, model_path):
         # An empty path field resolves to the current directory, so we check for an actual file here.

@@ -17,7 +17,7 @@ import torch
 import zarr
 
 from micro_sam.sam_annotator._state import AnnotatorState
-from micro_sam.sam_annotator._widgets import _WidgetBase, EmbeddingWidget
+from micro_sam.sam_annotator._widgets import _WidgetBase, EmbeddingWidget, _mask_matched_objects
 from micro_sam.util import _compute_data_signature
 
 
@@ -111,3 +111,23 @@ def test_show_activity_dock(make_napari_viewer_proxy):
 
     # Without the private napari API, the function does nothing.
     _show_activity_dock(object())()
+
+
+def test_mask_matched_objects():
+    """A committed object is preserved if its intersection over union with a new object reaches the threshold."""
+    committed = np.zeros((64, 64), dtype="uint32")
+    committed[0:10, 0:10] = 1  # Matches the new object 1: the intersection over union is 0.9.
+    committed[20:30, 0:10] = 2  # The new object 2 covers it, but is larger: the intersection over union is 0.69.
+    committed[40, 0] = 3  # A small rest inside of the large new object 3.
+    committed[50:60, 50:60] = 4  # Without a new object.
+    seg = np.zeros((64, 64), dtype="uint32")
+    seg[1:10, 0:10] = 1
+    seg[20:32, 0:12] = 2
+    seg[40:50, 0:10] = 3
+    seg[0:10, 30:40] = 4  # Without a committed object.
+
+    # The mask contains the matched committed objects and their new objects.
+    np.testing.assert_array_equal(_mask_matched_objects(seg, committed, 0.75), committed == 1)
+    np.testing.assert_array_equal(
+        _mask_matched_objects(seg, committed, 0.5), (committed == 1) | (committed == 2) | (seg == 2)
+    )

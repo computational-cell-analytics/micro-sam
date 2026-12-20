@@ -814,11 +814,18 @@ def get_napari_track_data(
         n_threads = mp.cpu_count()
 
     def compute_props(t):
-        props = regionprops(segmentation[t])
         # Create the track data representation for napari, which expects:
         # track_id, timepoint, (z,) y, x
-        track_data = np.array([[prop.label, t] + list(prop.centroid) for prop in props])
-        return track_data
+        # The position is the centroid of the object. Only the foreground pixels are used to compute it.
+        frame = segmentation[t]
+        foreground = np.flatnonzero(frame)
+        if len(foreground) == 0:
+            return np.zeros((0, segmentation.ndim + 1), dtype="float64")
+        # The index of each object id keeps the arrays small also for large ids.
+        track_ids, index, counts = np.unique(frame.ravel()[foreground], return_inverse=True, return_counts=True)
+        coordinates = np.unravel_index(foreground, frame.shape)
+        centroid = [np.bincount(index, weights=axis_coordinates) / counts for axis_coordinates in coordinates]
+        return np.column_stack([track_ids, np.full(len(track_ids), t), *centroid]).astype("float64")
 
     with futures.ThreadPoolExecutor(n_threads) as tp:
         track_data = list(tp.map(compute_props, range(segmentation.shape[0])))
