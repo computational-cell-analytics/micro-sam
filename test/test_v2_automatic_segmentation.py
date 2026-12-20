@@ -336,10 +336,11 @@ def test_automatic_tracking_rejects_an_unknown_mode_before_the_inference(monkeyp
         "micro_sam.precompute_state.get_decoder_predictions", lambda *args, **kwargs: pytest.fail("The inference ran."),
     )
     segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    # The mode is checked before the parameter names: an unknown name otherwise gives a TypeError.
     with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
         automatic_segmentation.automatic_tracking(
             predictor=None, segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"),
-            mode="desne", verbose=False,
+            mode="desne", verbose=False, not_a_parameter=1,
         )
 
 

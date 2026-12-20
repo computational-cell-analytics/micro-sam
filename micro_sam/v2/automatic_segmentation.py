@@ -143,15 +143,18 @@ def _resolve_tiling(spatial_shape, tile_shape, halo, prediction_path=None):
 
 
 def _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs):
-    """Check the names of the post-processing parameters, so that a wrong name fails before the inference."""
+    """Check the post-processing mode and parameter names, so that a wrong value fails before the inference."""
     from .automatic_prompt_generation import AutomaticPromptGenerator, TiledAutomaticPromptGenerator
     from .instance_segmentation import amg_3d_segmentation
-    from .postprocessing import postprocessing_parameter_names
+    from .postprocessing import check_postprocessing_mode, postprocessing_parameter_names
 
+    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
+    uses_mode = is_decoder_based and getattr(segmenter, "_has_postprocessing_mode", True)
+    if uses_mode:
+        check_postprocessing_mode(mode)
     if not generate_kwargs:
         return
-    is_decoder_based = getattr(segmenter, "_is_decoder_based", False)
-    if is_decoder_based and getattr(segmenter, "_has_postprocessing_mode", True):
+    if uses_mode:
         names = postprocessing_parameter_names(segmenter._model_type, mode, is_volume=ndim == 3)
     else:
         # The tiled APG passes its parameters on to the generator of each tile.
@@ -351,10 +354,6 @@ def automatic_instance_segmentation(
         )
     if output is not None and not (is_decoder_based and takes_mode):
         raise ValueError("Only the 'ais' engine can write the segmentation to an 'output' container.")
-    if is_decoder_based and takes_mode:
-        # The check comes before the inference, which takes long.
-        from .postprocessing import check_postprocessing_mode
-        check_postprocessing_mode(mode)
 
     # Tiling is decided from the image, which the caller has usually not read yet when it builds the
     # segmenter, so swap in the tiling variant that matches. The tiling is in-plane. Only decoder-based
@@ -506,10 +505,6 @@ def automatic_tracking(
     uses_decoder_postprocessing = (
         getattr(segmenter, "_is_decoder_based", False) and getattr(segmenter, "_has_postprocessing_mode", True)
     )
-    if uses_decoder_postprocessing:
-        # The check comes before the inference, which takes long.
-        from .postprocessing import check_postprocessing_mode
-        check_postprocessing_mode(mode)
 
     store = None
     if uses_decoder_postprocessing:

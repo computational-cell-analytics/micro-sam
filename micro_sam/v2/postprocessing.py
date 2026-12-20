@@ -154,7 +154,11 @@ def postprocessing_parameter_names(model_type: str, mode: str, is_volume: bool =
 
     Returns:
         The parameter names.
+
+    Raises:
+        ValueError: If the mode is neither 'sparse' nor 'dense'.
     """
+    check_postprocessing_mode(mode)
     function, optional = (
         (multicut_segmentation, DENSE_OPTIONAL) if mode == "dense" else (flow_instance_segmentation, SPARSE_OPTIONAL)
     )
