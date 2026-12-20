@@ -84,6 +84,17 @@ def test_registered_decoder_rejects_incompatible_architecture(registered_decoder
         training._init_sam2_decoder(DecoderModel(**options), "hvit_t_cells")
 
 
+def test_hiera_u_decoder_is_rejected(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "decoder.pt"
+    torch.save({"decoder_state": {}, "decoder_config": {"decoder": "hiera_u"}}, checkpoint)
+    monkeypatch.setattr(
+        registry_util, "_download_finetuned_sam2_model", lambda model_type: ("encoder.pt", "hash", checkpoint)
+    )
+    for kwargs in ({}, {"checkpoint_path": checkpoint}):
+        with pytest.raises(ValueError, match="Hiera-U"):
+            training._init_sam2_decoder(DecoderModel(), "hvit_t_cells", **kwargs)
+
+
 def test_automatic_builder_loads_registered_decoder(monkeypatch, registered_decoder):
     from micro_sam.v2.models import util as models_util
 

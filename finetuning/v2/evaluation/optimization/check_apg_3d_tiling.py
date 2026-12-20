@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the 'encoder' argument of 'get_decoder', and the model loading and the prediction functions
+# of 'finetuning/v2/evaluation/common.py'. Update the script before you run it.
 """Sanity check for tiled 3d APG: segment a full 3d volume instead of the usual small center crop.
 
 Every other 3d APG evaluation (see `apg3d_gonuclear.sh`) runs on `CROP_SHAPE_3D`, an (8, 512, 512)

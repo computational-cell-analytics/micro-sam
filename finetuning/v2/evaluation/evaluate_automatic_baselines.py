@@ -1,3 +1,5 @@
+# NOTE: This script is outdated. The SAM2 AMG baseline uses the model 'hvit_b', which micro_sam.v2 does not
+# support any more. Update the script before you run this baseline.
 """Benchmark evaluation of the automatic segmentation baselines, i.e. everything but micro-sam2.
 
 Supported methods:

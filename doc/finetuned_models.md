@@ -8,8 +8,9 @@ In the [annotation tools](#annotation-tools), you can select the model in the em
 If you are using the [CLI](#using-the-command-line-interface-cli) or the [python library](#using-the-python-library), then you can specify the model via the `model_type` parameter (`-m` in the CLI), which is a single name composed of the model size and the kind of model, for example `hvit_t_cells`.
 
 We provide the following models (`Model` dropdown name in brackets):
-- The original SAM2 models (`Natural Images`): `hvit_t`, `hvit_s`, `hvit_b` and `hvit_l`. The letter after `hvit` is the size of the image encoder: tiny, small, base or large. These models support interactive segmentation and automatic mask generation (AMG), but not AIS or APG, because they have no decoder.
-- The `micro-sam2` models for cells and nuclei in light microscopy and neurites in electron microscopy, in 2D and 3D (`Microscopy`): `hvit_t_cells`, `hvit_s_cells`, `hvit_b_cells` and `hvit_l_cells`.
+- The original SAM2 models (`Natural Images`): `hvit_t`, `hvit_s` and `hvit_l`. The letter after `hvit` is the size of the image encoder: tiny, small or large. These models support interactive segmentation and automatic mask generation (AMG), but not AIS or APG, because they have no decoder.
+- The `micro-sam2` models for cells and nuclei in light microscopy and neurites in electron microscopy, in 2D and 3D (`Microscopy`): `hvit_t_cells`, `hvit_s_cells` and `hvit_l_cells`.
+- The base size, `hvit_b` and `hvit_b_cells`, is only available in the object and pixel classification tools, because it has no decoder.
 - The `micro-sam2` model for mitochondria in electron microscopy (`Mitochondria (EM)`): `hvit_s_em_mito`.
 - The `micro-sam2` model for nuclei in electron microscopy (`Nuclei (EM)`): `hvit_s_em_nuclei`.
 
@@ -19,9 +20,9 @@ The `micro-sam2` models support interactive segmentation and all automatic segme
 
 As a rule of thumb:
 - Use the `Microscopy` models (`hvit_*_cells`) for segmenting cells or nuclei in light microscopy and neurites in electron microscopy, in 2D and 3D.
-    - `hvit_t_cells` is the fastest and the default. The larger models (`hvit_b_cells`, `hvit_l_cells`) are more accurate, especially for automatic segmentation, but need more computational resources.
+    - `hvit_t_cells` is the fastest and the default. The larger models (`hvit_s_cells`, `hvit_l_cells`) are more accurate, especially for automatic segmentation, but need more computational resources.
 - Use `hvit_s_em_mito` for segmenting mitochondria and `hvit_s_em_nuclei` for segmenting nuclei in electron microscopy.
-- For other use-cases, try one of the `micro-sam2` models first, or one of the original SAM2 models (`hvit_b`, `hvit_l`) for interactive segmentation.
+- For other use-cases, try one of the `micro-sam2` models first, or one of the original SAM2 models (`hvit_s`, `hvit_l`) for interactive segmentation.
 - If none of the models works well enough for your data, finetune a model on your own data, see [training your own model](#training-your-own-model).
 
 ## Models of the Previous Version

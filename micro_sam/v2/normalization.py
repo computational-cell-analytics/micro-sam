@@ -8,10 +8,12 @@ import numpy as np
 # features are not silently reused. Both image and video paths use the per-channel percentile
 # normalization used in training. Images are quantized to uint8 for the image predictor; videos
 # stay float32 and use whole-volume percentile bounds.
-IMAGE_PREPROCESSING = "percentile_2_98_per_channel_uint8_v2"
+# v3 pads each tile by reflection to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
+IMAGE_PREPROCESSING = "percentile_2_98_per_channel_uint8_v3"
 # v2 stores one shared positional encoding per volume / tile instead of one per slice. v3 computes
-# the percentiles once over the whole volume instead of once per slice or tile crop.
-VIDEO_PREPROCESSING = "percentile_2_98_per_channel_torch_resize_v3"
+# the percentiles once over the whole volume instead of once per slice or tile crop. v4 pads each tile by
+# reflection to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
+VIDEO_PREPROCESSING = "percentile_2_98_per_channel_torch_resize_v4"
 
 
 def compute_percentile_bounds(

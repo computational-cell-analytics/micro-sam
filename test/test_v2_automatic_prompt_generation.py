@@ -1,3 +1,4 @@
+import os
 import copy
 import types
 
@@ -6,10 +7,8 @@ import numpy as np
 
 import torch
 
-from micro_sam.v2.normalization import to_image
 from micro_sam.v2 import automatic_prompt_generation
 from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
-from micro_sam.v2.batched_inference import _volume_normalization_bounds
 from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
 from micro_sam.v2.automatic_prompt_generation import (
     AutomaticPromptGenerator, TiledAutomaticPromptGenerator, derive_point_prompts, merge_by_score,
@@ -28,7 +27,7 @@ def test_factory_rejects_incomplete_apg_arguments():
 
 def test_factory_returns_the_non_tiled_apg_class(monkeypatch):
     predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=8, model_type="hvit_b"),
+        model=types.SimpleNamespace(image_size=8, model_type="hvit_s"),
         mask_threshold=0.0,
         _transforms=types.SimpleNamespace(),
     )
@@ -39,12 +38,12 @@ def test_factory_returns_the_non_tiled_apg_class(monkeypatch):
         model=predictor.model, decoder=decoder, segmentation_mode="apg", is_tiled=False,
     )
     assert type(segmenter) is AutomaticPromptGenerator
-    assert segmenter._model is decoder
+    assert segmenter._decoder is decoder
     assert segmenter._predictor is predictor
     assert segmenter._scoring_predictor_pool is None
     assert isinstance(predictor._transforms, ResizeLongestSideTransforms)
     # The embedding cache is keyed on these, which a SAM2 image predictor does not carry by itself.
-    assert predictor.model_type == "hvit_b"
+    assert predictor.model_type == "hvit_s"
 
 
 @pytest.mark.parametrize("is_tiled", [False, True])
@@ -53,7 +52,7 @@ def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
     'micro_sam.sam_annotator._widgets._apg_volume_error'). That restriction is the annotator's
     alone: a script or the CLI can still build and run the volumetric generator on the CPU."""
     video_predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=8, model_type="hvit_b"),
+        model=types.SimpleNamespace(image_size=8, model_type="hvit_s"),
         mask_threshold=0.0,
         _transforms=types.SimpleNamespace(),
     )
@@ -68,7 +67,7 @@ def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
 
 
 def test_factory_returns_the_tiled_apg_class(monkeypatch):
-    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=8, model_type="hvit_b"))
+    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=8, model_type="hvit_s"))
     monkeypatch.setattr("micro_sam.v2.util.get_sam2_image_predictor", lambda model: predictor)
 
     decoder = object()
@@ -78,7 +77,7 @@ def test_factory_returns_the_tiled_apg_class(monkeypatch):
     )
     assert type(segmenter) is TiledAutomaticPromptGenerator
     # Nothing is built eagerly: every tile/block gets its own generator, lazily, in 'generate'.
-    assert segmenter._model is decoder
+    assert segmenter._decoder is decoder
     assert segmenter._predictor is predictor
     assert segmenter._beta == 0.123
     assert segmenter._workers_per_device == 3
@@ -102,7 +101,7 @@ def test_tiled_apg_build_pool_defaults_to_one_worker_and_reuses_the_model():
     pool = segmenter._build_pool()
 
     assert len(pool) == 1
-    assert pool[0]._model is segmenter._model
+    assert pool[0]._decoder is segmenter._decoder
     assert pool[0]._predictor is segmenter._predictor
 
 
@@ -118,9 +117,9 @@ def test_tiled_apg_build_pool_multiplies_workers_per_device(monkeypatch):
     pool = segmenter._build_pool()
 
     assert len(pool) == len(devices) * 3
-    assert pool[0]._model is segmenter._model
-    assert all(worker._model is not segmenter._model for worker in pool[1:])
-    assert len({id(worker._model) for worker in pool}) == len(pool)
+    assert pool[0]._decoder is segmenter._decoder
+    assert all(worker._decoder is not segmenter._decoder for worker in pool[1:])
+    assert len({id(worker._decoder) for worker in pool}) == len(pool)
 
 
 def test_tiled_apg_build_pool_stages_shared_pairs_through_cpu(monkeypatch):
@@ -174,13 +173,13 @@ def test_tiled_apg_build_pool_stages_shared_pairs_through_cpu(monkeypatch):
     pool = segmenter._build_pool()
 
     assert Decoder.copied_from_devices == ["cpu"]
-    assert pool[0]._model is decoder
+    assert pool[0]._decoder is decoder
     assert pool[0]._predictor is predictor
-    assert pool[1]._model is not decoder
+    assert pool[1]._decoder is not decoder
     for worker in pool:
-        assert worker._model.encoder is worker._predictor.model.image_encoder
-    assert pool[0]._model.encoder.device == "cuda:0"
-    assert pool[1]._model.encoder.device == "cuda:1"
+        assert worker._decoder.encoder is worker._predictor.model.image_encoder
+    assert pool[0]._decoder.encoder.device == "cuda:0"
+    assert pool[1]._decoder.encoder.device == "cuda:1"
 
 
 def test_tiled_apg_rejects_non_positive_workers_per_device():
@@ -222,34 +221,6 @@ def test_apg_configures_a_direct_image_predictor():
     assert predictor._transforms.resolution == 8
     assert predictor._transforms.max_hole_area == 3.0
     assert predictor._transforms.max_sprinkle_area == 4.0
-
-
-def test_apg_encodes_multichannel_images_with_per_channel_normalization():
-    class Predictor:
-        device = "cpu"
-        model = types.SimpleNamespace(image_size=1024)
-        _features = {"high_res_feats": []}
-        _orig_hw = [(2, 3)]
-
-        def reset_predictor(self):
-            pass
-
-        def set_image(self, image):
-            self.image = image
-
-        def get_image_embedding(self):
-            return torch.zeros((1, 1, 1, 1))
-
-    values = np.arange(6, dtype="float32").reshape(2, 3)
-    image = np.stack([values, 1000.0 + 100.0 * values, 10.0 - values], axis=-1)
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._predictor = Predictor()
-
-    segmenter._encode(image)
-
-    assert np.array_equal(segmenter._predictor.image, to_image(image))
-    assert np.array_equal(segmenter._predictor.image.min(axis=(0, 1)), [0, 0, 0])
-    assert np.array_equal(segmenter._predictor.image.max(axis=(0, 1)), [255, 255, 255])
 
 
 def test_derive_point_prompts_returns_xy_points_inside_the_candidates():
@@ -342,6 +313,40 @@ def test_merge_by_score_keeps_the_largest_component_of_a_truncated_mask():
     assert np.array_equal(segmentation == 2, low & (np.arange(16) >= 8)[None])  # only the larger right piece
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_merge_by_score_measures_the_objects_inside_of_the_image(ndim):
+    # The output is an image of 16 x 16 pixels with a padding of 4 pixels.
+    shape, region = (24, 24), (slice(4, 20), slice(4, 20))
+    boxes = {
+        "border": (slice(0, 8), slice(8, 12)),  # 32 pixels, 16 in the image
+        "inner": (slice(12, 16), slice(8, 12)),  # 16 pixels
+        "padding": (slice(0, 3), slice(0, 24)),  # 72 pixels, none in the image
+    }
+    if ndim == 3:
+        shape, region = (1, *shape), (slice(None), *region)
+        boxes = {name: (slice(0, 1), *box) for name, box in boxes.items()}
+
+    def merge(names, **kwargs):
+        records = [{
+            "segmentation": np.ones([side.stop - side.start for side in boxes[name]], dtype=bool),
+            "bounding_box": boxes[name], "predicted_iou": 0.9, "stability_score": 0.9,
+        } for name in names]
+        return merge_by_score(records, shape, return_reasons=True, **kwargs)
+
+    names = ["border", "inner", "padding"]
+    assert merge(names, min_size=20)[1] == ["kept", "too small", "kept"]
+    assert merge(names, min_size=20, image_region=region)[1] == ["too small"] * 3
+    segmentation, reasons = merge(names, min_size=16, image_region=region)
+    assert reasons == ["kept", "kept", "too small"]
+    # The mask is still painted in the padding, because the refinement prompts are derived from it.
+    assert (segmentation[boxes["border"]] == 1).all()
+
+    names = ["inner", "inner", "border"]
+    size_kwargs = {"min_size": 1, "max_overlap": 1.0, "max_size_factor": 1.5}
+    assert merge(names, **size_kwargs)[1][-1] == "too large"
+    assert merge(names, image_region=region, **size_kwargs)[1][-1] == "kept"
+
+
 def test_merge_by_score_reasons_do_not_change_the_segmentation():
     shape = (16, 16)
     first = np.zeros(shape, dtype=bool)
@@ -411,10 +416,9 @@ def test_reinitializing_generator_releases_owned_volume_embeddings(monkeypatch):
 
     paths = iter(["first.zarr", "second.zarr"])
 
-    def precompute(predictor, image, **kwargs):
-        path = kwargs["save_path"]
-        precompute_paths.append(path)
-        return Embeddings(path)
+    def predict(predictor, decoder, image, ndim, save_path, **kwargs):
+        precompute_paths.append(save_path)
+        return np.zeros((5, *image.shape[:ndim]), dtype="float32"), Embeddings(save_path)
 
     def build_propagator(self, volume, image_embeddings):
         propagator = Propagator()
@@ -422,12 +426,8 @@ def test_reinitializing_generator_releases_owned_volume_embeddings(monkeypatch):
         return propagator
 
     monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation.make_temp_embedding_path", lambda: next(paths))
-    monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation.precompute_image_embeddings", precompute)
+    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", predict)
     monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation.set_precomputed", lambda *args: None)
-    monkeypatch.setattr(
-        "micro_sam.v2.automatic_prompt_generation.UniSAM2InstanceSegmentation.initialize",
-        lambda *args, **kwargs: None,
-    )
     monkeypatch.setattr(AutomaticPromptGenerator, "_build_propagator", build_propagator)
     monkeypatch.setattr(
         "micro_sam.v2.automatic_prompt_generation.shutil.rmtree",
@@ -437,6 +437,7 @@ def test_reinitializing_generator_releases_owned_volume_embeddings(monkeypatch):
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._predictor = types.SimpleNamespace(reset_predictor=lambda: None)
     segmenter._video_predictor = types.SimpleNamespace()
+    segmenter._decoder = None
     segmenter._prediction = None
     segmenter._is_initialized = False
     segmenter._image_embeddings = None
@@ -455,8 +456,9 @@ def test_reinitializing_generator_releases_owned_volume_embeddings(monkeypatch):
     assert removed == ["first.zarr"]
     assert propagators[0].was_reset
 
+    # A state from outside replaces the volume. The generator does not own its embeddings.
     external_embeddings = Embeddings("external.zarr")
-    segmenter.initialize(volume[0], ndim=2, image_embeddings=external_embeddings)
+    segmenter.set_state({"prediction": np.zeros((5, 16, 16), dtype="float32"), "image_embeddings": external_embeddings})
     assert closed == ["first.zarr", "second.zarr"]
     assert removed == ["first.zarr", "second.zarr"]
     assert propagators[1].was_reset
@@ -1451,20 +1453,18 @@ def test_is_claimed_never_prunes_a_candidate_protected_by_the_halo_margin():
     assert segmenter._is_claimed({None: claim}, z_halo_candidate, max_overlap=0.1) is False
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monkeypatch):
     calls = {}
 
     class FakeGenerator:
         _pruning_protected_margin = None
 
-        def initialize(self, block, **kwargs):
-            calls["initialize_kwargs"] = kwargs
+        def set_state(self, state, **kwargs):
+            calls["state"] = state
 
         def generate(self, **params):
             calls["margin"] = self._pruning_protected_margin
+            calls["image_region"] = self._image_region
             calls["params"] = params
             return np.zeros((4, 4, 4), dtype="uint32")
 
@@ -1485,22 +1485,17 @@ def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monk
     segmenter._ndim = 3
     segmenter._tile_shape = (4, 4, 4)
     segmenter._halo = (1, 1, 2)
+    # The state of a block, and the crop of its result to the block inside of the image.
+    monkeypatch.setattr(segmenter, "_block_state", lambda block, block_id: ({"block_id": block_id}, (slice(None),) * 3))
 
     segmenter.generate(propagation_waves=4)
 
-    expected_bounds = _volume_normalization_bounds(image)
-    bounds = calls["initialize_kwargs"]["normalization_bounds"]
-    assert bounds is not None
-    np.testing.assert_array_equal(bounds[0], expected_bounds[0])
-    np.testing.assert_array_equal(bounds[1], expected_bounds[1])
-
+    assert calls["state"] == {"block_id": 0}
     assert calls["margin"] == (1, 1, 2)
+    assert calls["image_region"] == (slice(None),) * 3
     assert calls["params"]["propagation_waves"] == 4
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_generate_passes_spatial_shape_for_channel_last_image(monkeypatch):
     calls = {}
 
@@ -1515,7 +1510,11 @@ def test_tiled_apg_generate_passes_spatial_shape_for_channel_last_image(monkeypa
     image = np.zeros((8, 12, 3), dtype="uint8")
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
     segmenter._pool = [object()]
-    segmenter.initialize(image, ndim=2, tile_shape=(4, 4), halo=(1, 1))
+    segmenter.set_state({
+        "image": image, "ndim": 2, "tile_shape": (4, 4), "halo": (1, 1),
+        "image_embeddings": _fake_tiled_embeddings((8, 12), (4, 4), (1, 1), video=False),
+        "prediction": np.zeros((5, 8, 12), dtype="float32"),
+    })
 
     segmentation = segmenter.generate()
 
@@ -1531,7 +1530,7 @@ def _fake_tiled_embeddings(shape, tile_shape, halo, video):
     from bioimage_cpp.utils import Blocking
 
     from micro_sam.util import _create_dataset_without_data
-    from micro_sam.v2.batched_inference import _create_feature_dataset, _create_feature_levels
+    from micro_sam.v2.batched_inference import _create_feature_dataset, _create_feature_levels, padded_tile
 
     root = zarr.group()
     features = root.require_group("features")
@@ -1563,6 +1562,8 @@ def _fake_tiled_embeddings(shape, tile_shape, halo, video):
             _create_dataset_without_data(high_res, "0", shape=(1, 2, 4, 4), dtype="float32", chunks=(1, 2, 4, 4))[:] = 0
         dataset.attrs["input_size"] = 8
         dataset.attrs["original_size"] = [int(e - b) for b, e in zip(outer.begin, outer.end)]
+        # The embeddings of a tile come from the tile padded to its full size.
+        dataset.attrs["padding"] = [list(axis) for axis in padded_tile(tiling, tile_shape, halo, tile_id)[1]]
 
     embeddings = {"features": features, "input_size": None, "original_size": None}
     for key in ("fpn", "pos_enc", "high_res_feats"):
@@ -1571,39 +1572,83 @@ def _fake_tiled_embeddings(shape, tile_shape, halo, video):
     return embeddings
 
 
+def _tiled_apg_state(image, ndim, tile_shape, halo, image_embeddings, i=None):
+    """A state for the tiled generator. The foreground channel of the prediction holds the image values,
+    so that the crop of the prediction for a block shows the position of the block."""
+    prediction = np.zeros((5, *image.shape[:ndim]), dtype="float32")
+    prediction[0] = image
+    return {
+        "image": image, "ndim": ndim, "tile_shape": tile_shape, "halo": halo,
+        "image_embeddings": image_embeddings, "prediction": prediction, "i": i,
+    }
+
+
 def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddings, i=None):
-    """Run the tiled generator with the real stitching and a stand-in worker; return what each block got."""
-    calls = []
+    """Run the tiled generator with the real stitching and a stand-in worker; return the state of each block."""
+    states = []
 
     class RecordingGenerator:
         _pruning_protected_margin = None
 
-        def initialize(self, block, **kwargs):
-            calls.append((np.asarray(block), kwargs))
+        def set_state(self, state, **kwargs):
+            states.append(state)
 
         def generate(self, **params):
-            return np.zeros(calls[-1][0].shape[:ndim], dtype="uint32")
+            return np.zeros(states[-1]["prediction"].shape[1:], dtype="uint32")
 
         def clear_state(self):
             pass
 
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
     segmenter._pool = [RecordingGenerator()]
-    segmenter.initialize(image, ndim=ndim, tile_shape=tile_shape, halo=halo, image_embeddings=image_embeddings, i=i)
+    segmenter.set_state(_tiled_apg_state(image, ndim, tile_shape, halo, image_embeddings, i))
     segmenter.generate()
-    return calls
+    return states
+
+
+def test_tiled_apg_keeps_its_temporary_store_until_the_state_is_cleared(monkeypatch, tmp_path):
+    """Without a save path, `initialize` uses a temporary store. `generate` reads from it, so it must stay."""
+    shape, tile_shape, halo = (8, 12), (8, 8), (2, 2)
+    image = np.zeros(shape, dtype="float32")
+    store = tmp_path / "temporary.zarr"
+    calls = {}
+
+    def fake_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+        calls["save_path"] = save_path
+        os.makedirs(save_path)
+        return np.zeros((5, *shape), dtype="float32"), _fake_tiled_embeddings(shape, tile_shape, halo, video=False)
+
+    monkeypatch.setattr(automatic_prompt_generation, "make_temp_embedding_path", lambda: str(store))
+    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", fake_predictions)
+    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
+    segmenter.initialize(image, ndim=2, tile_shape=tile_shape, halo=halo)
+
+    assert calls["save_path"] == str(store)
+    assert store.exists() and segmenter._temporary_path == str(store)
+    segmenter._owns_image_embeddings = False  # The stand-in embeddings have no 'close'.
+    segmenter.clear_state()
+    assert not store.exists() and segmenter._temporary_path is None
+
+    # A failed pass leaves no store behind.
+    def failing_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+        os.makedirs(save_path)
+        raise RuntimeError("no memory")
+
+    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", failing_predictions)
+    with pytest.raises(RuntimeError):
+        segmenter.initialize(image, ndim=2, tile_shape=tile_shape, halo=halo)
+    assert not store.exists() and segmenter._temporary_path is None
 
 
 def _tile_crop(shape, tile_shape, halo, tile_id):
+    """Get the crop of a tile in the image and its padding to the full size, with which the encoder saw it."""
     from bioimage_cpp.utils import Blocking
+    from micro_sam.v2.batched_inference import padded_tile
 
-    outer = Blocking([0, 0], list(shape), list(tile_shape)).get_block_with_halo(tile_id, list(halo)).outer_block
-    return tuple(slice(b, e) for b, e in zip(outer.begin, outer.end))
+    outer, padding, _, _ = padded_tile(Blocking([0, 0], list(shape), list(tile_shape)), tile_shape, halo, tile_id)
+    return outer, padding
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings():
     shape, in_plane_tile, in_plane_halo = (6, 8, 12), (8, 8), (2, 2)
     volume = np.arange(np.prod(shape), dtype="float32").reshape(shape)
@@ -1613,10 +1658,9 @@ def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings
 
     assert len(calls) == 4  # 2 z blocks x 2 in-plane tiles
     blocks = set()
-    for block, kwargs in calls:
-        block_embeddings = kwargs["image_embeddings"]
-        assert kwargs["i"] is None
-        assert kwargs["normalization_bounds"] is None  # nothing is encoded, so nothing is normalized
+    for state in calls:
+        block_embeddings, block = state["image_embeddings"], state["volume"]
+        assert "i" not in state
         # The stored values give the tile id and the slice of each block slice.
         values = np.asarray(block_embeddings["features"])[:, 0, 0, 0, 0].astype(int)
         tile_id, z_start = values[0] // 100, values[0] % 100
@@ -1624,17 +1668,18 @@ def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings
         for level in block_embeddings["fpn"]:
             np.testing.assert_array_equal(np.asarray(level)[:, 0, 0, 0, 0].astype(int), values)
         assert int(np.asarray(block_embeddings["pos_enc"][0]).flat[0]) == 100 * tile_id
-        # The block must be the crop of the tile that the encoder saw.
-        crop = _tile_crop(shape[1:], in_plane_tile, in_plane_halo, tile_id)
-        np.testing.assert_array_equal(block, volume[(slice(z_start, z_start + block.shape[0]), *crop)])
+        # The block and its crop of the prediction must be the tile that the encoder saw: the crop of the tile
+        # in the image, padded to the full size of the tile. The padding is zero, so it gives no prompts.
+        crop, padding = _tile_crop(shape[1:], in_plane_tile, in_plane_halo, tile_id)
+        expected = np.pad(volume[(slice(z_start, z_start + block.shape[0]), *crop)], ((0, 0), *padding))
+        np.testing.assert_array_equal(block, expected)
+        np.testing.assert_array_equal(state["prediction"][0], block)
+        assert block.shape[1:] == (12, 12)
         assert list(block_embeddings["original_size"]) == list(block.shape[1:])
         blocks.add((tile_id, z_start))
     assert blocks == {(0, 0), (1, 0), (0, 3), (1, 3)}
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings():
     shape, tile_shape, halo = (3, 8, 12), (8, 8), (2, 2)
     volume = np.arange(np.prod(shape), dtype="float32").reshape(shape)
@@ -1643,17 +1688,15 @@ def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings(
     calls = _run_tiled_apg_with_embeddings(volume[1], 2, tile_shape, halo, embeddings, i=1)
 
     assert len(calls) == 2
-    for block, kwargs in calls:
-        assert kwargs["i"] == 0  # the block's embeddings hold only the one slice
-        values = np.asarray(kwargs["image_embeddings"]["features"])[:, 0, 0, 0, 0].astype(int)
+    for state in calls:
+        assert state["i"] == 0  # the block's embeddings hold only the one slice
+        assert "volume" not in state
+        values = np.asarray(state["image_embeddings"]["features"])[:, 0, 0, 0, 0].astype(int)
         assert len(values) == 1 and values[0] % 100 == 1
-        crop = _tile_crop(shape[1:], tile_shape, halo, values[0] // 100)
-        np.testing.assert_array_equal(block, volume[1][crop])
+        crop, padding = _tile_crop(shape[1:], tile_shape, halo, values[0] // 100)
+        np.testing.assert_array_equal(state["prediction"][0], np.pad(volume[1][crop], padding))
 
 
-@pytest.mark.skipif(
-    automatic_prompt_generation.bp is None, reason="Tiled stitching requires the optional 'bioimage_py'."
-)
 def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings():
     shape, tile_shape, halo = (8, 12), (8, 8), (2, 2)
     image = np.arange(np.prod(shape), dtype="float32").reshape(shape)
@@ -1662,17 +1705,13 @@ def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings():
     calls = _run_tiled_apg_with_embeddings(image, 2, tile_shape, halo, embeddings)
 
     assert len(calls) == 2
-    for block, kwargs in calls:
-        block_embeddings = kwargs["image_embeddings"]
-        assert kwargs["i"] is None and "high_res_feats" in block_embeddings
+    for state in calls:
+        block_embeddings = state["image_embeddings"]
+        assert "i" not in state and "high_res_feats" in block_embeddings
         tile_id = int(np.asarray(block_embeddings["features"]).flat[0]) // 100
-        np.testing.assert_array_equal(block, image[_tile_crop(shape, tile_shape, halo, tile_id)])
-
-
-def test_tiled_apg_without_embeddings_encodes_every_block():
-    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
-    segmenter.initialize(np.zeros((8, 12)), ndim=2, tile_shape=(8, 8), halo=(2, 2))
-    assert segmenter._block_embedding_kwargs(0) == {}
+        crop, padding = _tile_crop(shape, tile_shape, halo, tile_id)
+        np.testing.assert_array_equal(state["prediction"][0], np.pad(image[crop], padding))
+        assert [tuple(size) for size in block_embeddings["original_size"]] == [(12, 12)]
 
 
 @pytest.mark.parametrize("tile_shape, halo, image_shape, i, match", [
@@ -1685,18 +1724,14 @@ def test_tiled_apg_rejects_embeddings_it_cannot_reuse(tile_shape, halo, image_sh
     embeddings = _fake_tiled_embeddings((3, 8, 12), (8, 8), (2, 2), video=True)
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
     with pytest.raises(ValueError, match=match):
-        segmenter.initialize(
-            np.zeros(image_shape), ndim=2, tile_shape=tile_shape, halo=halo, image_embeddings=embeddings, i=i,
-        )
+        segmenter.set_state(_tiled_apg_state(np.zeros(image_shape), 2, tile_shape, halo, embeddings, i))
 
 
 def test_tiled_apg_rejects_image_embeddings_for_a_volume():
     embeddings = _fake_tiled_embeddings((8, 12), (8, 8), (2, 2), video=False)
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
     with pytest.raises(ValueError, match="are not for the input"):
-        segmenter.initialize(
-            np.zeros((3, 8, 12)), ndim=3, tile_shape=(4, 8, 8), halo=(1, 2, 2), image_embeddings=embeddings,
-        )
+        segmenter.set_state(_tiled_apg_state(np.zeros((3, 8, 12)), 3, (4, 8, 8), (1, 2, 2), embeddings))
 
 
 @pytest.mark.parametrize("n_prompts", [0, 5])
@@ -1736,7 +1771,8 @@ def test_tiled_apg_progress_is_live_and_on_the_calling_thread(monkeypatch, execu
     received = threading.Event()
     stages, updates = [], []
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
-    segmenter.initialize(np.zeros((8, 8, 3), dtype="uint8"), tile_shape=(4, 4), halo=(1, 1))
+    segmenter._image, segmenter._ndim = np.zeros((8, 8, 3), dtype="uint8"), 2
+    segmenter._tile_shape, segmenter._halo = (4, 4), (1, 1)
     segmenter._execution = execution
 
     def dispatch(params, *args):

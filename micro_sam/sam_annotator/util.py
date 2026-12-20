@@ -1,4 +1,3 @@
-import os
 import warnings
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -33,20 +32,26 @@ prepare_annotation_image = util.prepare_annotation_image
 
 
 def _validate_sam2_model_type(model_type: str, tool: str) -> None:
-    """Check that the model is a Segment Anything 2 model.
+    """Check that the segmentation and tracking tools support the model.
 
-    Only the classification tools support other models.
+    Only the classification tools support other models and the backbones without a segmentation decoder.
 
     Args:
         model_type: The name of the model.
         tool: The name of the annotation tool, for example 'segmentation' or 'tracking'.
 
     Raises:
-        ValueError: If the model is not a Segment Anything 2 model.
+        ValueError: If the tool does not support the model.
     """
+    from ..v2.util import CLASSIFICATION_BACKBONES
+
     if not model_type.startswith("hvit_"):
         raise ValueError(
             f"The {tool} annotator does not support the model '{model_type}'. Use a (µ)SAM2 model ('hvit_*')."
+        )
+    if model_type.startswith(CLASSIFICATION_BACKBONES):
+        raise ValueError(
+            f"The {tool} annotator does not support the model '{model_type}'. Only the classification tools support it."
         )
 
 
@@ -1104,16 +1109,3 @@ def _sync_autosegment_widget(widget, model_type, checkpoint_path, update_decoder
     # here are which model is loaded and whether it can drive the widget at all.
     if update_decoder is not None:
         widget._reset_segmentation_mode(update_decoder, model_type=model_type)
-
-
-def _autoseg_state_descriptor(embedding_path, mode):
-    """Descriptor of the SAM2 automatic-segmentation state cache in the embedding Zarr.
-
-    Returns the embedding path and mode (the annotator only caches the 'ais' decoder predictions);
-    the state itself is loaded on demand by
-    `micro_sam.precompute_state.cache_autoseg_state`. The SAM2 automatic segmentation widget
-    reads/writes the cache directly, so this only records where it lives.
-    """
-    if embedding_path is None or not os.path.exists(embedding_path):
-        return {"embedding_path": None, "mode": mode}
-    return {"embedding_path": embedding_path, "mode": mode}

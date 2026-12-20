@@ -387,61 +387,46 @@ def test_commit_layer_follows_last_tracking(make_napari_viewer_proxy):
     viewer.close()
 
 
-# Tracking always segments per frame in 2d, so APG stays on offer on every device. Only the order
-# changes: APG is the default on an accelerator, the (much cheaper) sparse mode the CPU default.
-@pytest.mark.parametrize("device, expected", [("cpu", "sparse"), ("cuda", "apg"), ("mps", "apg")])
-def test_auto_tracking_default_mode(qtbot, monkeypatch, device, expected):
-    from micro_sam.sam_annotator import _widgets
-    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or device)
-
+def test_auto_tracking_default_mode(qtbot):
     widget = AutoTrackWidget(viewer=None, with_decoder=True, volumetric=True)
     qtbot.addWidget(widget)
 
     choices = [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
-    assert choices == (["sparse", "apg", "dense"] if device == "cpu" else ["apg", "sparse", "dense"])
-    assert widget.mode == expected
-    assert widget.mode_dropdown.currentText() == expected
-    assert hasattr(widget, "density_threshold_param" if expected == "sparse" else "candidate_threshold_param")
-    # Tracking segments per frame in 2d, so the volumetric-only APG controls are not built.
-    assert not hasattr(widget, "candidate_threshold_high_param")
-    assert not hasattr(widget, "n_objects_per_pass_param")
+    assert choices == ["sparse", "dense"]
+    assert widget.mode == "sparse"
+    assert widget.mode_dropdown.currentText() == "sparse"
+    assert hasattr(widget, "density_threshold_param")
 
-    other = "apg" if expected == "sparse" else "sparse"
-    widget.mode_dropdown.setCurrentText(other)
-    assert widget.mode == other
+    widget.mode_dropdown.setCurrentText("dense")
+    assert widget.mode == "dense"
 
 
-def test_auto_tracking_uses_the_defaults_of_the_model_family(qtbot, monkeypatch):
+def test_auto_tracking_uses_the_defaults_of_the_model_family(qtbot):
     # An EM organelle model has no dense defaults, so the dense mode is not offered for it.
-    from micro_sam.sam_annotator import _widgets
     from micro_sam.v2.postprocessing import default_postprocessing
-    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or "cpu")
 
     widget = AutoTrackWidget(viewer=None, with_decoder=True, volumetric=True)
     qtbot.addWidget(widget)
     widget._reset_segmentation_mode(True, model_type="hvit_s_em_mito")
 
     choices = [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
-    assert choices == ["sparse", "apg"]
+    assert choices == ["sparse"]
     assert widget.min_object_size_param.value() == default_postprocessing("hvit_s_em_mito", "sparse")["min_size"]
 
     widget._reset_segmentation_mode(True, model_type="hvit_s_cells")
     choices = [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
-    assert choices == ["sparse", "apg", "dense"]
+    assert choices == ["sparse", "dense"]
     assert widget.min_object_size_param.value() == default_postprocessing("hvit_s_cells", "sparse")["min_size"]
 
 
-def test_auto_tracking_does_not_offer_amg(qtbot, monkeypatch):
-    # AMG is gone from the annotator: without a decoder the modes stay the same and the run button
-    # is disabled, rather than falling back to grid-based mask generation.
-    from micro_sam.sam_annotator import _widgets
-    monkeypatch.setattr(_widgets.util, "get_device", lambda requested=None: requested or "cpu")
-
+def test_auto_tracking_is_disabled_without_a_decoder(qtbot):
+    # The annotator offers only the modes that use the decoder: without a decoder the modes stay
+    # the same and the run button is disabled, rather than falling back to another method.
     widget = AutoTrackWidget(viewer=None, with_decoder=False, volumetric=True)
     qtbot.addWidget(widget)
 
     choices = [widget.mode_dropdown.itemText(i) for i in range(widget.mode_dropdown.count())]
-    assert sorted(choices) == ["apg", "dense", "sparse"]
+    assert choices == ["sparse", "dense"]
     assert widget.run_button.isEnabled() is False
 
     widget._reset_segmentation_mode(True)
@@ -497,7 +482,8 @@ def tracking_viewer(make_napari_viewer_proxy, monkeypatch):
     frame = np.zeros((32, 32), dtype="uint32")
     frame[2:6, 2:6] = 1
     frame[10:14, 10:14] = 2
-    monkeypatch.setattr(widget, "_run_unisam2", lambda *args, **kwargs: frame.copy())
+    monkeypatch.setattr(widget, "_get_prediction", lambda *args, **kwargs: dict.fromkeys(range(3)))
+    monkeypatch.setattr(widget, "_postprocess", lambda *args, **kwargs: frame.copy())
     yield viewer, widget, frame
     viewer.close()
     state.reset_state()

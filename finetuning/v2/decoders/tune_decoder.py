@@ -149,9 +149,7 @@ def predict_command(args):
             print(f"{dataset}: predictions are complete.")
             continue
         if model is None:
-            model = evaluate_decoder.load_decoder_model(
-                torch.load(staged, map_location="cpu", weights_only=True), device
-            )
+            model = evaluate_decoder.load_decoder_model(staged, device)
         search_common.check_data_download(dataset, search_common.DATA_ROOT, download=False, split="val")
         options = search.sample_options(context, args.data, dataset)
         t0 = time.time()

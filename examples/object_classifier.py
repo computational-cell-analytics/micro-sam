@@ -174,9 +174,8 @@ def create_3d_data_with_tiling():
     predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", is_tiled=True, ndim=3)
     data = cells3d()[30:34, 1]
 
-    embed_path = "./clf-test-data/embeddings-3d-tiled-hvit_t_cells.zarr"
     seg = automatic_instance_segmentation(
-        predictor, segmenter, data, embedding_path=embed_path, ndim=3, tile_shape=(4, 128, 128), halo=(0, 32, 32)
+        predictor, segmenter, data, ndim=3, tile_shape=(4, 128, 128), halo=(0, 32, 32)
     )
 
     import napari
@@ -210,7 +209,7 @@ def histopathology_annotator():
             segmentation = imageio.imread(seg_path)
         else:
             segmentation = automatic_instance_segmentation(
-                predictor, segmenter, embedding_path=embedding_path, input_path=image, ndim=2,
+                predictor, segmenter, input_path=image, ndim=2,
             )
             imageio.imwrite(seg_path, segmentation, compression="zlib")
 

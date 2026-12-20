@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: it exports models with a UNETR decoder, which the library does not load any more.
+# Update the script before you run it.
 """Export the gruen lab finetuned models and normalized crops for checking them in the annotator.
 
 The models are single files with the SAM2 weights and the UniSAM2 decoder, so the annotator loads both from

@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: decoder inference on precomputed embeddings, and the model loading and the prediction
+# functions of 'finetuning/v2/evaluation/common.py'. Update the script before you run it.
 """Runtime benchmark of micro-sam2 and its references on CPU, GPU and Apple silicon (Extended Data Figure 2).
 
 The benchmark times the evaluation pipelines of 'evaluate_automatic_segmentation.py' (AIS and APG with the library
@@ -224,7 +227,7 @@ def automatic_runner(method, size, dataset, device, timer):
     ndim = DATASETS[dataset]
     decoder = os.path.join(MODEL_DIR, f"{size}_cells_decoder")
     import micro_sam.v2.automatic_prompt_generation as apg_module
-    from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
+    from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
     if method == "apg":
         model = common.build_model(
             "apg", size, device, ndim, checkpoint_path=decoder,
@@ -242,8 +245,8 @@ def automatic_runner(method, size, dataset, device, timer):
                     timed_method(apg_module, "precompute_image_embeddings", timer, times, "encoder")
                 ),
                 (
-                    UniSAM2InstanceSegmentation, "initialize",
-                    timed_method(UniSAM2InstanceSegmentation, "initialize", timer, times, "decoder")
+                    InstanceSegmentationWithDecoder, "initialize",
+                    timed_method(InstanceSegmentationWithDecoder, "initialize", timer, times, "decoder")
                 ),
             ]
             try:
@@ -288,7 +291,7 @@ def automatic_runner(method, size, dataset, device, timer):
                     else:
                         embeddings = model._encode(raw)
                 with timer(times, "decoder"):
-                    UniSAM2InstanceSegmentation.initialize(model, raw, ndim=ndim, image_embeddings=embeddings)
+                    InstanceSegmentationWithDecoder.initialize(model, raw, ndim=ndim, image_embeddings=embeddings)
                 with timer(times, "postprocessing"):
                     seg = common.postprocess_unisam2(model.get_state()["prediction"], dataset, model_type=size)
         finally:

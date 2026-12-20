@@ -16,9 +16,7 @@ def run_automatic_segmentation_2d(input_path, dataset_name, embedding_dir, outpu
     image, _ = get_image_and_labels(input_path, dataset_name)
     mode = SEGMENTATION_MODES[dataset_name] if mode is None else mode
 
-    os.makedirs(embedding_dir, exist_ok=True)
     os.makedirs(output_folder, exist_ok=True)
-    embedding_path = os.path.join(embedding_dir, f"{dataset_name}-0-{model_type}.zarr")
     output_path = os.path.join(output_folder, f"{dataset_name}-0-{model_type}-{mode}.tif")
 
     if os.path.exists(output_path):
@@ -30,7 +28,6 @@ def run_automatic_segmentation_2d(input_path, dataset_name, embedding_dir, outpu
             segmenter=segmenter,
             input_path=image,
             output_path=output_path,
-            embedding_path=embedding_path,
             ndim=2,
         )
 
@@ -52,7 +49,7 @@ def main():
     )
     parser.add_argument(
         "-e", "--embedding_dir", type=str, default="./embeddings",
-        help="The filepath to the folder where the image embeddings are cached. By default, it is './embeddings'."
+        help="Not used any more. The automatic segmentation does not cache image embeddings."
     )
     parser.add_argument(
         "-o", "--output_folder", type=str, default="./segmentations",

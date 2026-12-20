@@ -70,6 +70,39 @@ def test_blank_model_paths_are_normalized(monkeypatch):
     assert captured == {"checkpoint_path": None, "decoder_path": None, "batch_size": 4}
 
 
+def test_stored_embeddings_are_loaded_without_decoder_predictions(monkeypatch):
+    """The state must not run the encoder again for the decoder predictions of stored embeddings."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(*args, **kwargs):
+        captured.update(kwargs)
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2, save_path="embeddings.zarr",
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+    finally:
+        state.reset_state()
+
+    assert captured["with_embeddings"]
+    assert not captured["decode_cached"]
+
+
 def run_initialize_predictor_with_embedding_fn(monkeypatch, embedding_fn, device):
     """Drive 'initialize_predictor' far enough to record how the embedding function was called."""
     import micro_sam.util as util
