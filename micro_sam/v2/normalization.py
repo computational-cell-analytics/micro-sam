@@ -1,6 +1,6 @@
 """Common normalization for SAM2 raw microscopy inputs."""
 
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
 
@@ -142,7 +142,34 @@ def preprocessing_tag(tag: str, percentiles: Optional[Tuple[float, float]] = Non
     return tag if percentiles is None else f"{tag}_p{percentiles[0]:g}_{percentiles[1]:g}"
 
 
-def to_image(image: np.ndarray, percentiles: Optional[Tuple[float, float]] = None) -> np.ndarray:
+def apply_normalization(normalization: Callable[[np.ndarray], np.ndarray], image: np.ndarray) -> np.ndarray:
+    """Normalize an image, a tile or a slice with a custom function.
+
+    Args:
+        normalization: The function. It gets the data as it is read from the input, with shape (Y, X) or
+            (Y, X, C), and returns it with the same shape, normalized to the range from 0 to 1.
+        image: The image, the tile or the slice.
+
+    Returns:
+        The normalized data in float32, clipped to the range from 0 to 1.
+
+    Raises:
+        ValueError: If the function changes the shape of the data.
+    """
+    image = np.asarray(image)
+    normalized = np.asarray(normalization(image), dtype="float32")
+    if normalized.shape != image.shape:
+        raise ValueError(
+            f"The custom normalization must keep the shape of its input. Got {normalized.shape} for {image.shape}."
+        )
+    return np.clip(normalized, 0.0, 1.0)
+
+
+def to_image(
+    image: np.ndarray,
+    percentiles: Optional[Tuple[float, float]] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+) -> np.ndarray:
     """Map a 2D or channel-last image to percentile-normalized, channel-last uint8 RGB.
 
     Match the training normalization: map each channel's 2nd and 98th percentiles to 0 and 255,
@@ -151,11 +178,14 @@ def to_image(image: np.ndarray, percentiles: Optional[Tuple[float, float]] = Non
     Args:
         image: The input image. Either 2D or channel-last with up to three channels.
         percentiles: The (lower, upper) percentiles to use instead of the 2nd and 98th.
+        normalization: A function that normalizes the image instead of the percentiles, see `apply_normalization`.
 
     Returns:
         The channel-last uint8 RGB image, with each channel normalized independently.
     """
     from micro_sam.util import _ensure_rgb
+    if normalization is not None:
+        return _ensure_rgb(np.round(apply_normalization(normalization, image) * 255).astype("uint8"))
     percentiles = resolve_percentiles(percentiles)
     if percentiles is None:
         return normalize_raw(_ensure_rgb(image), axis=(0, 1), output_dtype="uint8")

@@ -1162,11 +1162,13 @@ def _write_embedding_signature(
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
 
-def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None):
+def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None, normalization=None):
     """Compute the embeddings of an image.
 
     With a `target`, the segmentation decoder runs in the same pass as the encoder and its prediction
     is written to the target, see `micro_sam.v2.batched_inference._PredictionTarget`.
+    A `normalization` function normalizes the image instead of the percentiles of the model, see
+    `micro_sam.v2.normalization.apply_normalization`.
     """
     from micro_sam.v2.batched_inference import _embedding_cache_is_complete
 
@@ -1194,14 +1196,14 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=
 
     norm_percentiles = model_norm_percentiles(predictor)
     if target is None:
-        encode_image(predictor, to_image(input_, norm_percentiles))
+        encode_image(predictor, to_image(input_, norm_percentiles, normalization))
     else:
         from micro_sam.v2.batched_inference import _capture_encoder_output, _model_device
 
         device = _model_device(predictor.model)
         with target.on_devices([device]):
             with _capture_encoder_output(predictor.model) as captured:
-                encode_image(predictor, to_image(input_, norm_percentiles))
+                encode_image(predictor, to_image(input_, norm_percentiles, normalization))
             prediction = target.decode(device, captured["levels"], captured["image"], predictor._orig_hw[0])
         target.prediction[:] = prediction[0]
     features = predictor.get_image_embedding().cpu().numpy()

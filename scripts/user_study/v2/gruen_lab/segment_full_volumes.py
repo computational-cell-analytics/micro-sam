@@ -2,9 +2,9 @@
 
 The volumes are the unnormalized uint16 RGB stacks in 'DATA_ROOT/raw_full'. The decoder predicts each volume with
 whole-z tiling ('tiled_zall': the whole stack in z, 384 + 2 * 64 pixel tiles in y and x). Every tile is normalized
-per channel and slice between the lower and upper percentiles chosen by check_percentiles.py (2 / 98 in the
-evaluation). The prediction is stored once and segmented with AIS sparse in 3d with each parameter set of SETTINGS,
-tuned on the training crops (tune_postprocessing.py):
+per channel and slice between the lower and upper percentiles of PERCENTILES (2 / 98 in the evaluation). The
+prediction is stored once and segmented with AIS sparse in 3d with each parameter set of SETTINGS,
+tuned on the training crops:
 - 'msa': the best mean segmentation accuracy (validation mSA 0.31, 5 of 19 small cells).
 - 'small': the most small cells (validation mSA 0.27, 10 of 19 small cells).
 The outputs go to 'EXPERIMENT_ROOT/full_volumes': '<volume>_prediction.h5' and '<volume>_<setting>.tif' (uint32
@@ -23,49 +23,49 @@ import torch
 
 import evaluate_gruen_lab as ev
 from train_gruen_lab import DATA_ROOT, EXPERIMENT_ROOT, CHANNEL_NAMES
-from micro_sam.v2.util import get_sam2_model
 from micro_sam.v2.normalization import normalize_raw
-from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
 
 MODEL_TYPE, CHANNELS, MODEL, INFERENCE = "hvit_s_cells", "all", "finetuned_latest", "tiled_zall"
 EVAL_DIR = os.path.join(EXPERIMENT_ROOT, "evaluation_hvit_s_cells")
+# The postprocessing parameters of AIS sparse in 3d. They are the result of a coordinate search on the predictions
+# of the training crops, from the defaults of 'hvit_t_cells': one parameter at a time is swept over its grid and its
+# best value kept, until no parameter changes. The objective is the mean mSA ('msa') or the mean of the mSA and the
+# small cell score ('small'), the mean IoU of every small cell with its best matching object.
+# The boundary prediction was not used in the search for 'msa', so it is switched off for it: the model has a default
+# weight for it.
 SETTINGS = {
-    "msa": "tuned_parameters_tiled_zall_msa_finetuned_latest_ais_sparse_3d.json",
-    "small": "tuned_parameters_tiled_zall_small_finetuned_latest_ais_sparse_3d.json",
+    "msa": {
+        "foreground_threshold": 0.5, "density_threshold": 150, "min_size": 10000, "sigma": 0.25, "n_iter": 200,
+        "dt": 1.0, "foreground_weight": 0.75, "boundary_mask_threshold": None, "boundary_weight": None,
+    },
+    "small": {
+        "foreground_threshold": 0.5, "density_threshold": 40, "min_size": 2000, "sigma": 0.5, "n_iter": 50,
+        "dt": 1.0, "foreground_weight": 0.5, "boundary_mask_threshold": None, "boundary_weight": 0.5,
+    },
 }
+# The lower and upper input percentile of each channel. They are the result of a search over the lower (0, 1, 2, 5)
+# and upper (95, 98, 99, 99.5, 100) percentiles, first with one pair for all channels and then per channel, by the
+# mean mSA over the training crops: 0.411, against 0.409 with 2 / 98 in every channel.
+PERCENTILES = {"membrane": (5.0, 98.0), "nuclei": (2.0, 98.0), "sarcomeric_actinin": (2.0, 98.0)}
 
 
 def make_normalization(pairs):
-    """Normalize every channel of a channels-first block per slice with its own (lower, upper) percentiles."""
-    def normalization(block):
+    """Get the normalization of the input: every channel between its own (lower, upper) percentiles.
+
+    The segmenter calls the function for each slice of each tile, so every one of them is normalized on its own.
+
+    Args:
+        pairs: The (lower, upper) percentiles of each channel.
+
+    Returns:
+        The function that normalizes a (Y, X, C) slice of a tile to the range from 0 to 1.
+    """
+    def normalization(tile):
         return np.stack([
-            normalize_raw(channel, axis=(-2, -1), lower_percentile=lower, upper_percentile=upper)
-            for channel, (lower, upper) in zip(block, pairs)
-        ])
+            normalize_raw(tile[..., channel], lower_percentile=lower, upper_percentile=upper)
+            for channel, (lower, upper) in enumerate(pairs)
+        ], axis=-1)
     return normalization
-
-
-def predict(decoder, raw, device, pairs):
-    """Predict a (Z, Y, X, C) volume in 3d with whole-z tiling and the given per-channel percentiles."""
-    _, tiling = ev.INFERENCE[INFERENCE]
-    tile_shape, halo = tiling[3]
-    segmenter = get_unisam2_segmentation_generator(decoder, is_tiled=True, device=device)
-    segmenter.initialize(raw, ndim=3, tile_shape=tile_shape, halo=halo, normalization=make_normalization(pairs))
-    prediction = np.asarray(segmenter.get_state()["prediction"], dtype="float32")
-    segmenter.clear_state()
-    return prediction
-
-
-def load_params(setting):
-    with open(os.path.join(EVAL_DIR, SETTINGS[setting])) as f:
-        return json.load(f)[MODEL]["ais_sparse_3d"]
-
-
-def load_percentiles(path):
-    """The per-channel (lower, upper) percentiles chosen by check_percentiles.py, in the order of CHANNEL_NAMES."""
-    with open(path) as f:
-        per_channel = json.load(f)["per_channel"]
-    return [list(per_channel[name]) for name in CHANNEL_NAMES]
 
 
 def predict_volume(raw_path, prediction_path, device, pairs, region=None):
@@ -79,10 +79,9 @@ def predict_volume(raw_path, prediction_path, device, pairs, region=None):
         raw = raw[region]
     interactive_path, decoder_path, epoch = ev.get_weights(MODEL, os.path.join(EVAL_DIR, "weights"))
     print(f"{os.path.basename(raw_path)}: {raw.shape}, {MODEL} (epoch {epoch}), percentiles {pairs}")
-    model = get_sam2_model(model_type=ev.BACKBONE, input_type="images", device=device, checkpoint_path=interactive_path)
-    decoder = ev.load_decoder(interactive_path, decoder_path, model, device)
-    prediction = predict(decoder, raw, device, pairs)
-    del decoder, model
+    segmenter = ev.load_segmenter(interactive_path, decoder_path, device)
+    prediction = ev.predict(segmenter, raw, 3, INFERENCE, make_normalization(pairs))
+    del segmenter
     torch.cuda.empty_cache()
     tmp_path = f"{prediction_path}.{os.getpid()}.tmp"
     with h5py.File(tmp_path, "w") as f:
@@ -99,8 +98,6 @@ def main():
                         help="Sample ids (e.g. 14606) to segment. Default: all RGB volumes of raw_full.")
     parser.add_argument("--settings", nargs="+", default=list(SETTINGS), choices=list(SETTINGS))
     parser.add_argument("--output_dir", default=os.path.join(EXPERIMENT_ROOT, "full_volumes"))
-    parser.add_argument("--percentiles", default=os.path.join(EXPERIMENT_ROOT, "percentile_check", "best.json"),
-                        help="The best.json of check_percentiles.py. Use 'default' for 2 / 98 in every channel.")
     parser.add_argument("--test_region", action="store_true",
                         help="Only a small region (4 slices, 512 x 512 pixels) of each volume, to test the pipeline.")
     args = parser.parse_args()
@@ -112,7 +109,7 @@ def main():
         paths = [p for p in paths if any(f"_{v}_" in os.path.basename(p) for v in args.volumes)]
     assert paths, args.volumes
     region = np.s_[:4, :512, :512] if args.test_region else None
-    pairs = [[2.0, 98.0]] * len(CHANNEL_NAMES) if args.percentiles == "default" else load_percentiles(args.percentiles)
+    pairs = [list(PERCENTILES[name]) for name in CHANNEL_NAMES]
     os.makedirs(args.output_dir, exist_ok=True)
 
     for raw_path in paths:
@@ -124,7 +121,7 @@ def main():
             if os.path.exists(out_path):
                 print(f"{out_path} exists")
                 continue
-            segmentation = ev.segment(prediction, 3, "sparse", load_params(setting))
+            segmentation = ev.segment(prediction, 3, "sparse", SETTINGS[setting])
             tmp_path = f"{out_path}.{os.getpid()}.tmp.tif"
             tifffile.imwrite(tmp_path, segmentation, compression="zlib")
             os.replace(tmp_path, out_path)

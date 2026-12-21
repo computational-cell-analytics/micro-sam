@@ -24,7 +24,7 @@ Both engines share the `initialize` / `generate` / `get_state` / `set_state` int
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -808,6 +808,7 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
         pbar_init: Optional[callable] = None,
         pbar_update: Optional[callable] = None,
         save_path: Optional[Union[str, os.PathLike]] = None,
+        normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> None:
         """Run the image encoder and the decoder, and keep the prediction of the decoder.
 
@@ -836,12 +837,19 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
             save_path: The Zarr path for the prediction. The segmenter uses a stored prediction for the same
                 input, models and tiling, and runs no model. Otherwise it stores the prediction there.
                 See `micro_sam.precompute_state.get_decoder_predictions`.
+            normalization: A function that normalizes the input instead of the percentile normalization of the
+                model. It is called for each image, for each tile of a tiled image and for each slice of a volume
+                or of its tiles, with the data as it is read from the input, (Y, X) or (Y, X, C). It returns the
+                data with the same shape in the range from 0 to 1. 'norm_bounds' is not used with it.
+                You cannot use it together with 'save_path': a stored prediction does not record it.
         """
         from micro_sam.precompute_state import get_decoder_predictions
         from micro_sam.v2.batched_inference import encode_and_decode
 
         if prediction is not None and save_path is not None:
             raise ValueError("Pass 'prediction' or 'save_path', not both of them.")
+        if normalization is not None and save_path is not None:
+            raise ValueError("Pass 'normalization' or 'save_path', not both of them.")
         predictor = self._encoder_predictor(ndim)
         inference_kwargs = dict(
             tile_shape=tile_shape, halo=halo, z_block=z_block, z_halo=z_halo, norm_bounds=norm_bounds,
@@ -853,7 +861,8 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
         self._is_initialized = False
         if save_path is None:
             self._prediction = encode_and_decode(
-                predictor, self._decoder, image, ndim, prediction=prediction, **inference_kwargs,
+                predictor, self._decoder, image, ndim, prediction=prediction, normalization=normalization,
+                **inference_kwargs,
             )
         else:
             self._prediction, _ = get_decoder_predictions(

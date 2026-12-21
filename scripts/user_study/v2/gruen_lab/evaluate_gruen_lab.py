@@ -8,8 +8,8 @@ The models:
 Every model runs the same setup on every crop, the training crops and the validation crop:
 - Automatic segmentation with AIS sparse (flow) and AIS dense (multicut), in 2d (slice by slice) and in 3d.
   The decoder runs directly on the raw data, tiled like the training patches: 384 + 2 * 64 pixels in y and x,
-  4 + 2 * 2 slices in z. The predictions are stored in '<output_root>/predictions' for the parameter search
-  (tune_postprocessing.py). The postprocessing uses the default parameters of 'hvit_t_cells', or the parameters
+  4 + 2 * 2 slices in z. The predictions are stored in '<output_root>/predictions', to tune the
+  postprocessing parameters on them. The postprocessing uses the default parameters of 'hvit_t_cells', or the parameters
   of '--params'.
 - Interactive segmentation with iterative prompting, starting from a box or a point, in 2d and in 3d.
 The scores are the mean segmentation accuracy (mSA) and the segmentation accuracy at IoU 0.5 (SA50), averaged over
@@ -32,10 +32,9 @@ from elf.evaluation import mean_segmentation_accuracy
 
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.v2.util import get_sam2_model, _download_finetuned_sam2_model
-from micro_sam.v2.instance_segmentation import (
-    get_decoder, get_unisam2_segmentation_generator, _segment_from_predictions,
-)
-from micro_sam.v2.training.decoder_training import FrozenEncoderHybridUNETR, load_decoder_checkpoint
+from micro_sam.v2.instance_segmentation import get_ais_segmenter, get_decoder
+from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
+from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
 from micro_sam.v2.evaluation.inference import (
     get_prediction_dir_2d, get_prediction_paths_3d, run_interactive_segmentation_2d, run_interactive_segmentation_3d,
 )
@@ -117,10 +116,18 @@ def load_crops(data_dir, channels="all"):
 
 
 def export_hiera_u_decoder(checkpoint, path):
-    """Save the Hiera-U decoder of a checkpoint with its config, which `load_decoder` rebuilds it from."""
+    """Save the Hiera-U decoder of a checkpoint with its config and encoder, which `get_decoder` rebuilds it from."""
     state = {key: value for key, value in checkpoint["decoder_state"].items() if key.startswith("decoder.")}
     assert len(state) == len(checkpoint["decoder_state"]), sorted(set(checkpoint["decoder_state"]) - set(state))
-    torch.save({"decoder_state": state, "decoder_config": checkpoint["decoder_config"]}, path)
+    torch.save({
+        "decoder_state": state, "decoder_config": checkpoint["decoder_config"],
+        "encoder_model_type": checkpoint["encoder_model_type"],
+    }, path)
+
+
+def is_exported(path):
+    """Whether the decoder file exists and names its encoder. The exports of older runs do not."""
+    return os.path.exists(path) and "encoder_model_type" in torch.load(path, map_location="cpu", weights_only=False)
 
 
 def get_weights(model_name, weight_dir):
@@ -145,29 +152,20 @@ def get_weights(model_name, weight_dir):
         interactive_path = os.path.join(weight_dir, f"{model_name}_epoch{epoch}.pt")
         if not os.path.exists(interactive_path):
             torch.save({"model": checkpoint["model_state"], "model_type": BACKBONE}, interactive_path)
-    if not os.path.exists(decoder_path):
+    if not is_exported(decoder_path):
         export_hiera_u_decoder(checkpoint, decoder_path)
     return interactive_path, decoder_path, epoch
 
 
-def load_decoder(interactive_path, decoder_path, model, device):
-    """Load the decoder: the UNETR decoder of the registry model or a Hiera-U decoder on the encoder of the model.
+def load_segmenter(interactive_path, decoder_path, device):
+    """Load the SAM2 model and its Hiera-U decoder as the segmenter that runs both.
 
-    A Hiera-U decoder runs on its own copy of the image encoder, built from the same interactive weights.
-    The decoder is named after the registry model, so every model uses the default postprocessing parameters
-    of 'hvit_t_cells'.
+    The decoder decodes the features of the image encoder of the model. It is named after the registry model, so
+    every model uses the default postprocessing parameters of MODEL_TYPE.
     """
-    state = torch.load(decoder_path, map_location="cpu", weights_only=False)
-    if "decoder_config" not in state:
-        return get_decoder(MODEL_TYPE, checkpoint=decoder_path, device=device, encoder=model.image_encoder)
-    config = state["decoder_config"]
-    decoder = FrozenEncoderHybridUNETR(
-        model_type=BACKBONE, decoder=config["decoder"], decoder_kwargs=config.get("decoder_kwargs"),
-        out_channels=config["out_channels"], checkpoint_path=interactive_path,
-    )
-    decoder.load_decoder_state(state["decoder_state"])
-    decoder.model_type = MODEL_TYPE
-    return decoder.to(device).eval()
+    model = get_sam2_model(model_type=BACKBONE, input_type="images", device=device, checkpoint_path=interactive_path)
+    decoder = get_decoder(MODEL_TYPE, checkpoint=decoder_path, device=device)
+    return get_ais_segmenter(decoder, model=model, device=device)
 
 
 def score(segmentation, labels):
@@ -182,16 +180,16 @@ def score_slices(segmentations, labels):
     return tuple(float(np.mean(values)) for values in zip(*scores))
 
 
-def predict_flipped(decoder, raw, device, base):
+def predict_flipped(segmenter, raw, base):
     """2d prediction averaged over the flips of the image in y and x, returned as (5, Z, Y, X).
 
     The distance channels (1-3) of a flipped prediction that anti-correlate with the prediction of the original image
     are negated before averaging: a flip reverses the direction of its axis.
     """
-    reference = predict(decoder, raw, 2, device, base)
+    reference = predict(segmenter, raw, 2, base)
     predictions = [reference]
     for axes in ((1,), (2,), (1, 2)):  # The y and x axes of the (Z, Y, X, C) crop.
-        flipped = np.flip(predict(decoder, np.ascontiguousarray(np.flip(raw, axis=axes)), 2, device, base),
+        flipped = np.flip(predict(segmenter, np.ascontiguousarray(np.flip(raw, axis=axes)), 2, base),
                           axis=tuple(a + 1 for a in axes)).copy()  # (5, Z, Y, X): y and x are axes 2 and 3.
         for channel in (1, 2, 3):
             mask = reference[0] > 0.5
@@ -202,11 +200,16 @@ def predict_flipped(decoder, raw, device, base):
     return np.mean(predictions, axis=0)
 
 
-def predict(decoder, raw, ndim, device, inference="tiled"):
-    """Predict the five decoder channels of a crop, slice by slice in 2d, returned as (5, Z, Y, X)."""
+def predict(segmenter, raw, ndim, inference="tiled", normalization=None):
+    """Predict the five decoder channels of a crop, slice by slice in 2d, returned as (5, Z, Y, X).
+
+    'normalization' is a function that normalizes each slice of each tile, with shape (Y, X, C), to the range from
+    0 to 1. By default the input is normalized between the percentiles of the model, over the image in 2d and over
+    the volume in 3d.
+    """
     if inference in TTA:
         assert ndim == 2, "Test-time augmentation is implemented for 2d."
-        return predict_flipped(decoder, raw, device, TTA[inference])
+        return predict_flipped(segmenter, raw, TTA[inference])
     scale = SCALE.get(inference)
     if scale is not None:
         from skimage.transform import resize
@@ -216,29 +219,37 @@ def predict(decoder, raw, ndim, device, inference="tiled"):
             raw.astype("float32"), (shape[0], round(shape[1] * scale), round(shape[2] * scale), shape[3]),
             order=1, preserve_range=True, anti_aliasing=False,
         )
-        prediction = predict(decoder, upscaled, ndim, device, inference.rsplit("_up", 1)[0])
+        prediction = predict(segmenter, upscaled, ndim, inference.rsplit("_up", 1)[0], normalization)
         return resize(prediction, (prediction.shape[0],) + shape[:3], order=1, preserve_range=True).astype("float32")
     is_tiled, tiling = INFERENCE[inference]
-    segmenter = get_unisam2_segmentation_generator(decoder, is_tiled=is_tiled, device=device)
     tile_shape, halo = tiling[ndim]
+    # The segmenter takes the tiling in y and x and, for a volume, the block and the halo in z.
+    kwargs = {"normalization": normalization}
+    if ndim == 3:
+        kwargs.update(z_block=tile_shape[0], z_halo=halo[0])
+        tile_shape, halo = tile_shape[1:], halo[1:]
+    if is_tiled:
+        kwargs.update(tile_shape=tuple(tile_shape), halo=tuple(halo))
+    # A volume with fewer slices than the block in z is padded to the block by reflection, as the decoder got it
+    # in the search for the postprocessing parameters. The prediction of the padding is cut off.
+    n_slices = raw.shape[0]
+    if ndim == 3 and n_slices < kwargs["z_block"]:
+        raw = np.pad(raw, ((0, kwargs["z_block"] - n_slices), (0, 0), (0, 0), (0, 0)), mode="reflect")
     predictions = []
     for data in (raw if ndim == 2 else [raw]):
-        segmenter.initialize(data, ndim=ndim, tile_shape=tile_shape, halo=halo)
+        segmenter.initialize(data, ndim=ndim, **kwargs)
         predictions.append(np.asarray(segmenter.get_state()["prediction"], dtype="float32"))
         segmenter.clear_state()
-    return np.stack(predictions, axis=1) if ndim == 2 else predictions[0]
+    return np.stack(predictions, axis=1) if ndim == 2 else predictions[0][:, :n_slices]
 
 
 def segment(prediction, ndim, mode, params=None):
     """Segment a (5, Z, Y, X) prediction, slice by slice in 2d."""
-    kwargs = {"model_type": MODEL_TYPE, **(params or {})}
-    if mode == "dense":
-        kwargs["verbose"] = False
+    kwargs = {"model_type": MODEL_TYPE, "verbose": False, **(params or {})}
+    function = multicut_segmentation if mode == "dense" else flow_instance_segmentation
     if ndim == 3:
-        return _segment_from_predictions(prediction, mode=mode, **kwargs).astype("uint32")
-    return np.stack([
-        _segment_from_predictions(prediction[:, z], mode=mode, **kwargs) for z in range(prediction.shape[1])
-    ]).astype("uint32")
+        return function(prediction, **kwargs).astype("uint32")
+    return np.stack([function(prediction[:, z], **kwargs) for z in range(prediction.shape[1])]).astype("uint32")
 
 
 def get_predictions(
@@ -248,24 +259,21 @@ def get_predictions(
     subfolder = "predictions" if inference == "tiled" else f"predictions_{inference}"
     folder = os.path.join(output_root, subfolder, model_name)
     os.makedirs(folder, exist_ok=True)
-    decoder, predictions = None, {}
+    segmenter, predictions = None, {}
     for ndim in ndims:
         for name, _, raw, _ in crops:
             path = os.path.join(folder, f"{name}_{ndim}d.h5")
             if not os.path.exists(path):
-                if decoder is None:
-                    model = get_sam2_model(
-                        model_type=BACKBONE, input_type="images", device=device, checkpoint_path=interactive_path,
-                    )
-                    decoder = load_decoder(interactive_path, decoder_path, model, device)
-                prediction = predict(decoder, raw, ndim, device, inference)
+                if segmenter is None:
+                    segmenter = load_segmenter(interactive_path, decoder_path, device)
+                prediction = predict(segmenter, raw, ndim, inference)
                 tmp_path = f"{path}.{os.getpid()}.tmp"
                 with h5py.File(tmp_path, "w") as f:
                     f.create_dataset("prediction", data=prediction.astype("float16"), compression="gzip")
                 os.replace(tmp_path, path)
             with h5py.File(path, "r") as f:
                 predictions[(name, ndim)] = f["prediction"][:].astype("float32")
-    del decoder
+    del segmenter
     torch.cuda.empty_cache()
     return predictions
 
@@ -407,7 +415,7 @@ def main():
     parser.add_argument("--output_root", default=None, help="Results folder. Default: see default_dirs.")
     parser.add_argument("--models", nargs="+", default=list(MODEL_NAMES), choices=list(MODEL_NAMES))
     parser.add_argument("--params", default=None,
-                        help="JSON of the postprocessing parameters per model and method (tune_postprocessing.py).")
+                        help="JSON of the postprocessing parameters per model and method.")
     parser.add_argument("--no_interactive", action="store_true", help="Run only the automatic segmentation.")
     parser.add_argument("--no_automatic", action="store_true", help="Run only the interactive segmentation.")
     parser.add_argument("--predict_only", action="store_true",

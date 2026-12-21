@@ -79,6 +79,44 @@ class TestVolumeNormalization(unittest.TestCase):
 
         self.assertEqual(tuple(bound.shape for bound in bounds), ((1, 1, 1), (1, 1, 1)))
 
+    def test_custom_normalization_replaces_the_percentiles(self):
+        from micro_sam.v2.normalization import to_image
+        from micro_sam.v2.models._video_predictor import _load_frame_as_tensor
+
+        frame = np.random.default_rng(0).random((8, 8, 3)).astype("float32") * 100
+        calls = []
+
+        def normalization(data):
+            calls.append(data.shape)
+            # Values above 1 are clipped.
+            return data / 50
+
+        expected = np.clip(frame / 50, 0, 1)
+        tensor = _load_frame_as_tensor(frame, image_size=8, bounds=None, normalization=normalization)
+        np.testing.assert_allclose(tensor.numpy(), expected.transpose(2, 0, 1), atol=1e-6)
+
+        # A grayscale frame is passed on as it is and repeated into the three channels afterwards.
+        tensor = _load_frame_as_tensor(frame[..., 0], image_size=8, normalization=normalization)
+        np.testing.assert_allclose(tensor.numpy(), np.stack([expected[..., 0]] * 3), atol=1e-6)
+
+        image = to_image(frame, normalization=normalization)
+        self.assertEqual(image.dtype, np.uint8)
+        np.testing.assert_array_equal(image, np.round(expected * 255).astype("uint8"))
+        self.assertEqual(calls, [(8, 8, 3), (8, 8), (8, 8, 3)])
+
+    def test_custom_normalization_must_keep_the_shape(self):
+        from micro_sam.v2.normalization import apply_normalization
+
+        with self.assertRaisesRegex(ValueError, "keep the shape"):
+            apply_normalization(lambda data: data[..., 0], np.zeros((4, 4, 3), dtype="float32"))
+
+    def test_embeddings_are_not_stored_with_a_custom_normalization(self):
+        with self.assertRaisesRegex(ValueError, "custom normalization"):
+            batched_inference._compute_embeddings(
+                np.zeros((8, 8), dtype="float32"), None, 2, None, None, Group(), None, False, None, None,
+                normalization=lambda data: data,
+            )
+
     def test_embedding_cache_distinguishes_normalization_bounds(self):
         from micro_sam.v2.util import precompute_image_embeddings
 
