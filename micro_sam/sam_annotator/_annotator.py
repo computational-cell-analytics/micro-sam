@@ -435,9 +435,19 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
         required = ("current_object", "auto_segmentation", "committed_objects", "point_prompts", "prompts")
-        if not all(name in self._viewer.layers for name in required):
-            self._update_image()
-            return
+        missing = [name for name in required if name not in self._viewer.layers]
+        if missing:
+            self._require_layers()
+            restored = [name for name in missing if name in ("point_prompts", "prompts")]
+            if restored:
+                self._create_keybindings()
+                for name in restored:
+                    layer = self._viewer.layers[name]
+                    widgets.connect_prompt_label(layer, self._prompt_widget[0])
+                    vutil.set_prompt_label(layer, self._prompt_widget[0].value, relabel_selected=False)
+                interactive = self._widgets["interactive"]
+                if "prompts" in restored and isinstance(interactive, widgets.InteractiveSegmentationWidget):
+                    self._viewer.layers["prompts"].events.data.connect(interactive._update_batched_visibility)
         layers = [self._viewer.layers[name] for name in ("current_object", "auto_segmentation", "committed_objects")]
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()
@@ -827,8 +837,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
         if not all(name in self._viewer.layers for name in ("annotations", "prediction")):
-            self._update_image()
-            return
+            self._require_layers()
         layers = [self._viewer.layers[name] for name in ("annotations", "prediction")]
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()

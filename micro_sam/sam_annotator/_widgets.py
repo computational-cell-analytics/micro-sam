@@ -1773,24 +1773,32 @@ def export_track(
         _generate_message("error", f"Unsupported tracking export format: {export_format}.")
 
 
-def create_prompt_menu(
-    points_layer, labels, menu_name="prompt", label_name="label", linked_layers=None, viewer=None,
-):
-    """Create a menu that keeps point and optional shape prompt labels synchronized."""
-    prompt_layers = [points_layer] + ([] if linked_layers is None else list(linked_layers))
-    label_menu = ComboBox(label=menu_name, choices=labels, tooltip=get_tooltip("prompt_menu", "labels"))
-    label_widget = Container(widgets=[label_menu])
-
+def connect_prompt_label(layer, label_menu, label_name="label"):
+    """Keep the prompt menu in sync with a newly created layer."""
     def update_label_menu(event):
         new_label = str(event.source.current_properties[label_name][0])
         if new_label != label_menu.value:
             label_menu.value = new_label
 
+    layer.events.current_properties.connect(update_label_menu)
+
+
+def create_prompt_menu(points_layer, labels, viewer, menu_name="prompt", label_name="label", linked_layers=None):
+    """Create a menu that keeps point and optional shape prompt labels synchronized."""
+    prompt_layers = [points_layer] + ([] if linked_layers is None else list(linked_layers))
+    label_menu = ComboBox(label=menu_name, choices=labels, tooltip=get_tooltip("prompt_menu", "labels"))
+    label_widget = Container(widgets=[label_menu])
+
     for layer in prompt_layers:
-        layer.events.current_properties.connect(update_label_menu)
+        connect_prompt_label(layer, label_menu, label_name)
+
+    layer_names = [layer.name for layer in prompt_layers]
 
     def label_changed(new_label):
-        for layer in prompt_layers:
+        for name in layer_names:
+            if name not in viewer.layers:
+                continue
+            layer = viewer.layers[name]
             if label_name == "label":
                 # Only the layer in use relabels its selected scribbles, see 'relabels_selection'.
                 vutil.set_prompt_label(layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer))
@@ -4326,8 +4334,8 @@ class InteractiveSegmentationWidget(_WidgetBase):
 
     def _update_batched_visibility(self, event=None):
         """Disable batched segmentation while one or more scribble prompts are present."""
-        prompt_layer = self._viewer.layers["prompts"]
-        have_scribbles = any(shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in prompt_layer.shape_type)
+        shapes = self._viewer.layers["prompts"].shape_type if "prompts" in self._viewer.layers else ()
+        have_scribbles = any(shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in shapes)
         if have_scribbles and self.batched_checkbox.isChecked():
             self.batched_checkbox.setChecked(False)
 

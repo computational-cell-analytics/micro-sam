@@ -2047,6 +2047,8 @@ class TiledPromptableSegmentation3D:
                     )
         elif have_masks:
             for mask in masks:
+                if mask is None:
+                    continue
                 mask = np.asarray(mask)
                 ys, xs = np.nonzero(mask)
                 if len(ys) == 0:

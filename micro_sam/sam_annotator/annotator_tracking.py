@@ -64,6 +64,7 @@ def create_tracking_menu(
             tooltip=get_tooltip("annotator_tracking", "track_id"),
         )
         tracking_widget = Container(widgets=[label_menu, state_menu, track_id_menu])
+        state_menu.set_choice("track")
     else:
         label_menu = _get_widget_menu(tracking_widget, "prompt")
         state_menu = _get_widget_menu(tracking_widget, "track_state")
@@ -126,7 +127,6 @@ def create_tracking_menu(
     state_menu.changed.connect(state_changed)
     track_id_menu.changed.connect(track_id_changed)
 
-    state_menu.set_choice("track")
     return tracking_widget
 
 
@@ -301,13 +301,25 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # Trigger a new connection for the tracking state menu only when a new layer is (re)created.
         if _new_point_layer or _new_box_layer:
+            menu = getattr(self, "_tracking_widget", None)
+            if menu is not None:
+                # Restore drawing defaults before the layer can update the menus.
+                for created, layer in (
+                    (_new_point_layer, self._point_prompt_layer), (_new_box_layer, self._box_prompt_layer)
+                ):
+                    if created:
+                        layer.current_properties = {
+                            "label": np.array([menu[0].value]),
+                            "state": np.array([menu[1].value]),
+                            "track_id": np.array([menu[2].value]),
+                        }
             self._tracking_widget = create_tracking_menu(
                 points_layer=self._point_prompt_layer,
                 box_layer=self._box_prompt_layer,
                 states=self._track_state_labels,
                 track_ids=list(state.lineage.keys()),
                 point_labels=self._point_labels,
-                tracking_widget=getattr(self, "_tracking_widget", None),
+                tracking_widget=menu,
                 viewer=self._viewer,
             )
 
