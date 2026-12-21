@@ -25,6 +25,7 @@ from ..util import get_sam_model, get_model_names
 from .inference import run_inference_with_iterative_prompting
 from .evaluation import run_evaluation_for_iterative_prompting
 from .multi_dimensional_segmentation import segment_slices_from_ground_truth
+from ..instance_segmentation import has_instance_decoder
 from ..automatic_segmentation import (
     automatic_instance_segmentation, get_predictor_and_segmenter, DEFAULT_SEGMENTATION_MODE_WITH_DECODER,
 )
@@ -547,7 +548,7 @@ def _run_automatic_segmentation_per_dataset(
         _, state = get_sam_model(
             model_type=model_type, checkpoint_path=checkpoint_path, device=device, return_state=True
         )
-        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if "decoder_state" in state else "amg"
+        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if has_instance_decoder(state) else "amg"
 
     fname = f"{segmentation_mode}_{ndim}d"
 

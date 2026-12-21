@@ -16,7 +16,7 @@ from ..util import AutoSegBase
 from .util import get_sam_model, precompute_image_embeddings, get_model_names
 from .multi_dimensional_segmentation import automatic_3d_segmentation, automatic_tracking_implementation
 from .instance_segmentation import (
-    get_instance_segmentation_generator, get_decoder,
+    get_instance_segmentation_generator, get_decoder, has_instance_decoder,
     AutomaticMaskGenerator, TiledAutomaticMaskGenerator,
     AutomaticPromptGenerator, TiledAutomaticPromptGenerator,
     InstanceSegmentationWithDecoder, TiledInstanceSegmentationWithDecoder,
@@ -42,7 +42,7 @@ def get_predictor_and_segmenter(
         device: The torch device. By default, automatically chooses the best available device.
         segmentation_mode: The segmentation mode. One of 'amg', 'ais', or 'apg'.
             By default, '{DEFAULT_SEGMENTATION_MODE_WITH_DECODER}' is used
-            if a decoder is passed, otherwise 'amg' is used.
+            if the model has a decoder for instance segmentation, otherwise 'amg' is used.
         is_tiled: Whether to return segmenter for performing segmentation in tiling window style.
             By default, set to 'False'.
         predictor: The pre-loaded predictor (optional).
@@ -63,14 +63,15 @@ def get_predictor_and_segmenter(
         assert state is not None
 
     if segmentation_mode in (None, "auto"):
-        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if "decoder_state" in state else "amg"
+        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if has_instance_decoder(state) else "amg"
 
     if segmentation_mode.lower() == "amg":
         decoder = None
     else:
-        if "decoder_state" not in state:
+        if not has_instance_decoder(state):
             raise RuntimeError(
-                f"You have passed 'segmentation_mode={segmentation_mode}', but your model does not contain a decoder."
+                f"You have passed 'segmentation_mode={segmentation_mode}', but your model does not contain a decoder "
+                "for instance segmentation."
             )
         decoder_state = state["decoder_state"]
         decoder = get_decoder(image_encoder=predictor.model.image_encoder, decoder_state=decoder_state, device=device)
@@ -463,7 +464,7 @@ def main(argv=None):
         predictor, state = get_sam_model(
             model_type=args.model_type, device=device, checkpoint_path=args.checkpoint, return_state=True
         )
-        mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if "decoder_state" in state else "amg"
+        mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if has_instance_decoder(state) else "amg"
     else:
         predictor, state = None, None
 

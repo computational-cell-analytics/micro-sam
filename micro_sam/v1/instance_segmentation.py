@@ -822,6 +822,19 @@ def get_decoder(
     return DecoderAdapter(unetr)
 
 
+def has_instance_decoder(state: Dict[str, Any]) -> bool:
+    """Check whether a model state contains a decoder for instance segmentation.
+
+    Args:
+        state: The model state, as returned by `get_sam_model` with `return_state=True`.
+
+    Returns:
+        Whether the state has a decoder with the three output channels for instance segmentation.
+    """
+    # Other decoders exist, e.g. the one of `vit_b_medical_imaging` has two output channels.
+    return "decoder_state" in state and state["decoder_state"]["out_conv.weight"].shape[0] == 3
+
+
 def get_predictor_and_decoder(
     model_type: str,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,

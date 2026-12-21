@@ -1,9 +1,12 @@
 import unittest
+from unittest.mock import MagicMock
 
 import pytest
 import numpy as np
 from skimage.draw import disk
 from scipy.ndimage import shift
+
+import torch
 
 from bioimage_cpp.segmentation import label as connected_components
 
@@ -80,6 +83,24 @@ class TestAutomaticSegmentation(unittest.TestCase):
         elif device == "mps":
             import torch.mps
             torch.mps.empty_cache()
+
+    def test_default_mode_for_other_decoder(self):
+        from micro_sam.v1.automatic_segmentation import get_predictor_and_segmenter
+        from micro_sam.v1.instance_segmentation import AutomaticMaskGenerator, has_instance_decoder
+
+        # A decoder with two output channels, like the one of 'vit_b_medical_imaging'.
+        state = {"decoder_state": {"out_conv.weight": torch.zeros(2, 64, 1, 1)}}
+        self.assertFalse(has_instance_decoder(state))
+        self.assertFalse(has_instance_decoder({}))
+        self.assertTrue(
+            has_instance_decoder({"decoder_state": {"out_conv.weight": torch.zeros(3, 64, 1, 1)}})
+        )
+
+        predictor = MagicMock(device="cpu")
+        _, segmenter = get_predictor_and_segmenter("vit_b", predictor=predictor, state=state)
+        self.assertIsInstance(segmenter, AutomaticMaskGenerator)
+        with self.assertRaisesRegex(RuntimeError, "does not contain a decoder"):
+            get_predictor_and_segmenter("vit_b", predictor=predictor, state=state, segmentation_mode="ais")
 
     def test_tiled_instance_segmentation_with_decoder_2d(self):
         from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
