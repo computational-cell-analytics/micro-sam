@@ -260,14 +260,14 @@ DEFAULT_NORM_PERCENTILES = {
     "em_nuclei": (0.0, 98.0),
 }
 
-# Defaults per model family and backbone from the 2026-10 parameter searches, see
-# `micro_sam.v2.automatic_prompt_generation.default_prompt_generation`.
+# Defaults per model family and backbone, see `micro_sam.v2.automatic_prompt_generation.default_prompt_generation`.
+# The 2D values are from the 2026-12 search with the Hiera-U decoders, the 3D values from the 2026-10 searches.
 DEFAULT_PROMPT_GENERATION_PARAMETERS = {
     "cells": {
         "hvit_t": {
             "2d": {
-                "foreground_threshold": 0.9, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 1.0,
-                "min_candidate_size": 4, "score_threshold": 0.4, "max_overlap": 0.15, "min_size": 25,
+                "foreground_threshold": 0.7, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 1.0,
+                "min_candidate_size": 4, "score_threshold": 0.4, "max_overlap": 0.5, "min_size": 25,
                 "refinement": "boxes",
             },
             "3d": {
@@ -278,7 +278,7 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
         },
         "hvit_s": {
             "2d": {
-                "foreground_threshold": 0.7, "candidate_threshold": 3.0, "n_iter": 50, "sigma": 1.0,
+                "foreground_threshold": 0.8, "candidate_threshold": 1.0, "n_iter": 50, "sigma": 0.5,
                 "min_candidate_size": 4, "score_threshold": 0.4, "max_overlap": 0.3, "min_size": 25,
                 "refinement": "boxes",
             },
@@ -290,8 +290,8 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
         },
         "hvit_l": {
             "2d": {
-                "foreground_threshold": 0.7, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 1.0,
-                "min_candidate_size": 4, "score_threshold": 0.5, "max_overlap": 0.3, "min_size": 15,
+                "foreground_threshold": 0.5, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 1.0,
+                "min_candidate_size": 4, "score_threshold": 0.5, "max_overlap": 0.15, "min_size": 25,
                 "refinement": "boxes",
             },
             "3d": {
@@ -304,9 +304,9 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
     "em_mito": {
         "hvit_s": {
             "2d": {
-                "foreground_threshold": 0.7, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 0.5,
-                "min_candidate_size": 4, "score_threshold": 0.2, "max_overlap": 0.1, "min_size": 200,
-                "refinement": None,
+                "foreground_threshold": 0.3, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 2.0,
+                "min_candidate_size": 4, "score_threshold": 0.6, "max_overlap": 0.3, "min_size": 25,
+                "refinement": "boxes",
             },
             "3d": {
                 "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (2.0, 10.0), "sigma": 1.0,
@@ -318,8 +318,8 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
     "em_nuclei": {
         "hvit_s": {
             "2d": {
-                "foreground_threshold": 0.7, "candidate_threshold": 1.0, "n_iter": 50, "sigma": 1.0,
-                "min_candidate_size": 4, "score_threshold": 0.7, "max_overlap": 0.5, "min_size": 25,
+                "foreground_threshold": 0.4, "candidate_threshold": 2.0, "n_iter": 50, "sigma": 0.5,
+                "min_candidate_size": 4, "score_threshold": 0.7, "max_overlap": 0.3, "min_size": 25,
                 "refinement": "boxes",
             },
             "3d": {
