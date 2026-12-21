@@ -1149,7 +1149,7 @@ def test_mask_helpers():
 
     mask = np.zeros((64, 64), dtype=bool)
     mask[30, 2] = True
-    # The pixel is in tile 2 and in the halo of tile 0.
+    # The pixel is in tile 0 and in the halo of tile 2.
     blocking = Blocking([0, 0], [64, 64], [32, 32])
     assert get_blocks_in_mask(mask, blocking, (4, 4)) == [0, 2]
     assert get_blocks_in_mask(mask, blocking, (0, 0)) == [0]
@@ -1162,6 +1162,19 @@ def test_mask_helpers():
     assert load_mask(None, (64, 64)) is None
     with pytest.raises(ValueError, match="does not match"):
         load_mask(mask, (32, 64))
+
+
+def test_get_mask_paths(tmp_path):
+    from micro_sam.util import _get_mask_paths
+
+    for name in ("b.tif", "a.tif", "c.txt"):
+        (tmp_path / name).touch()
+    inputs = ["image-a.tif", "image-b.tif"]
+    assert _get_mask_paths(inputs, None) == [None, None]
+    assert _get_mask_paths(inputs, []) == [None, None]
+    assert _get_mask_paths(inputs, [str(tmp_path)], "*.tif") == [str(tmp_path / "a.tif"), str(tmp_path / "b.tif")]
+    with pytest.raises(ValueError, match="must match"):
+        _get_mask_paths(inputs, [str(tmp_path)])
 
 
 @pytest.mark.v1
@@ -1189,6 +1202,13 @@ def test_v1_tiled_embeddings_skip_the_tiles_outside_of_the_mask(tmp_path, monkey
     assert sum(computed) == 1
     embeddings = v1_util.precompute_image_embeddings(predictor, image, **kwargs)
     assert sorted(embeddings["features"].keys()) == ["0", "1", "2", "3"] and sum(computed) == 5
+
+    # Older versions stored masked embeddings without the mask signature. They are computed again without the mask.
+    v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert sum(computed) == 6
+    del _open_embeddings(kwargs["save_path"], mode="a").attrs["mask_signature"]
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, **kwargs)
+    assert sorted(embeddings["features"].keys()) == ["0", "1", "2", "3"] and sum(computed) == 10
 
 
 if __name__ == "__main__":

@@ -320,6 +320,7 @@ def automatic_instance_segmentation(
             You cannot use this path with 'amg', because 'amg' has no decoder.
         output: The optional container for the segmentation with shape ([Z,] Y, X) in uint32, for example a
             zarr array for a segmentation that does not fit in memory. Only AIS supports it.
+            With `mask_path`, it must be zero outside of the mask.
         postprocessing_block_shape: The block shape for the block-wise post-processing of AIS. By default
             `micro_sam.v2.postprocessing.default_block_shape` selects it; a small input is post-processed
             in memory. Its in-plane entries must be multiples of 8.
@@ -328,7 +329,8 @@ def automatic_instance_segmentation(
         mask_path: An optional foreground mask, either a filepath (with `mask_key` for a container) or an array.
             Non-zero values are foreground. The mask must have the spatial shape of the input, except for
             singleton axes. The segmentation is zero outside of the mask. The model does not run for the tiles,
-            slices or Z blocks without mask foreground in the unit or its halo.
+            slices or Z blocks without mask foreground in the unit or its halo. APG on a volume computes all
+            slices of the tiles in the mask, because it needs their embeddings.
         mask_key: The key for opening `mask_path` with `elf.io.open_file`.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 

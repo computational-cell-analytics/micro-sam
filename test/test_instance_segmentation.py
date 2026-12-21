@@ -154,5 +154,17 @@ def test_automatic_mask_generator_points_per_batch_by_device(device, expected):
     assert amg._points_per_batch == expected
 
 
+def test_tiled_automatic_mask_generator_without_tiles_in_the_mask():
+    """A mask without foreground leaves no tiles, so the generator has no crops."""
+    from micro_sam.v1.instance_segmentation import TiledAutomaticMaskGenerator
+
+    amg = TiledAutomaticMaskGenerator.__new__(TiledAutomaticMaskGenerator)
+    amg._is_initialized, amg._crop_list, amg._crop_boxes, amg._original_size = True, [], [], (16, 24)
+
+    segmentation = amg.generate()
+    assert segmentation.shape == (16, 24) and segmentation.dtype == np.uint32 and segmentation.max() == 0
+    assert amg.generate(output_mode="binary_mask") == []
+
+
 if __name__ == "__main__":
     unittest.main()

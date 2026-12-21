@@ -490,6 +490,9 @@ class AutomaticMaskGenerator(AMGBase):
         """
         if not self.is_initialized:
             raise RuntimeError("AutomaticMaskGenerator has not been initialized. Call initialize first.")
+        # There are no crops if a mask excludes all tiles, see `TiledAutomaticMaskGenerator.initialize`.
+        if len(self.crop_list) == 0:
+            return np.zeros(self.original_size, dtype="uint32") if output_mode == "instance_segmentation" else []
 
         data = amg_utils.MaskData()
         for data_, crop_box in zip(self.crop_list, self.crop_boxes):

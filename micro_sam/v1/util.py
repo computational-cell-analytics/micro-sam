@@ -838,7 +838,9 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, m
         # Model or tiling changed: the saved embeddings are stale and must be recomputed.
         stale = True
     # Tiled embeddings with a mask leave out the tiles outside of it, so they are only valid for the same mask.
-    return stale or f.attrs.get("mask_signature") != mask_signature
+    # Embeddings from older versions with a mask have 'tiles_in_mask' but no mask signature.
+    is_old_masked = "mask_signature" not in f.attrs and "features" in f and "tiles_in_mask" in f["features"].attrs
+    return stale or is_old_masked or f.attrs.get("mask_signature") != mask_signature
 
 
 def precompute_image_embeddings(

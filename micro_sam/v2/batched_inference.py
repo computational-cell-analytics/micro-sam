@@ -1708,16 +1708,21 @@ def _compute_3d(
     n_slices = int(input_.shape[0])
     image_size = int(predictor.image_size)
     slice_wise = target is not None and target.slice_wise
-    jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
+    # The stored embeddings need every slice, so then the mask has no effect here.
+    skip_slices = mask is not None and not store
     in_mask = None
-    if mask is not None and not store:
-        jobs = [z for z in jobs if mask[z].any()]
-
+    if skip_slices:
         def z_range_in_mask(tile_id, z_begin, z_end):
             return bool(mask[z_begin:z_end].any())
         in_mask = z_range_in_mask
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, [0], devices, in_mask)
+    # The streams already hold only the Z blocks in the mask. The pipeline uses the jobs only without streams.
+    jobs = []
+    if streams is None:
+        jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
+        if skip_slices:
+            jobs = [z for z in jobs if mask[z].any()]
     n_jobs = len(jobs) if streams is None else sum(stream.end - stream.begin for stream in streams)
     pbar_init(n_jobs, "Compute Image Embeddings 3D" if store else "Predict volume")
     if target is not None:
@@ -1908,21 +1913,14 @@ def _compute_tiled_3d(
     # The encoder gets each tile in its full size, see `padded_tile`.
     tiles = {tile_id: padded_tile(tiling, tile_shape, halo, tile_id) for tile_id in range(tiling.number_of_blocks)}
 
+    tile_ids = list(tiles) if mask is None else get_blocks_in_mask(mask, tiling, halo, prefix=(slice(None),))
+    # The stored embeddings of a tile hold every slice, so then the mask selects only the tiles.
+    skip_slices = mask is not None and not store
     in_mask = None
-    if mask is None:
-        tile_ids = list(tiles)
-        jobs = [(tile_id, z) for tile_id in tile_ids for z in slices]
-    else:
-        tile_ids = get_blocks_in_mask(mask, tiling, halo, prefix=(slice(None),))
-        if store:
-            # The stored embeddings of a tile hold every slice.
-            jobs = [(tile_id, z) for tile_id in tile_ids for z in slices]
-        else:
-            jobs = [(tile_id, z) for tile_id in tile_ids for z in slices if mask[(z,) + tiles[tile_id][0]].any()]
-
-            def z_range_in_mask(tile_id, z_begin, z_end):
-                return bool(mask[(slice(z_begin, z_end),) + tiles[tile_id][0]].any())
-            in_mask = z_range_in_mask
+    if skip_slices:
+        def z_range_in_mask(tile_id, z_begin, z_end):
+            return bool(mask[(slice(z_begin, z_end),) + tiles[tile_id][0]].any())
+        in_mask = z_range_in_mask
 
     if store:
         features.attrs["shape"] = list(input_.shape[:3])
@@ -1936,6 +1934,13 @@ def _compute_tiled_3d(
         norm_bounds = _volume_normalization_bounds(input_)
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, tile_ids, devices, in_mask)
+    # The streams already hold only the Z blocks in the mask. The pipeline uses the jobs only without streams.
+    jobs = []
+    if streams is None:
+        jobs = [
+            (tile_id, z) for tile_id in tile_ids for z in slices
+            if not skip_slices or mask[(z,) + tiles[tile_id][0]].any()
+        ]
     n_jobs = len(jobs) if streams is None else sum(stream.end - stream.begin for stream in streams)
     pbar_init(n_jobs, "Compute Image Embeddings 3D tiled" if store else "Predict volume tiles")
     if target is not None:
@@ -2124,6 +2129,7 @@ def encode_and_decode(
             a zarr array or a z5py dataset. By default the function allocates a numpy array.
             With `slice_wise`, a mapping from the slice index to the container (5, Y, X) of this slice.
             Only these slices are processed. By default the function allocates a numpy array for each slice.
+            With `mask`, a given container must be zero for the parts that are not computed.
         norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
             By default the function computes them from the volume, see `_volume_normalization_bounds`.
         batch_size: The number of tiles or slices per encoder call. By default it is looked up from the

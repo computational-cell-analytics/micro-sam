@@ -13,6 +13,7 @@ import pickle
 import shutil
 import hashlib
 import warnings
+from glob import glob
 from pathlib import Path
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -783,6 +784,42 @@ def get_blocks_in_mask(mask: np.ndarray, blocking, halo: Tuple[int, ...], prefix
         return bool(np.any(mask[bb]))
 
     return [block_id for block_id in range(blocking.number_of_blocks) if in_mask(block_id)]
+
+
+def apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """Set the segmentation to zero outside of the mask, in place. The segmentation is unchanged without a mask."""
+    if mask is not None:
+        segmentation[~mask] = 0
+    return segmentation
+
+
+def _get_inputs_from_paths(paths, pattern):
+    """Get the filepaths for a filepath, a folder or a list of them. Folders are matched with the pattern."""
+    if isinstance(paths, str):
+        paths = [paths]
+
+    fpaths = []
+    for path in paths:
+        if os.path.isfile(path):  # It is just one filepath.
+            fpaths.append(path)
+        else:  # A directory: match files with the pattern, defaulting to all files if none is given.
+            hits = sorted(glob(os.path.join(path, pattern if pattern is not None else "*")))
+            fpaths.extend(p for p in hits if os.path.isfile(p))
+
+    return fpaths
+
+
+def _get_mask_paths(input_paths: List[str], mask_paths, mask_pattern: Optional[str] = None) -> List[Optional[str]]:
+    """Get one mask filepath per input, see `_get_inputs_from_paths`. The masks are paired with the inputs in order.
+
+    Returns None for each input if no mask paths are given. Raises a ValueError if the numbers do not match.
+    """
+    if not mask_paths:
+        return [None] * len(input_paths)
+    mask_paths = _get_inputs_from_paths(mask_paths, mask_pattern)
+    if len(mask_paths) != len(input_paths):
+        raise ValueError(f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match.")
+    return mask_paths
 
 
 def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> Tuple[np.ndarray, int, bool]:

@@ -1,6 +1,5 @@
 import os
 import warnings
-from glob import glob
 from pathlib import Path
 from functools import partial
 from typing import Dict, List, Optional, Union, Tuple, Literal
@@ -236,6 +235,8 @@ def automatic_instance_segmentation(
 
     spatial_shape = image_data.shape[:-1] if image_data.ndim == ndim + 1 else image_data.shape
     mask = util.load_mask(mask_path, spatial_shape, mask_key=mask_key)
+    if mask is not None and generate_kwargs.get("output_mode", "instance_segmentation") != "instance_segmentation":
+        raise ValueError("A mask is only supported for output_mode='instance_segmentation'.")
 
     if ndim == 2:
         if (image_data.ndim != 2) and (image_data.ndim != 3 or image_data.shape[-1] != 3):
@@ -268,8 +269,7 @@ def automatic_instance_segmentation(
 
         segmenter.initialize(**initialize_kwargs)
         instances = segmenter.generate(**generate_kwargs)
-        if mask is not None:
-            instances[~mask] = 0
+        instances = util.apply_mask(instances, mask)
 
     else:
         if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
@@ -330,23 +330,6 @@ def automatic_instance_segmentation(
         return instances, image_embeddings
     else:
         return instances
-
-
-def _get_inputs_from_paths(paths, pattern):
-    "Function to get all filepaths in a directory."
-
-    if isinstance(paths, str):
-        paths = [paths]
-
-    fpaths = []
-    for path in paths:
-        if os.path.isfile(path):  # It is just one filepath.
-            fpaths.append(path)
-        else:  # A directory: match files with the pattern, defaulting to all files if none is given.
-            hits = sorted(glob(os.path.join(path, pattern if pattern is not None else "*")))
-            fpaths.extend(p for p in hits if os.path.isfile(p))
-
-    return fpaths
 
 
 def main(argv=None):
@@ -501,18 +484,11 @@ def main(argv=None):
 
     # Get the filepaths to input images (and other paths to store stuff, eg. segmentations and embeddings)
     # Check whether the inputs are as expected, otherwise assort them.
-    input_paths = _get_inputs_from_paths(args.input_path, args.pattern)
+    input_paths = util._get_inputs_from_paths(args.input_path, args.pattern)
     assert len(input_paths) > 0, "'micro-sam' could not extract any image data internally."
-    if args.mask_path is None:
-        mask_paths = [None] * len(input_paths)
-    else:
-        if args.tracking:
-            raise ValueError("Automatic tracking does not support a mask.")
-        mask_paths = _get_inputs_from_paths(args.mask_path, args.mask_pattern)
-        if len(mask_paths) != len(input_paths):
-            raise ValueError(
-                f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match."
-            )
+    if args.mask_path is not None and args.tracking:
+        raise ValueError("Automatic tracking does not support a mask.")
+    mask_paths = util._get_mask_paths(input_paths, args.mask_path, args.mask_pattern)
 
     output_path = args.output_path
     embedding_path = args.embedding_path

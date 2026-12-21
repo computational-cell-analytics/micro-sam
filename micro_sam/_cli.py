@@ -631,7 +631,7 @@ def inference_segmentation(
     view = view or view_decoder_predictions
     if view:
         _require_napari()
-    from .v1.automatic_segmentation import _get_inputs_from_paths
+    from .util import _get_inputs_from_paths, _get_mask_paths
     from .v2.automatic_segmentation import get_predictor_and_segmenter, automatic_instance_segmentation
 
     model_type = model_type or DEFAULT_MODEL
@@ -648,13 +648,10 @@ def inference_segmentation(
             "so the shell does not expand it, e.g. --pattern '*.tif'."
         )
 
-    mask_paths = [None] * len(input_paths)
-    if mask_path:
-        mask_paths = _get_inputs_from_paths(list(mask_path), mask_pattern)
-        if len(mask_paths) != len(input_paths):
-            raise click.UsageError(
-                f"The number of images ({len(input_paths)}) and masks ({len(mask_paths)}) must match."
-            )
+    try:
+        mask_paths = _get_mask_paths(input_paths, list(mask_path), mask_pattern)
+    except ValueError as e:
+        raise click.UsageError(str(e))
 
     has_one_input = len(input_paths) == 1
     output_paths = _resolve_output_paths(input_paths, output_path)
@@ -880,7 +877,7 @@ def inference_pixel_classification(
     """Apply a trained pixel classifier."""
     import imageio.v3 as imageio
 
-    from .v1.automatic_segmentation import _get_inputs_from_paths
+    from .util import _get_inputs_from_paths
     from .pixel_classification import run_prediction_with_pixel_classifier
 
     tile_shape, halo = _parse_shape(tile_shape), _parse_shape(halo)
@@ -918,7 +915,7 @@ def inference_object_classification(
     """Apply a trained object classifier."""
     import imageio.v3 as imageio
 
-    from .v1.automatic_segmentation import _get_inputs_from_paths
+    from .util import _get_inputs_from_paths
     from .object_classification import run_prediction_with_object_classifier
 
     tile_shape, halo = _parse_shape(tile_shape), _parse_shape(halo)

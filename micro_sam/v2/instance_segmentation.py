@@ -39,7 +39,8 @@ from micro_sam.v2.postprocessing import (
     check_postprocessing_mode, create_intermediates, flow_instance_segmentation, multicut_segmentation,
 )
 from micro_sam.util import (
-    AutoSegBase, get_blocks_in_mask, load_checkpoint, make_temp_embedding_path, mask_data_to_segmentation,
+    AutoSegBase, apply_mask, get_blocks_in_mask, load_checkpoint, make_temp_embedding_path,
+    mask_data_to_segmentation,
 )
 from micro_sam.v2.batched_inference import padded_tile
 from micro_sam.v2.transforms.resize import TileSize
@@ -170,6 +171,9 @@ class AutomaticMaskGenerationSegmenter(AutoSegBase):
             inputs, under which masks score marginally lower in stability.
         kwargs: Additional keyword arguments forwarded to `SAM2AutomaticMaskGenerator`.
     """
+
+    # The foreground mask from `initialize`, see there.
+    _mask = None
 
     def __init__(
         self,
@@ -319,6 +323,8 @@ class AutomaticMaskGenerationSegmenter(AutoSegBase):
                 "AutomaticMaskGenerationSegmenter has not been initialized. Call initialize first."
             )
         if output_mode != "instance_segmentation":
+            if self._mask is not None:
+                raise ValueError("A mask is only supported for output_mode='instance_segmentation'.")
             return self._masks
         if len(self._masks) == 0:  # No masks were found.
             return np.zeros(self._original_size, dtype="uint32")
@@ -332,14 +338,15 @@ class AutomaticMaskGenerationSegmenter(AutoSegBase):
             with_background=with_background,
             merge_exclusively=False,
         )
-        return _apply_mask(segmentation, self._mask)
+        return apply_mask(segmentation, self._mask)
 
     def get_state(self) -> Dict[str, Any]:
         """Return the cached mask-generation state so it can be serialized and later restored.
 
-        The state holds the predicted masks (as compact RLE dicts), the image size and the
-        parameters the masks were generated with (used to validate a reused state). Restore it
-        with `set_state` to skip the expensive grid prediction in `initialize`.
+        The state holds the predicted masks (as compact RLE dicts), the image size, the
+        parameters the masks were generated with (used to validate a reused state) and the
+        mask from `initialize`. Restore it with `set_state` to skip the expensive grid prediction
+        in `initialize`.
         """
         if not self._is_initialized:
             raise RuntimeError("Cannot get the state before you initialize the segmenter.")
@@ -347,6 +354,7 @@ class AutomaticMaskGenerationSegmenter(AutoSegBase):
             "masks": [dict(mask) for mask in self._masks],
             "original_size": self._original_size,
             "params": dict(self._amg_params),
+            "mask": self._mask,
         }
 
     def set_state(self, state: Dict[str, Any]) -> None:
@@ -356,7 +364,7 @@ class AutomaticMaskGenerationSegmenter(AutoSegBase):
         """
         self._masks = [_LazyRLEMask(mask) for mask in state["masks"]]
         self._original_size = tuple(int(s) for s in state["original_size"])
-        self._mask = None
+        self._mask = state.get("mask")
         self._is_initialized = True
 
     def clear_state(self) -> None:
@@ -478,20 +486,17 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
 
         # The position in the list is the tile id, so a tile outside of the mask gets no masks.
-        tile_ids = set(self._tile_ids_in_mask())
-        self._masks = []
+        tile_ids = self._tile_ids_in_mask()
+        self._masks = [[] for _ in range(self._tiling.number_of_blocks)]
         pbar_init(len(tile_ids), "Automatic segmentation (tiles)")
         try:
-            for tile_id in range(self._tiling.number_of_blocks):
-                if tile_id not in tile_ids:
-                    self._masks.append([])
-                    continue
+            for tile_id in tile_ids:
                 set_precomputed(predictor, image_embeddings, tile_id=tile_id)
                 # The mask generator does not know the padding of a tile, so it runs on the padded tile.
                 # `generate` crops the masks to the tile inside of the image.
                 padded_size = predictor._orig_hw[0].padded
                 predictor._orig_hw = [padded_size]
-                self._masks.append(self._generate_masks_for_shape(padded_size))
+                self._masks[tile_id] = self._generate_masks_for_shape(padded_size)
                 pbar_update(1)
         finally:
             pbar_close()
@@ -510,19 +515,15 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
         # The shape of the embeddings is (Z, Y, X). The tiling is in-plane, z is not tiled.
         self._set_tiling(feats.attrs["shape"][1:], feats.attrs["tile_shape"], feats.attrs["halo"])
 
-        tile_ids = set(self._tile_ids_in_mask())
-        self._masks = []
-        for tile_id in range(self._tiling.number_of_blocks):
-            if tile_id not in tile_ids:
-                self._masks.append([])
-                continue
+        self._masks = [[] for _ in range(self._tiling.number_of_blocks)]
+        for tile_id in self._tile_ids_in_mask():
             # Lazy, so only slice 'i' is read rather than the tile's whole z-stack on every slice.
             fpn_tile = _load_list_datasets(image_embeddings["fpn"], str(tile_id), lazy_loading=True)
             pos_tile = _load_list_datasets(image_embeddings["pos_enc"], str(tile_id), lazy_loading=True)
             # The mask generator runs on the padded tile, see `_initialize_from_tiled_embeddings`.
             padded_size = tile_size(feats[str(tile_id)]).padded
             _set_image_predictor_from_backbone(predictor, fpn_tile, pos_tile, feats[str(tile_id)], padded_size, i)
-            self._masks.append(self._generate_masks_for_shape(padded_size))
+            self._masks[tile_id] = self._generate_masks_for_shape(padded_size)
 
         self._is_initialized = True
 
@@ -583,7 +584,7 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
             else:
                 segmentation[bb] = _merge_segmentations(this_seg, segmentation[bb])
 
-        return _apply_mask(segmentation, self._mask)
+        return apply_mask(segmentation, self._mask)
 
     def get_state(self) -> Dict[str, Any]:
         """Return the cached per-tile mask state, plus the tiling needed to restore it."""
@@ -595,21 +596,15 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
             "tile_shape": self._tile_shape,
             "halo": self._halo,
             "params": dict(self._amg_params),
+            "mask": self._mask,
         }
 
     def set_state(self, state: Dict[str, Any]) -> None:
         """Restore the per-tile masks and rebuild the tiling from `get_state`."""
         self._masks = [[_LazyRLEMask(mask) for mask in tile_masks] for tile_masks in state["masks"]]
         self._set_tiling(state["original_size"], state["tile_shape"], state["halo"])
-        self._mask = None
+        self._mask = state.get("mask")
         self._is_initialized = True
-
-
-def _apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
-    """Set the segmentation to zero outside of the mask."""
-    if mask is not None:
-        segmentation[~mask] = 0
-    return segmentation
 
 
 def get_amg_segmenter(
@@ -720,7 +715,7 @@ def amg_3d_segmentation(
         verbose=verbose,
     )
     # The gap closing can extend objects outside of the mask.
-    return _apply_mask(segmentation, mask)
+    return apply_mask(segmentation, mask)
 
 
 class NoDecoderError(ValueError):
@@ -881,7 +876,8 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
             z_halo: The number of context slices on each side of a Z block.
             prediction: The container for the prediction with shape (5, [Z,] Y, X) in float32. It is a numpy
                 array, a zarr array or a z5py dataset. By default a numpy array is allocated.
-                You cannot use it together with 'save_path'.
+                You cannot use it together with 'save_path'. With `mask`, it must be zero for the parts
+                that are not computed.
             norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
                 By default they are computed from the volume.
             batch_size: The number of tiles or slices per encoder call. Defaults to one.
@@ -968,13 +964,14 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
     def get_state(self) -> dict:
         """Return the cached decoder predictions so they can be serialized and later restored.
 
-        The state holds the (5, *spatial) foreground, directed-distance and boundary predictions. Restore it
-        with `set_state` to skip the expensive inference in `initialize`. It is independent
+        The state holds the (5, *spatial) foreground, directed-distance and boundary predictions,
+        and the mask from `initialize`. Restore it with `set_state` to skip the expensive inference
+        in `initialize`. It is independent
         of the post-processing parameters (those are applied in `generate`), so it is always reusable.
         """
         if not self._is_initialized:
             raise RuntimeError("Cannot get the state before you initialize the segmenter.")
-        return {"prediction": self._prediction}
+        return {"prediction": self._prediction, "mask": self._mask}
 
     def set_state(self, state: dict) -> None:
         """Restore the state produced by `get_state`, marking the segmenter initialized.

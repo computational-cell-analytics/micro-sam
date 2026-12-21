@@ -416,8 +416,7 @@ def _segment_slices(
             continue
         segmentor.initialize(data[i], image_embeddings=image_embeddings, verbose=False, i=i)
         seg = segmentor.generate(**kwargs)
-        if mask is not None:
-            seg[~mask[i]] = 0
+        seg = util.apply_mask(seg, None if mask is None else mask[i])
 
         # Set offset for instance per slice.
         max_z = int(seg.max())
@@ -491,8 +490,7 @@ def automatic_3d_segmentation(
         verbose=verbose,
     )
     # The gap closing can extend objects outside of the mask.
-    if mask is not None:
-        segmentation[~mask] = 0
+    segmentation = util.apply_mask(segmentation, mask)
     if return_embeddings:
         return segmentation, image_embeddings
     else:

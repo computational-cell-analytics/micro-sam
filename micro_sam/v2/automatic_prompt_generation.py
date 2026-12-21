@@ -36,7 +36,7 @@ from bioimage_cpp.segmentation import label
 from bioimage_cpp.distance import distance_transform
 
 from .transforms.resize import resize_longest_side_and_pad_tensor
-from ..util import get_blocks_in_mask, make_temp_embedding_path
+from ..util import apply_mask, get_blocks_in_mask, make_temp_embedding_path
 from .postprocessing import _compute_flow_density
 from .._model_settings import DEFAULT_PROMPT_GENERATION_PARAMETERS
 from .batched_inference import _resolve_devices, tile_with_halo
@@ -48,7 +48,6 @@ from .util import (
     get_sam2_image_predictor, parameter_family, set_precomputed, _load_list_datasets,
 )
 from .instance_segmentation import (
-    _apply_mask,
     InstanceSegmentationWithDecoder, USE_MODEL_DEVICE, Devices, _set_image_predictor_from_3d_embeddings,
 )
 
@@ -1352,7 +1351,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             )
             if pbar_update is not None:
                 pbar_update(1)
-            return _apply_mask(segmentation, self._mask)
+            return apply_mask(segmentation, self._mask)
 
         proposals = self.propose(
             candidate_threshold=candidate_threshold, foreground_threshold=foreground_threshold,
@@ -1360,11 +1359,10 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             multimasking=multimasking, batch_size=batch_size, n_threads=n_threads,
             pbar_init=pbar_init, pbar_update=pbar_update,
         )
-        segmentation = self.select(
+        return self.select(
             proposals, score_threshold=score_threshold, max_overlap=max_overlap, min_size=min_size,
             refinement=refinement, refinement_kwargs=refinement_kwargs, batch_size=batch_size,
         )
-        return _apply_mask(segmentation, self._mask)
 
     @torch.no_grad()
     def propose(
@@ -1450,6 +1448,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
 
         Returns:
             The instance segmentation, uint32 array with the spatial shape of the prediction.
+            It is zero outside of the mask from `initialize`.
         """
         defaults = default_prompt_generation(self._model_type, is_volume=False)
         if score_threshold is None:
@@ -1475,7 +1474,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
         )
         if components is not None and segmentation.max() > 0:
             segmentation = self._refine(segmentation, context, components, resolved, batch_size)
-        return segmentation
+        return apply_mask(segmentation, self._mask)
 
     def _region_of(self, context: dict, record_index: int):
         """The region a record's instance is re-prompted in, keyed however the generator likes.
@@ -2752,7 +2751,7 @@ class TiledAutomaticPromptGenerator:
                 job_type="local",
             )
         output = _run_with_progress(stitch, pbar_update)
-        return _apply_mask(np.asarray(output).astype("uint32"), self._mask)
+        return apply_mask(np.asarray(output).astype("uint32"), self._mask)
 
     def _block_state(self, block: np.ndarray, block_id: int) -> Tuple[dict, tuple]:
         """Get the state for the generator of one block: its prediction and its embeddings, in memory.
