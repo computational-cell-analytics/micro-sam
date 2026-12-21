@@ -1,3 +1,5 @@
+import types
+
 import numpy as np
 
 import torch
@@ -107,3 +109,15 @@ def test_postprocess_masks_fills_small_holes():
     assert output[0, 0, 3, 3] > 0
     assert output[0, 0, 0, 7] < 0
     assert torch.all(output[0, 0, 2:6, 2:6] > 0)
+
+
+def test_image_predictor_without_torchscript(monkeypatch):
+    from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+    from micro_sam.v2.util import get_sam2_image_predictor
+
+    # torch 2.16 removed this function.
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    model = types.SimpleNamespace(image_size=8, image_encoder=None)
+
+    assert isinstance(get_sam2_image_predictor(model)._transforms, ResizeLongestSideTransforms)
+    assert isinstance(SAM2AutomaticMaskGenerator(model).predictor._transforms, ResizeLongestSideTransforms)

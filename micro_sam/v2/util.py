@@ -19,10 +19,14 @@ from sam2.modeling.backbones.image_encoder import ImageEncoder
 
 from micro_sam.v2.models._video_predictor import _build_sam2_video_predictor
 from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
+from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
 from micro_sam.util import (
     get_device, get_model_cache_directory, _open_embeddings,
     _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY,
 )
+
+# 'SAM2Transforms' calls 'torch.jit.script', which torch 2.16 removed.
+sam2.sam2_image_predictor.SAM2Transforms = ResizeLongestSideTransforms
 
 
 Device = Optional[Union[str, torch.device]]
@@ -987,8 +991,6 @@ class _PrecisionImagePredictor(SAM2ImagePredictor):
 
 def configure_image_predictor(predictor):
     """Configure a SAM2 image predictor to always use resize-longest."""
-    from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
-
     old = predictor._transforms
     predictor._transforms = ResizeLongestSideTransforms(
         resolution=predictor.model.image_size,

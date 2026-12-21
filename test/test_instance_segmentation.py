@@ -106,7 +106,11 @@ class TestInstanceSegmentation(unittest.TestCase):
     def test_automatic_mask_generator(self):
         from micro_sam.v1.instance_segmentation import AutomaticMaskGenerator
         create_kwargs = dict(points_per_side=10, points_per_batch=16)
-        self._test_instance_segmentation(AutomaticMaskGenerator, create_kwargs=create_kwargs)
+        # VIT_B predicts a mask over two objects, which leaves a few stray pixels after merging.
+        generate_kwargs = dict(min_mask_region_area=100)
+        self._test_instance_segmentation(
+            AutomaticMaskGenerator, create_kwargs=create_kwargs, generate_kwargs=generate_kwargs
+        )
 
     def test_instance_segmentation_with_decoder(self):
         from micro_sam.v1.instance_segmentation import InstanceSegmentationWithDecoder

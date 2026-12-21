@@ -265,7 +265,8 @@ def run_livecell_amg(
 
     instance_segmentation.run_instance_segmentation_grid_search_and_inference(
         amg, grid_search_values, val_image_paths, val_gt_paths, test_image_paths,
-        embedding_folder, prediction_folder, gs_result_folder, verbose_gs=verbose_gs
+        embedding_dir=embedding_folder, prediction_dir=prediction_folder,
+        experiment_folder=experiment_folder, result_dir=gs_result_folder, verbose_gs=verbose_gs
     )
     return prediction_folder
 
@@ -330,7 +331,8 @@ def run_livecell_instance_segmentation_with_decoder(
 
     instance_segmentation.run_instance_segmentation_grid_search_and_inference(
         segmenter, grid_search_values, val_image_paths, val_gt_paths, test_image_paths, embedding_dir=embedding_folder,
-        prediction_dir=prediction_folder, result_dir=gs_result_folder, verbose_gs=verbose_gs
+        prediction_dir=prediction_folder, experiment_folder=experiment_folder, result_dir=gs_result_folder,
+        verbose_gs=verbose_gs
     )
     return prediction_folder
 

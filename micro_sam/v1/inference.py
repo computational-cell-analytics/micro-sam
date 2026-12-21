@@ -140,12 +140,13 @@ def _local_otsu_threshold(images: torch.Tensor, window_size: int = 31, num_bins:
 
 def _process_masks_for_batch(batch_masks, batch_ious, batch_logits, return_highres_logits, mask_threshold):
     batch_data = amg_utils.MaskData(masks=batch_masks.flatten(0, 1), iou_preds=batch_ious.flatten(0, 1))
-    batch_data["logits"] = batch_masks.clone() if return_highres_logits else batch_logits
+    logits = batch_logits.flatten(0, 1).unsqueeze(1)
+    batch_data["logits"] = batch_data["masks"].unsqueeze(1) if return_highres_logits else logits
     # TODO: probably the best heuristic: choose the lowest threshold which still has stable masks.
     # To do this: go through the thresholds, starting from 0 in smallish increments, compute stability score,
     # select the threshold before the stability score starts to drop.
     if mask_threshold == "auto":
-        thresholds = _local_otsu_threshold(batch_logits)
+        thresholds = _local_otsu_threshold(logits)
         batch_data["stability_scores"] = amg_utils.calculate_stability_score(batch_data["masks"], thresholds, 1.0)
         batch_data["masks"] = (batch_data["masks"] > thresholds).type(torch.bool)
     else:
@@ -331,6 +332,9 @@ def _merge_segmentations(this_seg, prev_seg, overlap_threshold=0.75):
         if ovlp_vals.size > 0 and ovlp_vals[0] > overlap_threshold:
             discard_ids.append(seg_id)
 
+    if discard_ids:
+        this_seg[np.isin(this_seg, discard_ids)] = 0
+
     # Make sure the previous segmentation is fully preserved.
     captured = prev_seg != 0
     this_seg[captured] = prev_seg[captured]
@@ -345,7 +349,7 @@ def _stitch_segmentation(masks, tile_ids, tiling, halo, output_shape, verbose=Fa
     segmentation = np.zeros(output_shape, dtype="uint32")
 
     for tile_id, this_seg in util._progress_bar(zip(tile_ids, masks), desc="Stitch tiles", disable=not verbose):
-        tile = tiling.getBlockWithHalo(tile_id, list(halo)).outerBlock
+        tile = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
         bb = tuple(slice(begin, end) for begin, end in zip(tile.begin, tile.end))
         if tile_id == 0:
             segmentation[bb] = this_seg
@@ -456,8 +460,8 @@ def batched_tiled_inference(
             this_tile_shape = tile.shape
             box_in_tile = np.array(
                 [
-                    max(box[1] - offset[0], 0), max(box[0] - offset[1], 0),
-                    min(box[3] - offset[0], this_tile_shape[0]), min(box[2] - offset[1], this_tile_shape[1])
+                    max(box[0] - offset[1], 0), max(box[1] - offset[0], 0),
+                    min(box[2] - offset[1], this_tile_shape[1]), min(box[3] - offset[0], this_tile_shape[0])
                 ]
             )[None]
             if this_tile_id in box_to_tile:

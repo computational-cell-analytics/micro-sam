@@ -134,6 +134,7 @@ class Sam3DWrapper(nn.Module):
 
         masks = masks.transpose(1, 2)
         low_res_masks = low_res_masks.transpose(1, 2)
+        iou_predictions = iou_predictions.view(batch_size, d_size, n_channels).transpose(1, 2)
 
         # Make the output compatable with the SAM output.
         outputs = [{

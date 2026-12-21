@@ -594,7 +594,7 @@ def _determine_dataset_and_channels(raw_paths, raw_key, label_paths, label_key, 
     if isinstance(raw_paths, list) and isinstance(raw_paths[0], (np.ndarray, torch.Tensor)):
         is_seg_dataset = False
         if with_channels is None:
-            with_channels = raw_paths[0].ndim == 3 and raw_paths.shape[-1] == 3
+            with_channels = raw_paths[0].ndim == 3 and raw_paths[0].shape[-1] == 3
         return is_seg_dataset, with_channels
 
     # Check if the raw inputs are RGB or not. If yes, use 'ImageCollectionDataset'.
@@ -876,7 +876,7 @@ def train_sam_for_configuration(
         configuration = _find_best_configuration()
 
     if configuration in CONFIGURATIONS:
-        train_kwargs = CONFIGURATIONS[configuration]
+        train_kwargs = CONFIGURATIONS[configuration].copy()
     else:
         raise ValueError(f"Invalid configuration {configuration} expect one of {list(CONFIGURATIONS.keys())}")
 
@@ -970,7 +970,7 @@ def _export_helper(save_root, checkpoint_name, output_path, model_type, with_seg
 
 
 def _parse_segmentation_decoder(segmentation_decoder):
-    if segmentation_decoder in ("None", "none"):
+    if segmentation_decoder in (None, "None", "none"):
         with_segmentation_decoder, train_instance_segmentation_only = False, False
     elif segmentation_decoder == "instances":
         with_segmentation_decoder, train_instance_segmentation_only = True, False
@@ -988,11 +988,11 @@ def main(argv=None):
     """@private"""
     import argparse
 
-    available_models = list(get_model_names())
-    available_models = ", ".join(available_models)
+    available_model_names = list(get_model_names())
+    available_models = ", ".join(available_model_names)
 
-    available_configurations = list(CONFIGURATIONS.keys())
-    available_configurations = ", ".join(available_configurations)
+    available_configuration_names = list(CONFIGURATIONS.keys())
+    available_configurations = ", ".join(available_configuration_names)
 
     parser = argparse.ArgumentParser(description="Finetune Segment Anything Models on custom data.")
 
@@ -1173,9 +1173,9 @@ def main(argv=None):
     # 3. Train the Segment Anything Model.
 
     # Get a valid model and other necessary parameters for training.
-    if model_type is not None and model_type not in available_models:
+    if model_type is not None and model_type not in available_model_names:
         raise ValueError(f"'{model_type}' is not a valid choice of model.")
-    if config is not None and config not in available_configurations:
+    if config is not None and config not in available_configuration_names:
         raise ValueError(f"'{config}' is not a valid choice of configuration.")
 
     if model_type is None:  # If user does not specify the model, we use the default model corresponding to the config.

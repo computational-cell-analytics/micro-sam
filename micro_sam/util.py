@@ -369,9 +369,12 @@ def compute_embeddings_with_default_tiling(
     Returns:
         The image embeddings.
     """
-    from .v2.util import resolve_default_tiling
+    from .v2.util import resolve_default_tiling, SUPPORTED_MODELS as sam2_backbones
 
     tile_shape, halo = resolve_default_tiling(image.shape[:ndim], tile_shape, halo)
+    if ndim == 3 and tile_shape is not None and isinstance(model_type, str) and model_type[:6] in sam2_backbones:
+        tile_shape = (image.shape[0], *tile_shape)
+        halo = (0, *halo)
     compute_embeddings = get_embedding_function(model_type)
     return compute_embeddings(predictor, image, verbose=False, ndim=ndim, tile_shape=tile_shape, halo=halo)
 
@@ -1215,16 +1218,13 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
         if "https://dl.fbaipublicfiles.com/segment_anything/" in model_path:  # Valid v1 SAM models.
             sam1_display.append(model_name)
-
-        if "https://owncloud.gwdg.de/" in model_path:  # Our own hosted models (in their v1 mode quite often)
-            if model_name == "vit_t":  # MobileSAM model.
-                sam1_display.append(model_name)
-            else:
-                sam1_display.append(f"{model_name} (v1)")
-
         # The models hosted on BioImageIO. The URL does not encode the upload version.
-        if model_name in bioimageio_versions:
+        elif model_name in bioimageio_versions:
             sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
+        elif model_name == "vit_t":  # MobileSAM model.
+            sam1_display.append(model_name)
+        else:  # Our own hosted models (in their v1 mode quite often).
+            sam1_display.append(f"{model_name} (v1)")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)
@@ -1680,7 +1680,7 @@ def apply_nms(
             nms_masks = nms_masks[keep_by_size]
 
     if max_size is not None:
-        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size])
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]

@@ -603,7 +603,7 @@ class _WidgetBase(QtWidgets.QWidget):
             self, "Select Directory", "", QtWidgets.QFileDialog.ShowDirsOnly
         )
         if tooltip:
-            directory.setToolTip(tooltip)
+            textbox.setToolTip(tooltip)
         if directory and Path(directory).is_dir():
             textbox.setText(str(directory))
         else:
@@ -613,7 +613,7 @@ class _WidgetBase(QtWidgets.QWidget):
     def _get_file_path(self, name, textbox, tooltip=None):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select File", "", "All Files (*)")
         if tooltip:
-            file_path.setToolTip(tooltip)
+            textbox.setToolTip(tooltip)
         if file_path and Path(file_path).is_file():
             textbox.setText(str(file_path))
         else:
@@ -1489,8 +1489,10 @@ def _commit_to_file(path, viewer, layer, seg, mask, extra_attrs=None):
             data = np.array(prompts)
             g.create_dataset("prompts", data=data, shape=data.shape, chunks=data.shape)
         if point_prompts is not None and len(point_prompts) > 0:
-            g.create_dataset("point_prompts", data=point_prompts, shape=data.shape, chunks=point_prompts.shape)
-            ds = g.create_dataset("point_labels", data=point_labels, shape=data.shape, chunks=point_labels.shape)
+            g.create_dataset("point_prompts", data=point_prompts, shape=point_prompts.shape, chunks=point_prompts.shape)
+            ds = g.create_dataset(
+                "point_labels", data=point_labels, shape=point_labels.shape, chunks=point_labels.shape
+            )
             if track_state is not None:
                 ds.attrs["track_state"] = track_state.tolist()
 
@@ -1771,24 +1773,32 @@ def export_track(
         _generate_message("error", f"Unsupported tracking export format: {export_format}.")
 
 
-def create_prompt_menu(
-    points_layer, labels, menu_name="prompt", label_name="label", linked_layers=None, viewer=None,
-):
-    """Create a menu that keeps point and optional shape prompt labels synchronized."""
-    prompt_layers = [points_layer] + ([] if linked_layers is None else list(linked_layers))
-    label_menu = ComboBox(label=menu_name, choices=labels, tooltip=get_tooltip("prompt_menu", "labels"))
-    label_widget = Container(widgets=[label_menu])
-
+def connect_prompt_label(layer, label_menu, label_name="label"):
+    """Keep the prompt menu in sync with a newly created layer."""
     def update_label_menu(event):
         new_label = str(event.source.current_properties[label_name][0])
         if new_label != label_menu.value:
             label_menu.value = new_label
 
+    layer.events.current_properties.connect(update_label_menu)
+
+
+def create_prompt_menu(points_layer, labels, viewer, menu_name="prompt", label_name="label", linked_layers=None):
+    """Create a menu that keeps point and optional shape prompt labels synchronized."""
+    prompt_layers = [points_layer] + ([] if linked_layers is None else list(linked_layers))
+    label_menu = ComboBox(label=menu_name, choices=labels, tooltip=get_tooltip("prompt_menu", "labels"))
+    label_widget = Container(widgets=[label_menu])
+
     for layer in prompt_layers:
-        layer.events.current_properties.connect(update_label_menu)
+        connect_prompt_label(layer, label_menu, label_name)
+
+    layer_names = [layer.name for layer in prompt_layers]
 
     def label_changed(new_label):
-        for layer in prompt_layers:
+        for name in layer_names:
+            if name not in viewer.layers:
+                continue
+            layer = viewer.layers[name]
             if label_name == "label":
                 # Only the layer in use relabels its selected scribbles, see 'relabels_selection'.
                 vutil.set_prompt_label(layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer))
@@ -2216,19 +2226,13 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
                 tile_shape[0],
                 256,
             )  # Create a new tuple with modified value
-    if all(item in (0, None) for item in halo):
-        if tile_shape is not None:
-            halo = (0, 0)
-        else:
-            halo = None
-    # check if at least 1 param is given
-    elif halo[0] != 0 or halo[1] != 0:
+    if tile_shape is None:
+        halo = None
+    elif all(item in (0, None) for item in halo):
+        halo = (0, 0)
+    elif halo[0] == 0 or halo[1] == 0:
         max_val = max(halo[0], halo[1])
-        # don't apply halo if there is no tiling
-        if tile_shape is None:
-            halo = None
-        else:
-            halo = (max_val, max_val)
+        halo = (max_val, max_val)
     # The tile shape must be a multiple of 8, see `micro_sam.v2.util.check_tile_shape`.
     if tile_shape is not None:
         tile_shape = tuple(8 * math.ceil(tile / 8) for tile in tile_shape)
@@ -4330,8 +4334,8 @@ class InteractiveSegmentationWidget(_WidgetBase):
 
     def _update_batched_visibility(self, event=None):
         """Disable batched segmentation while one or more scribble prompts are present."""
-        prompt_layer = self._viewer.layers["prompts"]
-        have_scribbles = any(shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in prompt_layer.shape_type)
+        shapes = self._viewer.layers["prompts"].shape_type if "prompts" in self._viewer.layers else ()
+        have_scribbles = any(shape_type in vutil.SCRIBBLE_SHAPE_TYPES for shape_type in shapes)
         if have_scribbles and self.batched_checkbox.isChecked():
             self.batched_checkbox.setChecked(False)
 
@@ -4599,7 +4603,8 @@ class InteractiveSegmentationWidget(_WidgetBase):
         self.z_range_slider.setToolTip(get_tooltip("segmentnd", "z_range"))
         self.z_range_slider.setEnabled(not self.use_full_z_range)
         self.z_range_slider.setMinimumHeight(40)
-        self.z_range_slider.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
+        self.z_range_slider.setSizePolicy(policy.Expanding, policy.Fixed)
         container.layout().addWidget(self.z_range_slider)
 
         self.full_z_range_checkbox.stateChanged.connect(self._on_full_z_range_changed)
@@ -4767,7 +4772,8 @@ class InteractiveTrackingWidget(_WidgetBase):
             return None
         # Napari keeps the last prompt selected, so the menus would still change it.
         for name in ("point_prompts", "prompts"):
-            self._viewer.layers[name].selected_data = set()
+            if name in self._viewer.layers:
+                self._viewer.layers[name].selected_data = set()
         self.segment_requested.emit()
         return self._segment_widget(self._viewer)
 
@@ -5407,7 +5413,9 @@ class AutoTrackWidget(AutoSegmentWidget):
             )
 
         image_name = state.get_image_name(self._viewer)
-        raw = np.asarray(self._viewer.layers[image_name].data)
-        if raw.ndim != 3:
+        image_layer = self._viewer.layers[image_name]
+        raw = np.asarray(image_layer.data)
+        spatial_ndim = raw.ndim - (1 if getattr(image_layer, "rgb", False) else 0)
+        if spatial_ndim != 3:
             return _generate_message("error", "Automatic tracking expects a 2d timeseries.")
         return self._segment_timeseries(state, raw, track)

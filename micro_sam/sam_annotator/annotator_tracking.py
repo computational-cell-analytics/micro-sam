@@ -64,6 +64,7 @@ def create_tracking_menu(
             tooltip=get_tooltip("annotator_tracking", "track_id"),
         )
         tracking_widget = Container(widgets=[label_menu, state_menu, track_id_menu])
+        state_menu.set_choice("track")
     else:
         label_menu = _get_widget_menu(tracking_widget, "prompt")
         state_menu = _get_widget_menu(tracking_widget, "track_state")
@@ -126,7 +127,6 @@ def create_tracking_menu(
     state_menu.changed.connect(state_changed)
     track_id_menu.changed.connect(track_id_changed)
 
-    state_menu.set_choice("track")
     return tracking_widget
 
 
@@ -254,8 +254,26 @@ class AnnotatorTracking(_AnnotatorBase):
             self._box_prompt_layer = self._viewer.layers["prompts"]
             _new_box_layer = False
 
-        # Add the 'label' and 'state' properties if a box layer from another annotator does not have them.
-        defaults = {"label": "positive", "state": "track"}
+        # Add missing tracking properties if prompt layers from another annotator are reused.
+        point_defaults = {"label": "positive", "state": "track", "track_id": "1"}
+        point_missing = {
+            name: value for name, value in point_defaults.items()
+            if name not in self._point_prompt_layer.properties
+        }
+        if point_missing:
+            properties = dict(self._point_prompt_layer.properties)
+            current_properties = self._point_prompt_layer.current_properties
+            for name, value in point_missing.items():
+                properties[name] = np.full(len(self._point_prompt_layer.data), value, dtype=object)
+                current_properties[name] = np.array([value])
+            self._point_prompt_layer.properties = properties
+            self._point_prompt_layer.current_properties = current_properties
+        if "state" in point_missing:
+            self._point_prompt_layer.face_color_cycle = STATE_COLOR_CYCLE
+            self._point_prompt_layer.face_color = "state"
+            self._point_prompt_layer.face_color_mode = "cycle"
+
+        defaults = {"label": "positive", "state": "track", "track_id": "1"}
         missing = {name: value for name, value in defaults.items() if name not in self._box_prompt_layer.properties}
         if missing:
             properties = dict(self._box_prompt_layer.properties)
@@ -283,13 +301,25 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # Trigger a new connection for the tracking state menu only when a new layer is (re)created.
         if _new_point_layer or _new_box_layer:
+            menu = getattr(self, "_tracking_widget", None)
+            if menu is not None:
+                # Restore drawing defaults before the layer can update the menus.
+                for created, layer in (
+                    (_new_point_layer, self._point_prompt_layer), (_new_box_layer, self._box_prompt_layer)
+                ):
+                    if created:
+                        layer.current_properties = {
+                            "label": np.array([menu[0].value]),
+                            "state": np.array([menu[1].value]),
+                            "track_id": np.array([menu[2].value]),
+                        }
             self._tracking_widget = create_tracking_menu(
                 points_layer=self._point_prompt_layer,
                 box_layer=self._box_prompt_layer,
                 states=self._track_state_labels,
                 track_ids=list(state.lineage.keys()),
                 point_labels=self._point_labels,
-                tracking_widget=getattr(self, "_tracking_widget", None),
+                tracking_widget=menu,
                 viewer=self._viewer,
             )
 
@@ -374,12 +404,7 @@ class AnnotatorTracking(_AnnotatorBase):
         self._with_decoder = AnnotatorState().decoder is not None or has_registered_decoder(DEFAULT_MODEL)
         super().__init__(viewer=viewer, ndim=ndim)
         # Go to t=0.
-        if ndim == 4:
-            self._viewer.dims.current_step = (0,) + tuple(sh // 2 for sh in self._shape[1:])
-        else:
-            self._viewer.dims.current_step = (0, 0, 0) + tuple(
-                sh // 2 for sh in self._shape[1:]
-            )
+        self._viewer.dims.current_step = (0,) + tuple(sh // 2 for sh in self._shape[1:])
 
         # Set the expected annotator class to the state.
         state = AnnotatorState()
@@ -642,6 +667,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
         tile_shape, halo = prepared
+        self.image_layer.rgb = image.ndim > self.ndim
         self.image_layer.data = image
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         self._set_image_scale(entry)

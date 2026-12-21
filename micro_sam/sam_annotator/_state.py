@@ -173,6 +173,7 @@ class AnnotatorState(metaclass=Singleton):
         # Initialize the model if necessary.
         if predictor is None:
             self.predictor, _ = _get_sam_model(model_type, min(ndim, 3), device, checkpoint_path, decoder_path, use_cli)
+            self.decoder = None
 
         else:
             self.predictor = predictor

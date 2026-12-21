@@ -54,12 +54,12 @@ def _load_prompts(
         return None, cached_point_prompts, cached_box_prompts
 
     if point_prompts is None:
-        input_point, input_label = [], []
+        input_point, input_label = None, None
     else:
         input_point, input_label = point_prompts
 
     if box_prompts is None:
-        input_box = []
+        input_box = None
     else:
         input_box = box_prompts
 

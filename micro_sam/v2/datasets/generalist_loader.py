@@ -190,7 +190,7 @@ def _prepare_data_loader(dataset, batch_size, shuffle, batch_size_per_group=None
 def _resize_then_em_label_trafo(y, em_trafo_fn):
     """Resize small label patch to 512×512 then apply the EM label transform."""
     y = _resize_to_512(y, is_label=True)
-    return em_trafo_fn(y)
+    return y if em_trafo_fn is None else em_trafo_fn(y)
 
 
 def _compute_platy_rois(root, sample_ids, ignore_label, file_template, label_key, cache_prefix="_roi_cache"):
@@ -901,9 +901,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         cartocell_kwargs = {
             "patch_shape": (z, 80, 80),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "sampler": MinInstanceSampler(min_num_instances=1, exclude_ids=[0]),
             "n_samples": max(1, 400 // n_z),
@@ -925,9 +925,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "path": os.path.join(input_path, "celegans_atlas"),
             "patch_shape": (z, 128, 128),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 300 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1246,9 +1246,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "label_key": "labels",
             "is_seg_dataset": True,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 300 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1275,9 +1275,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "path": os.path.join(input_path, "phmamm"),
             "patch_shape": (z, 256, 256),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 400 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1368,9 +1368,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         sgn_kwargs = {
             "patch_shape": (z, 256, 256),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "sampler": MinInstanceSampler(min_num_instances=4, exclude_ids=[0]),
             "n_samples": max(1, 300 // n_z),
@@ -1405,11 +1405,11 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
                     "is_seg_dataset": True,
                     "raw_transform": _resize_raw_to_512 if resize else kwargs["raw_transform"],
                     "label_transform2": (
-                        (
-                            partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True)) if resize
-                            else label_trafo()
+                        partial(
+                            _resize_then_em_label_trafo,
+                            em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
                         )
-                        if label_trafo is not None else kwargs.get("label_transform2")
+                        if resize else (label_trafo() if label_trafo is not None else kwargs.get("label_transform2"))
                     ),
                     "sampler": MinInstanceSampler(min_num_instances=3, exclude_ids=[0]),
                     "n_samples": max(1, (200 // n_z) * len(group_paths) // len(paths)),
@@ -2175,12 +2175,12 @@ def _get_em_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo, _em
             "download": True,
             "ndim": 3,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(
-                    _resize_then_em_label_trafo,
-                    em_trafo_fn=partial(_em_label_trafo, label_trafo=label_trafo(instances=True)),
-                )
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=(
+                    partial(_em_label_trafo, label_trafo=label_trafo(instances=True))
+                    if label_trafo is not None else kwargs.get("label_transform2")
+                ),
             ),
             "sampler": MinInstanceSampler(min_num_instances=3, exclude_ids=[0]),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2", "sampler"]},
@@ -2213,14 +2213,14 @@ def _get_em_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo, _em
             "is_seg_dataset": True,
             "ndim": 3,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(
-                    _resize_then_em_label_trafo,
-                    em_trafo_fn=partial(
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=(
+                    partial(
                         _em_label_trafo, label_trafo=label_trafo(instances=True, min_size=200), ignore_label=0
-                    ),
-                )
-                if label_trafo is not None else kwargs.get("label_transform2")
+                    )
+                    if label_trafo is not None else kwargs.get("label_transform2")
+                ),
             ),
             "sampler": MinInstanceSampler(min_num_instances=1, exclude_ids=[0]),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2", "sampler"]},

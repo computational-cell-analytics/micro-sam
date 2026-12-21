@@ -55,7 +55,12 @@ def _compute_points_from_mask(mask, original_size, box_extension, use_single_poi
     if use_single_point:
         center = inner_distances.argmax()
         center = np.unravel_index(center, inner_distances.shape)
-        point_coords = (center + offset)[None]
+        point_coords = (center + offset)[None].astype("float64")
+        if original_size is not None:
+            scale_factor = np.array([
+                original_size[0] / float(mask.shape[0]), original_size[1] / float(mask.shape[1])
+            ])[None]
+            point_coords *= scale_factor
         point_labels = np.ones(1, dtype="uint8")
         return point_coords[:, ::-1], point_labels
 
@@ -356,10 +361,10 @@ def segment_from_mask(
         mask, box, points, labels = prompts
         tile_id, tile, mask = _mask_to_tile(mask, shape, tile_shape, halo)
         if points is not None:
-            tile_id_points, tile, point_prompts = _points_to_tile((points, labels), shape, tile_shape, halo)
+            tile_id_points, tile, point_prompts = _points_to_tile((points[:, ::-1], labels), shape, tile_shape, halo)
             if tile_id_points != tile_id:
                 raise RuntimeError(f"Inconsistent tile ids for mask and point prompts: {tile_id_points} != {tile_id}.")
-            points, labels = point_prompts
+            points, labels = point_prompts[0][:, ::-1], point_prompts[1]
         if box is not None:
             tile_id_box, tile, box = _box_to_tile(box, shape, tile_shape, halo)
             if tile_id_box != tile_id:
