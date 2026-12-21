@@ -89,6 +89,11 @@ class FrozenEncoderHybridUNETR(HybridUNETR):
             By default the weights that belong to `model_type` are used.
         perform_range_checks: Whether to validate the input value range on each forward pass.
     """
+
+    # The decoder reads the stride-4, stride-8 and stride-16 features of its own encoder, so it decodes from the
+    # image and not from precomputed SAM2 embeddings, see `AutomaticPromptGenerator.initialize`.
+    decodes_from_image = True
+
     def __init__(
         self,
         model_type: str = "hvit_t_cells",

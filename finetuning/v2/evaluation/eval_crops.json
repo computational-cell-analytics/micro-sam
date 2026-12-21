@@ -4730,69 +4730,41 @@
    "crop_shape": [64, 512, 512],
    "crop_shapes": {
     "synapseweb_hippocampus_apical.h5": [
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [50, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496],
-     [51, 484, 496]
+     [50, 480, 488],
+     [50, 480, 488],
+     [50, 480, 488],
+     [50, 480, 488],
+     [51, 480, 488],
+     [51, 480, 488],
+     [51, 480, 488],
+     [51, 480, 488]
     ],
     "synapseweb_hippocampus_oblique.h5": [
-     [70, 368, 368],
-     [70, 368, 368],
-     [70, 368, 368],
-     [70, 368, 368]
+     [70, 352, 272],
+     [70, 352, 272]
     ],
     "synapseweb_hippocampus_spine.h5": [
-     [42, 424, 448],
-     [42, 424, 448],
-     [42, 424, 448]
+     [42, 400, 448]
     ]
    },
-   "note": "25 of 42 tiles are kept, with 42-70 scored slices and 53-137 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 18.8 objects, 17 over the limit. Labelled core (z, y, x ranges): {\"synapseweb_hippocampus_apical.h5\": [[5, 106], [960, 2896], [1248, 3232]], \"synapseweb_hippocampus_oblique.h5\": [[5, 75], [1968, 2704], [1808, 2912]], \"synapseweb_hippocampus_spine.h5\": [[0, 42], [800, 1648], [1024, 1920]]}.",
+   "note": "11 of 11 tiles are kept, with 42-70 scored slices and 158-237 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 42.2 objects, 0 over the limit. Labelled core (z, y, x ranges): {\"synapseweb_hippocampus_apical.h5\": [[5, 106], [480, 1440], [624, 1600]], \"synapseweb_hippocampus_oblique.h5\": [[5, 75], [992, 1344], [912, 1456]], \"synapseweb_hippocampus_spine.h5\": [[0, 42], [416, 816], [512, 960]]}.",
    "starts": {
     "synapseweb_hippocampus_apical.h5": [
-     [5, 960, 1248],
-     [5, 960, 2240],
-     [5, 960, 2736],
-     [5, 1444, 2736],
-     [5, 1928, 1248],
-     [5, 1928, 2240],
-     [5, 1928, 2736],
-     [5, 2412, 1248],
-     [5, 2412, 1744],
-     [5, 2412, 2736],
-     [55, 960, 1744],
-     [55, 960, 2240],
-     [55, 1444, 1248],
-     [55, 1444, 1744],
-     [55, 1928, 2736],
-     [55, 2412, 1248],
-     [55, 2412, 1744],
-     [55, 2412, 2240]
+     [5, 480, 624],
+     [5, 480, 1112],
+     [5, 960, 624],
+     [5, 960, 1112],
+     [55, 480, 624],
+     [55, 480, 1112],
+     [55, 960, 624],
+     [55, 960, 1112]
     ],
     "synapseweb_hippocampus_oblique.h5": [
-     [5, 1968, 2176],
-     [5, 1968, 2544],
-     [5, 2336, 1808],
-     [5, 2336, 2544]
+     [5, 992, 912],
+     [5, 992, 1184]
     ],
     "synapseweb_hippocampus_spine.h5": [
-     [0, 800, 1472],
-     [0, 1224, 1024],
-     [0, 1224, 1472]
+     [0, 416, 512]
     ]
    }
   },

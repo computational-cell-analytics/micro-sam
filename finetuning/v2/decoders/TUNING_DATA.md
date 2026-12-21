@@ -15,7 +15,7 @@ The parameter search and the test score the same way (`parameter_search.compute_
   to the large objects, which mSA counts like the large ones.
 - **Label zero** is the ignore label of every dataset that is scored by the CREMI score (`common.cremi_metrics`,
   `common.CREMI_IGNORE_LABEL`): its voxels are left out of the ground truth and of the segmentation. It marks voxels
-  without annotation (53 % of the `xpress`, 43 % of the `liconn`, 35 % of the `synapseweb` test crops; `cremi` and
+  without annotation (53 % of the `xpress`, 43 % of the `liconn`, 6 % of the `synapseweb` test crops; `cremi` and
   `fafb` have none). The dense segmentation has no background, so its segments there would count as splits of one
   object. The results hold `ignored_fraction`, the share of these voxels.
 - **Slivers**: the light microscopy volumes, `densecell` and the EM organelle volumes (`common.SLIVER_DATASETS`) are
@@ -27,10 +27,20 @@ The parameter search and the test score the same way (`parameter_search.compute_
   A crop whose objects are all slivers is skipped. The size per dataset and split is measured on the ground truth
   of all crops of the split and stored in `evaluation/sliver_sizes.json`. The results hold `gt_slivers`, the number
   of ground-truth slivers left out.
+- **Border seed fix**: the sparse search seeds like the test (`flow_instance_segmentation` with `fill_unseeded`):
+  a foreground region that touches the border of the crop and holds no seed becomes an object of its own
+  (`parameter_search.score_image_sparse_cached`, since 2026-12-16; the searches before scored without it).
 - **SA50 for `cartocell`** (`common.DATASETS_SA50`): its cells are thin (about 12 x 17 x 17 voxels), so the ground
   truth shrunk by one voxel already scores mSA 0.01. It is ranked and reported by SA50 instead of mSA.
 - **Annotated regions**: the search scores inside `valid_roi` and with `common.LABELLED_ONLY_DATASETS` like the
-  test, so predictions in tissue without annotation are no false positives.
+  test, so predictions in tissue without annotation are no false positives. `etchacell_nucleus`, `placenta_nucleus`
+  and `mito_anf` label only a part of their objects (`mito_anf`: the mitochondria of traced nerve fibers), so a
+  predicted object that touches no labelled object is removed before scoring, for every method.
+- **Shrunk copies** (`common.DOWNSCALED_DATASETS`): `bbbc032` (factor 3) and `synapseweb` (factor 2) have objects
+  that are much larger in y and x than in the training data. Every method is evaluated on a copy shrunk in y and x
+  (raw: linear interpolation, labels: nearest neighbor, z unchanged), written by
+  `preprocess_data_for_evaluation.py --downscale` before the crops are placed. `synapseweb` has about 2 nm pixels
+  against 4 to 9 nm in the neurite training data, so its copy has 4 nm pixels and 11 test crops.
 - **Connected components** are applied to the labels of every tuning and test crop after cropping
   (`common.load_volume`; label zero is kept), so the pieces of an id that do not touch in the crop are separate
   objects.
@@ -50,7 +60,8 @@ The parameter search and the test score the same way (`parameter_search.compute_
 
 ## Tuning crops
 
-OOD datasets are never tuned on. The 3D and dense datasets tune on the crops in `evaluation/tuning_crops.json`,
+No parameter is searched on OOD datasets; the only thing chosen on their tuning crops is the inference scale (see
+below). The 3D and dense datasets tune on the crops in `evaluation/tuning_crops.json`,
 which `evaluation/preprocess_data_for_evaluation.py --split val` places with the rule of the test crops (the `note`
 of an entry gives its numbers):
 
@@ -71,6 +82,26 @@ of an entry gives its numbers):
 - Of the 2D tuning samples, 28 have no labelled object and are not scored.
 - `histo_miner` is not tuned on: the dataset has a train and a validation folder only, and the validation
   folder is its test split.
+
+## Inference scale (EM mitochondria and nucleus volumes)
+
+The mitochondria of the out-of-domain volumes are up to several times smaller or larger in pixels than the ones of the
+training data, and the decoder then finds no foreground for most of them. MitoNet and NucleoNet choose an inference
+scale per dataset on tuning data (`tune_empanada_scale`), and micro-sam2 does the same for the volumes of the
+mitochondria and nucleus panels of Figure 6 (`common.INFERENCE_SCALES`, `parameter_search.tune_inference_scale`):
+
+- The volume is resized in y and x by the scale (linear interpolation), segmented with the unchanged tuned
+  parameters, and the segmentation is resized back (nearest neighbor) and scored on the grid of the volume. The z
+  spacing of the post-processing is multiplied by the scale.
+- Per dataset, the scale of 0.5, 1 and 2 with the best mean mSA on its tuning crops is taken. Scale 1 stays unless
+  another scale gains more than 0.02, the rule of the baselines. No test crop is read.
+- The in-domain volumes use their tuning crops of the parameter search. The other volumes of the panels get tuning
+  crops for it (mitochondria: the 14 out-of-domain volumes and `parlakgul_liver_eval`; nuclei: the out-of-domain
+  volumes, `dauer_larva_nucleus` and `human_organoids_nucleus`) (`preprocess_data_for_evaluation.scale_tuning_datasets`, at most
+  5 per dataset, in the tuning region of each volume and apart from the test crops). `placenta_nucleus` has no data
+  held out from the test, so it gets no scale and stays at 1.
+- `tune_decoder.py scale` writes `<session>/inference_scale/<mode>/<dataset>.json`, and `evaluate_decoder.py
+  --params` segments a dataset at its stored scale and stores it in the result (`inference_scale`).
 
 After a change of the test or tuning crops:
 
@@ -283,7 +314,7 @@ Extended Data Fig. 1 uses the same datasets. The EM cell datasets are scored for
 | EM neurites | OOD | `isbi2012` | 1 | multicut | CREMI | - |
 | EM neurites | OOD | `microns_basil` | 1 | multicut | CREMI | - |
 | EM neurites | OOD | `nisb` | 25 | multicut | CREMI | - |
-| EM neurites | OOD | `synapseweb` | 25 | multicut | CREMI | - |
+| EM neurites | OOD | `synapseweb` | 11 | multicut | CREMI | - |
 
 ### Supplement
 

@@ -1,6 +1,6 @@
 {
  "rule": "The tuning crops of the parameter search, placed by 'parameter_search.py prepare'. 3d: 32x512x512 tiles of the tuning region without overlap; an axis shorter than the crop gets one crop of its length; per dataset, at most 5 tiles stay, the ones with the most objects. 2d: 512x512 tiles of the tuning images the same way; per dataset, at most 10 tiles stay, the ones with the most objects, at most ceil(10 / images) per image.",
- "rule_3d": "3d and dense datasets of the parameter searches, placed by 'preprocess_data_for_evaluation.py --split val': the tiles are placed in the tuning region like the test crops (see eval_crops.json). Per dataset at most 10 tiles stay for the cells models and 5 for the organelle models, shared over the volumes in proportion to their tiles: for the sparse volumes of the cells models the tiles at evenly spaced ranks of the object count, for the other datasets the tiles with the most objects. The note of a dataset gives its numbers.",
+ "rule_3d": "3d and dense datasets of the parameter searches, placed by 'preprocess_data_for_evaluation.py --split val': the tiles are placed in the tuning region like the test crops (see eval_crops.json). Per dataset at most 10 tiles stay for the cells models and 5 for the organelle models, shared over the volumes in proportion to their tiles: for the sparse volumes of the cells models the tiles at evenly spaced ranks of the object count, for the other datasets the tiles with the most objects. The note of a dataset gives its numbers. The out-of-domain mitochondria volumes of Figure 6 and parlakgul_liver_eval have crops too, placed like the ones of the organelle models: only the inference scale of micro-sam2 is chosen on them, no parameter is searched.",
  "datasets": {
   "densecell_mito": {
    "crop_shape": [
@@ -3778,6 +3778,1188 @@
       293,
       128,
       160
+     ]
+    ]
+   }
+  },
+  "cerebellum_fibsem_mito": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "cerebellum_fibsem.h5": [
+     [
+      53,
+      504,
+      507
+     ],
+     [
+      53,
+      504,
+      507
+     ],
+     [
+      53,
+      504,
+      507
+     ],
+     [
+      53,
+      504,
+      507
+     ],
+     [
+      53,
+      504,
+      507
+     ]
+    ]
+   },
+   "note": "5 of 8 tiles are kept, with 53-53 scored slices and 15-22 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 3.0 objects, 3 over the limit.",
+   "starts": {
+    "cerebellum_fibsem.h5": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      504,
+      0
+     ],
+     [
+      0,
+      504,
+      507
+     ],
+     [
+      53,
+      0,
+      0
+     ],
+     [
+      53,
+      0,
+      507
+     ]
+    ]
+   }
+  },
+  "cmito_adult": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "adult_dba9f64835ae.zarr": [
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 26-26 scored slices and 75-96 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 17.3 objects, 0 over the limit.",
+   "starts": {
+    "adult_dba9f64835ae.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      0,
+      512,
+      512
+     ]
+    ]
+   }
+  },
+  "cmito_dauer": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "dauer_056f5d679440.zarr": [
+     [
+      73,
+      402,
+      408
+     ],
+     [
+      73,
+      403,
+      408
+     ],
+     [
+      73,
+      403,
+      408
+     ],
+     [
+      73,
+      403,
+      409
+     ],
+     [
+      73,
+      403,
+      408
+     ]
+    ]
+   },
+   "note": "5 of 9 tiles are kept, with 73-73 scored slices and 92-202 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 18.4 objects, 4 over the limit.",
+   "starts": {
+    "dauer_056f5d679440.zarr": [
+     [
+      0,
+      0,
+      408
+     ],
+     [
+      0,
+      402,
+      0
+     ],
+     [
+      0,
+      402,
+      408
+     ],
+     [
+      0,
+      402,
+      816
+     ],
+     [
+      0,
+      805,
+      408
+     ]
+    ]
+   }
+  },
+  "cmito_l1": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "l1_ceb79c8268d7.zarr": [
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 26-26 scored slices and 25-43 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 5.6 objects, 0 over the limit.",
+   "starts": {
+    "l1_ceb79c8268d7.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      0,
+      512,
+      512
+     ]
+    ]
+   }
+  },
+  "cmito_l2": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "l2_2ea67de84d7e.zarr": [
+     [
+      26,
+      505,
+      512
+     ],
+     [
+      26,
+      505,
+      512
+     ],
+     [
+      26,
+      505,
+      512
+     ],
+     [
+      26,
+      505,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 26-26 scored slices and 22-35 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 6.1 objects, 0 over the limit.",
+   "starts": {
+    "l2_2ea67de84d7e.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      505,
+      0
+     ],
+     [
+      0,
+      505,
+      512
+     ]
+    ]
+   }
+  },
+  "cmito_l3": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "l3_voxels_13ca91605fde.zarr": [
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ],
+     [
+      26,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 26-26 scored slices and 24-69 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 5.5 objects, 0 over the limit.",
+   "starts": {
+    "l3_voxels_13ca91605fde.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      0,
+      512,
+      512
+     ]
+    ]
+   }
+  },
+  "human_liver_em": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "3b87e4c47b85.zarr": [
+     [
+      16,
+      512,
+      512
+     ],
+     [
+      16,
+      512,
+      512
+     ],
+     [
+      16,
+      512,
+      512
+     ],
+     [
+      16,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 16-16 scored slices and 11-17 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 2.7 objects, 0 over the limit.",
+   "starts": {
+    "3b87e4c47b85.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      0,
+      512,
+      512
+     ]
+    ]
+   }
+  },
+  "macrophage_a431_mito": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "fib_control_z848-976.h5": [
+     [
+      26,
+      267,
+      469
+     ],
+     [
+      26,
+      267,
+      468
+     ],
+     [
+      26,
+      267,
+      469
+     ],
+     [
+      26,
+      267,
+      469
+     ],
+     [
+      26,
+      267,
+      469
+     ]
+    ]
+   },
+   "note": "5 of 16 tiles are kept, with 26-26 scored slices and 7-10 objects. Left out: 3 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 1.2 objects, 8 over the limit.",
+   "starts": {
+    "fib_control_z848-976.h5": [
+     [
+      0,
+      75,
+      1943
+     ],
+     [
+      0,
+      75,
+      3349
+     ],
+     [
+      0,
+      75,
+      3817
+     ],
+     [
+      0,
+      342,
+      2880
+     ],
+     [
+      0,
+      342,
+      3817
+     ]
+    ]
+   }
+  },
+  "mito_anf": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "M1_9cb2de6a1d1f.zarr": [
+     [
+      26,
+      294,
+      512
+     ],
+     [
+      26,
+      295,
+      512
+     ]
+    ],
+    "M2_908d64f28407.zarr": [
+     [
+      26,
+      512,
+      498
+     ],
+     [
+      26,
+      512,
+      499
+     ],
+     [
+      26,
+      512,
+      499
+     ]
+    ]
+   },
+   "note": "5 of 8 tiles are kept, with 26-26 scored slices and 12-32 objects. Left out: 0 without objects, 0 with a blank section, 1 with objects in fewer than 16 slices, 0 below 2.8 objects, 2 over the limit.",
+   "starts": {
+    "M1_9cb2de6a1d1f.zarr": [
+     [
+      0,
+      435,
+      512
+     ],
+     [
+      0,
+      729,
+      512
+     ]
+    ],
+    "M2_908d64f28407.zarr": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      498
+     ],
+     [
+      0,
+      512,
+      498
+     ]
+    ]
+   }
+  },
+  "mitolab_c_elegans": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "c_elegans_em.tif": [
+     [
+      48,
+      256,
+      256
+     ]
+    ]
+   },
+   "note": "1 of 1 tiles are kept, with 48-48 scored slices and 72-72 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 14.4 objects, 0 over the limit.",
+   "starts": {
+    "c_elegans_em.tif": [
+     [
+      0,
+      0,
+      0
+     ]
+    ]
+   }
+  },
+  "mitolab_fly_brain": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "fly_brain_em.tif": [
+     [
+      48,
+      255,
+      251
+     ]
+    ]
+   },
+   "note": "1 of 1 tiles are kept, with 48-48 scored slices and 16-16 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 3.2 objects, 0 over the limit.",
+   "starts": {
+    "fly_brain_em.tif": [
+     [
+      0,
+      0,
+      4
+     ]
+    ]
+   }
+  },
+  "mitolab_glycolytic_muscle": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "glycolytic_muscle_em.tif": [
+     [
+      48,
+      383,
+      382
+     ],
+     [
+      48,
+      383,
+      383
+     ]
+    ]
+   },
+   "note": "2 of 2 tiles are kept, with 48-48 scored slices and 16-22 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 3.8 objects, 0 over the limit.",
+   "starts": {
+    "glycolytic_muscle_em.tif": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      382
+     ]
+    ]
+   }
+  },
+  "mitolab_hela_cell": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "hela_cell_em.tif": [
+     [
+      48,
+      256,
+      247
+     ]
+    ]
+   },
+   "note": "1 of 1 tiles are kept, with 48-48 scored slices and 28-28 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 5.6 objects, 0 over the limit.",
+   "starts": {
+    "hela_cell_em.tif": [
+     [
+      0,
+      0,
+      0
+     ]
+    ]
+   }
+  },
+  "mitolab_salivary_gland": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "salivary_gland_em.tif": [
+     [
+      58,
+      467,
+      361
+     ],
+     [
+      58,
+      467,
+      360
+     ],
+     [
+      58,
+      467,
+      361
+     ],
+     [
+      58,
+      468,
+      360
+     ],
+     [
+      58,
+      468,
+      360
+     ]
+    ]
+   },
+   "note": "5 of 12 tiles are kept, with 24-58 scored slices and 2-8 objects. Left out: 4 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 0.4 objects, 3 over the limit.",
+   "starts": {
+    "salivary_gland_em.tif": [
+     [
+      76,
+      146,
+      422
+     ],
+     [
+      134,
+      146,
+      62
+     ],
+     [
+      134,
+      146,
+      422
+     ],
+     [
+      134,
+      613,
+      62
+     ],
+     [
+      192,
+      613,
+      62
+     ]
+    ]
+   }
+  },
+  "parlakgul_liver_eval": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "1857_mito_003.zarr": [
+     [
+      25,
+      100,
+      150
+     ]
+    ],
+    "6461_mito_003.zarr": [
+     [
+      25,
+      136,
+      112
+     ]
+    ],
+    "6464_mito_003.zarr": [
+     [
+      25,
+      150,
+      142
+     ]
+    ],
+    "9430_mito_003.zarr": [
+     [
+      25,
+      129,
+      125
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 25-25 scored slices and 2-4 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 0.5 objects, 0 over the limit.",
+   "starts": {
+    "1857_mito_003.zarr": [
+     [
+      0,
+      0,
+      0
+     ]
+    ],
+    "6461_mito_003.zarr": [
+     [
+      0,
+      0,
+      0
+     ]
+    ],
+    "6464_mito_003.zarr": [
+     [
+      0,
+      0,
+      0
+     ]
+    ],
+    "9430_mito_003.zarr": [
+     [
+      0,
+      21,
+      0
+     ]
+    ]
+   }
+  },
+  "aive_nucleus": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "aive_dataset2.h5": [
+     [
+      40,
+      164,
+      449
+     ]
+    ],
+    "aive_dataset3.h5": [
+     [
+      40,
+      175,
+      484
+     ]
+    ]
+   },
+   "note": "2 of 2 tiles are kept, with 40-40 scored slices and 1-1 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 0.2 objects, 0 over the limit.",
+   "starts": {
+    "aive_dataset2.h5": [
+     [
+      0,
+      0,
+      0
+     ]
+    ],
+    "aive_dataset3.h5": [
+     [
+      0,
+      19,
+      253
+     ]
+    ]
+   }
+  },
+  "dauer_larva_nucleus": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "box_128_1029_11266.h5": [
+     [
+      64,
+      332,
+      512
+     ],
+     [
+      64,
+      332,
+      512
+     ]
+    ]
+   },
+   "note": "2 of 2 tiles are kept, with 62-64 scored slices and 21-29 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 5.0 objects, 0 over the limit.",
+   "starts": {
+    "box_128_1029_11266.h5": [
+     [
+      0,
+      648,
+      0
+     ],
+     [
+      0,
+      648,
+      512
+     ]
+    ]
+   }
+  },
+  "etchacell_nucleus": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "ROI_1584-6996-1.h5": [
+     [
+      54,
+      237,
+      221
+     ],
+     [
+      55,
+      237,
+      221
+     ]
+    ],
+    "ROI_1608-912-1.h5": [
+     [
+      74,
+      233,
+      236
+     ],
+     [
+      75,
+      233,
+      236
+     ]
+    ],
+    "ROI_3588-3972-1.h5": [
+     [
+      51,
+      253,
+      248
+     ]
+    ]
+   },
+   "note": "5 of 6 tiles are kept, with 51-75 scored slices and 1-1 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 0.2 objects, 1 over the limit.",
+   "starts": {
+    "ROI_1584-6996-1.h5": [
+     [
+      3,
+      171,
+      144
+     ],
+     [
+      57,
+      171,
+      144
+     ]
+    ],
+    "ROI_1608-912-1.h5": [
+     [
+      0,
+      122,
+      136
+     ],
+     [
+      74,
+      122,
+      136
+     ]
+    ],
+    "ROI_3588-3972-1.h5": [
+     [
+      0,
+      91,
+      148
+     ]
+    ]
+   }
+  },
+  "human_liver_em_nucleus": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "tune.zarr": [
+     [
+      16,
+      401,
+      312
+     ],
+     [
+      16,
+      402,
+      313
+     ]
+    ]
+   },
+   "note": "2 of 4 tiles are kept, with 16-16 scored slices and 1-1 objects. Left out: 1 without objects, 0 with a blank section, 1 with objects in fewer than 16 slices, 0 below 0.2 objects, 0 over the limit.",
+   "starts": {
+    "tune.zarr": [
+     [
+      0,
+      214,
+      399
+     ],
+     [
+      0,
+      615,
+      711
+     ]
+    ]
+   }
+  },
+  "human_organoids_nucleus": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "F059.h5": [
+     [
+      32,
+      417,
+      409
+     ]
+    ],
+    "F107_A1.h5": [
+     [
+      32,
+      412,
+      443
+     ]
+    ],
+    "F107_A2.h5": [
+     [
+      32,
+      451,
+      373
+     ]
+    ],
+    "F107_A3.h5": [
+     [
+      32,
+      366,
+      459
+     ],
+     [
+      32,
+      366,
+      459
+     ]
+    ]
+   },
+   "note": "5 of 36 tiles are kept, with 32-32 scored slices and 1-4 objects. Left out: 4 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 0.4 objects, 27 over the limit.",
+   "starts": {
+    "F059.h5": [
+     [
+      0,
+      265,
+      612
+     ]
+    ],
+    "F107_A1.h5": [
+     [
+      0,
+      624,
+      155
+     ]
+    ],
+    "F107_A2.h5": [
+     [
+      0,
+      170,
+      802
+     ]
+    ],
+    "F107_A3.h5": [
+     [
+      0,
+      346,
+      521
+     ],
+     [
+      0,
+      1078,
+      521
+     ]
+    ]
+   }
+  },
+  "malecns_nuclei": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "brain_0.h5": [
+     [
+      64,
+      512,
+      512
+     ],
+     [
+      64,
+      512,
+      512
+     ],
+     [
+      64,
+      512,
+      512
+     ],
+     [
+      64,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "4 of 4 tiles are kept, with 64-64 scored slices and 17-20 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 3.7 objects, 0 over the limit.",
+   "starts": {
+    "brain_0.h5": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      512
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      0,
+      512,
+      512
+     ]
+    ]
+   }
+  },
+  "zheng_ca3_nuclei": {
+   "crop_shape": [
+    64,
+    512,
+    512
+   ],
+   "crop_shapes": {
+    "crop_0.h5": [
+     [
+      19,
+      512,
+      512
+     ],
+     [
+      19,
+      512,
+      512
+     ],
+     [
+      44,
+      512,
+      512
+     ],
+     [
+      44,
+      512,
+      512
+     ],
+     [
+      44,
+      512,
+      512
+     ]
+    ]
+   },
+   "note": "5 of 8 tiles are kept, with 19-44 scored slices and 8-13 objects. Left out: 0 without objects, 0 with a blank section, 0 with objects in fewer than 16 slices, 0 below 1.7 objects, 3 over the limit. Blank sections: {\"crop_0.h5\": [19]}; 0 runs between them are too short.",
+   "starts": {
+    "crop_0.h5": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      512,
+      0
+     ],
+     [
+      20,
+      0,
+      0
+     ],
+     [
+      20,
+      0,
+      512
+     ],
+     [
+      20,
+      512,
+      0
      ]
     ]
    }

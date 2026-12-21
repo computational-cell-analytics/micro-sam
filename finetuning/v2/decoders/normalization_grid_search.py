@@ -201,7 +201,7 @@ def sweep_command(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
     print(f"Checkpoint {staged} ({checksum}), percentiles {args.lower:g} and {args.upper:g}.", flush=True)
-    model = evaluate_decoder.load_decoder_model(torch.load(staged, map_location="cpu", weights_only=True), device)
+    model = evaluate_decoder.load_decoder_model(staged, device)
     root = variant_root(args.experiment_folder, args.data, args.lower, args.upper)
     for dataset in args.datasets:
         subsample = search.MAX_SAMPLES.get(dataset)

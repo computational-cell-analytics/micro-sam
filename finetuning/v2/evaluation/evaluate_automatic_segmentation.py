@@ -30,10 +30,12 @@ import torch
 from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder
 
 from common import (
-    DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS, build_model,
+    DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS,
+    build_model,
     check_data_download, check_experiment_variables, evaluate_samples, has_val_split, load_apg_overrides,
     postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params, registry_weight_paths,
-    resolve_checkpoint_identity, result_is_current, use_tmpdir_for_embeddings,
+    resize_segmentation_back, resize_to_scale, resolve_checkpoint_identity, result_is_current, scaled_spacing,
+    use_tmpdir_for_embeddings,
 )
 
 # The 2d datasets whose test images are smaller than their training images at the same pixel size. They are
@@ -61,14 +63,26 @@ use_tmpdir_for_embeddings()
 
 def segment(
     model, mode, raw, ndim, dataset_name, model_type, params, device, spacing=None, devices=None, min_shape=None,
-    predict_kwargs=None,
+    predict_kwargs=None, inference_scale=1.0,
 ):
     """Segment one sample with the tuned parameters of a mode.
 
     With 'min_shape' (y, x), a 2d image smaller than it is padded with zeros to that shape, as PathoSAM does with the
     256 x 256 PanNuke tiles, and the segmentation is cropped back. A volume is padded in y and x, slice by slice.
     'predict_kwargs' go to `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+    With an 'inference_scale' other than 1 (see `common.INFERENCE_SCALES`), a volume is resized in y and x by the
+    scale, segmented with the same parameters, and the segmentation is resized back to the grid of the volume. The z
+    spacing is corrected for the scale. Sparse volumes only.
     """
+    if inference_scale != 1:
+        if ndim != 3 or dataset_name in DATASETS_DENSE:
+            raise ValueError(f"The inference scale is for sparse volumes only, not for '{dataset_name}'.")
+        seg = _segment_resized(
+            model, mode, resize_to_scale(raw, inference_scale), dataset_name, model_type, params, device,
+            DATASET_SPACING.get(dataset_name) if spacing is None else spacing, devices, predict_kwargs,
+            inference_scale,
+        )
+        return resize_segmentation_back(seg, raw.shape)
     if min_shape is not None and ndim == 2 and min(raw.shape[:2]) < min(min_shape):
         from skimage.segmentation import relabel_sequential
         padded, crop = pad_to_min_shape(raw, min_shape)
@@ -96,10 +110,24 @@ def segment(
     return postprocess_unisam2(prediction, dataset_name, model_type=model_type, params=params)
 
 
+def _segment_resized(
+    model, mode, resized, dataset_name, model_type, params, device, spacing, devices, predict_kwargs, inference_scale,
+):
+    """Segment a volume that was resized in y and x by an inference scale, on its own grid."""
+    if mode == "apg":
+        model.clear_state()
+        model.initialize(resized, ndim=3, **VOLUME_SPEED_OPTIONS)
+        return model.generate(spacing=scaled_spacing(spacing, inference_scale), **params).astype("uint32")
+    prediction = predict_unisam2(model, resized, ndim=3, device=device, devices=devices, **(predict_kwargs or {}))
+    return postprocess_unisam2(
+        prediction, dataset_name, model_type=model_type, params=params, inference_scale=inference_scale
+    )
+
+
 def run_evaluation(
     model, mode, dataset_name, data_root, experiment_folder, model_type, params, device, limit,
     crop_shape=None, checkpoint_id=None, devices=None, tuned=None, result_tag=None, config_name=None, sample_index=None,
-    shard=None, min_shape=None, predict_kwargs=None,
+    shard=None, min_shape=None, predict_kwargs=None, inference_scale=None,
 ):
     """Score the test split with the given parameters and write the result CSV.
 
@@ -129,6 +157,8 @@ def run_evaluation(
         shard: (shard_index, n_shards) to score one stride of the samples, for one array task.
         min_shape: Pad smaller images to this (y, x) shape, see `segment`.
         predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+        inference_scale: The inference scale that was tuned for the dataset (`parameter_search.tune_inference_scale`),
+            see `segment`. It is stored in the results. None for a run without a tuned scale, which runs at scale 1.
 
     Returns:
         The results as a DataFrame, or None while the rows of other samples are missing.
@@ -159,10 +189,12 @@ def run_evaluation(
     extra_columns = {"parameters": json.dumps(params, sort_keys=True, default=str) if params else "default"}
     if config_name is not None:
         extra_columns["config_name"] = config_name
+    if inference_scale is not None:
+        extra_columns["inference_scale"] = float(inference_scale)
     return evaluate_samples(
         lambda raw: segment(
             model, mode, raw, ndim, dataset_name, model_type, params or {}, device, spacing=spacing, devices=devices,
-            min_shape=min_shape, predict_kwargs=predict_kwargs,
+            min_shape=min_shape, predict_kwargs=predict_kwargs, inference_scale=inference_scale or 1.0,
         ),
         dataset_name, data_root, save_path, desc=f"{mode}-{model_type}", limit=limit, crop_shape=crop_shape,
         sample_index=sample_index, extra_columns=extra_columns, shard=shard,

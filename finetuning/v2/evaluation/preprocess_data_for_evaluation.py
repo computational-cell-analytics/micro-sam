@@ -48,7 +48,12 @@ plotting scripts. The rule for one dataset (RULE):
    over its volumes in proportion to their tiles (at least one each), and 16 per volume for the organelles.
 
 3d tuning crops ('--split val'): the datasets are the 3d and dense datasets that the parameter searches tune on
-(`parameter_search.FAMILY_IN_DOMAIN`). Steps 1 to 6 are the ones of the test crops, in the tuning region of a
+(`parameter_search.FAMILY_IN_DOMAIN`), and the datasets that only the inference scale is tuned on
+(`scale_tuning_datasets`): the test datasets of the panels in SCALE_TUNING_PANELS with a tuning region that no
+parameter search tunes on, i.e. the out-of-domain mitochondria volumes of Figure 6 and parlakgul_liver_eval, and
+the nucleus volumes of Figure 6 outside the nucleus search. Their
+inference scale is chosen on these crops (`common.INFERENCE_SCALES`), and no parameter is searched on them. Steps 1 to
+6 are the ones of the test crops, in the tuning region of a
 volume. Step 7 keeps up to MAX_TUNING_CROPS tiles per dataset, shared over its volumes in proportion to their tiles:
 for the sparse volumes of the cells models the tiles at evenly spaced ranks of the object count, so that they hold
 few to many objects like the test crops do, and for the other datasets the tiles with the most objects, like their
@@ -79,7 +84,8 @@ The full data preparation, in this order. Each step reads the results of the ste
     python preprocess_data_for_evaluation.py --downscale          # 0. shrunk copies of the datasets with large objects
     python preprocess_data_for_evaluation.py --instance_labels    # 1. instance labels of the semantic 3d labels
     python preprocess_data_for_evaluation.py                      # 2. 3d test crops (eval_crops.json)
-    python preprocess_data_for_evaluation.py --split val          # 3. 3d tuning crops (tuning_crops.json)
+    python preprocess_data_for_evaluation.py --split val          # 3. 3d tuning crops (tuning_crops.json), also the
+                                                                  #    ones for the inference scale
     python preprocess_data_for_evaluation.py --mock_2d            # 4. mock 2d slices, from the 3d crops
     python preprocess_data_for_evaluation.py --tuning_crops_2d    # 5. 2d tuning crops (tuning_crops.json)
     python preprocess_data_for_evaluation.py --sliver_sizes       # 6. sliver sizes (sliver_sizes.json)
@@ -141,7 +147,9 @@ MIN_CONTRAST_TO_NOISE = {"blastospim": 4.0}
 # The factor that shrinks y and x of a dataset whose objects are much larger than in the training data. The BBBC032
 # nuclei are about 114 pixels wide in y and x, so micro-sam2 breaks them into pieces or misses them; shrunk by 3 they
 # are about 38 pixels wide, as in the training data. See `write_downscaled`.
-XY_DOWNSCALE = {"bbbc032": 3}
+# synapseweb: serial-section TEM at about 2 x 2 x 50 nm, the training neurites have 4 to 9 nm pixels, so it is
+# shrunk to 4 nm, the finest pixel size of the training data (user, 2026-12-16).
+XY_DOWNSCALE = {"bbbc032": 3, "synapseweb": 2}
 # The datasets where a tile with a label seam is left out. A seam is a y or x plane where the labelled voxel pairs
 # across the plane with two different ids are more than SEAM_MIN_FRACTION of all labelled pairs, and more than
 # SEAM_RATIO times the largest fraction of the SEAM_NEIGHBORS planes on each side plus SEAM_OFFSET. The z axis is
@@ -156,6 +164,9 @@ MAX_CROPS_PER_DATASET = {"em_neurites": 25}
 MAX_CROPS_PER_VOLUME = {"em_mito": 16, "em_nuclei": 16}
 # The most tuning tiles per dataset, by the model family of the search.
 MAX_TUNING_CROPS = {"cells": 10, "em_mito": 5, "em_nuclei": 5}
+# The panels of the plotting scripts whose micro-sam2 model gets an inference scale per dataset, chosen on tuning
+# crops (`common.INFERENCE_SCALES`; user, 2026-12-16), with the family of the model. See `scale_tuning_datasets`.
+SCALE_TUNING_PANELS = {"em_mito": "em_mito", "em_nuclei": "em_nuclei"}
 # Tuning volumes without crops: the validation folder of cartocell is another acquisition than its test split.
 TUNING_VOLUMES_LEFT_OUT = {
     "cartocell": (
@@ -226,7 +237,10 @@ TUNING_RULE = (
     "tiles are placed in the tuning region like the test crops (see eval_crops.json). Per dataset at most 10 tiles "
     "stay for the cells models and 5 for the organelle models, shared over the volumes in proportion to their tiles: "
     "for the sparse volumes of the cells models the tiles at evenly spaced ranks of the object count, for the other "
-    "datasets the tiles with the most objects. The note of a dataset gives its numbers."
+    "datasets the tiles with the most objects. The note of a dataset gives its numbers. "
+    "The out-of-domain mitochondria volumes of Figure 6, parlakgul_liver_eval and the nucleus volumes of Figure 6 "
+    "outside the nucleus search have crops too, placed like the ones of the organelle models: only the inference "
+    "scale of micro-sam2 is chosen on them, no parameter is searched."
 )
 
 
@@ -369,7 +383,11 @@ def write_downscaled(dataset_name, data_root):
     factor = XY_DOWNSCALE[dataset_name]
     zoom = (1, 1 / factor, 1 / factor)
     for raw_path, label_path in zip(*original_data_paths(dataset_name, data_root)):
-        raw, labels = load_image(raw_path), load_image(label_path)
+        if raw_path.endswith(".h5"):  # synapseweb: raw and labels in one hdf5 file
+            with h5py.File(raw_path, "r") as f:
+                raw, labels = f["raw"][:], f["labels"][:]
+        else:
+            raw, labels = load_image(raw_path), load_image(label_path)
         raw = ndimage.zoom(np.asarray(raw).astype(raw.dtype.newbyteorder("=")), zoom, order=1)
         labels = ndimage.zoom(np.asarray(labels).astype(labels.dtype.newbyteorder("=")), zoom, order=0)
         path = downscaled_path(dataset_name, raw_path)
@@ -450,12 +468,26 @@ def volume_region(dataset_name, raw_path, label_path, label_key, split):
     return z_range, _read_window(source.shape, em_roi(dataset_name, label_path, split), z_range, source.shape)
 
 
+def scale_tuning_datasets(searched=()):
+    """The test datasets that only the inference scale is tuned on, as a dictionary from the dataset to its family.
+
+    They are the datasets of the panels in SCALE_TUNING_PANELS that hold data out from the test
+    (`common.has_val_split`) and that no parameter search tunes on ('searched').
+    """
+    return {
+        name: SCALE_TUNING_PANELS[panel] for name, panel in main_figure_datasets().items()
+        if panel in SCALE_TUNING_PANELS and has_val_split(name) and name not in searched
+    }
+
+
 def tuning_datasets():
-    """The 3d and dense datasets that the parameter searches tune on, as a dictionary from the dataset to its family."""
+    """The 3d and dense datasets with tuning crops, as a dictionary from the dataset to its family: the ones that
+    the parameter searches tune on, and the ones that only the inference scale is tuned on."""
     datasets = {}
     for family in FAMILY_IN_DOMAIN:
         for names in search_datasets(None, ["3d", "dense"], family).values():
             datasets.update({name: family for name in names})
+    datasets.update(scale_tuning_datasets(searched=datasets))
     return datasets
 
 

@@ -1009,39 +1009,45 @@ def run_focus3d_evaluation(
 def tune_empanada_scale(method, dataset_name, data_root, experiment_folder, device):
     """Return the downsampling of MitoNet or NucleoNet with the best mSA on the tuning crops of a dataset.
 
-    The scores are stored in the 'tuning' folder of the experiment, so that a dataset is tuned only once.
+    The crops and the scoring are the ones of the inference scale of micro-sam2 (`parameter_search.compute_metrics`
+    on the tuning crops of tuning_crops.json, with the slivers of cut objects left out and, for
+    `common.LABELLED_ONLY_DATASETS`, only the labelled objects scored). A dataset without held-out data keeps the
+    downsampling 1. The scores are stored in the 'tuning' folder of the experiment, so that a dataset is tuned only
+    once.
     """
-    from elf.evaluation import mean_segmentation_accuracy
-    from parameter_search import TUNING_CROP_3D
+    from parameter_search import PIPELINE_CROP_3D, compute_metrics
+    from common import LABELLED_ONLY_DATASETS, VAL_Z_RANGE, dataset_slivers, has_scored_objects, has_val_split
 
     tuning_path = os.path.join(experiment_folder, "tuning", f"{dataset_name}_{method}.json")
     if os.path.exists(tuning_path):
         with open(tuning_path) as f:
             return json.load(f)["inference_scale"]
+    if not has_val_split(dataset_name):
+        print(f"'{dataset_name}' has no held-out data, so {method} keeps the downsampling 1.")
+        return 1
 
     ndim = 3 if dataset_name in DATASETS_3D else 2
     total, n_max = n_samples(dataset_name, data_root, split="val"), EMPANADA_MAX_TUNING_SAMPLES[ndim]
     sample_ids = set(range(0, total, max(1, total // n_max))[:n_max])
-    samples = [
-        sample for sample in load_data(
-            dataset_name, data_root, ndim, split="val", crop_shape=TUNING_CROP_3D if ndim == 3 else None,
-            sample_ids=sample_ids,
-        ) if sample[1].max() > 0
-    ]
+    samples = []
+    for raw, labels, valid_roi in load_data(
+        dataset_name, data_root, ndim, split="val", crop_shape=PIPELINE_CROP_3D if ndim == 3 else None,
+        z_range=VAL_Z_RANGE.get(dataset_name), sample_ids=sample_ids,
+    ):
+        slivers = dataset_slivers(dataset_name, labels, split="val")
+        if has_scored_objects(labels, slivers):
+            samples.append((raw, labels, valid_roi, slivers))
     scores = {}
     for scale in EMPANADA_SCALES:
         inference, engine, config = _load_empanada(method, ndim, device, scale)
         msa = []
-        for raw, labels, valid_roi in samples:
+        for raw, labels, valid_roi, slivers in samples:
             seg = _segment_empanada(raw, inference, engine, config, ndim)
-            if valid_roi is not None:
-                seg[~valid_roi] = 0
-            if ndim == 2:
-                seg = drop_small_objects(seg, min_object_size_2d(dataset_name))
-                seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
-            else:
-                seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
-            msa.append(mean_segmentation_accuracy(seg, labels))
+            metrics = compute_metrics(
+                seg, labels, "sparse", border_min_size=GT_MIN_SIZE_2D.get(dataset_name, 0) if ndim == 2 else 0,
+                valid_roi=valid_roi, labelled_only=dataset_name in LABELLED_ONLY_DATASETS, slivers=slivers,
+            )
+            msa.append(metrics["msa"])
         scores[scale] = float(np.mean(msa))
         print(f"{method}, downsampling {scale}, {len(samples)} crops of '{dataset_name}': mSA {scores[scale]:.3f}")
 
@@ -1054,7 +1060,9 @@ def tune_empanada_scale(method, dataset_name, data_root, experiment_folder, devi
     return best
 
 
-def run_empanada_evaluation(dataset_name, data_root, experiment_folder, method, device, limit, sample_index):
+def run_empanada_evaluation(
+    dataset_name, data_root, experiment_folder, method, device, limit, sample_index, shard=None,
+):
     if dataset_name not in EMPANADA_DATASETS[method]:
         warnings.warn(f"{method} does not support dataset '{dataset_name}'. Skipping.", UserWarning, stacklevel=2)
         return
@@ -1065,7 +1073,7 @@ def run_empanada_evaluation(dataset_name, data_root, experiment_folder, method, 
     save_path = os.path.join(experiment_folder, "results", f"{dataset_name}_{method}.csv")
     _run_evaluation(
         lambda x: _segment_empanada(x, inference, engine, config, ndim),
-        dataset_name, data_root, save_path, desc=method, limit=limit, sample_index=sample_index,
+        dataset_name, data_root, save_path, desc=method, limit=limit, sample_index=sample_index, shard=shard,
         extra_columns={"inference_scale": scale},
     )
 
@@ -1288,7 +1296,7 @@ def main():
     elif args.method in EMPANADA_MODELS:
         run_empanada_evaluation(
             args.dataset_name, args.input_path, args.experiment_folder, method=args.method, device=device,
-            limit=args.n_samples, sample_index=args.sample_index,
+            limit=args.n_samples, sample_index=args.sample_index, shard=shard,
         )
 
     else:

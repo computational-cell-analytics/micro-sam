@@ -811,7 +811,10 @@ def em_roi(dataset_name: str, label_path: str, split: str):
             return tuple(slice(a, b) for a, b in json.load(f)["roi"])
     if dataset_name == "synapseweb":
         region = os.path.basename(label_path).replace("synapseweb_hippocampus_", "").replace(".h5", "")
-        return SYNAPSEWEB_CORE_ROIS[region]
+        # The boxes are in pixels of the original volumes; the shrunk copy stores its factor.
+        factor = int(open_file(label_path, mode="r").attrs.get("xy_factor", 1))
+        z, y, x = SYNAPSEWEB_CORE_ROIS[region]
+        return np.s_[z, y.start // factor:y.stop // factor, x.start // factor:x.stop // factor]
     if dataset_name in EM_VOLUME_ROIS:
         return EM_VOLUME_ROIS[dataset_name][os.path.basename(label_path)][split]
     if dataset_name == "platynereis_cells" and split == "val":
@@ -2544,7 +2547,14 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "synapseweb":
-        paths = sorted(glob(os.path.join(p, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        paths = [downscaled_path(dataset_name, path) for path in original_data_paths(dataset_name, p)[0]]
+        missing = [path for path in paths if not os.path.exists(path)]
+        if missing:
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {missing}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     raise ValueError(f"Unknown 3D EM dataset: {dataset_name!r}")
@@ -2897,6 +2907,50 @@ DATASET_SPACING: dict = {
 }
 
 
+# The inference scales of micro-sam2 that are compared per dataset on its tuning crops (user, 2026-12-16), like the
+# inference scale of MitoNet and NucleoNet ('tune_empanada_scale' of evaluate_automatic_baselines.py): a volume is
+# resized in y and x by the scale, segmented, and the segmentation is resized back to the grid of the volume, where
+# it is scored. The mitochondria of the out-of-domain volumes are up to several times smaller or larger in pixels
+# than the ones of the training data, and the decoder then finds no foreground for most of them. Scale 1 stays
+# unless another scale gains more than INFERENCE_SCALE_MIN_GAIN in the mean score of the tuning crops, the rule of
+# the baselines (EMPANADA_MIN_GAIN). See `parameter_search.tune_inference_scale`.
+INFERENCE_SCALES = (0.5, 1.0, 2.0)
+INFERENCE_SCALE_MIN_GAIN = 0.02
+
+
+def resize_to_scale(volume, inference_scale):
+    """Resize a volume (Z, Y, X) in y and x by an inference scale, with linear interpolation. The z axis stays."""
+    from scipy import ndimage
+
+    if volume.ndim != 3:
+        raise ValueError(f"The inference scale is for volumes (Z, Y, X) without channels, got shape {volume.shape}.")
+    return ndimage.zoom(volume, (1, inference_scale, inference_scale), order=1)
+
+
+def resize_segmentation_back(seg, shape):
+    """Resize the segmentation of a resized volume back to the y and x shape of the volume (nearest neighbor)."""
+    index = [
+        np.minimum(((np.arange(n) + 0.5) * m / n).astype(int), m - 1) for n, m in zip(shape[1:], seg.shape[1:])
+    ]
+    return np.ascontiguousarray(seg[:, index[0]][:, :, index[1]])
+
+
+def scaled_spacing(spacing, inference_scale):
+    """The voxel spacing (z, y, x) of a volume that was resized in y and x by an inference scale.
+
+    The spacing is given in units of the pixel size in y and x, so the z spacing grows by the scale.
+    """
+    if inference_scale == 1:
+        return spacing
+    return ((spacing[0] if spacing else 1.0) * inference_scale, 1, 1)
+
+
+def read_inference_scale(path):
+    """The inference scale that `parameter_search.tune_inference_scale` stored for a dataset."""
+    with open(path) as f:
+        return float(json.load(f)["inference_scale"])
+
+
 # The parameters `AutomaticPromptGenerator.generate` accepts, so a run can be described by one dict.
 GENERATE_PARAM_KEYS = (
     "candidate_threshold", "foreground_threshold", "n_iter", "dt", "sigma", "min_candidate_size",
@@ -3089,8 +3143,9 @@ def build_apg_segmenter(
         interactive_path, exported_decoder = export_joint_checkpoint(
             model_type[:6], joint_checkpoint, source_checksum=joint_checksum, **export_kwargs
         )
+    # The model keeps its full name, so that the library normalizes the input with the percentiles of its family.
     model = get_sam2_model(
-        model_type=model_type[:6], device=device, checkpoint_path=interactive_path,
+        model_type=model_type, device=device, checkpoint_path=interactive_path,
         **({"input_type": "videos"} if ndim == 3 else {}),
     )
     decoder = load_segmentation_decoder(decoder_path or exported_decoder, device, model_type=model_type)
@@ -3246,8 +3301,8 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     """Predict the five AIS channels for an image or a volume.
 
     The function runs the image encoder and the decoder through the library
-    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the evaluation:
-    an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
+    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the
+    evaluation: an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
     always tiled. This differs from the defaults of the library (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
 
     Args:
@@ -3291,7 +3346,7 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     return prediction
 
 
-def postprocess_unisam2(out, dataset_name, model_type, params=None):
+def postprocess_unisam2(out, dataset_name, model_type, params=None, inference_scale=1.0):
     """Turn a (5, *spatial) prediction into an instance segmentation.
 
     EM datasets use the dense (multicut) mode, all others the sparse (flow) mode. 'params' overrides
@@ -3299,12 +3354,14 @@ def postprocess_unisam2(out, dataset_name, model_type, params=None):
     Without 'params', 'model_type' selects the per-model library default. The boundary channel 4 is
     used only if a boundary parameter is set. In the dense mode the parameter 'boundary_weight' mixes it into
     the boundary map of the multicut, see `micro_sam.v2.postprocessing.multicut_boundary_map`.
+    'inference_scale' is the scale of the predicted volume in y and x (see INFERENCE_SCALES), which the z spacing of
+    the sparse mode is corrected for (`scaled_spacing`).
     """
     from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
     params = {} if params is None else dict(params)
     if dataset_name in DATASETS_DENSE:
         return multicut_segmentation(out, model_type=model_type, **params)
-    spacing = DATASET_SPACING.get(dataset_name, None)
+    spacing = scaled_spacing(DATASET_SPACING.get(dataset_name, None), inference_scale)
     return flow_instance_segmentation(out, model_type=model_type, spacing=spacing, **params)
 
 
@@ -3384,7 +3441,8 @@ def sample_row_path(save_path: str, sample_index: int) -> str:
 # The datasets that label only some of their nuclei (e.g. the central cell of a ROI). Their predicted objects that do
 # not touch a labelled object are removed before scoring, so that unlabelled nuclei do not count as false positives.
 # Splits and merges of the labelled objects still count (user, 2026-11-05).
-LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus"}
+# mito_anf labels only the mitochondria of traced nerve fibers, so it is scored the same way (user, 2026-12-16).
+LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus", "mito_anf"}
 
 
 def keep_labelled_objects(seg, labels):
@@ -3771,7 +3829,8 @@ INSTANCE_LABELS_ROOT = os.path.join(EVAL_CACHE_ROOT, "instance_labels")
 # The datasets whose evaluation data is a copy shrunk in y and x, because their objects are much larger than the
 # objects of the training data. The copy is written by 'preprocess_data_for_evaluation.py --downscale', which holds
 # the factors (XY_DOWNSCALE). Every method is evaluated on the copy.
-DOWNSCALED_DATASETS = ("bbbc032",)
+# synapseweb: 2 x 2 x 50 nm against 4 to 9 nm pixels of the training data (user, 2026-12-16).
+DOWNSCALED_DATASETS = ("bbbc032", "synapseweb")
 DOWNSCALED_ROOT = os.path.join(EVAL_CACHE_ROOT, "downscaled")
 
 
@@ -3782,6 +3841,9 @@ def original_data_paths(dataset_name, data_root, download=False):
             path=os.path.join(data_root, "bbbc032"), channel=3, download=download,
         )
         return img, gt
+    if dataset_name == "synapseweb":
+        paths = sorted(glob(os.path.join(data_root, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        return paths, paths
     raise ValueError(f"'{dataset_name}' is not one of DOWNSCALED_DATASETS.")
 
 

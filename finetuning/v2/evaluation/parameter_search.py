@@ -56,12 +56,15 @@ from bioimage_cpp.segmentation import label as connected_components, watershed
 
 from bioimage_py.evaluation import symmetric_best_dice_score
 
-from micro_sam.v2.postprocessing import multicut_boundary_map, watershed_heightmap, _compute_flow_density
+from micro_sam.v2.postprocessing import (
+    multicut_boundary_map, watershed_heightmap, _compute_flow_density, _seed_unseeded_regions,
+)
 from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, models as model_registry
 
 from common import (
     DATASETS_SA50, cremi_metrics, DATASETS_2D_EM_MITO_MOCK, DATASETS_2D_EM_NEURITE_MOCK,
-    DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING,
+    DATASETS_2D_EM_NUCLEUS_MOCK, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING, INFERENCE_SCALES,
+    INFERENCE_SCALE_MIN_GAIN, read_inference_scale,
     VAL_SPLITS, VAL_Z_RANGE, GT_MIN_SIZE_2D, CROP_SHAPE_3D, DATA_ROOT, LABELLED_ONLY_DATASETS, MODEL_TYPES, MODES,
     MIN_OBJECT_SIZE_2D, MIN_OBJECT_SIZE_3D, drop_small_objects, VOLUME_SPEED_OPTIONS, build_model,
     check_data_download, dataset_slivers,
@@ -439,6 +442,10 @@ def score_image_sparse_cached(
     (the expensive flow integration) are computed once and reused; only the cheap seed / watershed /
     min-size steps vary per (density_threshold, min_size). Returns a per-combo list of metric dicts
     (None where a combo failed), aligned with params_list.
+
+    The seeds include the border seed fix of `flow_instance_segmentation` (fill_unseeded, its default): a foreground
+    region that touches the border and holds no seed becomes an object of its own, as in the test (user, 2026-12-16;
+    before, the search scored without it and the test with it).
     """
     foreground = prediction[0]
     directed = prediction[1:4]
@@ -487,6 +494,7 @@ def score_image_sparse_cached(
         fg_mask, hmap = fg_mask_cache[ft], hmap_cache[(fw, bw)]
         try:
             seeds = connected_components(density_cache[key[:4]] > density_threshold)
+            seeds = _seed_unseeded_regions(seeds, fg_mask)
             if boundary_mask_threshold is None:
                 base = watershed(hmap, markers=seeds, mask=fg_mask)
             else:
@@ -1036,6 +1044,72 @@ def tune_parameters(
         return None
     report_best(df, dataset_name, config)
     return read_tuned_params(output_root, dataset_name, model_type, checkpoint_id)
+
+
+def tune_inference_scale(
+    segment_fn, dataset_name, data_root, save_path, scales=INFERENCE_SCALES, min_gain=INFERENCE_SCALE_MIN_GAIN,
+):
+    """Choose the inference scale of a dataset on its tuning crops (see `common.INFERENCE_SCALES`).
+
+    Every tuning crop is segmented at every scale and scored on its own grid, like in the test evaluation: the
+    scored region, the slivers and the metrics are the ones of `compute_metrics`. The scale with the best mean score
+    is taken. Scale 1 stays unless another scale gains more than 'min_gain'. No test crop is read. Sparse volumes
+    only.
+
+    Args:
+        segment_fn: The function that maps a volume and a scale to the segmentation on the grid of the volume, e.g.
+            `evaluate_automatic_segmentation.segment` with the tuned parameters of the dataset.
+        dataset_name: The dataset to tune the scale for. It needs a tuning split (`common.has_val_split`).
+        data_root: The root the data lives in.
+        save_path: The JSON file of the result. A stored result is returned without a new run.
+        scales: The scales to compare. They must hold 1.
+        min_gain: The gain in the mean score over scale 1 that another scale needs.
+
+    Returns:
+        The chosen scale.
+    """
+    if os.path.exists(save_path):
+        return read_inference_scale(save_path)
+    if dataset_name not in DATASETS_3D or dataset_name in DATASETS_DENSE:
+        raise ValueError(f"The inference scale is for sparse volumes only, not for '{dataset_name}'.")
+    if not has_val_split(dataset_name):
+        raise ValueError(f"'{dataset_name}' has no tuning split, so its inference scale cannot be tuned.")
+    scales = tuple(float(scale) for scale in scales)
+    if 1.0 not in scales:
+        raise ValueError(f"The scales {scales} must hold 1.")
+    criterion = default_criterion(dataset_name)
+    labelled_only = dataset_name in LABELLED_ONLY_DATASETS
+    scores = {scale: [] for scale in scales}
+    samples = load_data(
+        dataset_name, data_root, 3, split="val", crop_shape=PIPELINE_CROP_3D, z_range=VAL_Z_RANGE.get(dataset_name),
+    )
+    for raw, labels, valid_roi in samples:
+        slivers = dataset_slivers(dataset_name, labels, split="val")
+        if not has_scored_objects(labels, slivers):
+            continue
+        for scale in scales:
+            metrics = compute_metrics(
+                segment_fn(raw, scale), labels, "sparse", valid_roi=valid_roi, labelled_only=labelled_only,
+                slivers=slivers,
+            )
+            scores[scale].append(metrics[criterion])
+        crop_scores = ", ".join(f"{scale}: {values[-1]:.3f}" for scale, values in scores.items())
+        print(f"{dataset_name} tuning crop {len(scores[1.0])}: {crop_scores}", flush=True)
+    if not scores[1.0]:
+        raise RuntimeError(f"'{dataset_name}' has no tuning crop with objects.")
+    means = {scale: float(np.mean(values)) for scale, values in scores.items()}
+    best = max(means, key=means.get)
+    if means[best] - means[1.0] <= min_gain:
+        best = 1.0
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    with open(f"{save_path}.tmp", "w") as f:
+        json.dump({
+            "dataset": dataset_name, "inference_scale": best, "criterion": criterion, "mean_scores": means,
+            "scores_per_crop": scores, "n_crops": len(scores[1.0]), "min_gain": min_gain,
+        }, f, indent=1)
+    os.replace(f"{save_path}.tmp", save_path)
+    print(f"{dataset_name}: inference scale {best}, mean {criterion} per scale {means}", flush=True)
+    return best
 
 
 # The registry models that automatic segmentation runs on, which are the ones with a decoder.
