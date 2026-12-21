@@ -493,9 +493,9 @@ def _write_signature(f, encoder, input_, mode):
     f.attrs["vfm_mode"] = mode
 
 
-def _load_cached_embeddings(f, encoder, input_):
+def _load_cached_embeddings(f, encoder, input_, mode, tile_shape=None, halo=None):
     """Return cached embeddings from an opened zarr group if they match the image and model. Return None otherwise."""
-    if "features" not in f or f.attrs.get("vfm_mode") is None:
+    if "features" not in f or f.attrs.get("vfm_mode") != mode:
         return None
     matches = (
         f.attrs.get("data_signature") == util._compute_data_signature(input_)
@@ -504,13 +504,18 @@ def _load_cached_embeddings(f, encoder, input_):
     )
     if not matches:
         return None
-    if f.attrs["vfm_mode"] in ("2d", "3d"):  # non-tiled: 'features' is an array, sizes in root attrs
+    if mode in ("2d", "3d"):  # non-tiled: 'features' is an array, sizes in root attrs
         return {
             "features": f["features"][:],
             "input_size": list(f.attrs["input_size"]),
             "original_size": list(f.attrs["original_size"]),
         }
-    return {"features": f["features"], "input_size": None, "original_size": None}  # tiled: group of tiles
+    features = f["features"]
+    if list(features.attrs.get("tile_shape", [])) != list(tile_shape):
+        return None
+    if list(features.attrs.get("halo", [])) != list(halo):
+        return None
+    return {"features": features, "input_size": None, "original_size": None}  # tiled: group of tiles
 
 
 def _compute_vfm_2d(encoder, input_, f, save_path, pbar_init, pbar_update):
@@ -552,7 +557,7 @@ def _compute_vfm_3d(encoder, input_, f, save_path, pbar_init, pbar_update):
 
 def _compute_vfm_tiled(encoder, input_, tile_shape, halo, f, pbar_init, pbar_update, is_3d):
     from ..util import _create_dataset_with_data
-    spatial_shape = input_.shape[1:] if is_3d else input_.shape[:2]
+    spatial_shape = input_.shape[1:3] if is_3d else input_.shape[:2]
     tiling = Blocking([0, 0], list(spatial_shape), list(tile_shape))
     n_tiles = tiling.number_of_blocks
     n_slices = input_.shape[0] if is_3d else 1
@@ -631,13 +636,21 @@ def precompute_vfm_embeddings(
     ndim = input_.ndim if ndim is None else ndim
     if ndim not in (2, 3):
         raise ValueError(f"Invalid dimensionality {ndim}, expect 2 or 3 dimensional data.")
+    if tile_shape is not None and halo is None:
+        raise ValueError("Both 'tile_shape' and 'halo' must be provided for tiled embeddings.")
+
+    is_3d = ndim == 3
+    if tile_shape is not None:
+        mode = "tiled-3d" if is_3d else "tiled-2d"
+    else:
+        mode = "3d" if is_3d else "2d"
 
     # Open or create the zarr container and return cached embeddings if they match. Otherwise truncate.
     if save_path is None:
         f = util._open_embeddings(None)
     elif os.path.exists(save_path):
         f = util._open_embeddings(save_path, mode="a")
-        cached = _load_cached_embeddings(f, predictor, input_)
+        cached = _load_cached_embeddings(f, predictor, input_, mode, tile_shape=tile_shape, halo=halo)
         if cached is not None:
             return cached
         f = util._open_embeddings(save_path, mode="w")
@@ -645,7 +658,6 @@ def precompute_vfm_embeddings(
         f = util._open_embeddings(save_path, mode="a")
 
     pbar_init, pbar_update, pbar_close = _handle_pbar(verbose, pbar_init, pbar_update)
-    is_3d = ndim == 3
     if tile_shape is not None:
         embeddings = _compute_vfm_tiled(predictor, input_, tile_shape, halo, f, pbar_init, pbar_update, is_3d)
     elif is_3d:

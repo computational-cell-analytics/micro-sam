@@ -387,8 +387,11 @@ def run_prediction_with_object_classifier(
             embeddings, segmentation, verbose=False, image=image if use_image else None,
             upsampler=upsampler, classical_features=classical_features,
         )
-        prediction = rf.predict(features)
-        if project_prediction:
-            prediction = project_prediction_to_segmentation(segmentation, prediction, seg_ids)
+        if len(seg_ids) == 0:
+            prediction = np.zeros_like(segmentation, dtype=np.int64) if project_prediction else np.array([])
+        else:
+            prediction = rf.predict(features)
+            if project_prediction:
+                prediction = project_prediction_to_segmentation(segmentation, prediction, seg_ids)
         predictions.append(prediction)
     return predictions

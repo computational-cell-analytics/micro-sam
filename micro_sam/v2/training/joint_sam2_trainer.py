@@ -239,7 +239,7 @@ class JointSam2Trainer(Sam2Trainer):
                 break
             progress.update(1)
 
-        return (time.time() - t_per_iter) / n_iter
+        return (time.time() - t_per_iter) / max(n_iter, 1)
 
     def _validate_impl(self, forward_context):
         self.model.eval()

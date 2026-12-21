@@ -2045,9 +2045,20 @@ class TiledPromptableSegmentation3D:
                     tile_masks.setdefault(tid, []).append(
                         None if box_mask is None else _crop_mask_to_tile(self.tiling, self.halo, tid, box_mask)
                     )
+        elif have_masks:
+            for mask in masks:
+                mask = np.asarray(mask)
+                ys, xs = np.nonzero(mask)
+                if len(ys) == 0:
+                    continue
+                box_yx = np.array([ys.min(), xs.min(), ys.max() + 1, xs.max() + 1])
+                for tid in _box_to_tiles(self.tiling, self.halo, box_yx):
+                    if not mask[_inner_block_slices(self.tiling, self.halo, tid)[1]].any():
+                        continue
+                    tile_masks.setdefault(tid, []).append(_crop_mask_to_tile(self.tiling, self.halo, tid, mask))
 
         tile_jobs = {}
-        for tile_id in sorted(set(tile_points) | set(tile_boxes)):
+        for tile_id in sorted(set(tile_points) | set(tile_boxes) | set(tile_masks)):
             outer = tile_with_halo(self.tiling, self.halo, tile_id)
             y0, x0 = (s.start for s in outer)
             in_tile = _points_in_block(negatives, outer)
@@ -2060,7 +2071,7 @@ class TiledPromptableSegmentation3D:
             tboxes = tile_boxes.get(tile_id, [])
             local_points = (tpoints - np.array([x0, y0])) if len(tpoints) else None
             local_boxes = [b - np.array([x0, y0, x0, y0]) for b in tboxes] if tboxes else None
-            local_masks = tile_masks.get(tile_id) if tboxes else None
+            local_masks = tile_masks.get(tile_id)
             tile_jobs[tile_id] = (
                 local_points,
                 tlabels if len(tlabels) else None,
@@ -2176,22 +2187,21 @@ class TiledPromptableSegmentation3D:
         """Add box prompts (y0, x0, y1, x1). A box spanning several tiles is added, clipped, to each."""
         if boxes is None or len(boxes) == 0:
             return
-        # One object id per box. Default to a single object (id 1) when not batched.
-        if object_id is None:
-            object_id = [1] * len(boxes)
-        elif not isinstance(object_id, list):
-            object_id = [object_id] * len(boxes)
-        # Group the (clipped) boxes and their object ids by the tile each falls in.
-        tile_boxes, tile_ids = {}, {}
-        for box, obj_id in zip(boxes, object_id):
+        n = len(boxes)
+        frame_ids = np.broadcast_to(np.asarray(frame_ids), (n,)).tolist()
+        object_ids = np.broadcast_to(np.asarray(1 if object_id is None else object_id), (n,)).tolist()
+        # Group the (clipped) boxes, frame ids and object ids by the tile each falls in.
+        tile_boxes, tile_ids, tile_frames = {}, {}, {}
+        for box, frame_id, obj_id in zip(boxes, frame_ids, object_ids):
             for tid, clipped in _box_to_tiles(self.tiling, self.halo, np.asarray(box)).items():
                 tile_boxes.setdefault(tid, []).append(clipped)
                 tile_ids.setdefault(tid, []).append(obj_id)
+                tile_frames.setdefault(tid, []).append(frame_id)
         for tile_id, tboxes in tile_boxes.items():
             y0, x0 = (s.start for s in tile_with_halo(self.tiling, self.halo, tile_id))
             local_boxes = [b - np.array([y0, x0, y0, x0]) for b in tboxes]
             self._get_segmenter(tile_id).add_box_prompts(
-                frame_ids=frame_ids, boxes=np.array(local_boxes), object_id=tile_ids[tile_id],
+                frame_ids=tile_frames[tile_id], boxes=np.array(local_boxes), object_id=tile_ids[tile_id],
             )
         self._push_negative_points()
 
@@ -2201,13 +2211,11 @@ class TiledPromptableSegmentation3D:
         if masks is None or len(masks) == 0:
             return
         masks = [np.asarray(m) for m in masks]
-        # One object id per mask. Default to a single object (id 1) when not batched.
-        if object_id is None:
-            object_id = [1] * len(masks)
-        elif not isinstance(object_id, list):
-            object_id = [object_id] * len(masks)
+        n = len(masks)
+        frame_ids = np.broadcast_to(np.asarray(frame_ids), (n,)).tolist()
+        object_ids = np.broadcast_to(np.asarray(1 if object_id is None else object_id), (n,)).tolist()
 
-        for mask, obj_id in zip(masks, object_id):
+        for mask, frame_id, obj_id in zip(masks, frame_ids, object_ids):
             ys, xs = np.nonzero(mask)
             if len(ys) == 0:
                 continue
@@ -2217,7 +2225,7 @@ class TiledPromptableSegmentation3D:
                 if not mask[_inner_block_slices(self.tiling, self.halo, tid)[1]].any():
                     continue
                 self._get_segmenter(tid).add_mask_prompts(
-                    frame_ids=frame_ids, masks=[_crop_mask_to_tile(self.tiling, self.halo, tid, mask)],
+                    frame_ids=frame_id, masks=[_crop_mask_to_tile(self.tiling, self.halo, tid, mask)],
                     object_id=obj_id, refine=refine,
                 )
         self._push_negative_points()

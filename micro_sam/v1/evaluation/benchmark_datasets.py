@@ -101,10 +101,14 @@ DATASET_CONTAINER_KEYS = {
 
     # 3d (EM)
     "lucchi": ["raw", "labels"],
+    "platynereis_cilia": ["volumes/raw", "volumes/labels/cilia"],
     "uro_cell": ["raw", "labels/mito"],
     "mitolab_3d": [None, None],
     "sponge_em": ["volumes/raw", "volumes/labels/instances"],
-    "vnc": ["raw", "labels/mitochondria"]
+    "vnc": ["raw", "labels/mitochondria"],
+    "nuc_mm_mouse": ["raw", "labels"],
+    "nuc_mm_zebrafish": ["raw", "labels"],
+    "asem_mito": ["volumes/raw", "volumes/labels/mito"],
 }
 
 
@@ -321,7 +325,8 @@ def _extract_slices_from_dataset(path, dataset_choice, crops_per_input=10):
             path=os.path.join(os.path.dirname(path), "mitolab"), dataset_id=7
         )[:2],
 
-        # 3d: out-of-domain"lucchi": lambda: datasets.lucchi.get_lucchi_paths(path=path, split="test"),
+        # 3d: out-of-domain
+        "lucchi": lambda: datasets.lucchi.get_lucchi_paths(path=path, split="test"),
         "platynereis_cilia": lambda: datasets.platynereis.get_platynereis_paths(path, sample_ids=None, name="cilia"),
         "uro_cell": lambda: datasets.uro_cell.get_uro_cell_paths(path=path, target="mito"),
         "vnc": lambda: datasets.vnc.get_vnc_mito_paths(path=path),
@@ -659,11 +664,12 @@ def _run_interactive_segmentation_per_dataset(
                 interactive_seg_mode=prompt_choice,
                 min_size=10,
             )
-            results.append(per_vol_result)
+            results.append(pd.DataFrame([per_vol_result]))
 
-        results = pd.concat(results)
-        results = results.groupby(results.index).mean()
-        results.to_csv(save_path)
+        if results:
+            results = pd.concat(results)
+            results = results.groupby(results.index).mean()
+            results.to_csv(save_path)
 
 
 def _run_benchmark_evaluation_series(
@@ -721,14 +727,13 @@ def _clear_cached_items(retain, path, output_folder):
         # In case we want to remove both data and crops, we remove the data folder entirely.
         if "data" in remove_list and "crops" in remove_list:
             paths.extend(all_paths)
-            return
-
-        # Next, we verify whether the we only remove either of data or crops.
-        for curr_path in all_paths:
-            if os.path.basename(curr_path).startswith("roi") and "crops" in remove_list:
-                paths.append(curr_path)
-            elif "data" in remove_list:
-                paths.append(curr_path)
+        else:
+            # Next, we verify whether we only remove either of data or crops.
+            for curr_path in all_paths:
+                if os.path.basename(curr_path).startswith("roi") and "crops" in remove_list:
+                    paths.append(curr_path)
+                elif "data" in remove_list:
+                    paths.append(curr_path)
 
     # Stage 2: Remove predictions
     if "automatic" in remove_list:
@@ -778,8 +783,8 @@ def run_benchmark_evaluations(
         dataset_choice = _download_benchmark_datasets(path=input_folder, dataset_choice=dataset_choice)
 
         for choice in dataset_choice:
-            output_folder = os.path.join(output_folder, choice)
-            result_dir = os.path.join(output_folder, "results")
+            dataset_output_folder = os.path.join(output_folder, choice) if output_folder is not None else choice
+            result_dir = os.path.join(dataset_output_folder, "results")
             os.makedirs(result_dir, exist_ok=True)
 
             data_path = os.path.join(input_folder, choice)
@@ -796,7 +801,7 @@ def run_benchmark_evaluations(
                 image_paths=image_paths,
                 gt_paths=gt_paths,
                 model_type=model_type,
-                output_folder=output_folder,
+                output_folder=dataset_output_folder,
                 ndim=ndim,
                 device=device,
                 checkpoint_path=checkpoint_path,
@@ -811,7 +816,7 @@ def run_benchmark_evaluations(
                     image_paths=image_paths,
                     gt_paths=gt_paths,
                     model_type=model_type,
-                    output_folder=output_folder,
+                    output_folder=dataset_output_folder,
                     ndim=2,
                     device=device,
                     checkpoint_path=checkpoint_path,
@@ -819,7 +824,7 @@ def run_benchmark_evaluations(
                     evaluation_methods=evaluation_methods,
                 )
 
-            _clear_cached_items(retain=retain, path=data_path, output_folder=output_folder)
+            _clear_cached_items(retain=retain, path=data_path, output_folder=dataset_output_folder)
 
     diff = time.time() - start
     hours, rest = divmod(diff, 3600)
@@ -886,7 +891,7 @@ def main(argv=None):
         model_type=args.model_type,
         output_folder=args.output_folder,
         checkpoint_path=args.checkpoint_path,
-        segmentation_mode=args.segmentation_mode,
+        segmentation_mode="amg" if args.amg else None,
         retain=args.retain,
         evaluation_methods=args.evaluate,
         ignore_warnings=True,

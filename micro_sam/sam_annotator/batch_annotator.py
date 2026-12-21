@@ -131,6 +131,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         # Clear the committed segmentation first to avoid laggy removal of the previous result.
         viewer.layers["committed_objects"].data = np.zeros_like(viewer.layers["committed_objects"].data)
         segmentation_result = self._resolve_initial_result(entry, index)
+        self.image_layer.rgb = image.ndim > self.ndim
         self.image_layer.data = image
         self._set_image_scale(entry)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)

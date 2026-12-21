@@ -369,7 +369,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
     # napari 0.9 caps the height of dock widget content at its size hint (napari/napari#9393).
     def showEvent(self, event):
         size_policy = self.sizePolicy()
-        size_policy.setVerticalPolicy(QtWidgets.QSizePolicy.Policy.Expanding)
+        policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
+        size_policy.setVerticalPolicy(policy.Expanding)
         self.setSizePolicy(size_policy)
         super().showEvent(event)
 
@@ -433,12 +434,16 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
 
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
+        required = ("current_object", "auto_segmentation", "committed_objects", "point_prompts", "prompts")
+        if not all(name in self._viewer.layers for name in required):
+            self._update_image()
+            return
         layers = [self._viewer.layers[name] for name in ("current_object", "auto_segmentation", "committed_objects")]
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()
             return
         scale = AnnotatorState().image_scale
-        for name in ("current_object", "auto_segmentation", "committed_objects", "point_prompts", "prompts"):
+        for name in required:
             self._viewer.layers[name].scale = scale
 
 
@@ -821,6 +826,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
+        if not all(name in self._viewer.layers for name in ("annotations", "prediction")):
+            self._update_image()
+            return
         layers = [self._viewer.layers[name] for name in ("annotations", "prediction")]
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()
@@ -1337,7 +1345,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
     # napari 0.9 caps the height of dock widget content at its size hint (napari/napari#9393).
     def showEvent(self, event):
         size_policy = self.sizePolicy()
-        size_policy.setVerticalPolicy(QtWidgets.QSizePolicy.Policy.Expanding)
+        policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
+        size_policy.setVerticalPolicy(policy.Expanding)
         self.setSizePolicy(size_policy)
         super().showEvent(event)
 

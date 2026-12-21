@@ -652,7 +652,7 @@ class TiledAutomaticMaskGenerator(AutomaticMaskGenerator):
         mask_data = []
         for idx, tile_id in enumerate(tile_ids):
             # set the pre-computed embeddings for this tile
-            features = image_embeddings["features"][str(tile_id)]
+            features = self._image_embeddings["features"][str(tile_id)]
             tile_embeddings = {
                 "features": features,
                 "input_size": features.attrs["input_size"],
@@ -1052,7 +1052,7 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
             z0, y0, x0 = bbox[0], bbox[1], bbox[2]
             w = bbox[5] - x0
             h = bbox[4] - y0
-            d = bbox[3] - y0
+            d = bbox[3] - z0
             return [x0, w, y0, h, z0, d]
 
         to_bbox = to_bbox_2d if ndim == 2 else to_bbox_3d
@@ -1268,7 +1268,7 @@ class TiledInstanceSegmentationWithDecoder(InstanceSegmentationWithDecoder):
 
         n_batches = int(np.ceil(n_tiles / batch_size))
         pbar_init(n_tiles, msg)
-        tile_ids_for_batches = np.array_split(all_tile_ids, n_batches)
+        tile_ids_for_batches = np.array_split(all_tile_ids, n_batches) if n_batches > 0 else []
 
         for tile_ids in tile_ids_for_batches:
             batched_embeddings, input_shapes, original_shapes = [], [], []
@@ -1374,8 +1374,8 @@ def _derive_box_prompts(predictions, box_extension):
     prompts = [[
         max(x - w * box_extension, 0),
         max(y - h * box_extension, 0),
-        min(x + (1 + box_extension) * w, shape[0]),
-        min(y + (1 + box_extension) * h, shape[1]),
+        min(x + (1 + box_extension) * w, shape[1]),
+        min(y + (1 + box_extension) * h, shape[0]),
     ] for (x, y, w, h) in bboxes]
     return {"boxes": np.array(prompts)}
 
@@ -1594,6 +1594,7 @@ class TiledAutomaticPromptGenerator(TiledInstanceSegmentationWithDecoder):
                 image_embeddings=self._image_embeddings,
                 return_instance_segmentation=False,
                 multimasking=multimasking,
+                mask_threshold=mask_threshold,
                 optimize_memory=optimize_memory,
                 i=getattr(self, "_i", None),
                 **prompts

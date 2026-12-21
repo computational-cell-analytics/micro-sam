@@ -1013,7 +1013,7 @@ def show_feature_pca(
         viewer.layers.remove(name)
     layer = viewer.add_image(pca, name=name, rgb=True, scale=scale, translate=translate, contrast_limits=(0, 1))
     viewer.layers.move(viewer.layers.index(layer), viewer.layers.index(image_layer) + 1)
-    if active is not None:
+    if active is not None and active in viewer.layers:
         viewer.layers.selection.active = active
 
 
@@ -1048,19 +1048,20 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
                     model_family = v
                     break
 
-        index = widget.model_family_dropdown.findText(model_family)
-        if index >= 0:
-            widget.model_family_dropdown.setCurrentIndex(index)
-
         # Update the index for model size, eg. 'base', 'tiny', etc.
         size_map = {"t": "tiny", "s": "small", "b": "base", "l": "large", "h": "huge"}
         size_idx = 5 if model_type.startswith("hvit") else 4
         model_size = size_map.get(model_type[size_idx])
 
-        if model_size is not None:
-            index = widget.model_size_dropdown.findText(model_size)
-            if index >= 0:
-                widget.model_size_dropdown.setCurrentIndex(index)
+        index = widget.model_family_dropdown.findText(model_family)
+        if index >= 0:
+            widget.model_family_dropdown.setCurrentIndex(index)
+            if model_size is not None:
+                index = widget.model_size_dropdown.findText(model_size)
+                if index >= 0:
+                    widget.model_size_dropdown.setCurrentIndex(index)
+        elif hasattr(widget, "set_model_family_size") and model_size is not None:
+            widget.set_model_family_size(model_family, model_size)
 
     if save_path is not None and isinstance(save_path, str):
         widget.embeddings_save_path_param.setText(str(save_path))
@@ -1069,9 +1070,11 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
         widget.custom_weights_param.setText(str(checkpoint_path))
 
     if device is not None:
-        widget.device = device
-        index = widget.device_dropdown.findText(device)
-        widget.device_dropdown.setCurrentIndex(index)
+        device_str = str(device)
+        widget.device = device_str
+        index = widget.device_dropdown.findText(device_str)
+        if index >= 0:
+            widget.device_dropdown.setCurrentIndex(index)
 
     # Keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
     # old classifier spec without them), and the widget has already applied its own defaults.

@@ -86,7 +86,8 @@ class DirectedDistanceLoss(nn.Module):
             z_mask = fg_target if is_3d else torch.zeros_like(fg_target)
             yx_mask = fg_target
         else:
-            z_mask = yx_mask = torch.ones_like(fg_target)
+            z_mask = valid if is_3d else torch.zeros_like(valid)
+            yx_mask = valid
 
         zdist_loss = _masked_mse(input_[:, 1:2], target[:, 1:2], z_mask)
         ydist_loss = _masked_mse(input_[:, 2:3], target[:, 2:3], yx_mask)

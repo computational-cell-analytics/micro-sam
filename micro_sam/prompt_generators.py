@@ -140,8 +140,9 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
         # for this we do the opposite and we set the mask to the bounding box - the object mask
         # we need to dilate the object mask before doing this: we use kornia.morphology.dilation for this
         dilated_object = object_mask[None, None]
+        kernel = torch.ones(3, 3, device=object_mask.device)
         for _ in range(self.dilation_strength):
-            dilated_object = morphology.dilation(dilated_object, torch.ones(3, 3), engine="convolution")
+            dilated_object = morphology.dilation(dilated_object, kernel, engine="convolution")
         dilated_object = dilated_object.squeeze()
 
         background_mask = torch.zeros(object_mask.shape, device=object_mask.device)
@@ -228,8 +229,8 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
         if self.get_point_prompts:
             coord_list, label_list = self._sample_points(segmentation, bbox_coordinates, center_coordinates)
             # change the axis convention of the point coordinates to match the expected coordinate order of SAM
-            coord_list = np.array(coord_list)[:, :, ::-1].copy()
-            coord_list = torch.from_numpy(coord_list)
+            coord_list = torch.tensor(coord_list)
+            coord_list = torch.flip(coord_list, dims=(-1,))
             label_list = torch.tensor(label_list)
         else:
             coord_list, label_list = None, None
@@ -276,16 +277,16 @@ class IterativePromptGenerator(PromptGeneratorBase):
 
     def _get_negative_locations_in_obj_bbox(self, true_object, custom_df=3):
         true_loc = torch.where(true_object)
-        bbox = torch.stack(
-            [torch.min(true_loc[1]), torch.min(true_loc[2]), torch.max(true_loc[1]) + 1, torch.max(true_loc[2]) + 1]
+        spatial_locs = true_loc[1:]
+        spatial_shape = true_object.shape[1:]
+        slices = tuple(
+            slice(max(int(torch.min(loc)) - custom_df, 0), min(int(torch.max(loc)) + 1 + custom_df, dim))
+            for loc, dim in zip(spatial_locs, spatial_shape)
         )
 
         # custom dilation factor to perform dilation by expanding the pixels of bbox
         bbox_mask = torch.zeros_like(true_object).squeeze(0)
-        bbox_mask[
-            max(bbox[0] - custom_df, 0): min(bbox[2] + custom_df, true_object.shape[-2]),
-            max(bbox[1] - custom_df, 0): min(bbox[3] + custom_df, true_object.shape[-1])
-        ] = 1
+        bbox_mask[slices] = 1
         bbox_mask = bbox_mask[None].to(true_object.device)
         background_mask = torch.abs(bbox_mask - true_object)
         return torch.where(background_mask)

@@ -140,7 +140,7 @@ def _interactive_options(f):
     help="Whether to precompute the state for automatic instance segmentation (longer start-up, faster first run)."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
+    "--prefer_decoder/--no_prefer_decoder", default=True,
     help="Whether to use decoder based instance segmentation if the model has an additional decoder for that purpose."
 )
 @click.option(
@@ -342,11 +342,11 @@ def annotator_object_classification(
     "This needs a model with a decoder."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
+    "--prefer_decoder/--no_prefer_decoder", default=True,
     help="Whether to use decoder based instance segmentation if the model has an additional decoder for that purpose."
 )
 @click.option(
-    "--skip_segmented", is_flag=True, default=True, flag_value=False,
+    "--skip_segmented/--no_skip_segmented", default=True,
     help="Whether to skip images that were already segmented."
 )
 def annotator_batch(
@@ -942,7 +942,7 @@ def inference_object_classification(
     help="Whether to also precompute the automatic-segmentation state in the embedding Zarr (SAM2 only)."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
+    "--prefer_decoder/--no_prefer_decoder", default=True,
     help="Whether to use the segmentation decoder for the automatic-segmentation state. "
     "Without the decoder, the tool computes only the embeddings."
 )
