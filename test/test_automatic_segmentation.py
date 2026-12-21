@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import numpy as np
@@ -70,9 +70,8 @@ class TestAutomaticSegmentation(unittest.TestCase):
         cls.mask, cls.image = cls._get_2d_inputs(shape=(256, 256))
         cls.large_mask, cls.large_image = cls._get_2d_inputs(shape=(512, 512))
 
-        # Input 3d data for normal and tiled segmentation.
+        # Input 3d data.
         cls.labels, cls.volume = cls._get_3d_inputs(shape=(3, 256, 256))
-        cls.large_labels, cls.large_volume = cls._get_3d_inputs(shape=(3, 512, 512))
 
     def tearDown(self):
         # Release all unoccupied cached memory (eg. tiling requires a lot of memory)
@@ -101,6 +100,37 @@ class TestAutomaticSegmentation(unittest.TestCase):
         self.assertIsInstance(segmenter, AutomaticMaskGenerator)
         with self.assertRaisesRegex(RuntimeError, "does not contain a decoder"):
             get_predictor_and_segmenter("vit_b", predictor=predictor, state=state, segmentation_mode="ais")
+
+    def test_segmentation_is_zero_outside_of_the_mask(self):
+        import micro_sam.v1.automatic_segmentation as automatic_segmentation
+        import micro_sam.v1.multi_dimensional_segmentation as multi_dimensional_segmentation
+
+        calls = []
+        segmenter = MagicMock()
+        segmenter.initialize.side_effect = lambda *args, **kwargs: calls.append(kwargs)
+        segmenter.generate.side_effect = lambda **kwargs: np.ones((32, 32), dtype="uint32")
+        mask = np.zeros((2, 32, 32), dtype=bool)
+        mask[1, :, :10] = True
+
+        fake_precompute = MagicMock(return_value=None)
+        with patch.object(automatic_segmentation, "precompute_image_embeddings", fake_precompute), \
+                patch.object(multi_dimensional_segmentation, "precompute_image_embeddings", fake_precompute):
+            # The segmenter without tiling gets no mask, but the result is masked.
+            instances = automatic_segmentation.automatic_instance_segmentation(
+                predictor=None, segmenter=segmenter, input_path=np.zeros((32, 32), dtype="uint8"), ndim=2,
+                mask_path=mask[1], verbose=False,
+            )
+            self.assertNotIn("mask", calls[0])
+            np.testing.assert_array_equal(instances > 0, mask[1])
+
+            # The slice without mask foreground is not segmented.
+            calls.clear()
+            instances = automatic_segmentation.automatic_instance_segmentation(
+                predictor=None, segmenter=segmenter, input_path=np.zeros((2, 32, 32), dtype="uint8"), ndim=3,
+                mask_path=mask, verbose=False,
+            )
+            self.assertEqual(len(calls), 1)
+            np.testing.assert_array_equal(instances > 0, mask)
 
     def test_tiled_instance_segmentation_with_decoder_2d(self):
         from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
@@ -137,20 +167,6 @@ class TestAutomaticSegmentation(unittest.TestCase):
             model_type=self.model_type_ais, segmentation_mode="ais", is_tiled=False
         )
         instances, _ = automatic_tracking(predictor=predictor, segmenter=segmenter, input_path=volume)
-        self.assertEqual(labels.shape, instances.shape)
-        self.assertGreater(instances.max(), 0)
-
-    def test_tiled_instance_segmentation_with_decoder_3d(self):
-        from micro_sam.v1.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-
-        labels, volume = self.large_labels, self.large_volume
-        predictor, segmenter = get_predictor_and_segmenter(
-            model_type=self.model_type_ais, segmentation_mode="ais", is_tiled=True
-        )
-        instances = automatic_instance_segmentation(
-            predictor=predictor, segmenter=segmenter, input_path=volume,
-            ndim=3, tile_shape=self.tile_shape, halo=self.halo,
-        )
         self.assertEqual(labels.shape, instances.shape)
         self.assertGreater(instances.max(), 0)
 

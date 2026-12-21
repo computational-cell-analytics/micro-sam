@@ -729,6 +729,62 @@ def match_image_shape(labels: np.ndarray, image_shape: Tuple[int, ...]) -> np.nd
     return labels.reshape(image_shape)
 
 
+def load_mask(
+    mask_path: Optional[Union[str, os.PathLike, np.ndarray]],
+    spatial_shape: Tuple[int, ...],
+    mask_key: Optional[str] = None,
+) -> Optional[np.ndarray]:
+    """Load a foreground mask for automatic segmentation and bring it to the shape of the image.
+
+    Args:
+        mask_path: The filepath to the mask, or the mask as an array. Non-zero values are foreground.
+        spatial_shape: The spatial shape of the prepared image, see `prepare_annotation_image`.
+        mask_key: The key for opening the mask with `elf.io.open_file`.
+
+    Returns:
+        The mask as a boolean array with the spatial shape, or None if `mask_path` is None.
+
+    Raises:
+        ValueError: If the shape of the mask differs from the spatial shape in more than singleton axes.
+    """
+    if mask_path is None:
+        return None
+    mask = load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    try:
+        mask = match_image_shape(mask, spatial_shape)
+    except ValueError:
+        raise ValueError(
+            f"The mask of shape {np.shape(mask)} does not match the image of shape {tuple(spatial_shape)}."
+        ) from None
+    return mask.astype(bool, copy=False)
+
+
+def get_mask_signature(mask: Optional[np.ndarray]) -> Optional[str]:
+    """The signature of a foreground mask for the embedding and prediction caches. None without a mask."""
+    return None if mask is None else _compute_data_signature(np.asarray(mask, dtype=bool))
+
+
+def get_blocks_in_mask(mask: np.ndarray, blocking, halo: Tuple[int, ...], prefix: Tuple = ()) -> List[int]:
+    """Get the ids of the blocks whose outer block, i.e. the block with its halo, contains mask foreground.
+
+    Args:
+        mask: The foreground mask.
+        blocking: The blocking, a `bioimage_cpp.utils.Blocking`. It covers the trailing axes of the mask.
+        halo: The halo of the blocks.
+        prefix: The index for the leading mask axes that the blocking does not cover,
+            for example `(z,)` for one slice of a volume or `(slice(None),)` for all slices.
+
+    Returns:
+        The sorted block ids.
+    """
+    def in_mask(block_id):
+        outer = blocking.get_block_with_halo(block_id, list(halo)).outer_block
+        bb = tuple(prefix) + tuple(slice(begin, end) for begin, end in zip(outer.begin, outer.end))
+        return bool(np.any(mask[bb]))
+
+    return [block_id for block_id in range(blocking.number_of_blocks) if in_mask(block_id)]
+
+
 def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> Tuple[np.ndarray, int, bool]:
     """Normalize an image for annotation: squeeze singletons and map 2D channels to RGB.
 

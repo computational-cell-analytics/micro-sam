@@ -21,6 +21,10 @@ Examples:
   micro_sam inference segmentation -i images/ -o results/ --pattern '*.tif'
 
 \b
+  # Automatic segmentation only inside of a foreground mask
+  micro_sam inference segmentation -i image.tif -o segmentation.tif --mask mask.tif
+
+\b
   # Precompute and cache embeddings so they can be reused across sessions
   micro_sam precompute-embeddings -i image.tif -e embeddings.zarr
 
@@ -534,6 +538,14 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 )
 @click.option("-k", "--key", default=None, help="The key for opening data with elf.io.open_file.")
 @click.option(
+    "--mask", "mask_path", multiple=True,
+    help="Optional foreground mask(s), one per input, as files or a folder together with '--mask_pattern'. "
+    "The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground. "
+    "The masks are paired with the inputs in order. The files of a folder are sorted by name."
+)
+@click.option("--mask_key", default=None, help="The key for opening the masks with elf.io.open_file.")
+@click.option("--mask_pattern", default=None, help="Glob pattern to select the masks in a folder, e.g. '*.tif'.")
+@click.option(
     "-m", "--model_type", default=None,
     help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
 )
@@ -590,8 +602,9 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_segmentation(
-    ctx, input_path, output_path, decoder_prediction_path, pattern, key, model_type, checkpoint_path,
-    tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view, view_decoder_predictions, verbose,
+    ctx, input_path, output_path, decoder_prediction_path, pattern, key, mask_path, mask_key, mask_pattern,
+    model_type, checkpoint_path, tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view,
+    view_decoder_predictions, verbose,
 ):
     """Run automatic instance segmentation.
 
@@ -635,11 +648,21 @@ def inference_segmentation(
             "so the shell does not expand it, e.g. --pattern '*.tif'."
         )
 
+    mask_paths = [None] * len(input_paths)
+    if mask_path:
+        mask_paths = _get_inputs_from_paths(list(mask_path), mask_pattern)
+        if len(mask_paths) != len(input_paths):
+            raise click.UsageError(
+                f"The number of images ({len(input_paths)}) and masks ({len(mask_paths)}) must match."
+            )
+
     has_one_input = len(input_paths) == 1
     output_paths = _resolve_output_paths(input_paths, output_path)
 
     predictor, segmenter, segmenter_ndim = None, None, None
-    for path, output_fpath in zip(tqdm(input_paths, desc="Run automatic segmentation"), output_paths):
+    for path, output_fpath, mask_fpath in zip(
+        tqdm(input_paths, desc="Run automatic segmentation"), output_paths, mask_paths,
+    ):
         image = load_image_data(path, key=key)
         # Only APG builds a different segmenter per dimensionality. The image rule of the segmentation
         # gives the dimensionality, so that a trailing RGB axis does not become the z axis.
@@ -680,6 +703,8 @@ def inference_segmentation(
             devices=devices,
             verbose=verbose,
             decoder_prediction_path=prediction_fpath,
+            mask_path=mask_fpath,
+            mask_key=mask_key,
             **generate_kwargs,
         )
         if view:
@@ -1310,6 +1335,12 @@ def v1_train(ctx, **kwargs):
 @click.option("-e", "--embedding_path", default=None, help="Optional path where the embeddings will be cached.")
 @click.option("--pattern", default=None, help="Glob pattern to select files in a folder, e.g. '*'.")
 @click.option("-k", "--key", default=None, help="The key for opening data with elf.io.open_file.")
+@click.option(
+    "--mask_path", multiple=True,
+    help="Optional foreground mask(s), one per input. The segmentation is zero outside of the mask.",
+)
+@click.option("--mask_key", default=None, help="The key for opening the masks.")
+@click.option("--mask_pattern", default=None, help="Glob pattern to select masks in a folder, e.g. '*.tif'.")
 @click.option("-m", "--model_type", default=None, help="The Segment Anything model to use.")
 @click.option("-c", "--checkpoint", default=None, help="Checkpoint to load the SAM model from.")
 @click.option("--tile_shape", nargs=2, type=int, help="The tile shape for tiled prediction, e.g. '384 384'.")

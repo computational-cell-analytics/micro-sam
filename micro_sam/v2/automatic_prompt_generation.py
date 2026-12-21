@@ -36,7 +36,7 @@ from bioimage_cpp.segmentation import label
 from bioimage_cpp.distance import distance_transform
 
 from .transforms.resize import resize_longest_side_and_pad_tensor
-from ..util import make_temp_embedding_path
+from ..util import get_blocks_in_mask, make_temp_embedding_path
 from .postprocessing import _compute_flow_density
 from .._model_settings import DEFAULT_PROMPT_GENERATION_PARAMETERS
 from .batched_inference import _resolve_devices, tile_with_halo
@@ -48,6 +48,7 @@ from .util import (
     get_sam2_image_predictor, parameter_family, set_precomputed, _load_list_datasets,
 )
 from .instance_segmentation import (
+    _apply_mask,
     InstanceSegmentationWithDecoder, USE_MODEL_DEVICE, Devices, _set_image_predictor_from_3d_embeddings,
 )
 
@@ -1016,6 +1017,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
         offload_to_cpu: Optional[bool] = None,
         cache_all_slices: bool = False,
         lazy_embeddings: bool = True,
+        mask: Optional[np.ndarray] = None,
     ) -> None:
         """Run the image encoder and the decoder in one pass, and leave the predictor ready to be prompted.
 
@@ -1055,6 +1057,9 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             lazy_embeddings: Whether a volume's embeddings are read from their store slice by slice.
                 False holds them in host memory instead, which makes the fetch above much cheaper
                 without spending device memory.
+            mask: An optional boolean foreground mask with the spatial shape of the input. The segmentation is
+                zero outside of the mask, and the foreground of the prediction is zero there, so no prompts
+                come from there.
         """
         from micro_sam.precompute_state import get_decoder_predictions
 
@@ -1090,8 +1095,9 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             norm_bounds=norm_bounds, with_embeddings=True, lazy_loading=lazy_embeddings and ndim == 3,
             batch_size=batch_size, devices=self._inference_devices(devices),
             num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
-            verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update,
+            verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update, mask=mask,
         )
+        self._mask = mask
         self._owns_image_embeddings = True
         self._i = None
         if ndim == 3:
@@ -1264,6 +1270,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
 
         Returns:
             The instance segmentation, uint32 array with the spatial shape of the prediction.
+            It is zero outside of the mask from `initialize`.
         """
         if not self._is_initialized:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
@@ -1345,7 +1352,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             )
             if pbar_update is not None:
                 pbar_update(1)
-            return segmentation
+            return _apply_mask(segmentation, self._mask)
 
         proposals = self.propose(
             candidate_threshold=candidate_threshold, foreground_threshold=foreground_threshold,
@@ -1353,10 +1360,11 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             multimasking=multimasking, batch_size=batch_size, n_threads=n_threads,
             pbar_init=pbar_init, pbar_update=pbar_update,
         )
-        return self.select(
+        segmentation = self.select(
             proposals, score_threshold=score_threshold, max_overlap=max_overlap, min_size=min_size,
             refinement=refinement, refinement_kwargs=refinement_kwargs, batch_size=batch_size,
         )
+        return _apply_mask(segmentation, self._mask)
 
     @torch.no_grad()
     def propose(
@@ -2428,6 +2436,8 @@ class TiledAutomaticPromptGenerator:
     # Read by `automatic_instance_segmentation` to decide whether to pass the AIS 'mode' argument.
     _has_postprocessing_mode = False
     _is_decoder_based = True
+    # The foreground mask from `initialize`, see there.
+    _mask = None
 
     def __init__(
         self,
@@ -2476,6 +2486,7 @@ class TiledAutomaticPromptGenerator:
         self._cache_all_slices = False
         self._image_embeddings = None
         self._prediction = None
+        self._mask = None
         self._i = None
         self._owns_image_embeddings = False
         self._temporary_path = None
@@ -2591,6 +2602,7 @@ class TiledAutomaticPromptGenerator:
         save_path: Optional[Union[str, os.PathLike]] = None,
         offload_to_cpu: Optional[bool] = None,
         cache_all_slices: bool = False,
+        mask: Optional[np.ndarray] = None,
     ) -> None:
         """Run the image encoder and the decoder for the full input, and store the tile/block geometry.
 
@@ -2621,6 +2633,9 @@ class TiledAutomaticPromptGenerator:
                 Without the path, the generator uses an ephemeral store, which `clear_state` removes.
             offload_to_cpu: Volumes only, forwarded to the `AutomaticPromptGenerator` of each tile/block.
             cache_all_slices: Volumes only, forwarded the same way.
+            mask: An optional boolean foreground mask with the spatial shape of the input. The segmentation is
+                zero outside of the mask. The tiles/blocks without mask foreground in the tile/block or its halo
+                are not computed.
         """
         from micro_sam.precompute_state import get_decoder_predictions
 
@@ -2648,6 +2663,7 @@ class TiledAutomaticPromptGenerator:
                 norm_bounds=norm_bounds, with_embeddings=True, lazy_loading=True, batch_size=batch_size,
                 devices=self._inference_devices(devices), num_prefetch_workers=num_prefetch_workers,
                 num_write_workers=num_write_workers, verbose=verbose, pbar_init=pbar_init, pbar_update=pbar_update,
+                mask=mask,
             )
 
             if ndim == 3:
@@ -2655,7 +2671,7 @@ class TiledAutomaticPromptGenerator:
                 tile_shape, halo = (z_block, *tile_shape), (z_halo, *halo)
             self.set_state({
                 "image": image, "ndim": ndim, "tile_shape": tile_shape, "halo": halo,
-                "image_embeddings": image_embeddings, "prediction": prediction,
+                "image_embeddings": image_embeddings, "prediction": prediction, "mask": mask,
             })
         except Exception:
             try:
@@ -2688,6 +2704,7 @@ class TiledAutomaticPromptGenerator:
 
         Returns:
             The stitched instance segmentation, uint32 array with the shape of the input.
+            It is zero outside of the mask from `initialize`.
         """
         if self._image is None:
             raise RuntimeError("The segmenter has not been initialized. Call 'initialize' first.")
@@ -2703,10 +2720,18 @@ class TiledAutomaticPromptGenerator:
         n_tiles = int(np.prod([(size + tile - 1) // tile for size, tile in zip(shape, self._tile_shape)]))
         if pbar_init is not None:
             pbar_init(n_tiles, "APG: segmenting tiles")
+        blocks_in_mask = None
+        if self._mask is not None:
+            blocking = Blocking([0] * self._ndim, list(shape), list(self._tile_shape))
+            blocks_in_mask = set(get_blocks_in_mask(self._mask, blocking, self._halo))
 
         def stitch(update):
             def segment_with_progress(block, block_id):
-                result = segment_block(block, block_id)
+                if blocks_in_mask is None or block_id in blocks_in_mask:
+                    result = segment_block(block, block_id)
+                else:
+                    # The block has no embeddings and no prediction, see `initialize`.
+                    result = np.zeros(block.shape[:self._ndim], dtype="uint32")
                 if update is not None:
                     update(1)
                 return result
@@ -2727,7 +2752,7 @@ class TiledAutomaticPromptGenerator:
                 job_type="local",
             )
         output = _run_with_progress(stitch, pbar_update)
-        return np.asarray(output).astype("uint32")
+        return _apply_mask(np.asarray(output).astype("uint32"), self._mask)
 
     def _block_state(self, block: np.ndarray, block_id: int) -> Tuple[dict, tuple]:
         """Get the state for the generator of one block: its prediction and its embeddings, in memory.
@@ -2836,6 +2861,7 @@ class TiledAutomaticPromptGenerator:
         return {
             "image": self._image, "ndim": self._ndim, "tile_shape": self._tile_shape, "halo": self._halo,
             "image_embeddings": self._image_embeddings, "prediction": self._prediction, "i": self._i,
+            "mask": self._mask,
         }
 
     def set_state(self, state: dict) -> None:
@@ -2851,6 +2877,7 @@ class TiledAutomaticPromptGenerator:
                 'prediction': The prediction of the decoder for the input, shape (5, *spatial).
                     It can be an array on disk.
                 'i': The optional index of the input image in the volume of the embeddings.
+                'mask': The optional foreground mask, see `initialize`.
         """
         required = ("image", "tile_shape", "halo", "image_embeddings", "prediction")
         missing = [name for name in required if name not in state]
@@ -2871,6 +2898,7 @@ class TiledAutomaticPromptGenerator:
         self._image, self._ndim, self._i = image, ndim, i
         self._tile_shape, self._halo = tile_shape, halo
         self._image_embeddings, self._prediction = state["image_embeddings"], state["prediction"]
+        self._mask = state.get("mask")
 
     def clear_state(self) -> None:
         """Clear the input, the geometry, the embeddings and the prediction. The device pool stays alive."""
@@ -2881,6 +2909,7 @@ class TiledAutomaticPromptGenerator:
         self._halo = None
         self._image_embeddings = None
         self._prediction = None
+        self._mask = None
         self._i = None
         self._owns_image_embeddings = False
         try:

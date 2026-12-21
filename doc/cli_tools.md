@@ -27,6 +27,8 @@ The defaults are listed by `micro_sam.v2.postprocessing.default_postprocessing` 
 AIS and APG run the model once for an image and then derive the segmentation from the predictions of the segmentation decoder.
 Pass `--decoder_prediction_path predictions.zarr` to save these predictions. A later call for the same image, model and tiling reads them and does not run the model again, for example to test other post-processing parameters.
 
+Pass `--mask mask.tif` to segment only inside of a foreground mask. The mask must have the shape of the image. The segmentation is zero outside of the mask, and an object that crosses the mask border is cut. The model does not run for tiles that have no mask foreground in the tile or its overlap. For several images, give one mask per image: a list of files, or a folder with `--mask_pattern`. The masks are paired with the images in order, and the files of a folder are sorted by name. Use `--mask_key` for masks in a container file. `micro_sam v1 automatic_segmentation` has the same options, with `--mask_path` instead of `--mask`.
+
 For a volume or a tiled image, the predictions are kept on disk and not in memory. AIS post-processes a large prediction block by block:
 - `sparse` can split an object that is larger than the overlap of the blocks. By default, the overlap is 128 pixels in-plane and 16 slices.
 - `dense` needs the memory for one full plane per worker, and it solves the multicut for the full image in memory.
@@ -35,6 +37,9 @@ Some examples:
 ```bash
 # Automatic segmentation of all tif images in a folder (quote the pattern so that the shell does not expand it).
 micro_sam inference segmentation -i images/ -o segmentations/ --pattern '*.tif'
+
+# Automatic segmentation only inside of the foreground masks, one mask per image.
+micro_sam inference segmentation -i images/ -o segmentations/ --pattern '*.tif' --mask masks/ --mask_pattern '*.tif'
 
 # Automatic segmentation with APG and a larger model.
 micro_sam inference segmentation -i image.tif -o segmentation.tif -m hvit_s_cells --engine apg

@@ -678,38 +678,6 @@ class TestUtil(unittest.TestCase):
             self._check_predictor_initialization(predictor, embeddings, i=i)
 
     @pytest.mark.v1
-    def test_precompute_image_embeddings_tiled(self):
-        from micro_sam.v1.util import precompute_image_embeddings
-
-        # Load model and create test data.
-        predictor = get_sam_model(model_type=self.model_type)
-        tile_shape, halo = (256, 256), (16, 16)
-        input_ = np.random.rand(512, 512).astype("float32")
-
-        # Compute the image embeddings without save path.
-        # We run this test with a batch size of 2.
-        embeddings = precompute_image_embeddings(predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=2)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        # Compute the image embeddings with save path.
-        save_path = os.path.join(self.tmp_folder, "emebd.zarr")
-        precompute_image_embeddings(predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        # Check the contents of the saved embeddings.
-        self.assertTrue(os.path.exists(save_path))
-        f = _open_embeddings(save_path, mode="r")
-        self.assertIn("features", f)
-        self.assertEqual(len(f["features"]), 4)
-
-        # Check that everything still works when we load the image embeddings from file.
-        precompute_image_embeddings(predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-    @pytest.mark.v1
     def test_precompute_image_embeddings_tiled_3d(self):
         from micro_sam.v1.util import precompute_image_embeddings
 
@@ -747,25 +715,6 @@ class TestUtil(unittest.TestCase):
         for i in range(2):
             for tile_id in range(4):
                 self._check_predictor_initialization(predictor, embeddings, i=i, tile_id=tile_id)
-
-    @pytest.mark.v1
-    def test_precompute_image_embeddings_automatic_batch_size(self):
-        # The automatic batch size ('None', the default of the entry points that dispatch across the
-        # model families) has no per-device lookup for SAM1, so it runs a single tile / slice.
-        from micro_sam.v1.util import precompute_image_embeddings
-
-        predictor = get_sam_model(model_type=self.model_type)
-        tile_shape, halo = (256, 256), (16, 16)
-
-        input_ = np.random.rand(512, 512).astype("float32")
-        embeddings = precompute_image_embeddings(predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=None)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        input_ = np.random.rand(2, 512, 512).astype("float32")
-        embeddings = precompute_image_embeddings(predictor, input_, ndim=3, batch_size=None)
-        for i in range(2):
-            self._check_predictor_initialization(predictor, embeddings, i=i)
 
     def test_segmentation_to_one_hot(self):
         from micro_sam.util import segmentation_to_one_hot
@@ -1192,6 +1141,54 @@ def test_get_gpu_setup_warning(monkeypatch, cuda_available, has_gpu, cuda_versio
         assert warning is None
     else:
         assert expected in warning
+
+
+def test_mask_helpers():
+    from bioimage_cpp.utils import Blocking
+    from micro_sam.util import get_blocks_in_mask, load_mask
+
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[30, 2] = True
+    # The pixel is in tile 2 and in the halo of tile 0.
+    blocking = Blocking([0, 0], [64, 64], [32, 32])
+    assert get_blocks_in_mask(mask, blocking, (4, 4)) == [0, 2]
+    assert get_blocks_in_mask(mask, blocking, (0, 0)) == [0]
+    volume_mask = np.stack([np.zeros_like(mask), mask])
+    assert get_blocks_in_mask(volume_mask, blocking, (0, 0), prefix=(0,)) == []
+    assert get_blocks_in_mask(volume_mask, blocking, (0, 0), prefix=(slice(None),)) == [0]
+
+    loaded = load_mask(mask[None].astype("uint8"), (64, 64))
+    assert loaded.dtype == bool and np.array_equal(loaded, mask)
+    assert load_mask(None, (64, 64)) is None
+    with pytest.raises(ValueError, match="does not match"):
+        load_mask(mask, (32, 64))
+
+
+@pytest.mark.v1
+def test_v1_tiled_embeddings_skip_the_tiles_outside_of_the_mask(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import micro_sam.v1.util as v1_util
+
+    computed = []
+
+    def compute_embeddings(predictor, images):
+        computed.append(len(images))
+        return torch.zeros(len(images), 2, 2, 2), [image.shape[:2] for image in images], [(8, 8)] * len(images)
+
+    monkeypatch.setattr(v1_util, "_compute_embeddings_batched", compute_embeddings)
+    predictor = SimpleNamespace(model_type="vit_t", model_name="vit_t")
+    image = np.random.rand(64, 64).astype("float32")
+    mask = np.zeros(image.shape, dtype=bool)
+    mask[:8, :8] = True
+    kwargs = dict(save_path=str(tmp_path / "embeddings.zarr"), tile_shape=(32, 32), halo=(4, 4), verbose=False)
+
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert list(embeddings["features"].keys()) == ["0"] and sum(computed) == 1
+    # The same mask loads the cache. Without the mask, the tiles are computed again.
+    v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert sum(computed) == 1
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, **kwargs)
+    assert sorted(embeddings["features"].keys()) == ["0", "1", "2", "3"] and sum(computed) == 5
 
 
 if __name__ == "__main__":

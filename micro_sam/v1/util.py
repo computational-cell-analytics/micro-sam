@@ -23,7 +23,7 @@ from ..util import (  # noqa
     _CustomUnpickler, get_cache_directory, get_model_cache_directory,
     _create_dataset_with_data, _create_dataset_without_data, _open_embeddings,
     _compute_data_signature, _get_embedding_signature, _write_embedding_signature,
-    handle_pbar,
+    handle_pbar, get_blocks_in_mask, get_mask_signature,
 )
 
 
@@ -514,21 +514,6 @@ def _write_batch(features, tile_ids, batched_embeddings, original_sizes, input_s
         list(tp.map(_write_embed, range(n_tiles)))
 
 
-def _get_tiles_in_mask(mask, tiling, halo, z=None):
-    def _check_mask(tile_id):
-        tile = tiling.get_block_with_halo(tile_id, list(halo))
-        outer_tile = tuple(slice(beg, end) for beg, end in zip(tile.outer_block.begin, tile.outer_block.end))
-        if z is not None:
-            outer_tile = (z,) + outer_tile
-        tile_mask = mask[outer_tile].astype("bool")
-        return None if tile_mask.sum() == 0 else tile_id
-
-    n_threads = mp.cpu_count()
-    with futures.ThreadPoolExecutor(n_threads) as tp:
-        tiles_in_mask = tp.map(_check_mask, range(tiling.number_of_blocks))
-    return sorted([tile_id for tile_id in tiles_in_mask if tile_id is not None])
-
-
 def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init, pbar_update, batch_size, mask):
     tiling = Blocking([0, 0], input_.shape[:2], tile_shape)
     n_tiles = tiling.number_of_blocks
@@ -546,7 +531,7 @@ def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init
         ]
         pbar_init(n_tiles, "Compute Image Embeddings 2D tiled")
     else:
-        tiles_in_mask = _get_tiles_in_mask(mask, tiling, halo)
+        tiles_in_mask = get_blocks_in_mask(mask, tiling, halo)
         pbar_init(len(tiles_in_mask), "Compute Image Embeddings 2D tiled with mask")
         n_batches = int(np.ceil(len(tiles_in_mask) / batch_size))
         tile_ids_for_batches = np.array_split(tiles_in_mask, n_batches) if n_batches > 0 else []
@@ -639,7 +624,7 @@ def _compute_tiled_features_3d(predictor, input_, tile_shape, halo, f, pbar_init
     else:
         tiles_in_mask_per_slice = {}
         for z in range(n_slices):
-            tiles_in_mask_per_slice[z] = _get_tiles_in_mask(mask, tiling, halo, z=z)
+            tiles_in_mask_per_slice[z] = get_blocks_in_mask(mask, tiling, halo, prefix=(z,))
         n_tiles_total = sum(len(val) for val in tiles_in_mask_per_slice.values())
         msg += " masked"
     pbar_init(n_tiles_total, msg)
@@ -818,11 +803,11 @@ def _compute_tiled_3d(input_, predictor, tile_shape, halo, f, pbar_init, pbar_up
     return image_embeddings
 
 
-def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
+def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, mask_signature=None):
     """Validate saved embeddings against the requested configuration.
 
-    Returns True if the saved embeddings are stale and should be recomputed (the model or tiling
-    configuration changed), False if they can be loaded. Raises if they belong to different image
+    Returns True if the saved embeddings are stale and should be recomputed (the model, tiling
+    configuration or mask changed), False if they can be loaded. Raises if they belong to different image
     data (data signature mismatch).
     """
     # We can have an empty zarr file that was already created to save the embeddings in.
@@ -852,7 +837,8 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
             continue
         # Model or tiling changed: the saved embeddings are stale and must be recomputed.
         stale = True
-    return stale
+    # Tiled embeddings with a mask leave out the tiles outside of it, so they are only valid for the same mask.
+    return stale or f.attrs.get("mask_signature") != mask_signature
 
 
 def precompute_image_embeddings(
@@ -888,9 +874,8 @@ def precompute_image_embeddings(
         verbose: Whether to be verbose in the computation. By default, set to 'True'.
         batch_size: The batch size for precomputing image embeddings over tiles (or planes). By default, set to '1'.
             Pass None to leave the choice to the backend, which is a single tile / plane for SAM1.
-        mask: An optional mask to define areas that are ignored in the computation.
-            The mask will be used within tiled embedding computation and tiles that don't contain any foreground
-            in the mask will be excluded from the computation. It does not have any effect for non-tiled embeddings.
+        mask: An optional foreground mask. Tiled embeddings are not computed for tiles that have no mask
+            foreground in the tile or its halo. The mask has no effect for non-tiled embeddings.
         pbar_init: Callback to initialize an external progress bar. Must accept number of steps and description.
             Can be used together with pbar_update to handle napari progress bar in other thread.
             To enable using this function within a threadworker.
@@ -902,6 +887,8 @@ def precompute_image_embeddings(
     ndim = input_.ndim if ndim is None else ndim
     # SAM1 has no per-device batch-size lookup, so the automatic choice is the single tile / slice.
     batch_size = 1 if batch_size is None else batch_size
+    # Only tiled embeddings depend on the mask.
+    mask_signature = None if (mask is None or tile_shape is None) else get_mask_signature(mask)
 
     # Handle the embedding save_path.
     # We don't have a save path, open in memory zarr file to hold tiled embeddings.
@@ -912,7 +899,7 @@ def precompute_image_embeddings(
     # check that the saved embeddings in there match the parameters of the function call.
     elif os.path.exists(save_path):
         f = _open_embeddings(save_path, mode="a")
-        if _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
+        if _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, mask_signature):
             # Stale embeddings (model or tiling changed): truncate and recompute, overwriting them.
             f = _open_embeddings(save_path, mode="w")
 
@@ -937,6 +924,8 @@ def precompute_image_embeddings(
         )
     else:
         raise ValueError(f"Invalid dimesionality {input_.ndim}, expect 2 or 3 dim data.")
+    if mask_signature is not None:
+        f.attrs["mask_signature"] = mask_signature
 
     pbar_close()
     return embeddings

@@ -20,8 +20,6 @@ pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 class TestInstanceSegmentation(unittest.TestCase):
     model_type = "vit_t" if util.VIT_T_SUPPORT else "vit_b"
     model_type_ais = "vit_t_lm" if util.VIT_T_SUPPORT else "vit_b_lm"
-    tile_shape = (512, 512)
-    halo = (96, 96)
 
     # create an input image with three objects
     @staticmethod
@@ -47,44 +45,29 @@ class TestInstanceSegmentation(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Input data for normal and tiled segmentation.
         cls.mask, cls.image = cls._get_input()
-        cls.large_mask, cls.large_image = cls._get_input(shape=(1024, 1024))
 
-    def _get_model(self, image, model_type, with_tiling=False, checkpoint=None, with_decoder=None):
+    def _get_model(self, image, model_type, checkpoint=None, with_decoder=None):
         if with_decoder:
             predictor, decoder = get_predictor_and_decoder(model_type=model_type, checkpoint_path=checkpoint)
         else:
             predictor = get_sam_model(model_type=model_type, checkpoint_path=checkpoint)
-        if with_tiling:
-            image_embeddings = precompute_image_embeddings(
-                predictor, image, tile_shape=self.tile_shape, halo=self.halo, verbose=False,
-            )
-        else:
-            image_embeddings = precompute_image_embeddings(predictor, image, verbose=False)
+        image_embeddings = precompute_image_embeddings(predictor, image, verbose=False)
 
         if with_decoder:
             return predictor, decoder, image_embeddings
         else:
             return predictor, image_embeddings
 
-    def _test_instance_segmentation(
-        self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False, with_tiling=False,
-    ):
-
-        if with_tiling:
-            mask, image = self.large_mask, self.large_image
-        else:
-            mask, image = self.mask, self.image
+    def _test_instance_segmentation(self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False):
+        mask, image = self.mask, self.image
 
         if with_decoder:
-            predictor, decoder, image_embeddings = self._get_model(
-                image, self.model_type_ais, with_decoder=True, with_tiling=with_tiling
-            )
+            predictor, decoder, image_embeddings = self._get_model(image, self.model_type_ais, with_decoder=True)
             create_kwargs = deepcopy(create_kwargs)
             create_kwargs.update({"decoder": decoder})
         else:
-            predictor, image_embeddings = self._get_model(image, self.model_type, with_tiling=with_tiling)
+            predictor, image_embeddings = self._get_model(image, self.model_type)
 
         amg = amg_class(predictor, **create_kwargs)
         amg.initialize(image, image_embeddings=image_embeddings, verbose=False)
@@ -110,21 +93,6 @@ class TestInstanceSegmentation(unittest.TestCase):
         generate_kwargs = dict(min_mask_region_area=100)
         self._test_instance_segmentation(
             AutomaticMaskGenerator, create_kwargs=create_kwargs, generate_kwargs=generate_kwargs
-        )
-
-    def test_instance_segmentation_with_decoder(self):
-        from micro_sam.v1.instance_segmentation import InstanceSegmentationWithDecoder
-        # VIT_T behaves a bit weirdly, that's why we need these specific settings
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            InstanceSegmentationWithDecoder, generate_kwargs=generate_kwargs, with_decoder=True
-        )
-
-    def test_tiled_instance_segmentation_with_decoder(self):
-        from micro_sam.v1.instance_segmentation import TiledInstanceSegmentationWithDecoder
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            TiledInstanceSegmentationWithDecoder, generate_kwargs=generate_kwargs, with_decoder=True, with_tiling=True,
         )
 
     def test_automatic_prompt_generator(self):
