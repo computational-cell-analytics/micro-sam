@@ -1,6 +1,8 @@
 import os
 import time
+import shutil
 from glob import glob
+from pathlib import Path
 from typing import Union, Optional, List, Literal
 
 import numpy as np
@@ -101,10 +103,14 @@ DATASET_CONTAINER_KEYS = {
 
     # 3d (EM)
     "lucchi": ["raw", "labels"],
+    "platynereis_cilia": ["volumes/raw", "volumes/labels/cilia"],
     "uro_cell": ["raw", "labels/mito"],
     "mitolab_3d": [None, None],
     "sponge_em": ["volumes/raw", "volumes/labels/instances"],
-    "vnc": ["raw", "labels/mitochondria"]
+    "vnc": ["raw", "labels/mitochondria"],
+    "nuc_mm_mouse": ["raw", "labels"],
+    "nuc_mm_zebrafish": ["raw", "labels"],
+    "asem_mito": ["volumes/raw", "volumes/labels/mito"],
 }
 
 
@@ -117,7 +123,7 @@ def _download_benchmark_datasets(path, dataset_choice):
         dataset_choice: The choice of dataset, expects the lower case name for the dataset.
 
     Returns:
-        List of choice of dataset(s).
+        Newly downloaded paths for each selected dataset.
     """
     available_datasets = {
         # Light Microscopy datasets
@@ -247,13 +253,17 @@ def _download_benchmark_datasets(path, dataset_choice):
         if not isinstance(dataset_choice, list):
             dataset_choice = [dataset_choice]
 
+    downloads = {}
     for choice in dataset_choice:
         if choice in available_datasets:
+            folder = Path(path) / choice
+            existing = set(folder.glob("*"))
             available_datasets[choice]()
+            downloads[choice] = set(folder.glob("*")) - existing
         else:
             raise ValueError(f"'{choice}' is not a supported choice of dataset.")
 
-    return dataset_choice
+    return downloads
 
 
 def _extract_slices_from_dataset(path, dataset_choice, crops_per_input=10):
@@ -321,7 +331,8 @@ def _extract_slices_from_dataset(path, dataset_choice, crops_per_input=10):
             path=os.path.join(os.path.dirname(path), "mitolab"), dataset_id=7
         )[:2],
 
-        # 3d: out-of-domain"lucchi": lambda: datasets.lucchi.get_lucchi_paths(path=path, split="test"),
+        # 3d: out-of-domain
+        "lucchi": lambda: datasets.lucchi.get_lucchi_paths(path=path, split="test"),
         "platynereis_cilia": lambda: datasets.platynereis.get_platynereis_paths(path, sample_ids=None, name="cilia"),
         "uro_cell": lambda: datasets.uro_cell.get_uro_cell_paths(path=path, target="mito"),
         "vnc": lambda: datasets.vnc.get_vnc_mito_paths(path=path),
@@ -659,11 +670,12 @@ def _run_interactive_segmentation_per_dataset(
                 interactive_seg_mode=prompt_choice,
                 min_size=10,
             )
-            results.append(per_vol_result)
+            results.append(pd.DataFrame([per_vol_result]))
 
-        results = pd.concat(results)
-        results = results.groupby(results.index).mean()
-        results.to_csv(save_path)
+        if results:
+            results = pd.concat(results)
+            results = results.groupby(results.index).mean()
+            results.to_csv(save_path)
 
 
 def _run_benchmark_evaluation_series(
@@ -702,43 +714,35 @@ def _run_benchmark_evaluation_series(
         _run_interactive_segmentation_per_dataset(prompt_choice="points", use_masks=True, **seg_kwargs)
 
 
-def _clear_cached_items(retain, path, output_folder):
-    import shutil
-    from pathlib import Path
+def _cache_paths_to_remove(retain, path, output_folder, downloads):
+    """Only schedule new downloads and cache directories absent before evaluation."""
+    retain = set(retain or [])
+    output = Path(output_folder).resolve()
+    paths = set()
+    for ndim in (2, 3):
+        if "crops" not in retain:
+            paths.add(Path(path) / f"roi_{ndim}d")
+        if "automatic" not in retain:
+            paths.update(output / f"{mode}_{ndim}d" for mode in ("amg", "ais", "apg"))
+        if "interactive" not in retain:
+            paths.add(output / f"interactive_segmentation_{ndim}d")
 
-    REMOVE_LIST = ["data", "crops", "automatic", "interactive"]
-    if retain is None:
-        remove_list = REMOVE_LIST
-    else:
-        assert isinstance(retain, list)
-        remove_list = set(REMOVE_LIST) - set(retain)
+    paths = {item for item in paths if not item.exists() and not item.is_symlink()}
+    if "data" not in retain:
+        paths.update(downloads)
+    results = (output / "results").resolve()
+    protected = {results, *results.parents, output, *output.parents}
+    return [item for item in paths if item.resolve() not in protected]
 
-    paths = []
-    # Stage 1: Remove inputs.
-    if "data" in remove_list or "crops" in remove_list:
-        all_paths = glob(os.path.join(path, "*"))
 
-        # In case we want to remove both data and crops, we remove the data folder entirely.
-        if "data" in remove_list and "crops" in remove_list:
-            paths.extend(all_paths)
-            return
-
-        # Next, we verify whether the we only remove either of data or crops.
-        for curr_path in all_paths:
-            if os.path.basename(curr_path).startswith("roi") and "crops" in remove_list:
-                paths.append(curr_path)
-            elif "data" in remove_list:
-                paths.append(curr_path)
-
-    # Stage 2: Remove predictions
-    if "automatic" in remove_list:
-        paths.extend(glob(os.path.join(output_folder, "amg_*")))
-        paths.extend(glob(os.path.join(output_folder, "ais_*")))
-
-    if "interactive" in remove_list:
-        paths.extend(glob(os.path.join(output_folder, "interactive_segmentation_*")))
-
-    [shutil.rmtree(_path) if Path(_path).is_dir() else os.remove(_path) for _path in paths]
+def _clear_cached_items(paths):
+    for item in paths:
+        if item.is_symlink():
+            continue
+        if item.is_dir():
+            shutil.rmtree(item)
+        elif item.is_file():
+            item.unlink()
 
 
 def run_benchmark_evaluations(
@@ -762,7 +766,7 @@ def run_benchmark_evaluations(
         checkpoint_path: The checkpoint path
         segmentation_mode: The segmentation mode. One of 'amg', 'ais', or 'apg'.
         retain: Whether to retain certain parts of the benchmark runs.
-            By default, removes everything besides quantitative results.
+            By default, removes newly created downloads, crops and predictions while keeping quantitative results.
             There is the choice to retain 'data', 'crops', 'automatic', or 'interactive'.
         evaluation_methods: The choice of evaluation methods.
             By default, runs 'all' evaluation methods (i.e. both 'automatic' or 'interactive').
@@ -775,14 +779,15 @@ def run_benchmark_evaluations(
         device = util._get_default_device()
 
         # Ensure if all the datasets have been installed by default.
-        dataset_choice = _download_benchmark_datasets(path=input_folder, dataset_choice=dataset_choice)
+        downloads = _download_benchmark_datasets(path=input_folder, dataset_choice=dataset_choice)
 
-        for choice in dataset_choice:
-            output_folder = os.path.join(output_folder, choice)
-            result_dir = os.path.join(output_folder, "results")
+        for choice, downloaded_paths in downloads.items():
+            dataset_output_folder = os.path.join(output_folder, choice) if output_folder is not None else choice
+            result_dir = os.path.join(dataset_output_folder, "results")
             os.makedirs(result_dir, exist_ok=True)
 
             data_path = os.path.join(input_folder, choice)
+            cleanup = _cache_paths_to_remove(retain, data_path, dataset_output_folder, downloaded_paths)
 
             # Extrapolate desired set from the datasets:
             # a. for 2d datasets - 2d patches with the most number of labels present
@@ -796,7 +801,7 @@ def run_benchmark_evaluations(
                 image_paths=image_paths,
                 gt_paths=gt_paths,
                 model_type=model_type,
-                output_folder=output_folder,
+                output_folder=dataset_output_folder,
                 ndim=ndim,
                 device=device,
                 checkpoint_path=checkpoint_path,
@@ -811,7 +816,7 @@ def run_benchmark_evaluations(
                     image_paths=image_paths,
                     gt_paths=gt_paths,
                     model_type=model_type,
-                    output_folder=output_folder,
+                    output_folder=dataset_output_folder,
                     ndim=2,
                     device=device,
                     checkpoint_path=checkpoint_path,
@@ -819,7 +824,7 @@ def run_benchmark_evaluations(
                     evaluation_methods=evaluation_methods,
                 )
 
-            _clear_cached_items(retain=retain, path=data_path, output_folder=output_folder)
+            _clear_cached_items(cleanup)
 
     diff = time.time() - start
     hours, rest = divmod(diff, 3600)
@@ -886,7 +891,7 @@ def main(argv=None):
         model_type=args.model_type,
         output_folder=args.output_folder,
         checkpoint_path=args.checkpoint_path,
-        segmentation_mode=args.segmentation_mode,
+        segmentation_mode="amg" if args.amg else None,
         retain=args.retain,
         evaluation_methods=args.evaluate,
         ignore_warnings=True,

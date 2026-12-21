@@ -138,10 +138,11 @@ def automatic_tracking(
     # Otherwise we assume it is a numpy array like object.
     image_data = util.load_image_data(input_path, key) if isinstance(input_path, (str, os.PathLike)) else input_path
 
-    if (image_data.ndim != 3) and (image_data.ndim != 4 and image_data.shape[-1] != 3):
+    if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
         raise ValueError(f"The inputs does not match the shape expectation of 3d inputs: {image_data.shape}")
 
-    gap_closing, min_time_extent = generate_kwargs.get("gap_closing"), generate_kwargs.get("min_time_extent")
+    gap_closing = generate_kwargs.pop("gap_closing", None)
+    min_time_extent = generate_kwargs.pop("min_time_extent", None)
     segmentation, lineage, image_embeddings = automatic_tracking_implementation(
         image_data,
         predictor,
@@ -237,7 +238,7 @@ def automatic_instance_segmentation(
         mask = util.load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
 
     if ndim == 2:
-        if (image_data.ndim != 2) and (image_data.ndim != 3 and image_data.shape[-1] != 3):
+        if (image_data.ndim != 2) and (image_data.ndim != 3 or image_data.shape[-1] != 3):
             raise ValueError(f"The inputs does not match the shape expectation of 2d inputs: {image_data.shape}")
 
         # Precompute the image embeddings.
@@ -268,7 +269,7 @@ def automatic_instance_segmentation(
         instances = segmenter.generate(**generate_kwargs)
 
     else:
-        if (image_data.ndim != 3) and (image_data.ndim != 4 and image_data.shape[-1] != 3):
+        if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
             raise ValueError(f"The inputs does not match the shape expectation of 3d inputs: {image_data.shape}")
         if mask is not None:
             raise NotImplementedError

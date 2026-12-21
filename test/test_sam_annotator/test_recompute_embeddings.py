@@ -12,12 +12,14 @@ from micro_sam.sam_annotator import _widgets
 from micro_sam.sam_annotator.annotator import Annotator
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import PixelClassifier
+from micro_sam.sam_annotator.object_classifier import ObjectClassifier
 from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
 
 pytestmark = [
     pytest.mark.gui,
     pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows."),
 ]
+annotation_layers = ["prompts", "point_prompts", "current_object", "auto_segmentation", "committed_objects"]
 
 
 def _fake_initialize_predictor(self, image_data, model_type, ndim, **kwargs):
@@ -67,6 +69,53 @@ def test_recompute_same_image_keeps_annotations(make_napari_viewer_proxy, fake_c
     embeddings.run_button.click()
     wait_for_job()
     assert _is_annotated(viewer)
+    viewer.close()
+
+
+@pytest.mark.parametrize("shape", [(64, 64), (4, 64, 64)])
+@pytest.mark.parametrize("missing", annotation_layers)
+def test_restore_layer(make_napari_viewer_proxy, fake_compute, wait_for_job, missing, shape):
+    viewer = make_napari_viewer_proxy()
+    annotator, embeddings = _segmentation_annotator(viewer, wait_for_job, shape)
+    viewer.layers["current_object"].data[..., 22:26, 22:26] = 1
+    viewer.layers["auto_segmentation"].data[..., 40:48, 40:48] = 1
+    names = ("committed_objects", "current_object", "auto_segmentation", "point_prompts")
+    saved = {name: viewer.layers[name].data.copy() for name in names if name != missing}
+    del viewer.layers[missing]
+    embeddings()
+    wait_for_job()
+    assert missing in viewer.layers
+    for name, data in saved.items():
+        np.testing.assert_array_equal(viewer.layers[name].data, data)
+    if missing in ("prompts", "point_prompts"):
+        layer = viewer.layers[missing]
+        keys = {str(key): callback for key, callback in layer.keymap.items()}
+        assert "S" in keys
+        keys["T"](layer)
+        assert annotator._prompt_widget[0].value == "negative"
+        annotator._prompt_widget[0].value = "positive"
+        assert layer.current_properties["label"][0] == "positive"
+        prefix = [0] * (len(shape) - 2)
+        viewer.layers["point_prompts"].add([prefix + [25, 25]])
+        viewer.layers["prompts"].add_paths(np.array([prefix + [22, 22], prefix + [25, 25]]))
+        assert not annotator._widgets["interactive"].batched_checkbox.isEnabled()
+        annotator._widgets["commit"](viewer)
+        committed = viewer.layers["committed_objects"].data
+        assert (committed[..., 10:20, 10:20] == 1).all()
+        assert (committed[..., 22:26, 22:26] == 2).all()
+    viewer.close()
+
+
+def test_missing_prompt_new_image_resets_annotations(make_napari_viewer_proxy, fake_compute, wait_for_job):
+    viewer = make_napari_viewer_proxy()
+    _, embeddings = _segmentation_annotator(viewer, wait_for_job)
+    del viewer.layers["prompts"]
+    viewer.layers["image"].data = _image(seed=1)
+    embeddings()
+    wait_for_job()
+    assert "prompts" in viewer.layers
+    assert not viewer.layers["committed_objects"].data.any()
+    assert len(viewer.layers["point_prompts"].data) == 0
     viewer.close()
 
 
@@ -131,7 +180,8 @@ def test_recompute_drops_cached_volume_segmentation(make_napari_viewer_proxy, fa
     viewer.close()
 
 
-def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, fake_compute, wait_for_job):
+@pytest.mark.parametrize("missing", [None, *annotation_layers])
+def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, fake_compute, wait_for_job, missing):
     viewer = make_napari_viewer_proxy()
     viewer.add_image(_image((4, 64, 64)), name="timeseries")
     annotator = AnnotatorTracking(viewer)
@@ -141,20 +191,41 @@ def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, fake_compute
     _annotate(viewer)
 
     state = AnnotatorState()
-    state.current_track_id = 2
     state.lineage = {1: [2, 3], 2: [], 3: []}
+    _, state_menu, track_menu = annotator._tracking_widget
+    track_menu.choices = ["1", "2", "3"]
+    track_menu.value = "2"
+    state_menu.value = "division"
     state.committed_lineages = [{1: []}]
+    if missing:
+        del viewer.layers[missing]
 
     embeddings()
     wait_for_job()
-    assert _is_annotated(viewer)
+    if missing:
+        assert missing in viewer.layers
+    if missing != "committed_objects":
+        assert viewer.layers["committed_objects"].data.max() == 1
+    if missing != "point_prompts":
+        assert len(viewer.layers["point_prompts"].data) == 1
     assert state.current_track_id == 2
     assert state.lineage == {1: [2, 3], 2: [], 3: []}
     assert state.committed_lineages == [{1: []}]
+    if missing in ("prompts", "point_prompts"):
+        layer = viewer.layers[missing]
+        assert layer.current_properties["track_id"][0] == "2"
+        assert layer.current_properties["state"][0] == "division"
+        keys = {str(key): callback for key, callback in layer.keymap.items()}
+        assert "S" in keys
+        keys["T"](layer)
+        assert layer.current_properties["label"][0] == "negative"
+        annotator._tracking_widget[0].value = "positive"
+        assert layer.current_properties["label"][0] == "positive"
     viewer.close()
 
 
-def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_compute, wait_for_job):
+@pytest.mark.parametrize("remove_prediction", [False, True])
+def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_compute, wait_for_job, remove_prediction):
     viewer = make_napari_viewer_proxy()
     viewer.add_image(_image(), name="image")
     annotator = PixelClassifier(viewer)
@@ -167,16 +238,43 @@ def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_com
     viewer.layers["annotations"].data = scribbles
     state = AnnotatorState()
     state.pixel_features = np.zeros((1,))
-    state.pixel_rf = object()
+    state.pixel_rf = SimpleNamespace(classes_=np.array([1]))
     annotator._trained_annotations = (scribbles.copy(), annotator._training_settings())
+    if remove_prediction:
+        del viewer.layers["prediction"]
 
     embeddings()
     wait_for_job()
+    assert "prediction" in viewer.layers
     np.testing.assert_array_equal(viewer.layers["annotations"].data, scribbles)
     # The features and the classifier come from the old embeddings, so they are discarded.
     assert state.pixel_features is None
     assert state.pixel_rf is None
     assert annotator.is_prediction_stale()
+    viewer.close()
+
+
+@pytest.mark.parametrize("tool", [PixelClassifier, ObjectClassifier])
+@pytest.mark.parametrize("shape", [(64, 64), (4, 64, 64)])
+@pytest.mark.parametrize("missing", ["annotations", "prediction"])
+def test_restore_classifier_layer(make_napari_viewer_proxy, fake_compute, wait_for_job, tool, shape, missing):
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(_image(shape), name="image")
+    annotator = tool(viewer)
+    embeddings = annotator._embedding_widget
+    embeddings()
+    wait_for_job()
+    kept = "prediction" if missing == "annotations" else "annotations"
+    expected = np.zeros(shape, dtype="uint32")
+    expected[..., 10:15, 10:15] = 1
+    viewer.layers[kept].data = expected.copy()
+    del viewer.layers[missing]
+    embeddings()
+    wait_for_job()
+    np.testing.assert_array_equal(viewer.layers[kept].data, expected)
+    assert viewer.layers[missing].data.shape == shape
+    annotator._select_class(2)
+    assert viewer.layers["annotations"].selected_label == 2
     viewer.close()
 
 

@@ -445,10 +445,9 @@ def model_comparison(
 #
 
 
-def _check_group(g, show_points):
+def _check_group(g, image, show_points):
     import napari
 
-    image = g["image"][:]
     gt = g["gt_mask"][:]
     if show_points:
         m1 = g["points/mask1"][:]
@@ -484,7 +483,8 @@ def model_comparison_with_napari(output_folder: Union[str, os.PathLike], show_po
     for path in files:
         print("Comparing models in", path)
         with h5py.File(path, "r") as f:
+            image = f["image"][:]
             for name, g in f.items():
                 if name == "image":
                     continue
-                _check_group(g, show_points=show_points)
+                _check_group(g, image, show_points=show_points)

@@ -538,8 +538,8 @@ def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init
     features.attrs["tile_shape"] = tile_shape
     features.attrs["halo"] = halo
 
-    n_batches = int(np.ceil(n_tiles / batch_size))
     if mask is None:
+        n_batches = int(np.ceil(n_tiles / batch_size))
         tile_ids_for_batches = [
             range(batch_id * batch_size, min((batch_id + 1) * batch_size, n_tiles))
             for batch_id in range(n_batches)
@@ -548,10 +548,12 @@ def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init
     else:
         tiles_in_mask = _get_tiles_in_mask(mask, tiling, halo)
         pbar_init(len(tiles_in_mask), "Compute Image Embeddings 2D tiled with mask")
-        tile_ids_for_batches = np.array_split(tiles_in_mask, n_batches)
-        assert len(tile_ids_for_batches) == n_batches
+        n_batches = int(np.ceil(len(tiles_in_mask) / batch_size))
+        tile_ids_for_batches = np.array_split(tiles_in_mask, n_batches) if n_batches > 0 else []
 
     for tile_ids in tile_ids_for_batches:
+        if len(tile_ids) == 0:
+            continue
         batched_images = []
         for tile_id in tile_ids:
             tile = tiling.get_block_with_halo(tile_id, list(halo))
@@ -748,6 +750,8 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
     n_slices = input_.shape[0]
     pbar_init(n_slices, "Compute Image Embeddings 3D")
     n_batches = int(np.ceil(n_slices / batch_size))
+    original_sizes = None
+    input_sizes = None
 
     for batch_id in range(n_batches):
         z_start = batch_id * batch_size
@@ -762,6 +766,9 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
             batched_images.append(tile_input)
             batched_z.append(z)
 
+        if not batched_images:
+            continue
+
         batched_embeddings, original_sizes, input_sizes = _compute_embeddings_batched(predictor, batched_images)
 
         for z, embedding in zip(batched_z, batched_embeddings):
@@ -772,16 +779,25 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
                 features.append(embedding.unsqueeze(0))
             pbar_update(1)
 
+    if original_sizes is None or input_sizes is None:
+        original_size = list(input_.shape[1:3])
+        input_size = list(predictor.transform.get_preprocess_shape(
+            original_size[0], original_size[1], predictor.transform.target_length
+        ))
+    else:
+        original_size = original_sizes[-1]
+        input_size = input_sizes[-1]
+
     if save_features:
         _write_embedding_signature(
             f, input_, predictor, tile_shape=None, halo=None,
-            input_size=input_sizes[-1], original_size=original_sizes[-1],
+            input_size=input_size, original_size=original_size,
         )
     else:
         # Concatenate across the z axis.
         features = torch.cat(features).cpu().numpy()
 
-    image_embeddings = {"features": features, "input_size": input_sizes[-1], "original_size": original_sizes[-1]}
+    image_embeddings = {"features": features, "input_size": input_size, "original_size": original_size}
     return image_embeddings
 
 

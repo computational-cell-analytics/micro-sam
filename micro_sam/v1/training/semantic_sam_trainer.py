@@ -173,6 +173,6 @@ class SemanticMapsSamTrainer(SemanticSamTrainer):
         target = y.to(self.device, non_blocking=True)
 
         # Compute loss for the predictions
-        net_loss = self.loss(target, masks)
+        net_loss = self.loss(masks, target)
 
         return net_loss

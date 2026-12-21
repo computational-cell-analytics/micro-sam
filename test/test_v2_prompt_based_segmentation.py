@@ -414,6 +414,19 @@ def test_tiled_mask_prompt_skips_tiles_without_mask_pixels():
     assert np.array_equal(segmenter._segmenters[(3, 0)].mask, mask[6:, 6:])
 
 
+def test_tiled_segment_slice_skips_absent_masks():
+    class MaskTile:
+        def segment_slice(self, frame_idx, masks, **kwargs):
+            mask, = masks
+            return mask
+
+    segmenter = make_tiled_segmenter(tile_segmenter=MaskTile)
+    segmenter.extend_over_tiles = False
+    segmenter.map_tiles = lambda tiles, predict: [(tile, predict(tile)) for tile in tiles]
+    mask = np.eye(16, dtype=bool)
+    np.testing.assert_array_equal(segmenter.segment_slice(0, masks=[None, mask]), mask)
+
+
 class PromptedTile:
     """A tile whose object 1 reaches into the inner block of its right neighbour on every slice."""
 

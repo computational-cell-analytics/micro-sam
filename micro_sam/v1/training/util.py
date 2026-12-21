@@ -169,7 +169,7 @@ class ConvertToSamInputs:
         box_distortion_factor: Optional[float] = None,
     ) -> None:
         self.dilation_strength = dilation_strength
-        self.transform = identity if transform is None else transform
+        self.transform = transform
         self.box_distortion_factor = box_distortion_factor
 
     def _distort_boxes(self, bbox_coordinates, shape):
@@ -345,7 +345,7 @@ class ResizeLabelTrafo:
         labels = distance_trafo(labels)
 
         # choosing H and W from labels (4, H, W), from above dist trafo outputs
-        tmp_ddim = (self.desired_shape[0] - labels.shape[1], self.desired_shape[0] - labels.shape[2])
+        tmp_ddim = (self.desired_shape[0] - labels.shape[1], self.desired_shape[1] - labels.shape[2])
         ddim = (tmp_ddim[0] / 2, tmp_ddim[1] / 2)
         labels = np.pad(
             labels,

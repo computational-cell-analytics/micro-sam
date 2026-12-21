@@ -155,7 +155,7 @@ def export_onnx_model(
     )
 
     if gelu_approximate:
-        for n, m in onnx_model.named_modules:
+        for n, m in onnx_model.named_modules():
             if isinstance(m, torch.nn.GELU):
                 m.approximate = "tanh"
 

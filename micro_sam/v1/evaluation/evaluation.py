@@ -232,12 +232,16 @@ def main(argv=None):
     # Check whether output path is a csv or not, if passed.
     output_path = args.output_path
     if output_path is not None:
-        if not os.path.isfile(output_path):  # If it is a directory, store this in "<OUTPUT_PATH>/results.csv"
+        if os.path.isdir(output_path) or not Path(output_path).suffix:
             os.makedirs(output_path, exist_ok=True)
             output_path = os.path.join(output_path, "results.csv")
+        else:
+            parent = os.path.dirname(output_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
 
-        if not output_path.endswith(".csv"):  # If it is a filepath missing extension / with a different extension.
-            output_path = str(Path(output_path).with_suffix(".csv"))  # Limit supports to csv files for now.
+        if not output_path.endswith(".csv"):
+            output_path = str(Path(output_path).with_suffix(".csv"))
 
     # Run evaluation on labels and predictions.
     results = run_evaluation(
