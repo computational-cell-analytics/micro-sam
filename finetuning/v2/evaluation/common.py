@@ -3302,8 +3302,9 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
 
     The function runs the image encoder and the decoder through the library
     (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the
-    evaluation: an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
-    always tiled. This differs from the defaults of the library (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
+    evaluation: an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D,
+    and a volume is always tiled. This differs from the defaults of the library
+    (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
 
     Args:
         model: The segmenter with the SAM2 model and the decoder, from `load_unisam2_model`.
