@@ -26,6 +26,9 @@ contributions:
     - id: micro_sam.sample_data_segmentation
       python_name: micro_sam.sample_data:sample_data_segmentation
       title: Load segmentation sample data from micro_sam plugin
+    - id: micro_sam.sample_data_histopathology
+      python_name: micro_sam.sample_data:sample_data_histopathology
+      title: Load histopathology sample data from micro_sam plugin
 
     # Commands for plugins.
     - id: micro_sam.annotator
@@ -69,6 +72,9 @@ contributions:
     - command: micro_sam.sample_data_segmentation
       display_name: Segmentation sample dataset
       key: micro_sam-segmentation
+    - command: micro_sam.sample_data_histopathology
+      display_name: Histopathology 2d example data
+      key: micro_sam-histopathology
 
   widgets:
     # napari names the dock widget '<display_name> (<the plugin display_name above>)', which is also the

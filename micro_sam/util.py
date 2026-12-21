@@ -1167,16 +1167,13 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
         if "https://dl.fbaipublicfiles.com/segment_anything/" in model_path:  # Valid v1 SAM models.
             sam1_display.append(model_name)
-
-        if "https://owncloud.gwdg.de/" in model_path:  # Our own hosted models (in their v1 mode quite often)
-            if model_name == "vit_t":  # MobileSAM model.
-                sam1_display.append(model_name)
-            else:
-                sam1_display.append(f"{model_name} (v1)")
-
         # The models hosted on BioImageIO. The URL does not encode the upload version.
-        if model_name in bioimageio_versions:
+        elif model_name in bioimageio_versions:
             sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
+        elif model_name == "vit_t":  # MobileSAM model.
+            sam1_display.append(model_name)
+        else:  # Our own hosted models (in their v1 mode quite often).
+            sam1_display.append(f"{model_name} (v1)")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)

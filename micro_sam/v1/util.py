@@ -78,7 +78,7 @@ def models():
         "vit_l_histopathology_decoder": "xxh128:46aab7765d4400e039772d5a50b55c04",
         "vit_h_histopathology_decoder": "xxh128:3ed9f87e46ad5e16935bd8d722c8dc47",
         # Medical Imaging models:
-        "vit_b_medical_imaging_decoder": "xxh128:9e498b12f526f119b96c88be76e3b2ed",
+        "vit_b_medical_imaging_decoder": "xxh128:e4991d958cb41afd75fcf4e2c6309186",
     }
     registry = {**encoder_registry, **decoder_registry}
 
@@ -88,17 +88,17 @@ def models():
         "vit_l": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth",
         "vit_h": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth",
         "vit_b": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
-        "vit_t": "https://owncloud.gwdg.de/index.php/s/TuDzuwVDHd1ZDnQ/download",
+        "vit_t": "https://raw.githubusercontent.com/ChaoningZhang/MobileSAM/a509aac54fdd7af59f843135f2f7cee307283c88/weights/mobile_sam.pt",  # noqa
         "vit_l_lm": "https://hypha.aicell.io/bioimage-io/artifacts/idealistic-rat/files/vit_l.pt?version=v2",
         "vit_b_lm": "https://hypha.aicell.io/bioimage-io/artifacts/diplomatic-bug/files/vit_b.pt?version=v2",
         "vit_t_lm": "https://hypha.aicell.io/bioimage-io/artifacts/faithful-chicken/files/vit_t.pt?version=v2",
         "vit_l_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l.pt?version=v2",
         "vit_b_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b.pt?version=v2",
         "vit_t_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t.pt?version=v2",
-        "vit_b_histopathology": "https://owncloud.gwdg.de/index.php/s/sBB4H8CTmIoBZsQ/download",
-        "vit_l_histopathology": "https://owncloud.gwdg.de/index.php/s/IZgnn1cpBq2PHod/download",
-        "vit_h_histopathology": "https://owncloud.gwdg.de/index.php/s/L7AcvVz7DoWJ2RZ/download",
-        "vit_b_medical_imaging": "https://owncloud.gwdg.de/index.php/s/f5Ol4FrjPQWfjUF/download",
+        "vit_b_histopathology": "https://uni-goettingen.files.academiccloud.de/s/WJDBt9dHEPQKPPB/download",
+        "vit_l_histopathology": "https://uni-goettingen.files.academiccloud.de/s/b63aeFDF8FR2JHJ/download",
+        "vit_h_histopathology": "https://uni-goettingen.files.academiccloud.de/s/NdzkTLTBAWYeZZ7/download",
+        "vit_b_medical_imaging": "https://uni-goettingen.files.academiccloud.de/s/EbTpdEXXmGErYAF/download",
     }
 
     decoder_urls = {
@@ -108,10 +108,10 @@ def models():
         "vit_l_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l_decoder.pt?version=v2",  # noqa
         "vit_b_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b_decoder.pt?version=v2",  # noqa
         "vit_t_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t_decoder.pt?version=v2",  # noqa
-        "vit_b_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/KO9AWqynI7SFOBj/download",
-        "vit_l_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/oIs6VSmkOp7XrKF/download",
-        "vit_h_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/1qAKxy5H0jgwZvM/download",
-        "vit_b_medical_imaging_decoder": "https://owncloud.gwdg.de/index.php/s/ahd3ZhZl2e0RIwz/download",
+        "vit_b_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/dLoKGEK3HeaHdts/download",
+        "vit_l_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/qqSERHc8yy4kEDk/download",
+        "vit_h_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/eb9Z75zxpAebLCZ/download",
+        "vit_b_medical_imaging_decoder": "https://uni-goettingen.files.academiccloud.de/s/EXkRz7AjWEXpRMq/download",
     }
     urls = {**encoder_urls, **decoder_urls}
 
