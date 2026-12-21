@@ -27,8 +27,8 @@ from micro_sam.v1.evaluation.inference import (
     _get_batched_prompts, _get_batched_iterative_prompts, _save_segmentation,
 )
 from micro_sam.v2.util import (
-    _get_device, configure_image_predictor, encode_image, get_sam2_image_predictor, get_sam2_model,
-    precompute_image_embeddings,
+    _get_device, configure_image_predictor, default_norm_percentiles, encode_image, get_sam2_image_predictor,
+    get_sam2_model, precompute_image_embeddings,
 )
 
 
@@ -100,7 +100,7 @@ def run_amg(
             image = open_file(image_path)[image_key][:]
 
         if ensure_8bit:
-            image = to_image(image)
+            image = to_image(image, default_norm_percentiles(model_type))
         elif image.ndim == 2:  # Convert single channel images to RGB images.
             image = np.stack([image] * 3, axis=-1)
 
@@ -375,7 +375,7 @@ def run_interactive_segmentation_2d(
             image = open_file(image_path)[image_key][:]
 
         if ensure_8bit:
-            image = to_image(image)
+            image = to_image(image, default_norm_percentiles(model_type))
         elif image.ndim == 2:
             image = np.stack([image] * 3, axis=-1)
 

@@ -249,6 +249,17 @@ DEFAULT_POSTPROCESSING = {
     },
 }
 
+# The (lower, upper) percentiles that the input of a model is normalized between, per model family, see
+# `micro_sam.v2.util.default_norm_percentiles`. A model uses them for everything: the embeddings and with them
+# interactive segmentation, tracking and classification, and automatic segmentation. The parameter searches for
+# DEFAULT_POSTPROCESSING ran with these percentiles. A model without an entry, e.g. a SAM2 backbone, uses the
+# 2nd and 98th percentile of the training.
+DEFAULT_NORM_PERCENTILES = {
+    "cells": (1.0, 99.5),
+    "em_mito": (2.0, 98.0),
+    "em_nuclei": (0.0, 98.0),
+}
+
 # Defaults per model family and backbone from the 2026-10 parameter searches, see
 # `micro_sam.v2.automatic_prompt_generation.default_prompt_generation`.
 DEFAULT_PROMPT_GENERATION_PARAMETERS = {

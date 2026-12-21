@@ -28,7 +28,9 @@ from .transforms.resize import get_preprocess_shape
 from .util import (
     DECODER_OUTPUT_CHANNELS, Devices, autocast, clamp_z_blocking, recommend_batch_size, to_float32, _free_memory_gib,
 )
-from .normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, to_image
+from .normalization import (
+    IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, resolve_percentiles, to_image,
+)
 
 
 STOP = object()
@@ -66,6 +68,7 @@ def _normalization_sample_slices(n_slices: int) -> np.ndarray:
 
 def _volume_normalization_bounds(
     input_: np.ndarray, update_progress: Optional[Callable] = None,
+    percentiles: Optional[Tuple[float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Percentile bounds from a sample of z slices spanning the whole volume.
 
@@ -76,7 +79,10 @@ def _volume_normalization_bounds(
     Args:
         input_: The volume.
         update_progress: The callback for the progress. It gets the number of new sampled slices.
+        percentiles: The (lower, upper) percentiles of the model, see `micro_sam.v2.util.model_norm_percentiles`.
+            By default the 2nd and 98th percentile of the training.
     """
+    percentiles = resolve_percentiles(percentiles) or ()
     slices = _normalization_sample_slices(int(input_.shape[0]))
     pixels_per_slice = int(input_.shape[1]) * int(input_.shape[2])
     in_plane_step = int(np.ceil(np.sqrt(pixels_per_slice * len(slices) / NORMALIZATION_SAMPLE_PIXELS)))
@@ -89,9 +95,9 @@ def _volume_normalization_bounds(
             update_progress(1)
     sample = np.stack(sample)
     if sample.ndim == 4:
-        bounds = compute_percentile_bounds(sample, axis=(0, 1, 2))
+        bounds = compute_percentile_bounds(sample, *percentiles, axis=(0, 1, 2))
         return tuple(bound[0] for bound in bounds)
-    return compute_percentile_bounds(sample)
+    return compute_percentile_bounds(sample, *percentiles)
 
 
 class _PipelineAborted(Exception):
@@ -1323,10 +1329,15 @@ def _compute_tiled_2d(
         num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
     feature_sizes = predictor._bb_feat_sizes
 
+    from micro_sam.v2.util import model_norm_percentiles
+    norm_percentiles = model_norm_percentiles(predictor)
+
     def load_tile(tile_id):
         # The encoder gets the tile in its full size. Each tile is normalized with its own percentiles.
         outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
-        return _tile_item(np.asarray(input_[outer]), padding, lambda tile: predictor._transforms(to_image(tile)))
+        return _tile_item(
+            np.asarray(input_[outer]), padding, lambda tile: predictor._transforms(to_image(tile, norm_percentiles)),
+        )
 
     forward = partial(_forward_image_batch, feature_sizes=feature_sizes)
 
@@ -1667,7 +1678,8 @@ def _compute_3d(
     # Computed once over the whole volume, so every slice normalizes against the same statistics
     # instead of each one estimating its own percentiles.
     if norm_bounds is None:
-        norm_bounds = _volume_normalization_bounds(input_)
+        from micro_sam.v2.util import model_norm_percentiles
+        norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     in_memory = store and save_path is None
     if in_memory:
@@ -1855,7 +1867,8 @@ def _compute_tiled_3d(
     # Computed once over the whole volume, so every tile normalizes against the same statistics
     # instead of each one estimating its own percentiles from its own, smaller crop.
     if norm_bounds is None:
-        norm_bounds = _volume_normalization_bounds(input_)
+        from micro_sam.v2.util import model_norm_percentiles
+        norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
     if target is not None:

@@ -14,6 +14,8 @@ IMAGE_PREPROCESSING = "percentile_2_98_per_channel_uint8_v3"
 # the percentiles once over the whole volume instead of once per slice or tile crop. v4 pads each tile by
 # reflection to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
 VIDEO_PREPROCESSING = "percentile_2_98_per_channel_torch_resize_v4"
+# The (lower, upper) percentiles of the training.
+DEFAULT_PERCENTILES = (2.0, 98.0)
 
 
 def compute_percentile_bounds(
@@ -106,7 +108,41 @@ def normalize_raw(
     return normalized.astype(output_dtype, copy=False)
 
 
-def to_image(image: np.ndarray) -> np.ndarray:
+def resolve_percentiles(percentiles: Optional[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+    """Check the percentiles of a normalization. The percentiles of the training are returned as None.
+
+    Args:
+        percentiles: The (lower, upper) percentiles, or None for the percentiles of the training.
+
+    Returns:
+        The percentiles as floats. None for the percentiles of the training (2nd and 98th).
+
+    Raises:
+        ValueError: If the percentiles are not two increasing values between 0 and 100.
+    """
+    if percentiles is None:
+        return None
+    if len(percentiles) != 2 or not 0 <= percentiles[0] < percentiles[1] <= 100:
+        raise ValueError(f"Expected (lower, upper) percentiles with 0 <= lower < upper <= 100, got {percentiles}.")
+    percentiles = (float(percentiles[0]), float(percentiles[1]))
+    return None if percentiles == DEFAULT_PERCENTILES else percentiles
+
+
+def preprocessing_tag(tag: str, percentiles: Optional[Tuple[float, float]] = None) -> str:
+    """The preprocessing tag for a normalization between other percentiles than the ones of the training.
+
+    Args:
+        tag: IMAGE_PREPROCESSING or VIDEO_PREPROCESSING.
+        percentiles: The (lower, upper) percentiles, or None for the percentiles of the training.
+
+    Returns:
+        The tag. It is unchanged for the percentiles of the training.
+    """
+    percentiles = resolve_percentiles(percentiles)
+    return tag if percentiles is None else f"{tag}_p{percentiles[0]:g}_{percentiles[1]:g}"
+
+
+def to_image(image: np.ndarray, percentiles: Optional[Tuple[float, float]] = None) -> np.ndarray:
     """Map a 2D or channel-last image to percentile-normalized, channel-last uint8 RGB.
 
     Match the training normalization: map each channel's 2nd and 98th percentiles to 0 and 255,
@@ -114,9 +150,16 @@ def to_image(image: np.ndarray) -> np.ndarray:
 
     Args:
         image: The input image. Either 2D or channel-last with up to three channels.
+        percentiles: The (lower, upper) percentiles to use instead of the 2nd and 98th.
 
     Returns:
         The channel-last uint8 RGB image, with each channel normalized independently.
     """
     from micro_sam.util import _ensure_rgb
-    return normalize_raw(_ensure_rgb(image), axis=(0, 1), output_dtype="uint8")
+    percentiles = resolve_percentiles(percentiles)
+    if percentiles is None:
+        return normalize_raw(_ensure_rgb(image), axis=(0, 1), output_dtype="uint8")
+    return normalize_raw(
+        _ensure_rgb(image), axis=(0, 1), output_dtype="uint8",
+        lower_percentile=percentiles[0], upper_percentile=percentiles[1],
+    )

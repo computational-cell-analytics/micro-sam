@@ -104,9 +104,15 @@ def test_automatic_segmentation_with_decoder_files(checkpoints, image):
     assert len(np.unique(expected)) > 2
 
     for source in ("pair", "joint"):
-        predictor, segmenter = get_predictor_and_segmenter("hvit_t", checkpoint=checkpoints[source], device="cpu")
+        predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, checkpoint=checkpoints[source], device="cpu")
         segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
         assert np.array_equal(segmentation, expected), source
+
+    # The same files as a model without a family: the input is normalized with the percentiles of the training,
+    # not with the ones of the cells models, see `micro_sam.v2.util.default_norm_percentiles`.
+    predictor, segmenter = get_predictor_and_segmenter("hvit_t", checkpoint=checkpoints["pair"], device="cpu")
+    segmentation = automatic_instance_segmentation(predictor, segmenter, image, ndim=2, verbose=False)
+    assert len(np.unique(segmentation)) > 2 and not np.array_equal(segmentation, expected)
 
 
 @pytest.mark.slow
@@ -182,7 +188,7 @@ def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkey
     from micro_sam.util import _get_sam_model, _open_embeddings
     from micro_sam.v2.batched_inference import _volume_normalization_bounds
     from micro_sam.v2.instance_segmentation import get_decoder
-    from micro_sam.v2.util import load_normalization_bounds
+    from micro_sam.v2.util import default_norm_percentiles, load_normalization_bounds
 
     volume = np.stack([image[:128, :128]] * 3)
     save_path = str(tmp_path / "embeddings.zarr")
@@ -192,7 +198,10 @@ def test_precompute_state_stores_the_decoder_predictions(image, tmp_path, monkey
     assert "features" in _open_embeddings(save_path, mode="r")
     assert open_decoder_predictions(save_path).shape == (5, *volume.shape)
     # A later encoder pass can read the normalization bounds of the embeddings.
-    bounds, expected_bounds = load_normalization_bounds(save_path), _volume_normalization_bounds(volume)
+    # They are the bounds for the percentiles of the model.
+    percentiles = default_norm_percentiles(MODEL_TYPE)
+    bounds = load_normalization_bounds(save_path)
+    expected_bounds = _volume_normalization_bounds(volume, percentiles=percentiles)
     assert all(np.array_equal(bound, expected) for bound, expected in zip(bounds, expected_bounds))
 
     # The annotation tools read the predictions with this function. It runs no model for stored predictions.

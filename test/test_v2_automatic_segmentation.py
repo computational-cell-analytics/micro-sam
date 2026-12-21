@@ -625,6 +625,65 @@ def test_automatic_ais_resolves_the_inference_devices(monkeypatch, configured_de
     assert calls["devices"] == expected
 
 
+def test_a_model_normalizes_with_the_percentiles_of_its_family(tmp_path):
+    """The embeddings and the decoder prediction of a model use the percentiles of its family."""
+    from micro_sam._model_settings import DEFAULT_NORM_PERCENTILES
+    from micro_sam.precompute_state import decoder_prediction_signature
+    from micro_sam.util import _open_embeddings
+    from micro_sam.v2.batched_inference import _volume_normalization_bounds
+    from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
+    from micro_sam.v2.util import (
+        _write_normalization_bounds, default_norm_percentiles, load_normalization_bounds, model_norm_percentiles,
+    )
+
+    assert default_norm_percentiles("hvit_t_cells") == (1.0, 99.5)
+    assert default_norm_percentiles("hvit_s_em_nuclei") == (0.0, 98.0)
+    assert default_norm_percentiles("hvit_s_em_mito") == (2.0, 98.0)
+    # A SAM2 backbone without a family keeps the percentiles of the training.
+    assert default_norm_percentiles("hvit_t") is None
+    assert set(DEFAULT_NORM_PERCENTILES) == set(DEFAULT_POSTPROCESSING)
+
+    def model(name):
+        return types.SimpleNamespace(model_name=name, _hash="h")
+
+    # The model, the image predictor around it and the video predictor give the same percentiles.
+    assert model_norm_percentiles(model("hvit_l_cells")) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model=model("hvit_l_cells"))) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model_type="hvit_s_em_nuclei")) == (0.0, 98.0)
+    assert model_norm_percentiles(model("hvit_t")) is None and model_norm_percentiles(object()) is None
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 4000, size=(64, 64)).astype("uint16")
+    assert np.array_equal(to_image(image), to_image(image, (2, 98)))
+    assert not np.array_equal(to_image(image), to_image(image, (1, 99.5)))
+    assert (to_image(image, (0, 98)) == 0).sum() < (to_image(image) == 0).sum()
+    with pytest.raises(ValueError):
+        to_image(image, (98, 2))
+    volume = rng.integers(0, 4000, size=(4, 64, 64)).astype("uint16")
+    default_bounds = _volume_normalization_bounds(volume)
+    bounds = _volume_normalization_bounds(volume, percentiles=(1, 99.5))
+    assert bounds[0] < default_bounds[0] and bounds[1] > default_bounds[1]
+
+    # Stored results are valid only for their percentiles. The training percentiles keep the old policy.
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (2, 98)) == IMAGE_PREPROCESSING
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (1, 99.5)) == IMAGE_PREPROCESSING + "_p1_99.5"
+    signatures = {
+        name: decoder_prediction_signature(image, model(name), object(), 2)["normalization"]
+        for name in ("hvit_t", "hvit_s_em_mito", "hvit_s_cells", "hvit_s_em_nuclei")
+    }
+    assert signatures["hvit_t"] == signatures["hvit_s_em_mito"] == IMAGE_PREPROCESSING
+    assert len(set(signatures.values())) == 3
+
+    # The bounds of embeddings with the percentiles of the training are not used for a cells model.
+    path = str(tmp_path / "embeddings.zarr")
+    f = _open_embeddings(path, mode="a")
+    f.attrs["normalization"] = VIDEO_PREPROCESSING
+    _write_normalization_bounds(f, default_bounds)
+    assert load_normalization_bounds(path) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_em_mito")) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_cells")) is None
+
+
 def test_automatic_ais_reuses_the_tiling_of_stored_predictions(tmp_path, monkeypatch):
     """Without tiling arguments, a later call uses the tiling of the stored predictions and runs no model."""
     from micro_sam.precompute_state import read_decoder_prediction_tiling
