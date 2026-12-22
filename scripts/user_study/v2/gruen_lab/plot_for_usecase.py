@@ -32,9 +32,14 @@ slice of one), the plot runs anywhere:
     python plot_for_usecase.py              # both
     python plot_for_usecase.py render
     python plot_for_usecase.py composition
+    python plot_for_usecase.py render --tall  # with more room between the layers, for Extended Data Figure 5
+
+The tall render is written as '14611_pyramid_tall.png', without the names of its layers. Their positions, the numbers
+of cells and the range of the lengths are in '14611_pyramid_tall.json'.
 """
 import argparse
 import colorsys
+import json
 import os
 import pickle
 import sys
@@ -99,6 +104,8 @@ BLOCK_ZOOM, BLOCK_GAP, BLOCK_TURN = 1.8, 0.85, 20
 # The colors of the length of the cardiomyocytes, from the 1st to the 99th percentile of the tissue. The other cells
 # are gray.
 LENGTH_COLORS = colormaps["viridis"]
+# The settings that are different in the tall render: larger gaps and blocks, and no room for the names.
+TALL = dict(SIZE=1800, ASPECT=0.8, LEFT=0.0, GAP=0.92, BLOCK_ZOOM=2.6, BLOCK_GAP=0.95)
 PALE = "#dcdcdc"
 
 
@@ -271,8 +278,15 @@ def write_names(image, entries):
     return image
 
 
-def render():
-    """Render the large tissue and write the render without and with the names of its layers."""
+def render(tall=False):
+    """Render the large tissue and write the render without and with the names of its layers.
+
+    Args:
+        tall: Whether to make the render with the settings TALL. It is written without the names, but with a json file
+            for them.
+    """
+    if tall:
+        globals().update(TALL)
     os.makedirs(RENDER_OUT, exist_ok=True)
     render_pv.MESH_STEP = 1
     raw, labels, classes = load()
@@ -362,6 +376,17 @@ def render():
     # The names stand to the right of the block of each layer, at half its height.
     places = [pixel_of(plotter, origin + width * across + [0, 0, k * lift + width / 2]) for k in range(4)]
     plotter.close()
+    if tall:
+        path = os.path.join(RENDER_OUT, f"{SAMPLE}_pyramid_tall")
+        image.save(f"{path}.png")
+        info = {
+            "size": image.size, "layers": [[float(v) for v in place] for place in places], "n_cells": n_cells,
+            "lengths": [float(shortest), float(longest)],
+        }
+        with open(f"{path}.json", "w") as f:
+            json.dump(info, f, indent=1)
+        print(f"{path}.png", flush=True)
+        return
     image.save(os.path.join(RENDER_OUT, f"{SAMPLE}_pyramid.png"))
     entries = [
         (places[0], "Image", []),
@@ -484,12 +509,14 @@ def main():
     """Make the render, the plot of the composition or both."""
     parser = argparse.ArgumentParser(description="Make the plots of the Gruen lab tissue for the use-case figure.")
     parser.add_argument("plots", nargs="*", choices=["render", "composition"], help="The plots to make. Default: both.")
-    plots = parser.parse_args(ARGUMENTS).plots or ["render", "composition"]
+    parser.add_argument("--tall", action="store_true", help="Make the tall render, for Extended Data Figure 5.")
+    args = parser.parse_args(ARGUMENTS)
+    plots = args.plots or ["render", "composition"]
     if "composition" in plots:
         plot_style.set_style()
         plot_composition(*volume_shares())
     if "render" in plots:
-        render()
+        render(tall=args.tall)
 
 
 if __name__ == "__main__":
