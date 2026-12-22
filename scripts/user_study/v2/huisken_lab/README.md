@@ -117,6 +117,7 @@ The results are in `<OUT>/nc_ratio/`:
 | `nc_ratio.png` | the N/C ratio and the cell numbers over time |
 | `lineage_tree.png` | the N/C ratio on the lineage |
 | `lineage_cycles.png` | the N/C ratio and the volumes over the cell cycle, colored by generation |
+| `nc_ratio_panels.svg/png` | the paper panels: the pooled cell cycle and mother vs. daughter (of `plot_huisken_nc_ratio_panels_2p5min.py`) |
 
 ```
 python analyze_huisken_nc_ratio_2p5min.py  # the tables and nc_ratio.png; --plot for the filters and the plot only
