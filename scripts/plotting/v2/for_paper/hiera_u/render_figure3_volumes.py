@@ -1,5 +1,5 @@
 """Render the volumes of the automatic qualitative plot of Figure 3 as solid blocks in the studio of Figure 1 and
-Extended Data Figure 3 (light floor and two walls behind the scene, 'plots_for_figure1.d_studio' and 'd_backdrop',
+Extended Data Figure 6 (light floor and two walls behind the scene, 'plots_for_figure1.d_studio' and 'd_backdrop',
 without shadows).
 
 A block is seen with the camera of the renders of the objects of its volume (upright, 'render_planes3d.stand_upright'

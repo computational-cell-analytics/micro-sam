@@ -12,4 +12,7 @@ This directory has the python scripts that make the figures for the `micro-sam2`
 - `plots_for_figure5.py`: Plots for Figure 5.
 - `plots_for_figure6.py`: Plots for Figure 6.
 - `plot_extended_data2.py`: Plots for Extended Data Figure 2, the runtimes of micro-sam2, micro-sam and CellposeSAM. It reads the tables that `finetuning/v2/evaluation/runtime_benchmarking_script.py collect` writes.
-- `plot_extended_data3.py`: Plots for Extended Data Figure 3, the cells and nuclei of the Platynereis time-lapse at four time points.
+- `plot_extended_data5.py`: Plots for Extended Data Figure 5, the Ki-67 index in histopathology (HistAI) and the composition of the heart tissue (Gruen lab). It reads the tables in `hiera_u/user_study/`, in `histopathology/` and `heart-tissue/`.
+- `plot_extended_data6.py`: Plots for Extended Data Figure 6, the Platynereis time-lapse and the EM spheroid with their quantitative results. It reads the tables in `hiera_u/user_study/`, a copy of `results-user-study.zip` without the tables per time point and the plots.
+- `plot_spheroids_lm.py`: The N/C ratio and the volumes of the cells of the three MCF7 spheroids (LM), as a plot of its own.
+- `platynereis_timelapse.py`: The renders and the drawing of panel b of Extended Data Figure 6, the cells and nuclei of the Platynereis time-lapse at four time points.

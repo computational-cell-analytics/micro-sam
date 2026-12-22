@@ -4,16 +4,16 @@ sizes of micro-sam2.
 The figure repeats panels a and c of Figure 2 and panels a and c of Figure 3, on the same datasets, with the four
 Hiera sizes of micro-sam2 (T, S, B, L) and of SAM2. The script writes these plots to
 'figures/extendeddata1/<automatic|interactive>/quantitative':
-- 'automatic_2d' (panel a): the mSA of CellposeSAM and of micro-sam2 (AIS and APG) per modality, for the in-domain and
-  the out-of-domain datasets.
-- 'interactive_2d' (panel b): the mSA of SAM2 and micro-sam2 over the correction iterations, with a point or a box as
-  the first prompt.
+- 'automatic_2d' (panel a): the mSA of CellposeSAM and of micro-sam2 (AIS) per modality, for the in-domain and the
+  out-of-domain datasets.
+- 'interactive_2d' (panel b): the mean IoU of SAM2 and micro-sam2 over the correction iterations, with a point or a box
+  as the first prompt.
 - 'automatic_3d' (panel c): as panel a for 3d. The EM neurites compare SegNeuron instead of CellposeSAM.
 - 'interactive_3d' (panel d): as panel b for 3d, with nnInteractive.
 - 'extended_data_1' (in 'figures/final'): the four plots in one figure, as panels a to d.
 
 A model size is a tint of the color of its method: T is the lightest, L has the full color, as in Figures 2 and 3.
-The automatic panels show micro-sam2 with one sub-bar per mode and size: AIS T to L, then APG T to L.
+The automatic panels show micro-sam2 with one sub-bar per size: T, S and L, as there is no Hiera-U decoder of size B.
 
 Usage:
 
@@ -35,18 +35,21 @@ from plot_style import METHOD_COLORS, set_style
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(ROOT, "figures", "extendeddata1")
 COMBINED_NAME = "extended_data_1"
+# The height of a bar in the combined figure, in inches: the bars of the model sizes touch, so they need room for text.
+ROW_HEIGHT = 0.14
 
 # The Hiera sizes, from the smallest to the largest, with their short names and the share of the method color.
 SIZES = ["hvit_t", "hvit_s", "hvit_b", "hvit_l"]
 SIZE_NAMES = {"hvit_t": "T", "hvit_s": "S", "hvit_b": "B", "hvit_l": "L"}
 SIZE_TINTS = {"hvit_t": 0.5, "hvit_s": 0.67, "hvit_b": 0.83, "hvit_l": 1.0}
 
-# The ('method', 'model') of the automatic baselines, per dimension. micro-sam2 runs AIS and APG.
+# The ('method', 'model') of the automatic baselines, per dimension. micro-sam2 runs AIS with the
+# Hiera-U decoders, which exist for the sizes T, S and L.
 AUTOMATIC_BASELINES_2D = {"CellposeSAM": ("cellpose", "cpsam")}
 AUTOMATIC_BASELINES_3D = {"CellposeSAM": ("cellpose", "cpsam_do3d"), "SegNeuron": ("segneuron", "default")}
 # The baseline of each 3d modality: SegNeuron for the EM neurites, where CellposeSAM has no results.
 BASELINE_3D = {"fluorescence_cells": "CellposeSAM", "fluorescence_nuclei": "CellposeSAM", "em_neurites": "SegNeuron"}
-MICROSAM2_MODES = {"ais": "AIS", "apg": "APG"}
+MICROSAM2_MODES = ["ais"]
 # The sub-bars of micro-sam2 in the automatic plots, as '<mode>_<size>', from the top to the bottom.
 SIZE_MODES = [f"{mode}_{size}" for mode in MICROSAM2_MODES for size in SIZES]
 
@@ -121,7 +124,7 @@ def plot_automatic(dimension, region=None, compact=False):
         rows, grid, domain_offset = fig3.AUTOMATIC_ROWS, fig3.COMBINED_GRID, 0.27
     return fig2.plot_automatic(
         results, rows, panels, starred=set(), domain_offset=domain_offset, region=region,
-        row_height=fig2.FIGURE_ROW_HEIGHT if compact else fig2.BAR_ROW_HEIGHT,
+        row_height=ROW_HEIGHT if compact else fig2.BAR_ROW_HEIGHT,
         grid=grid if compact else None, title_line=compact, ranks=True,
         group_gap=fig2.COMBINED_GROUP_GAP if compact else fig2.GROUP_GAP,
         row_gap=fig2.COMBINED_ROW_GAP if compact else None,
@@ -152,29 +155,24 @@ def plot_interactive(dimension, region=None, compact=False):
     """Plot the interactive results of one dimension, with SAM2 and micro-sam2 in all sizes."""
     if dimension == "2d":
         modalities = [name for row in fig2.AUTOMATIC_ROWS for name in row]
-        specs = {
-            name: (category, structure, "msa", fig2.SCORE_LABEL)
-            for name, (category, structure, _) in fig2.PANELS.items()
-        }
+        specs = {name: (category, structure) for name, (category, structure, _) in fig2.PANELS.items()}
         titles = {name: title for name, (_, _, title) in fig2.PANELS.items()}
         datasets, path, grid, single = fig2.PANEL_DATASETS, fig2.INTERACTIVE_CSV, fig2.COMBINED_GRID, {}
     else:
         modalities = [name for row in fig3.AUTOMATIC_ROWS for name in row]
-        specs = {
-            name: (category, structure, metric, score_label)
-            for name, (category, structure, _, metric, score_label) in fig3.PANELS.items()
-        }
+        specs = {name: (category, structure) for name, (category, structure, _, _, _) in fig3.PANELS.items()}
         titles = {name: title for name, (_, _, title, _, _) in fig3.PANELS.items()}
         datasets, path, grid = fig3.PANEL_DATASETS, fig3.INTERACTIVE_CSV, fig3.COMBINED_GRID
         single = INTERACTIVE_SINGLE_3D
     methods, method_colors = interactive_methods(single)
     results = {
         name: fig2.load_interactive(
-            category, structure, datasets[name], path=path, methods=methods, metric=metric,
+            category, structure, datasets[name], path=path, methods=methods,
         ).dropna(subset=["score"])
-        for name, (category, structure, metric, _) in specs.items()
+        for name, (category, structure) in specs.items()
     }
-    score_labels = {name: score_label for name, (_, _, _, score_label) in specs.items()}
+    # The interactive runs are scored per object, so every modality shows the mean IoU, as in Figures 2 and 3.
+    score_labels = {name: fig2.INTERACTIVE_SCORE_LABEL for name in specs}
     # The curves look up their colors in the color table of Figure 2.
     fig2.METHOD_COLORS = {**METHOD_COLORS, **method_colors}
     try:
@@ -183,11 +181,13 @@ def plot_interactive(dimension, region=None, compact=False):
             region=region, panel_height=fig2.COMBINED_PANEL_HEIGHT if compact else fig2.PANEL_HEIGHT,
             grid=grid if compact else None, title_line=compact, shared_rows=True, show_titles=not compact,
             score_gap=0.32 if compact else None, row_gap=fig2.COMBINED_ROW_GAP if compact else None,
-            band_color=fig2.COMBINED_BAND_COLOR if compact else fig2.BOX_BAND_COLOR, prompts_on_top=True,
+            prompts_on_top=True,
             x_label=fig2.ITERATION_LABEL,
         )
     finally:
         fig2.METHOD_COLORS = METHOD_COLORS
+    if compact:
+        fig2.space_value_ticks(fig.axes, fig2.COMBINED_PANEL_HEIGHT)
     add_size_legend(fig, methods, method_colors)
     return fig
 
@@ -212,11 +212,9 @@ def set_size_modes():
     """Let the bar plots of Figure 2 show each mode and size of micro-sam2 as a sub-bar, tinted by its size."""
     fig2.MODES = SIZE_MODES
     fig2.MODE_NAMES = {
-        f"{mode}_{size}": f"{name} {SIZE_NAMES[size]}" for mode, name in MICROSAM2_MODES.items() for size in SIZES
+        f"{mode}_{size}": SIZE_NAMES[size] for mode in MICROSAM2_MODES for size in SIZES
     }
     fig2.MODE_TINTS = {f"{mode}_{size}": SIZE_TINTS[size] for mode in MICROSAM2_MODES for size in SIZES}
-    # The longer names, such as 'APG L', need more room on their sub-bars.
-    fig2.MODE_TAG_WIDTH = 20
 
 
 def main():
@@ -232,7 +230,7 @@ def main():
         if name in args.only:
             fig2.save_figure(make_plot(name), name, kind, style)
     if COMBINED_NAME in args.only:
-        fig2.save_combined(*fig2.plot_figure(PLOTS, make_plot), name=COMBINED_NAME)
+        fig2.save_combined(*fig2.plot_figure(PLOTS, make_plot), name=COMBINED_NAME, dpi=fig3.COMBINED_DPI)
 
 
 if __name__ == "__main__":

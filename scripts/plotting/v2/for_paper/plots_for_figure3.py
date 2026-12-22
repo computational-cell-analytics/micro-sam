@@ -159,12 +159,12 @@ def plot_interactive(region=None, compact=False):
     # The EM panels are lowered, so that the legend does not cover micro-sam2 there.
     return fig2.plot_interactive_by_domain(
         results, modalities, titles, STARRED_METHODS, methods=INTERACTIVE_METHODS, score_labels=score_labels,
-        placeholder=INTERACTIVE_PLACEHOLDER, legend_panel=("OOD", "fluorescence_nuclei"), legend_wide=True,
+        placeholder=INTERACTIVE_PLACEHOLDER, legend_panel=("OOD", "fluorescence_nuclei"), legend_bottom=True,
         room_below=[("ID", "em_neurites"), ("OOD", "em_neurites")], prompts_on_top=True,
         region=region, panel_height=fig2.COMBINED_PANEL_HEIGHT if compact else fig2.PANEL_HEIGHT,
         grid=COMBINED_GRID if compact else None, title_line=compact, shared_rows=True, show_titles=not compact,
         score_gap=0.32 if compact else None, row_gap=fig2.COMBINED_ROW_GAP if compact else None,
-        band_color=fig2.COMBINED_BAND_COLOR if compact else fig2.BOX_BAND_COLOR,
+        x_label=fig2.ITERATION_LABEL,
     )
 
 
@@ -452,7 +452,7 @@ QUALITATIVE_HEADER = 0.15
 # The height to width ratio of the panels.
 QUALITATIVE_ASPECT = 0.6
 # The objects of a dataset that crowd their panel are drawn smaller, as a share of the panel size.
-OBJECT_SCALES = {"embedseg_organoid": 0.8, "blastospim": 0.8}
+OBJECT_SCALES = {"embedseg_organoid": 0.8, "blastospim": 0.8, "plantseg_ovules": 0.93}
 # The volume render takes this share of the width of its panel, and its planes the rest.
 PLANE_SPLIT = 0.6
 PLANE_GAP = 0.02
@@ -528,7 +528,7 @@ def plot_automatic_qualitative(region=None):
     """
     chosen = AUTOMATIC_QUALITATIVE
     modalities = list(dict.fromkeys(modality for _, _, modality, _ in chosen))
-    starts, column_width = fig2.column_grid(COMBINED_IMAGE_GRID, len(modalities))
+    starts, column_width = fig2.column_grid(AUTOMATIC_IMAGE_GRID, len(modalities))
     width = (column_width - QUALITATIVE_GAP) / 2
     size = QUALITATIVE_ASPECT * width
     rows = [None, "reference", "baseline", "micro-sam2"]
@@ -542,6 +542,13 @@ def plot_automatic_qualitative(region=None):
         left = starts[modalities.index(modality)] + (domain == "OOD") * (width + QUALITATIVE_GAP)
         bottoms = [bottom_of(row) for row in range(len(rows))]
         plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modality, domain)
+    # The row names name CellposeSAM, so another baseline is named left of the columns of its modality.
+    for modality, method in QUALITATIVE_BASELINES.items():
+        fig.text(
+            (starts[modalities.index(modality)] - 0.05) / fig2.FIGURE_WIDTH, (bottom_of(2) + size / 2) / height,
+            fig2.names_of([method], set())[0], ha="right", va="center", rotation=90, fontsize=fig2.MAX_FONT_SIZE,
+            color=TEXT_COLOR,
+        )
     names = [None, fig2.REFERENCE_NAME] + fig2.names_of(["CellposeSAM", "micro-sam2"], set())
     for row, name in enumerate(names):
         if name is None:
@@ -595,15 +602,8 @@ def plane_overlay(image, labels, thickness):
     return rgb
 
 
-def plot_planes(fig, left, bottom, width, height, dataset, sample, volume=None):
-    """Plot the xy, the xz and the yz plane through the most objects of a volume from top to bottom, in their true
-    aspect, in a column at 'left' and 'bottom', in inches. 'volume' is the (image, labels, z/xy voxel ratio) of a
-    volume that is not one of QUALITATIVE_PREDICTIONS."""
-    if volume is None:
-        image, labels = planes_of(dataset, sample)
-        z_scale = PLANE_Z_SCALES[dataset]
-    else:
-        image, labels, z_scale = volume
+def object_planes(image, labels, z_scale):
+    """Return the xy, the xz and the yz plane through the most objects of a volume, as (image, labels, aspect)."""
     # Per axis, the plane in the middle half with the most labelled voxels.
     point = []
     for axis in range(3):
@@ -611,9 +611,17 @@ def plot_planes(fig, left, bottom, width, height, dataset, sample, volume=None):
         lo, hi = len(counts) // 4, max(len(counts) * 3 // 4, len(counts) // 4 + 1)
         point.append(lo + int(np.argmax(counts[lo:hi])))
     z, y, x = point
-    planes = [
+    return [
         (image[z], labels[z], 1.0), (image[:, y], labels[:, y], z_scale), (image[:, :, x], labels[:, :, x], z_scale),
     ]
+
+
+def plot_planes(fig, left, bottom, width, height, dataset, sample, planes=None):
+    """Plot the xy, the xz and the yz plane through the most objects of a volume from top to bottom, in their true
+    aspect, in a column at 'left' and 'bottom', in inches. 'planes' are the planes ('object_planes') of a volume
+    that is not one of QUALITATIVE_PREDICTIONS."""
+    if planes is None:
+        planes = object_planes(*planes_of(dataset, sample), PLANE_Z_SCALES[dataset])
     gap = PLANE_GAP
     # The planes share one scale: the widest one fills the column, unless they are too high for it.
     stacked = sum(p.shape[0] * a for p, _, a in planes)
@@ -664,13 +672,6 @@ def plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modalit
     metric = PANELS[modality][3]
     for method, image, bottom in zip(methods, images, bottoms[2:]):
         ax = render_axes(fig, left, bottom, width, size, image)
-        # The row names name CellposeSAM, so another baseline is named in its panel.
-        if method not in ("CellposeSAM", "micro-sam2"):
-            ax.text(
-                0.04, 0.96, method, transform=ax.transAxes, ha="left", va="top",
-                fontsize=fig2.SMALL_FONT_SIZE, color=TEXT_COLOR,
-                bbox={"boxstyle": "square,pad=0.1", "facecolor": "white", "alpha": 0.8, "linewidth": 0},
-            )
         fig2.draw_score(
             ax, automatic_score(dataset, sample, method, metric), fontsize=fig2.SMALL_FONT_SIZE
         )
@@ -690,6 +691,10 @@ COMBINED_DPI = 1200
 COMBINED_GRID = (0.62, 0.45, 0.4)
 IMAGE_WIDENING = (COMBINED_GRID[2] - fig2.IMAGE_GAP) / 2
 COMBINED_IMAGE_GRID = (COMBINED_GRID[0] - IMAGE_WIDENING, COMBINED_GRID[1] - IMAGE_WIDENING, fig2.IMAGE_GAP)
+# The automatic qualitative plot has a wider gap between its modalities, which holds the name of the EM baseline.
+BASELINE_GAP = 0.17
+BASELINE_WIDENING = (COMBINED_GRID[2] - BASELINE_GAP) / 2
+AUTOMATIC_IMAGE_GRID = (COMBINED_GRID[0] - BASELINE_WIDENING, COMBINED_GRID[1] - BASELINE_WIDENING, BASELINE_GAP)
 # The interactive qualitative plot has a smaller gap between its columns, with the same column centers.
 TRACING_COLUMN_GAP = 0.05
 TRACING_WIDENING = (COMBINED_GRID[2] - TRACING_COLUMN_GAP) / 2
