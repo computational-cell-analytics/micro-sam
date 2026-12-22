@@ -324,8 +324,13 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(signature["data_dtype"], "uint8")
         attrs = {"input_size": [10, 12], "normalization": IMAGE_PREPROCESSING, "precision": "fp32", **signature}
 
+        class Embeddings(dict):
+            def __init__(self, attrs):
+                super().__init__()
+                self.attrs = attrs
+
         def checks(input_, attrs=attrs):
-            embeddings = SimpleNamespace(attrs=attrs)
+            embeddings = Embeddings(attrs)
             return [
                 lambda: check_v1(input_, predictor, embeddings, "cache.zarr", None, None),
                 lambda: check_v2(input_, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING),
