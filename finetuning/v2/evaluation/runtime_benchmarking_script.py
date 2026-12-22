@@ -57,7 +57,7 @@ MAX_OBJECTS = 50
 # The number of slices of the 3d warm-up, per device type. The CPU needs few, so that a volume fits a 1 h job.
 WARMUP_SLICES = {"cuda": 8, "cpu": 2}
 SIZES = ["hvit_t", "hvit_s", "hvit_b", "hvit_l"]
-# The slices per encoder call of micro-sam2 AIS on a GPU. The default of the library is 1.
+# The slices per encoder call of micro-sam2 AIS on CUDA. Other devices use 1, the default of the library.
 AIS_GPU_BATCH_SIZE = 8
 # The sizes with a segmentation decoder, for the automatic segmentation.
 DECODER_SIZES = ["hvit_t", "hvit_s", "hvit_l"]
@@ -224,8 +224,8 @@ def _common():
 
 
 def automatic_runner(size, dataset, device, timer):
-    """AIS of micro-sam2 with the library function and its defaults, on a GPU with AIS_GPU_BATCH_SIZE slices."""
-    batch_size = 1 if str(device).startswith("cpu") else AIS_GPU_BATCH_SIZE
+    """AIS of micro-sam2 with the library function and its defaults, on CUDA with AIS_GPU_BATCH_SIZE slices."""
+    batch_size = AIS_GPU_BATCH_SIZE if str(device).startswith("cuda") else 1
     common = _common()
     import micro_sam.v2.batched_inference as batched_inference
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
