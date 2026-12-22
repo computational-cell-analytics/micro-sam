@@ -582,6 +582,31 @@ def test_decoder_based_segmenter_gets_a_prediction_store(tmp_path, shape, ndim, 
         assert not os.path.exists(segmenter.save_path)
 
 
+@pytest.mark.parametrize("is_large", [False, True])
+def test_ais_keeps_the_prediction_of_a_small_volume_in_memory(monkeypatch, is_large):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    save_paths = []
+
+    def initialize(image, ndim, save_path, **kwargs):
+        save_paths.append(save_path)
+
+    if is_large:
+        monkeypatch.setattr("micro_sam.v2.postprocessing.MAX_IN_MEMORY_VOXELS", 1)
+    segmenter = InstanceSegmentationWithDecoder(object(), model=object(), device="cpu")
+    segmenter.initialize = initialize
+    monkeypatch.setattr(
+        "micro_sam.v2.automatic_segmentation.postprocess_prediction",
+        lambda segmenter, mode, spatial_shape, **kwargs: np.ones(spatial_shape, dtype="uint32"),
+    )
+    automatic_instance_segmentation(
+        predictor=object(), segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"), ndim=3,
+        device="cpu", verbose=False,
+    )
+    assert len(save_paths) == 1
+    assert (save_paths[0] is not None) == is_large
+
+
 def test_inference_device_intent():
     # The 'devices=None' fallback: default pins to the model device. The front end's auto (None)
     # intent fans out (None); an explicit device/list is used as given.
@@ -608,12 +633,12 @@ def test_automatic_ais_resolves_the_inference_devices(monkeypatch, configured_de
 
     calls = {}
 
-    def fake_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+    def fake_predictions(predictor, decoder, input_, ndim, **kwargs):
         calls.update(kwargs)
-        return np.zeros((5, *input_.shape), dtype="float32"), None
+        return np.zeros((5, *input_.shape), dtype="float32")
 
     # The front end passes the device selection on. `initialize` resolves it with the device intent.
-    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr("micro_sam.v2.batched_inference.encode_and_decode", fake_predictions)
     segmenter = InstanceSegmentationWithDecoder(
         object(), model=object(), device="cuda:0", inference_device=configured_device,
     )

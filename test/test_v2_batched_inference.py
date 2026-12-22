@@ -651,6 +651,33 @@ class TestReleaseModelReplicas(unittest.TestCase):
         mps_empty.assert_not_called()
         cuda_empty.assert_not_called()
 
+    def test_collects_garbage_only_for_replicas(self):
+        model, cpu = torch.nn.Linear(1, 1), torch.device("cpu")
+        replica = torch.nn.Linear(1, 1)
+        with mock.patch.object(batched_inference.gc, "collect") as collect:
+            pairs = [(model, cpu)]
+            batched_inference._release_model_replicas(pairs, source_model=model)
+            self.assertEqual(pairs, [])
+            collect.assert_not_called()
+
+            # A replica next to the original model, and a replica alone.
+            batched_inference._release_model_replicas([(model, cpu), (replica, cpu)], source_model=model)
+            batched_inference._release_model_replicas([(replica, cpu)], source_model=model)
+            self.assertEqual(collect.call_count, 2)
+
+            # Without the source model, the garbage collection always runs.
+            batched_inference._release_model_replicas([(model, cpu)])
+            self.assertEqual(collect.call_count, 3)
+
+    def test_clears_the_cuda_cache_only_for_replicas(self):
+        model, cuda = torch.nn.Linear(1, 1), torch.device("cuda:0")
+        with mock.patch.object(torch.cuda, "empty_cache") as empty_cache:
+            batched_inference._release_model_replicas([(model, cuda)], source_model=model)
+            empty_cache.assert_not_called()
+            batched_inference._release_model_replicas([(torch.nn.Linear(1, 1), cuda)], source_model=model)
+            batched_inference._release_model_replicas([(model, cuda)])
+            self.assertEqual(empty_cache.call_count, 2)
+
 
 class TestPrepareModels(unittest.TestCase):
     def test_reuses_original_for_source_device_and_leaves_it_in_place(self):

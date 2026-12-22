@@ -262,7 +262,9 @@ def _prepare_models(
     return models
 
 
-def _release_model_replicas(model_devices: List[Tuple[torch.nn.Module, torch.device]]) -> None:
+def _release_model_replicas(
+    model_devices: List[Tuple[torch.nn.Module, torch.device]], source_model: Optional[torch.nn.Module] = None,
+) -> None:
     """Drop the replicas built by `_prepare_models` and free their GPU memory.
 
     Clearing the list releases only the per-device copies; the caller's own model stays alive
@@ -270,12 +272,17 @@ def _release_model_replicas(model_devices: List[Tuple[torch.nn.Module, torch.dev
 
     Args:
         model_devices: The (model, device) pairs returned by `_prepare_models`. Cleared in place.
+        source_model: The model that `_prepare_models` replicated. If all pairs hold this model, there is no
+            replica to free, so the garbage collection and the clearing of the CUDA cache are skipped. They are a
+            large part of the time for a single image. By default both always run.
     """
     device_types = {device.type for _, device in model_devices}
+    has_replicas = source_model is None or any(model is not source_model for model, _ in model_devices)
     model_devices.clear()
-    gc.collect()
-    if "cuda" in device_types:
-        torch.cuda.empty_cache()
+    if has_replicas:
+        gc.collect()
+        if "cuda" in device_types:
+            torch.cuda.empty_cache()
     # MPS keeps the decoder activations cached otherwise, which pushes the following steps into swap.
     if "mps" in device_types:
         torch.mps.empty_cache()
@@ -693,7 +700,7 @@ class _PredictionTarget:
             yield
         finally:
             self._decoders = {}
-            _release_model_replicas(model_devices)
+            _release_model_replicas(model_devices, source_model=self.decoder)
 
     def limit_write_workers(self, num_write_workers: int, tile_shape: Optional[Sequence[int]] = None) -> int:
         """Use a single writer if parallel writers could overwrite each other in a chunk of the prediction.

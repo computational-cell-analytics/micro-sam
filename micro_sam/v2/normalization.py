@@ -43,9 +43,10 @@ def compute_percentile_bounds(
     # float32 throughout, matching 'normalize_raw's contract - a boolean 'raw' otherwise crashes
     # inside numpy's percentile interpolation, which subtracts two boolean values.
     raw = np.asarray(raw, dtype="float32")
-    v_lower = np.percentile(raw, lower_percentile, axis=axis, keepdims=True)
-    v_upper = np.percentile(raw, upper_percentile, axis=axis, keepdims=True)
-    return v_lower, v_upper
+    # One call for both percentiles, so that the data is partitioned only once.
+    # A list of percentiles returns float64, which would change the rounding in 'normalize_raw'.
+    bounds = np.percentile(raw, [lower_percentile, upper_percentile], axis=axis, keepdims=True).astype("float32")
+    return bounds[0], bounds[1]
 
 
 def normalize_raw(
