@@ -203,6 +203,38 @@ def test_channels_match_the_inference(n_channels):
         assert not x[2].any()
 
 
+def _no_augmentation(raw, labels):
+    return raw, labels
+
+
+@pytest.mark.parametrize("rgb_first", [True, False])
+def test_folder_with_mixed_channels(tmp_path, rgb_first):
+    from micro_sam.v2.normalization import normalize_raw, normalize_raw_per_channel
+
+    gray, labels = _data(PATCH_2D, seed=0)
+    rgb = np.stack([gray, gray // 2, gray // 4], axis=-1)
+    images = [rgb, gray] if rgb_first else [gray, rgb]
+    raw_paths, label_paths = [], []
+    for i, image in enumerate(images):
+        raw_paths.append(str(tmp_path / f"image{i}.tif"))
+        label_paths.append(str(tmp_path / f"labels{i}.tif"))
+        imageio.imwrite(raw_paths[-1], image)
+        imageio.imwrite(label_paths[-1], labels)
+
+    # The patch is the full image and there is no augmentation, so that the normalized images can be compared.
+    dataset = default_sam2_dataset(
+        raw_paths, None, label_paths, None, PATCH_2D, mode="interactive", n_samples=20, transform=_no_augmentation,
+    )
+    expected = [np.stack([normalize_raw(gray)] * 3), normalize_raw_per_channel(rgb.transpose(2, 0, 1))]
+    found = set()
+    for i in range(len(dataset)):
+        x = dataset[i][0][:, 0].numpy()
+        matches = [j for j, image in enumerate(expected) if np.allclose(x, image, atol=1e-5)]
+        assert len(matches) == 1
+        found.update(matches)
+    assert found == {0, 1}
+
+
 def test_loader(data_folder):
     path = str(data_folder / "data.h5")
     loader = default_sam2_loader(path, "raw", path, "labels", PATCH_2D, "interactive", batch_size=2, num_workers=0)

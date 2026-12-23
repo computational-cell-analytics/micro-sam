@@ -679,6 +679,9 @@ def split_joint_checkpoint(
         decoder_path: Where to save the decoder file.
         model_type: The model type to store in the model file. By default the backbone of the trained model,
             e.g. 'hvit_t'.
+
+    Raises:
+        ValueError: If the checkpoint does not hold a full SAM2 model and a decoder for instance segmentation.
     """
     from micro_sam.v2.util import strip_wrapper_prefixes
     from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
@@ -688,12 +691,18 @@ def split_joint_checkpoint(
     else:
         state, source = load_training_checkpoint(checkpoint), f"'{checkpoint}'"
     decoder = read_decoder_entries(state, source.strip("'"))
-    if decoder is None or "model_state" not in state:
+    model_state = strip_wrapper_prefixes(state.get("model_state", {}))
+    # The checkpoints of the other trainings also hold a decoder, but not the full SAM2 model.
+    has_sam2 = all(
+        any(key.startswith(prefix) for key in model_state)
+        for prefix in ("image_encoder.", "sam_prompt_encoder.", "sam_mask_decoder.")
+    )
+    if decoder is None or decoder["decoder_task"] != "instance" or not has_sam2:
         raise ValueError(f"{source} is not a checkpoint of the joint training.")
 
     if model_type is None:
         model_type = decoder["encoder_model_type"][:6]
-    model = {"model": strip_wrapper_prefixes(state["model_state"]), "model_type": model_type}
+    model = {"model": model_state, "model_type": model_type}
     if state.get("peft_kwargs") is not None:
         model["peft_kwargs"] = state["peft_kwargs"]
     _save_atomic(model, model_path)

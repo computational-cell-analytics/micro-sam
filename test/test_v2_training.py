@@ -787,8 +787,10 @@ def test_joint_checkpoint_is_split(tmp_path):
 
     hiera_u = HieraUSAM2(nn.Linear(2, 2), model_type="hvit_t_cells")
     weight = torch.arange(4.0)
+    sam2_keys = ["image_encoder.weight", "sam_prompt_encoder.weight", "sam_mask_decoder.weight"]
     joint = {
-        "model_state": {"module.image_encoder.weight": weight}, "optimizer_state": {}, "peft_kwargs": {"rank": 4},
+        "model_state": {f"module.{key}": weight for key in sam2_keys},
+        "optimizer_state": {}, "peft_kwargs": {"rank": 4},
         **hiera_u.decoder_checkpoint(),
     }
     path = tmp_path / "best.pt"
@@ -803,7 +805,7 @@ def test_joint_checkpoint_is_split(tmp_path):
         model = torch.load(model_path, weights_only=True)
         assert set(model) == {"model", "model_type", "peft_kwargs"}
         assert model["model_type"] == "hvit_t" and model["peft_kwargs"] == {"rank": 4}
-        assert list(model["model"]) == ["image_encoder.weight"]
+        assert list(model["model"]) == sam2_keys
         assert torch.equal(model["model"]["image_encoder.weight"], weight)
 
         assert set(torch.load(decoder_path, weights_only=True)) == set(DECODER_CHECKPOINT_KEYS)
@@ -818,6 +820,12 @@ def test_joint_checkpoint_is_split(tmp_path):
         split_joint_checkpoint({"model_state": {}, "decoder_state": {"out_conv.weight": weight}}, *outputs)
     with pytest.raises(ValueError, match="not a checkpoint of the joint training"):
         split_joint_checkpoint({"model_state": {}}, *outputs)
+    # The checkpoints of the automatic, the decoder and the semantic training.
+    invalid = [{**joint, "model_state": hiera_u.state_dict()}, {**joint, "model_state": hiera_u.decoder_state()}]
+    invalid.append({**joint, "decoder_task": "semantic"})
+    for checkpoint in invalid:
+        with pytest.raises(ValueError, match="not a checkpoint of the joint training"):
+            split_joint_checkpoint(checkpoint, *outputs)
     assert not any(output.exists() for output in outputs)
 
 

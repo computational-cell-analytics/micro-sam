@@ -242,10 +242,11 @@ def default_sam2_dataset(
             data_patch_shape = (1,) + patch_shape[-2:]
 
     label_transform2, label_dtype, default_sampler = _label_settings(mode, num_classes)
+    # An image collection can mix images with and without channels.
+    raw_transform = normalize_raw_per_channel if is_image or with_channels else normalize_raw
     dataset_kwargs = dict(
         raw_paths=raw_paths, raw_key=raw_key, label_paths=label_paths, label_key=label_key,
-        patch_shape=data_patch_shape, raw_transform=normalize_raw_per_channel if with_channels else normalize_raw,
-        label_transform=label_transform,
+        patch_shape=data_patch_shape, raw_transform=raw_transform, label_transform=label_transform,
         label_transform2=label_transform2, label_dtype=label_dtype, rois=rois,
         sampler=default_sampler if sampler is None else sampler,
         ndim=ndim, is_seg_dataset=is_seg_dataset, with_channels=with_channels, **kwargs,

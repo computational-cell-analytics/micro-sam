@@ -113,14 +113,16 @@ def normalize_raw_per_channel(raw: np.ndarray) -> np.ndarray:
     """Percentile-normalize each channel of channel-first raw data to [0, 1], see `normalize_raw`.
 
     This matches the normalization of `to_image`, which the inference applies to images with channels.
+    Raw data with shape (Y, X) has no channels and is normalized as a whole.
 
     Args:
-        raw: The raw data with shape (C, Y, X) or (C, Z, Y, X).
+        raw: The raw data with shape (Y, X), (C, Y, X) or (C, Z, Y, X).
 
     Returns:
         The normalized data in float32.
     """
-    return normalize_raw(raw, axis=tuple(range(1, np.ndim(raw))))
+    axis = None if np.ndim(raw) == 2 else tuple(range(1, np.ndim(raw)))
+    return normalize_raw(raw, axis=axis)
 
 
 def resolve_percentiles(percentiles: Optional[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
