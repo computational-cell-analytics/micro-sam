@@ -1,6 +1,6 @@
 """Runtime benchmark of micro-sam2 and its references on CPU, GPU and Apple silicon (Extended Data Figure 2).
 
-The benchmark times the automatic segmentation of the library (AIS with the Hiera-U decoder, through
+The benchmark times the automatic segmentation of the library (AIS and APG with the Hiera-U decoder, through
 'micro_sam.v2.automatic_segmentation' with its defaults) for the '_cells' models that have a decoder (T, S, L), the
 first prompt of 'evaluate_interactive_segmentation.py' for all four sizes, the automatic segmentation of micro-sam (v1)
 with AIS and APG for the 'vit_*_lm' models (LIVECell, GoNuclear), and the automatic references CellposeSAM (LIVECell,
@@ -10,9 +10,11 @@ Each sample is timed once, after one untimed warm-up run per loaded model. The p
 - automatic: 'total' is the time of the whole call. For AIS it is the sum of 'encoder' (reading and normalizing the
   input, the image encoder and writing the prediction), 'decoder' (the segmentation decoder, with the copy of its
   prediction to the CPU) and 'postprocessing' (instances from the prediction). 'encoder_network' is the part of
-  'encoder' in the image encoder itself. For micro-sam (v1), 'encoder' is the computation of the image embeddings,
-  'decoder' the UNETR decoder and 'postprocessing' the rest of the call, with the prompting for APG and the merging of
-  the slices in 3d. The other references have 'network' instead of 'encoder' and 'decoder'.
+  'encoder' in the image encoder itself. APG has the same parts: its 'encoder' also has the writing of the image
+  embeddings and the set-up of the video predictor (3d), and its 'postprocessing' the prompting, in 3d with the
+  propagation of the objects through the volume. For micro-sam (v1), 'encoder' is the computation of the image
+  embeddings, 'decoder' the UNETR decoder and 'postprocessing' the rest of the call, with the prompting for APG
+  and the merging of the slices in 3d. The other references have 'network' instead of 'encoder' and 'decoder'.
 - interactive: 'encoder' once per sample ('other' in 3d: the set-up of the video predictor state on the
   embeddings), and the 'prompting' time of each object from its first prompt (a point or a box): one mask in 2d,
   the propagation through all slices in 3d. The objects of a sample are capped at MAX_OBJECTS,
@@ -60,7 +62,9 @@ MAX_OBJECTS_3D_DEVICE = {"m2": 10}
 # The number of slices of the 3d warm-up, per device type. The CPU needs few, so that a volume fits a 1 h job.
 WARMUP_SLICES = {"cuda": 8, "cpu": 2}
 SIZES = ["hvit_t", "hvit_s", "hvit_b", "hvit_l"]
-# The slices per encoder call of micro-sam2 AIS on CUDA. Other devices use 1, the default of the library.
+# The automatic segmentation of micro-sam2.
+MICROSAM_V2 = ["ais", "apg"]
+# The slices per encoder call of micro-sam2 AIS and APG on CUDA. Other devices use 1, the default of the library.
 AIS_GPU_BATCH_SIZE = 8
 # The sizes with a segmentation decoder, for the automatic segmentation.
 DECODER_SIZES = ["hvit_t", "hvit_s", "hvit_l"]
@@ -78,8 +82,10 @@ def groups():
     """All (dataset, method, model) groups of one device, the GPU-heavy ones first."""
     result = []
     for dataset in DATASETS:
+        # APG does not apply to neurites in EM.
+        automatic = ["ais"] if dataset == "cremi" else MICROSAM_V2
         for size in reversed(SIZES):
-            for method in (["ais"] if size in DECODER_SIZES else []) + INTERACTIVE:
+            for method in (automatic if size in DECODER_SIZES else []) + INTERACTIVE:
                 result.append((dataset, method, size))
         if dataset != "cremi":  # The LM models do not apply to neurites in EM.
             result.extend((dataset, method, model) for model in MICROSAM_V1_MODELS for method in MICROSAM_V1)
@@ -230,18 +236,17 @@ def _common():
     return common
 
 
-def automatic_runner(size, dataset, device, timer):
-    """AIS of micro-sam2 with the library function and its defaults, on CUDA with AIS_GPU_BATCH_SIZE slices."""
+def automatic_runner(method, size, dataset, device, timer):
+    """AIS or APG of micro-sam2 with the library function and its defaults, on CUDA with AIS_GPU_BATCH_SIZE slices."""
     batch_size = AIS_GPU_BATCH_SIZE if str(device).startswith("cuda") else 1
     common = _common()
     import micro_sam.v2.batched_inference as batched_inference
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-    from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
     from sam2.modeling.sam2_base import SAM2Base
 
     ndim = DATASETS[dataset]
     predictor, segmenter = get_predictor_and_segmenter(
-        model_type=f"{size}_cells", device=device, segmentation_mode="ais", ndim=ndim,
+        model_type=f"{size}_cells", device=device, segmentation_mode=method, ndim=ndim,
     )
     spacing = common.DATASET_SPACING.get(dataset)
     generate_kwargs = {"spacing": spacing} if ndim == 3 and spacing is not None else {}
@@ -249,7 +254,7 @@ def automatic_runner(size, dataset, device, timer):
     timed = [
         (SAM2Base, "forward_image", "encoder_network"),
         (batched_inference._PredictionTarget, "decode", "decoder"),
-        (InstanceSegmentationWithDecoder, "initialize", "initialize"),
+        (type(segmenter), "initialize", "initialize"),
     ]
 
     def run(raw):
@@ -517,8 +522,8 @@ def run_group(
         return True
     timer = Timer(device)
     precision = method_precision(method, device, precision)
-    if method == "ais":
-        runner, interactive = automatic_runner(model, dataset, device, timer), False
+    if method in MICROSAM_V2:
+        runner, interactive = automatic_runner(method, model, dataset, device, timer), False
     elif method in MICROSAM_V1:
         runner, interactive = microsam_v1_runner(method, model, dataset, device, timer, precision), False
     elif method == "cellposesam":
@@ -781,7 +786,7 @@ def main():
     parser.add_argument("--device_tag", help="The name of the device in the results, e.g. 'cpu', 'a100', 'm2'.")
     parser.add_argument("--device", default=None, help="The torch device. Default: cuda if available, else cpu.")
     parser.add_argument("-d", "--dataset_name", choices=list(DATASETS))
-    parser.add_argument("--method", choices=["ais", "cellposesam", "segneuron", *MICROSAM_V1] + INTERACTIVE)
+    parser.add_argument("--method", choices=[*MICROSAM_V2, "cellposesam", "segneuron", *MICROSAM_V1] + INTERACTIVE)
     parser.add_argument("-m", "--model_type", default="default")
     parser.add_argument("--all", action="store_true", help="Run all open groups, claiming each with a lock.")
     parser.add_argument("--only", nargs="*", help="With --all: only the groups of these methods or datasets.")
