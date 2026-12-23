@@ -37,6 +37,10 @@ from collect_figure2_results import (
 )
 
 BASELINES = f"{FINAL}/automatic/baselines_3d/results"
+# The APG test of the decoders ('python collect_figure3_results.py --apg'): the suffix of its folder and the pattern
+# of its result files.
+APG_SUFFIX = "_apg3d_winners_20261223"
+APG_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_apg_default_ckpt-([0-9a-f]+)\.csv$")
 # The test folders, below HIERA_U, with the EM neurite results of a decoder for multicut parameters that were selected
 # on the neurite tuning volumes only ('control/reselect_dense_neurites.py' of the evaluation, user 2026-12-19). The
 # parameters of the dense search are selected on eight volumes, two of which are no neurites. A later folder
@@ -147,6 +151,44 @@ def decoder_rows():
     return rows, missing
 
 
+def apg_rows():
+    """The rows of the APG test of the Hiera-U decoders (2026-12-23, with the parameters of the APG search)."""
+    rows, missing = [], {}
+    for backbone, folder in DECODERS.items():
+        found = set()
+        for path in glob.glob(f"{HIERA_U}/{folder}{APG_SUFFIX}/results/*.csv"):
+            match = APG_PATTERN.match(os.path.basename(path))
+            if match is None or match.group(1) not in METADATA:
+                continue
+            dataset, checkpoint = match.groups()
+            values, parameters, scale = read_automatic(path)
+            rows.append({
+                **base_row(dataset), "method": "micro-sam2", "model": backbone, "mode": "apg",
+                "ais_postprocessing": "", "backbone": backbone, **values, "checkpoint_id": checkpoint,
+                "parameters": parameters, "inference_scale": scale,
+            })
+            found.add(dataset)
+        missing[backbone] = sorted(set(PANEL) - NEURITES - found)
+    return rows, missing
+
+
+def collect_apg(output):
+    """Write the table of the APG test of the decoders: 'cells_automatic_segmentation_3d_apg_results.csv'.
+
+    It is a table of its own (for Extended Data Figure 1), so that the tables of Figure 3 stay as they are. The
+    neurites have no APG.
+    """
+    rows, missing = apg_rows()
+    table = pd.DataFrame(rows).reindex(columns=AUTOMATIC_COLUMNS)
+    table = table.sort_values(["category", "structure", "domain", "dataset", "method", "mode", "model"])
+    path = os.path.join(output, "cells_automatic_segmentation_3d_apg_results.csv")
+    table.to_csv(path, index=False)
+    print(f"automatic 3d, APG: {len(table)} rows, {table.dataset.nunique()} datasets -> {path}")
+    for backbone, names in missing.items():
+        print(f"  micro-sam2 {backbone}: missing {len(names)} panel datasets"
+              + (f": {', '.join(names)}" if names else ""))
+
+
 def baseline_rows():
     rows, unknown = [], []
     for path in sorted(glob.glob(f"{BASELINES}/*.csv")):
@@ -213,7 +255,11 @@ def interactive_table():
 
 
 def main():
-    output = sys.argv[1] if len(sys.argv) > 1 else HERE
+    arguments = [argument for argument in sys.argv[1:] if argument != "--apg"]
+    output = arguments[0] if arguments else HERE
+    if "--apg" in sys.argv:
+        collect_apg(output)
+        return
     ours, missing = decoder_rows()
     baselines, unknown = baseline_rows()
     table = pd.DataFrame(ours + baselines).reindex(columns=AUTOMATIC_COLUMNS)

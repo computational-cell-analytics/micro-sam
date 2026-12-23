@@ -18,6 +18,12 @@ predicted mask against its own ground-truth object, so the table has the per-obj
 Only the 2d datasets of the panels of Figure 2 and the other 2d datasets of the same groups are collected.
 
     python collect_figure2_results.py [output folder]    # default: this folder
+
+APG of the Hiera-U decoders ('cells_automatic_segmentation_2d_apg_results.csv', for Extended Data Figure 1): the
+test of 2026-12-23 with the parameters of the APG search, from '<decoder>_apg2d_winners_20261223'. It is a table of
+its own, so that the tables of Figure 2 stay as they are:
+
+    python collect_figure2_results.py --apg
 """
 
 import ast
@@ -45,6 +51,9 @@ DECODERS = {
     "hvit_l": "hiera_u_hvit_l_cells_epoch76_03d1a9ce/p1_99.5",
 }
 DECODER_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_ais_tuned_ckpt-([0-9a-f]+)\.csv$")
+# The APG test of the decoders: the suffix of its folder and the pattern of its result files.
+APG_SUFFIX = "_apg2d_winners_20261223"
+APG_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_apg_default_ckpt-([0-9a-f]+)\.csv$")
 
 # (category, structure, domain) per 2d dataset group of `common`.
 GROUPS = [
@@ -155,20 +164,22 @@ def split_name(name):
     return (dataset, name[len(dataset) + 1:]) if dataset else (None, None)
 
 
-def decoder_rows():
+def decoder_rows(mode="ais"):
+    """The rows of the Hiera-U decoders in AIS mode, or in APG mode (see APG_SUFFIX)."""
     rows, missing = [], {}
+    pattern, suffix = (DECODER_PATTERN, "") if mode == "ais" else (APG_PATTERN, APG_SUFFIX)
     for backbone, folder in DECODERS.items():
         found = set()
-        for path in glob.glob(f"{HIERA_U}/{folder}/results/*.csv"):
-            match = DECODER_PATTERN.match(os.path.basename(path))
+        for path in glob.glob(f"{HIERA_U}/{folder}{suffix}/results/*.csv"):
+            match = pattern.match(os.path.basename(path))
             if match is None or match.group(1) not in METADATA:
                 continue
             dataset, checkpoint = match.groups()
             values, parameters, scale = read_automatic(path)
             rows.append({
-                **base_row(dataset), "method": "micro-sam2", "model": backbone, "mode": "ais",
-                "ais_postprocessing": "sparse", "backbone": backbone, **values, "checkpoint_id": checkpoint,
-                "parameters": parameters, "inference_scale": scale,
+                **base_row(dataset), "method": "micro-sam2", "model": backbone, "mode": mode,
+                "ais_postprocessing": "sparse" if mode == "ais" else "", "backbone": backbone, **values,
+                "checkpoint_id": checkpoint, "parameters": parameters, "inference_scale": scale,
             })
             found.add(dataset)
         missing[backbone] = sorted(set(PANEL) - found)
@@ -224,8 +235,25 @@ def interactive_table():
     return table.sort_values(INTERACTIVE_KEYS).reset_index(drop=True)
 
 
+def collect_apg(output):
+    """Write the table of the APG test of the decoders."""
+    rows, missing = decoder_rows("apg")
+    table = pd.DataFrame(rows).reindex(columns=AUTOMATIC_COLUMNS)
+    table = table.sort_values(["category", "structure", "domain", "dataset", "method", "mode", "model"])
+    path = os.path.join(output, "cells_automatic_segmentation_2d_apg_results.csv")
+    table.to_csv(path, index=False)
+    print(f"automatic 2d, APG: {len(table)} rows, {table.dataset.nunique()} datasets -> {path}")
+    for backbone, names in missing.items():
+        print(f"  micro-sam2 {backbone}: {len(PANEL) - len(names)} of {len(PANEL)} panel datasets"
+              + (f", missing: {', '.join(names)}" if names else ""))
+
+
 def main():
-    output = sys.argv[1] if len(sys.argv) > 1 else HERE
+    arguments = [argument for argument in sys.argv[1:] if argument != "--apg"]
+    output = arguments[0] if arguments else HERE
+    if "--apg" in sys.argv:
+        collect_apg(output)
+        return
     ours, missing = decoder_rows()
     baselines, unknown = baseline_rows()
     table = pd.DataFrame(ours + baselines).reindex(columns=AUTOMATIC_COLUMNS)
