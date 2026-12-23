@@ -13,6 +13,7 @@ import pickle
 import shutil
 import hashlib
 import warnings
+from glob import glob
 from pathlib import Path
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -727,6 +728,98 @@ def match_image_shape(labels: np.ndarray, image_shape: Tuple[int, ...]) -> np.nd
     if np.squeeze(labels).shape != tuple(size for size in image_shape if size != 1):
         raise ValueError(f"The labels of shape {labels.shape} do not match the image of shape {image_shape}.")
     return labels.reshape(image_shape)
+
+
+def load_mask(
+    mask_path: Optional[Union[str, os.PathLike, np.ndarray]],
+    spatial_shape: Tuple[int, ...],
+    mask_key: Optional[str] = None,
+) -> Optional[np.ndarray]:
+    """Load a foreground mask for automatic segmentation and bring it to the shape of the image.
+
+    Args:
+        mask_path: The filepath to the mask, or the mask as an array. Non-zero values are foreground.
+        spatial_shape: The spatial shape of the prepared image, see `prepare_annotation_image`.
+        mask_key: The key for opening the mask with `elf.io.open_file`.
+
+    Returns:
+        The mask as a boolean array with the spatial shape, or None if `mask_path` is None.
+
+    Raises:
+        ValueError: If the shape of the mask differs from the spatial shape in more than singleton axes.
+    """
+    if mask_path is None:
+        return None
+    mask = load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    try:
+        mask = match_image_shape(mask, spatial_shape)
+    except ValueError:
+        raise ValueError(
+            f"The mask of shape {np.shape(mask)} does not match the image of shape {tuple(spatial_shape)}."
+        ) from None
+    return mask.astype(bool, copy=False)
+
+
+def get_mask_signature(mask: Optional[np.ndarray]) -> Optional[str]:
+    """The signature of a foreground mask for the embedding and prediction caches. None without a mask."""
+    return None if mask is None else _compute_data_signature(np.asarray(mask, dtype=bool))
+
+
+def get_blocks_in_mask(mask: np.ndarray, blocking, halo: Tuple[int, ...], prefix: Tuple = ()) -> List[int]:
+    """Get the ids of the blocks whose outer block, i.e. the block with its halo, contains mask foreground.
+
+    Args:
+        mask: The foreground mask.
+        blocking: The blocking, a `bioimage_cpp.utils.Blocking`. It covers the trailing axes of the mask.
+        halo: The halo of the blocks.
+        prefix: The index for the leading mask axes that the blocking does not cover,
+            for example `(z,)` for one slice of a volume or `(slice(None),)` for all slices.
+
+    Returns:
+        The sorted block ids.
+    """
+    def in_mask(block_id):
+        outer = blocking.get_block_with_halo(block_id, list(halo)).outer_block
+        bb = tuple(prefix) + tuple(slice(begin, end) for begin, end in zip(outer.begin, outer.end))
+        return bool(np.any(mask[bb]))
+
+    return [block_id for block_id in range(blocking.number_of_blocks) if in_mask(block_id)]
+
+
+def apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """Set the segmentation to zero outside of the mask, in place. The segmentation is unchanged without a mask."""
+    if mask is not None:
+        segmentation[~mask] = 0
+    return segmentation
+
+
+def _get_inputs_from_paths(paths, pattern):
+    """Get the filepaths for a filepath, a folder or a list of them. Folders are matched with the pattern."""
+    if isinstance(paths, str):
+        paths = [paths]
+
+    fpaths = []
+    for path in paths:
+        if os.path.isfile(path):  # It is just one filepath.
+            fpaths.append(path)
+        else:  # A directory: match files with the pattern, defaulting to all files if none is given.
+            hits = sorted(glob(os.path.join(path, pattern if pattern is not None else "*")))
+            fpaths.extend(p for p in hits if os.path.isfile(p))
+
+    return fpaths
+
+
+def _get_mask_paths(input_paths: List[str], mask_paths, mask_pattern: Optional[str] = None) -> List[Optional[str]]:
+    """Get one mask filepath per input, see `_get_inputs_from_paths`. The masks are paired with the inputs in order.
+
+    Returns None for each input if no mask paths are given. Raises a ValueError if the numbers do not match.
+    """
+    if not mask_paths:
+        return [None] * len(input_paths)
+    mask_paths = _get_inputs_from_paths(mask_paths, mask_pattern)
+    if len(mask_paths) != len(input_paths):
+        raise ValueError(f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match.")
+    return mask_paths
 
 
 def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> Tuple[np.ndarray, int, bool]:

@@ -69,6 +69,23 @@ def test_blockwise_dense_segmentation(tmp_path, shape, block_shape):
     assert np.array_equal(output[:], expected)
 
 
+def test_dense_segmentation_is_zero_outside_of_the_mask(tmp_path):
+    shape, block_shape = (128, 128), (64, 64)
+    prediction = _prediction(shape, n_objects=20, radius=14)
+    mask = np.zeros(shape, dtype=bool)
+    mask[:, :70] = True
+
+    expected = multicut_segmentation(prediction, model_type="hvit_t", mask=mask, verbose=False)
+    assert expected[~mask].max() == 0 and expected[mask].max() > 0
+
+    stored, output, intermediates = _store(tmp_path, prediction, "dense", block_shape)
+    multicut_segmentation(
+        stored, output, model_type="hvit_t", block_shape=block_shape, mask=mask, num_workers=2, verbose=False,
+        **intermediates,
+    )
+    assert np.array_equal(output[:], expected)
+
+
 @pytest.mark.parametrize("mode", ["sparse", "dense"])
 def test_blockwise_segmentation_with_a_block_larger_than_the_volume(tmp_path, mode):
     # The default block shape has 64 slices. A volume with fewer slices must not get chunks that the container clips.

@@ -162,7 +162,8 @@ def postprocessing_parameter_names(model_type: str, mode: str, is_volume: bool =
     function, optional = (
         (multicut_segmentation, DENSE_OPTIONAL) if mode == "dense" else (flow_instance_segmentation, SPARSE_OPTIONAL)
     )
-    names = set(inspect.signature(function).parameters) - {"prediction", "parameters"}
+    # The callers pass the mask explicitly, see `micro_sam.v2.automatic_segmentation.automatic_instance_segmentation`.
+    names = set(inspect.signature(function).parameters) - {"prediction", "parameters", "mask"}
     return names | set(default_postprocessing(model_type, mode, is_volume)) | set(optional)
 
 
@@ -566,7 +567,9 @@ def _oversegment_plane(boundary_map, distances, parameters):
     return watershed(np.ascontiguousarray(boundary_map, dtype=dtype), markers=seeds)
 
 
-def _multicut(boundary_map, distances, output, oversegmentation, block_shape, parameters, num_workers, progress):
+def _multicut(
+    boundary_map, distances, output, oversegmentation, block_shape, parameters, num_workers, progress, mask=None,
+):
     """Segment a boundary map ([Z,] Y, X) with the in-plane distances (2, [Z,] Y, X). Both are bioimage-py sources.
 
     The in-memory path and the block-wise path share this code. 'block_shape' is None for the in-memory path.
@@ -652,7 +655,16 @@ def _multicut(boundary_map, distances, output, oversegmentation, block_shape, pa
         object_ids = np.unique(node_labels[1:], return_inverse=True)[1] + 1
         labeling = np.concatenate([[0], object_ids]).astype("uint32")
 
-    relabel(oversegmentation, labeling, output, block_shape=block_shape, num_workers=workers, progress=progress)
+    if mask is None or block_shape is not None:
+        # The relabeling leaves the output outside of the mask unchanged, so it stays zero there.
+        relabel(
+            oversegmentation, labeling, output, block_shape=block_shape, num_workers=workers, mask=mask,
+            progress=progress,
+        )
+    else:
+        # bioimage-py does not accept a mask for the in-memory path.
+        relabel(oversegmentation, labeling, output, block_shape=block_shape, num_workers=workers, progress=progress)
+        output[...] = np.where(mask, output[...], 0)
     return output
 
 
@@ -663,6 +675,7 @@ def multicut_segmentation(
     model_type: str = DEFAULT_MODEL,
     block_shape: Optional[Tuple[int, ...]] = None,
     oversegmentation=None,
+    mask: Optional[np.ndarray] = None,
     num_workers: int = 8,
     verbose: bool = True,
     pbar_init: Optional[Callable] = None,
@@ -693,6 +706,8 @@ def multicut_segmentation(
             of the chunk shape of each on-disk container. None selects the in-memory path.
         oversegmentation: The container for the over-segmentation in uint32. By default a numpy array is
             allocated. See `create_intermediates` for a container on disk.
+        mask: An optional boolean foreground mask with the spatial shape of the prediction.
+            The segmentation is zero outside of the mask. A given 'output' must be zero there.
         num_workers: Number of threads.
         verbose: Whether to report the progress.
         pbar_init: Callback that starts an external progress bar with '(total, description)'.
@@ -731,5 +746,5 @@ def multicut_segmentation(
     sources = [foreground] + ([RoiSource(prediction, (4,), squeeze=True)] if boundary_weight else [])
     return _multicut(
         MultiTransformationSource(boundary_map, *sources), RoiSource(prediction, (slice(2, 4),)),
-        output, oversegmentation, block_shape, parameters, num_workers, progress,
+        output, oversegmentation, block_shape, parameters, num_workers, progress, mask=mask,
     )

@@ -24,6 +24,8 @@ predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", se
 segmentation = automatic_instance_segmentation(predictor, segmenter, input_path="image.tif")
 ```
 
+Pass `mask_path` (a filepath or an array) to segment only inside of a foreground mask with the shape of the image. The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground.
+
 `automatic_instance_segmentation` has these arguments for large inputs:
 - `decoder_prediction_path`: the Zarr path for the predictions of the segmentation decoder (AIS and APG). A later call for the same input, model and tiling reads them and does not run the model again.
 - `output`: a container for the segmentation, for example a zarr array, for a result that does not fit into memory (AIS).

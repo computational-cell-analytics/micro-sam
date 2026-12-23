@@ -392,7 +392,7 @@ def merge_instance_segmentation_3d(
 
 
 def _segment_slices(
-    data, predictor, segmentor, embedding_path, verbose, tile_shape, halo, batch_size=1, **kwargs
+    data, predictor, segmentor, embedding_path, verbose, tile_shape, halo, batch_size=1, mask=None, **kwargs
 ):
     assert data.ndim == 3
 
@@ -405,14 +405,18 @@ def _segment_slices(
         halo=halo,
         verbose=verbose,
         batch_size=batch_size,
+        mask=mask,
     )
 
     offset = 0
     segmentation = np.zeros(data.shape, dtype="uint32")
 
     for i in util._progress_bar(range(segmentation.shape[0]), desc="Segment slices", disable=not verbose):
+        if mask is not None and not mask[i].any():
+            continue
         segmentor.initialize(data[i], image_embeddings=image_embeddings, verbose=False, i=i)
         seg = segmentor.generate(**kwargs)
+        seg = util.apply_mask(seg, None if mask is None else mask[i])
 
         # Set offset for instance per slice.
         max_z = int(seg.max())
@@ -437,6 +441,7 @@ def automatic_3d_segmentation(
     verbose: bool = True,
     return_embeddings: bool = False,
     batch_size: int = 1,
+    mask: Optional[np.ndarray] = None,
     **kwargs,
 ) -> np.ndarray:
     """Automatically segment objects in a volume.
@@ -458,6 +463,9 @@ def automatic_3d_segmentation(
         verbose: Verbosity flag. By default, set to 'True'.
         return_embeddings: Whether to return the precomputed image embeddings. By default, set to 'False'.
         batch_size: The batch size to compute image embeddings over planes. By default, set to '1'.
+        mask: An optional boolean foreground mask with the shape of the volume. The segmentation is zero outside
+            of the mask. Slices without mask foreground are not segmented. With tiling, the embeddings are not
+            computed for tiles that have no mask foreground in the tile or its halo.
         kwargs: Keyword arguments for the 'generate' method of the 'segmentor'.
 
     Returns:
@@ -472,6 +480,7 @@ def automatic_3d_segmentation(
         tile_shape=tile_shape,
         halo=halo,
         batch_size=batch_size,
+        mask=mask,
         **kwargs
     )
     segmentation = merge_instance_segmentation_3d(
@@ -480,6 +489,8 @@ def automatic_3d_segmentation(
         min_z_extent=min_z_extent,
         verbose=verbose,
     )
+    # The gap closing can extend objects outside of the mask.
+    segmentation = util.apply_mask(segmentation, mask)
     if return_embeddings:
         return segmentation, image_embeddings
     else:
