@@ -10,7 +10,9 @@ nodes still count for the merges of the other neurites.
 
 'score' looks up the segment of each skeleton node and computes the ERL with 'expected_run_length' of funlib.evaluate
 (https://github.com/funkelab/funlib.evaluate, MIT license). There, a segment that touches the nodes of two skeletons is
-a merge, and all edges in it count as wrong. It is computed for three rules:
+a merge, and all edges in it count as wrong. A neuron can have several skeletons in a block, one per component. A
+segment that joins only skeletons of the same neuron is correct, so it is not a merge here; without this, the ground
+truth itself would not reach the best possible ERL. The ERL is computed for three rules:
 - 'strict': the rule of funlib.
 - 'tolerant': a segment that covers less than TOLERANCE_NM of a skeleton does not merge it. This part of the skeleton
   counts as a split instead, so a node that lies just across the border does not discard the full segment.
@@ -133,8 +135,41 @@ def separate_small_overlaps(segments, ids, edges, lengths, tolerance):
     return new_ids[inverse]
 
 
-def compute_erl(nodes, edges, ids, segments, voxel_size, somata=()):
-    """The ERL and the share of the skeleton length per edge type for the three merge rules."""
+def separate_same_neuron(segments, ids, neurons):
+    """Give a segment that touches only one neuron its own id on each skeleton, so that it does not merge them."""
+    _, index = np.unique(segments, return_inverse=True)
+    index = index.ravel()
+    pairs = np.unique(np.stack([index, neurons], axis=1), axis=0)
+    one_neuron = (np.bincount(pairs[:, 0]) == 1)[index] & (segments != 0)
+    _, parts = np.unique(np.stack([index, ids], axis=1), axis=0, return_inverse=True)
+    return np.where(one_neuron, int(segments.max()) + 1 + parts.ravel(), segments)
+
+
+def load_neurons(path, nodes, ids):
+    """The index of the ground-truth neuron of each node: the most frequent label of the nodes of its skeleton."""
+    labels = np.zeros(len(nodes), dtype="uint64")
+    with h5py.File(path, "r") as f:
+        data, depth = f["labels/neurons"], 32
+        for z in range(0, data.shape[0], depth):
+            inside = (nodes[:, 0] >= z) & (nodes[:, 0] < z + depth)
+            if inside.any():
+                positions = nodes[inside] - (z, 0, 0)
+                labels[inside] = data[z:z + depth][tuple(positions.T)]
+    _, neurons = np.unique(labels, return_inverse=True)
+    _, skeletons = np.unique(ids, return_inverse=True)
+    skeletons = skeletons.ravel()
+    pairs, counts = np.unique(np.stack([skeletons, neurons.ravel()], axis=1), axis=0, return_counts=True)
+    pairs = pairs[np.argsort(counts, kind="stable")]
+    neuron_of_skeleton = np.zeros(skeletons.max() + 1, dtype="int64")
+    neuron_of_skeleton[pairs[:, 0]] = pairs[:, 1]  # The last one is kept, which has the highest count.
+    return neuron_of_skeleton[skeletons]
+
+
+def compute_erl(nodes, edges, ids, segments, voxel_size, somata=(), neurons=None):
+    """The ERL and the share of the skeleton length per edge type for the three merge rules.
+
+    With 'neurons', the neuron of each node, a segment that joins skeletons of the same neuron is not a merge.
+    """
     import networkx as nx
     run_length = load_run_length()
 
@@ -156,6 +191,8 @@ def compute_erl(nodes, edges, ids, segments, voxel_size, somata=()):
     }
     for rule, tolerance in (("strict", 0), ("tolerant", TOLERANCE_NM), ("splits_only", np.inf)):
         segs = separate_small_overlaps(segments, ids, all_edges, all_lengths, tolerance)
+        if neurons is not None:
+            segs = separate_same_neuron(segs, ids, neurons)
         erl, stats = run_length.expected_run_length(
             graph, "skeleton", "length", dict(enumerate(segs.tolist())), skeleton_lengths=skeleton_lengths,
             return_merge_split_stats=True,
@@ -225,11 +262,12 @@ def main():
     with h5py.File(skeleton_path, "r") as f:
         nodes, edges, ids = f["nodes_zyx"][:], f["edges"][:], f["skeleton_ids"][:]
         somata, voxel_size = f["somata"][:], f.attrs["voxel_size_nm_zyx"]
+    neurons = load_neurons(get_data_path(args.block), nodes, ids)
     results = {}
     for setting, path in get_segmentations(args.block).items():
         with h5py.File(path, "r") as f:
             segments = f["segmentation"][:][tuple(nodes.T)].astype("int64")
-        results[setting] = compute_erl(nodes, edges, ids, segments, voxel_size, somata)
+        results[setting] = compute_erl(nodes, edges, ids, segments, voxel_size, somata, neurons)
         r = results[setting]
         print(f"{args.block}, {setting}: strict {r['erl_strict']:.0f}, tolerant {r['erl_tolerant']:.0f}, splits only "
               f"{r['erl_splits_only']:.0f}, max {r['max_erl']:.0f} nm", flush=True)

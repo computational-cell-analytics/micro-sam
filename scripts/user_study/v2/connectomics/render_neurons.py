@@ -75,7 +75,7 @@ def render(volume, ids, colors, spacing, size):
                              ambient=0.15)
     extent = np.array(volume.shape)[::-1] * spacing[::-1]
     plotter.add_mesh(pv.Box(bounds=(0, extent[0], 0, extent[1], 0, extent[2])), style="wireframe", color="#9a9a9a",
-                     line_width=2)
+                     line_width=2 * size / 1400)  # the same share of the image for every size
     center = extent / 2
     direction = np.array([0.75, -1.0, 0.6]) if extent[2] > 5 else np.array([0.35, 0.8, -1.5])
     plotter.camera_position = [tuple(center + 3 * extent.max() * direction), tuple(center),
