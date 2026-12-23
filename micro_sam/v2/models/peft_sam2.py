@@ -54,6 +54,8 @@ class SSFSurgery(nn.Module):
             block.norm2 = ScaleShiftLayer(block.norm2, block.norm2.normalized_shape[0])
 
         elif hasattr(block, "proj"):
+            # TODO: This renames the weight of the patch embedding, so the checkpoints of a SSF finetuning
+            # cannot be loaded yet, see `micro_sam.v2.util._read_sam2_checkpoint`.
             block.proj = ScaleShiftLayer(block.proj, block.proj.out_channels)
 
     def forward(self, x):

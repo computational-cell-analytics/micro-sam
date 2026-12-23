@@ -58,6 +58,12 @@ def get_semantic_model(
         model_state = checkpoint["model_state"]
         if "decoder.out_conv.weight" not in model_state:
             raise ValueError(f"'{checkpoint_path}' holds no model for semantic segmentation.")
+        # A model for instance segmentation with as many channels as classes would load without an error.
+        if checkpoint.get("decoder_task", "instance") != "semantic":
+            raise ValueError(
+                f"'{checkpoint_path}' holds a model for automatic instance segmentation. "
+                "Load its decoder with 'micro_sam.v2.instance_segmentation.get_decoder'."
+            )
         prefix = "encoder.inner."
         encoder_state = {"image_encoder." + k[len(prefix):]: v for k, v in model_state.items() if k.startswith(prefix)}
         backbone = detect_sam2_backbone(encoder_state)

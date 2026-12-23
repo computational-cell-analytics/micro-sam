@@ -497,6 +497,8 @@ class TestAutomaticValidationRng(unittest.TestCase):
             logger=None,
             _iteration=0,
             _forward_and_loss=lambda x, y: (x, x.mean()),
+            loss=None,
+            metric=None,
         )
 
         # Validation must leave the training RNG streams exactly where it found them.

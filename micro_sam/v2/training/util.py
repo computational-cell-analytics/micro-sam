@@ -102,13 +102,17 @@ def sam2_train_class():
 
         def prepare_prompt_inputs(self, backbone_out, input, start_frame_idx=0):
             # A frame with a mask prompt returns this mask and has no gradients. So the model must predict one frame.
-            name = f"num_init_cond_frames_for_{'train' if self.training else 'eval'}"
-            num_init_cond_frames = getattr(self, name)
-            setattr(self, name, min(num_init_cond_frames, max(1, input.num_frames - 1)))
+            split = "train" if self.training else "eval"
+            init_name, correct_name = f"num_init_cond_frames_for_{split}", f"num_frames_to_correct_for_{split}"
+            num_init_cond_frames, num_frames_to_correct = getattr(self, init_name), getattr(self, correct_name)
+            setattr(self, init_name, min(num_init_cond_frames, max(1, input.num_frames - 1)))
+            # SAM2 samples the frames with correction clicks without replacement from the start frame onwards.
+            setattr(self, correct_name, min(num_frames_to_correct, max(1, input.num_frames - start_frame_idx)))
             try:
                 backbone_out = super().prepare_prompt_inputs(backbone_out, input, start_frame_idx)
             finally:
-                setattr(self, name, num_init_cond_frames)
+                setattr(self, init_name, num_init_cond_frames)
+                setattr(self, correct_name, num_frames_to_correct)
             self._replace_boxes_of_absent_objects(backbone_out)
             return backbone_out
 
