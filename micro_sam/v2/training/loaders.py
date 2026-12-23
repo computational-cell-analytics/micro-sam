@@ -154,8 +154,10 @@ def default_sam2_dataset(
 ) -> Dataset:
     """Create a dataset for training a micro-sam2 model on images and their labels.
 
-    The images are normalized to [0, 1] with `micro_sam.v2.normalization.normalize_raw`. Grayscale images
-    are copied to three channels. The labels are converted to the targets of the training mode.
+    The images are normalized to [0, 1] with `micro_sam.v2.normalization.normalize_raw`, each channel on its own.
+    The channels are mapped to three channels as in the inference: grayscale images are copied to three channels,
+    two channels get an empty third channel, and only the first three of more channels are used.
+    The labels are converted to the targets of the training mode.
 
     Args:
         raw_paths: The images. Either a file path, a folder (with a glob pattern in `raw_key`), a list of file
@@ -196,7 +198,7 @@ def default_sam2_dataset(
         ValueError: If the training mode, the patch shape or the data is not valid.
     """
     import torch_em
-    from ..normalization import normalize_raw
+    from ..normalization import normalize_raw, normalize_raw_per_channel
     from ..datasets.wrapper import UniDataWrapper
 
     if mode not in TRAINING_MODES:
@@ -242,7 +244,8 @@ def default_sam2_dataset(
     label_transform2, label_dtype, default_sampler = _label_settings(mode, num_classes)
     dataset_kwargs = dict(
         raw_paths=raw_paths, raw_key=raw_key, label_paths=label_paths, label_key=label_key,
-        patch_shape=data_patch_shape, raw_transform=normalize_raw, label_transform=label_transform,
+        patch_shape=data_patch_shape, raw_transform=normalize_raw_per_channel if with_channels else normalize_raw,
+        label_transform=label_transform,
         label_transform2=label_transform2, label_dtype=label_dtype, rois=rois,
         sampler=default_sampler if sampler is None else sampler,
         ndim=ndim, is_seg_dataset=is_seg_dataset, with_channels=with_channels, **kwargs,

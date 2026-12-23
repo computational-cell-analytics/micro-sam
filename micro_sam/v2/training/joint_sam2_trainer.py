@@ -234,7 +234,10 @@ class JointSam2Trainer(Sam2Trainer):
                 break
             progress.update(1)
 
-        return (time.time() - t_per_iter) / max(n_iter, 1)
+        # All ranks skip the same batches, so they all stop here.
+        if n_iter == 0:
+            raise RuntimeError("The training data has no batch with objects, so the epoch ran no training step.")
+        return (time.time() - t_per_iter) / n_iter
 
     def _validate_impl(self, forward_context):
         self.model.eval()
@@ -271,7 +274,10 @@ class JointSam2Trainer(Sam2Trainer):
                         log_x, log_y, log_batch, log_outputs = x, y, batch, outputs
                         log_y_dist, log_pred = y_dist, pred
 
-        totals /= max(n_iter, 1)
+        # Without a batch the metric would be 0, which is the best value.
+        if n_iter == 0:
+            raise RuntimeError("The validation data has no batch with objects, so there is no validation metric.")
+        totals /= n_iter
         combined = totals[1] + self.automatic_metric_weight * totals[3]
         stats = torch.cat([totals, combined.unsqueeze(0)])
 

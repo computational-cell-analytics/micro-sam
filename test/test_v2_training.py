@@ -19,6 +19,46 @@ from micro_sam.v2.transforms.raw import VideoAugment
 from micro_sam.v2.loss.directed_distance_based import _masked_mse, DirectedDistanceLoss
 
 
+def _sam2_data_utils_stub():
+    """Stub SAM2's datapoint types, which need the tensordict dependency."""
+    module = types.ModuleType("training.utils.data_utils")
+
+    class Record(dict):
+        def __init__(self, **kwargs):
+            super().__init__(kwargs)
+
+    module.BatchedVideoDatapoint = Record
+    module.BatchedVideoMetaData = Record
+    return {"training.utils.data_utils": module}
+
+
+def _sam2_train_model(training=True, **attributes):
+    """Build the SAM2 training model of micro_sam without its weights, to test the sampling of the prompts."""
+    from micro_sam.v2.training.util import sam2_train_class
+
+    try:
+        import tensordict  # noqa
+        model_class = sam2_train_class()
+    except ImportError:
+        with unittest.mock.patch.dict("sys.modules", _sam2_data_utils_stub()):
+            model_class = sam2_train_class()
+
+    model = model_class.__new__(model_class)
+    torch.nn.Module.__init__(model)
+    model.train(training)
+    settings = {
+        "prob_to_use_pt_input": 1.0, "prob_to_use_box_input": 1.0, "num_frames_to_correct": 1,
+        "rand_frames_to_correct": False, "num_init_cond_frames": 1, "rand_init_cond_frames": False,
+    }
+    settings.update(attributes)
+    for split in ("train", "eval"):
+        for name, value in settings.items():
+            setattr(model, f"{name}_for_{split}", value)
+    model.pt_sampling_for_eval = "uniform"
+    model.rng = np.random.default_rng(0)
+    return model
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -206,21 +246,10 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
     would silently corrupt every prompt derived from it.
     """
 
-    def _fake_sam2_data_utils(self):
-        """Stub SAM2's datapoint types so the converter runs without the tensordict dependency."""
-        module = types.ModuleType("training.utils.data_utils")
-
-        class Record(dict):
-            def __init__(self, **kwargs):
-                super().__init__(kwargs)
-
-        module.BatchedVideoDatapoint = Record
-        module.BatchedVideoMetaData = Record
-        return {"training.utils.data_utils": module}
-
-    def _convert(self, converter, x, y):
-        with unittest.mock.patch.dict("sys.modules", self._fake_sam2_data_utils()):
-            return converter(x, y)
+    def _convert(self, converter, x, y, **kwargs):
+        # The stub lets the converter run without the tensordict dependency.
+        with unittest.mock.patch.dict("sys.modules", _sam2_data_utils_stub()):
+            return converter(x, y, **kwargs)
 
     def _reference_masks(self, converter, y, is_3d, T, B, obj_ids_per_b):
         """The original per-(frame, batch item), per-object mask construction."""
@@ -239,17 +268,15 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
             step_masks.append(torch.stack(masks_t))
         return torch.stack(step_masks)
 
-    def _check(self, x, y, is_3d, T, B):
+    def _check(self, x, y, is_3d, T, B, expected_ids, start_frame=0):
         from micro_sam.v2.training.util import ConvertToSam2VideoBatch
 
         converter = ConvertToSam2VideoBatch(max_num_objects=20)
-        out = self._convert(converter, x, y)
+        out = self._convert(converter, x, y, start_frame=start_frame)
 
         size = converter._SAM2_SIZE
         y_squeezed = y.squeeze(1)
-        obj_ids_per_b = [
-            converter._sample_obj_ids(y_squeezed[b].flatten() if is_3d else y_squeezed[b]) for b in range(B)
-        ]
+        obj_ids_per_b = [torch.tensor(ids) for ids in expected_ids]
         n_objects = sum(len(ids) for ids in obj_ids_per_b)
 
         self.assertEqual(tuple(out["img_batch"].shape), (T, B, 3, size, size))
@@ -287,17 +314,27 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
         y[0, 0, 2:8, 3:9] = 1
         y[0, 0, 12:18, 14:20] = 4
         y[1, 0, 5:11, 5:11] = 2
-        self._check(x, y, is_3d=False, T=1, B=2)
+        self._check(x, y, is_3d=False, T=1, B=2, expected_ids=[[1, 4], [2]])
 
-    def test_matches_reference_3d(self):
+    def _volume_batch(self):
         torch.manual_seed(0)
         x = torch.rand(2, 1, 3, 24, 32)
         y = torch.zeros(2, 1, 3, 24, 32, dtype=torch.int64)
         y[0, 0, :, 2:8, 3:9] = 1
-        # An object that is absent on the first frame must still get a slot on every frame.
         y[0, 0, 2, 12:18, 14:20] = 5
         y[1, 0, :2, 5:11, 5:11] = 3
-        self._check(x, y, is_3d=True, T=3, B=2)
+        return x, y
+
+    def test_matches_reference_3d(self):
+        x, y = self._volume_batch()
+        # Object 5 is absent on the start frame, so it would get no prompt there. It is not sampled.
+        self._check(x, y, is_3d=True, T=3, B=2, expected_ids=[[1], [3]])
+
+    def test_samples_the_objects_of_the_start_frame(self):
+        x, y = self._volume_batch()
+        # Object 5 is visible on the last frame. The second volume has no object there, so it uses the
+        # objects of all frames. An object keeps its slot on every frame, also where it is absent.
+        self._check(x, y, is_3d=True, T=3, B=2, expected_ids=[[1, 5], [3]], start_frame=2)
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
     def test_gpu_conversion_matches_cpu(self):
@@ -642,20 +679,10 @@ def test_the_trainer_rejects_inputs_in_the_8bit_range():
 @pytest.mark.parametrize("training", [True, False])
 @pytest.mark.parametrize("num_frames, expected", [(1, {1}), (2, {1}), (3, {1, 2})])
 def test_one_frame_is_predicted_with_mask_prompts(training, num_frames, expected):
-    from micro_sam.v2.training.util import sam2_train_class
-
-    model_class = sam2_train_class()
-    model = model_class.__new__(model_class)
-    torch.nn.Module.__init__(model)
-    model.train(training)
-    for split in ("train", "eval"):
-        setattr(model, f"prob_to_use_pt_input_for_{split}", 0.0)
-        setattr(model, f"prob_to_use_box_input_for_{split}", 1.0)
-        setattr(model, f"num_frames_to_correct_for_{split}", 2)
-        setattr(model, f"rand_frames_to_correct_for_{split}", True)
-        setattr(model, f"num_init_cond_frames_for_{split}", 2)
-        setattr(model, f"rand_init_cond_frames_for_{split}", True)
-    model.rng = np.random.default_rng(0)
+    model = _sam2_train_model(
+        training, prob_to_use_pt_input=0.0, num_frames_to_correct=2, rand_frames_to_correct=True,
+        num_init_cond_frames=2, rand_init_cond_frames=True,
+    )
 
     masks = torch.zeros(num_frames, 1, 16, 16, dtype=torch.bool)
     masks[..., 4:8, 4:8] = True
@@ -663,6 +690,53 @@ def test_one_frame_is_predicted_with_mask_prompts(training, num_frames, expected
     counts = {len(model.prepare_prompt_inputs({}, inputs)["init_cond_frames"]) for _ in range(20)}
     assert counts == expected
     assert model.num_init_cond_frames_for_train == model.num_init_cond_frames_for_eval == 2
+
+
+def _masks_with_absent_object():
+    # Two frames and two objects. The second object is absent on the first frame.
+    masks = torch.zeros(2, 2, 32, 32, dtype=torch.bool)
+    masks[:, 0, 4:12, 6:16] = True
+    masks[1, 1, 20:28, 18:26] = True
+    return masks
+
+
+def test_box_of_an_absent_object_becomes_a_negative_click():
+    model = _sam2_train_model()
+    inputs = types.SimpleNamespace(num_frames=2, masks=_masks_with_absent_object())
+    for _ in range(5):
+        prompts = model.prepare_prompt_inputs({}, inputs)["point_inputs_per_frame"]
+        assert list(prompts) == [0]
+        coords, labels = prompts[0]["point_coords"], prompts[0]["point_labels"]
+        assert coords.shape == (2, 2, 2) and labels.shape == (2, 2)
+        # The object on the frame keeps its box: the top left corner (label 2) and the bottom right corner (3).
+        assert labels[0].tolist() == [2, 3]
+        assert (coords[0, 0] < coords[0, 1]).all()
+        # The absent object gets a negative click and a padding point, not the corners of an empty mask.
+        assert labels[1].tolist() == [0, -1]
+        assert ((coords[1, 0] >= 0) & (coords[1, 0] < 32)).all()
+        assert (coords[1, 1] == 0).all()
+
+    # On the second frame both objects are visible and keep their box.
+    prompts = model.prepare_prompt_inputs({}, inputs, start_frame_idx=1)["point_inputs_per_frame"]
+    assert prompts[1]["point_labels"].tolist() == [[2, 3], [2, 3]]
+
+
+def test_bidirectional_forward_uses_the_given_start_frame():
+    model = _sam2_train_model(num_init_cond_frames=2, num_frames_to_correct=2)
+    model.bidirectional = True
+    model.forward_image = lambda images: {}
+    model._forward_bidirectional = lambda backbone_out, input, start_frame_idx: (backbone_out, start_frame_idx)
+
+    masks = torch.zeros(6, 1, 16, 16, dtype=torch.bool)
+    masks[..., 4:8, 4:8] = True
+    inputs = types.SimpleNamespace(num_frames=6, masks=masks, flat_img_batch=None)
+    for start_frame in (0, 3):
+        backbone_out, used = model.forward(inputs, start_frame_idx=start_frame)
+        assert used == start_frame
+        assert backbone_out["init_cond_frames"][0] == start_frame
+        assert all(frame > start_frame for frame in backbone_out["init_cond_frames"][1:])
+    # Without a start frame the model draws one.
+    assert {model.forward(inputs)[1] for _ in range(50)} == set(range(5))
 
 
 def test_checkpoints_load_by_path_and_by_name(tmp_path):

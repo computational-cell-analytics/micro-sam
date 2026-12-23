@@ -10,8 +10,12 @@ from torch_em.model.hybrid_unetr import HybridUNETR
 
 from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS
 from micro_sam.v2.models.segmentation_decoder import CustomActivation
+from micro_sam.v2.transforms.resize import resize_longest_side_and_pad_tensor
 
 DECODER_PREFIX = "decoder."
+# The statistics that SAM2 normalizes images in [0, 1] with.
+PIXEL_MEAN = (0.485, 0.456, 0.406)
+PIXEL_STD = (0.229, 0.224, 0.225)
 
 
 class SAM2MultiScaleEncoder(nn.Module):
@@ -112,6 +116,39 @@ class HieraUSAM2(HybridUNETR):
         """The arguments that rebuild the decoder, see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`.
         """
         return deepcopy(self._decoder_config)
+
+    def preprocess(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        """Resize and pad the images to the input size of the encoder, then normalize them.
+
+        The image inference and the interactive training use the same order, so the padding is not zero
+        after the normalization. `torch_em` normalizes first.
+
+        Args:
+            x: The images with shape (N, 3, Y, X) and values in [0, 1].
+
+        Returns:
+            The preprocessed images.
+            The shape (Y, X) after resizing, without the padding.
+        """
+        if self.perform_range_checks:
+            self._check_input_normalization_range(x, (0.0, 1.0))
+        x, input_shape = resize_longest_side_and_pad_tensor(x, self.encoder.img_size)
+        mean, std = self._as_stats(PIXEL_MEAN, PIXEL_STD, device=x.device, dtype=x.dtype, is_3d=False)
+        return (x - mean) / std, input_shape
+
+    def encode(self, x: torch.Tensor):
+        """Preprocess the input and run the image encoder on all slices, see `HybridUNETR.encode`.
+
+        The image for the decoder gets zero padding, as in the inference
+        (`micro_sam.v2.batched_inference._PredictionTarget.decode`).
+        """
+        features, input_shape = super().encode(x)
+        # Not in place: the backward pass of the encoder needs its input.
+        image = features["image"].clone()
+        image[..., input_shape[-2]:, :] = 0
+        image[..., input_shape[-1]:] = 0
+        features["image"] = image
+        return features, input_shape
 
     def decoder_parameters(self) -> List[nn.Parameter]:
         """The parameters of the decoder, without the image encoder."""

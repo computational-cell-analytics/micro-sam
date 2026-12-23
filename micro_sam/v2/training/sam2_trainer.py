@@ -49,11 +49,14 @@ def _seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
+def _unwrap_ddp(model):
+    """Return the module that a DDP wrapper holds, or the model itself."""
+    return model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+
 def _sam2_model_rng(model):
     """Return SAM2Train's private numpy Generator, unwrapping DDP. None if the model has none."""
-    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-        model = model.module
-    return getattr(model, "rng", None)
+    return getattr(_unwrap_ddp(model), "rng", None)
 
 
 @contextlib.contextmanager
@@ -253,9 +256,12 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
         # only moves the metadata tensors, which are built on the host.
         x = x.to(self.device, non_blocking=True)
         y = y.to(self.device, non_blocking=True)
-        batch = self.convert_inputs(x, y)
+        # The model draws the frame it starts from, and the objects are sampled from this frame.
+        # So each object is visible on the frame that gets its first prompt.
+        start_frame = _unwrap_ddp(self.model).sample_start_frame(x.shape[2] if x.ndim == 5 else 1)
+        batch = self.convert_inputs(x, y, start_frame=start_frame)
         batch = batch.to(self.device, non_blocking=True)
-        outputs = self.model(batch)
+        outputs = self.model(batch, start_frame_idx=start_frame)
         loss = self.interactive_loss(outputs, batch.masks)[CORE_LOSS_KEY]
         return loss, batch, outputs
 

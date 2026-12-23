@@ -105,8 +105,14 @@ class UniDataWrapper(torch.utils.data.Dataset):
                 stacklevel=2,
             )
 
-        # Encoder patch_embed expects 3 input channels - triplicate any single-channel input.
+        # Encoder patch_embed expects 3 input channels. The mapping follows `micro_sam.util._ensure_rgb`, which
+        # the inference uses: triplicate a single channel, add an empty channel to two channels and use the
+        # first three of more channels.
         if raw.shape[0] == 1:
             raw = torch.cat([raw] * 3, dim=0)
+        elif raw.shape[0] == 2:
+            raw = torch.cat([raw, torch.zeros_like(raw[:1])], dim=0)
+        elif raw.shape[0] > 3:
+            raw = raw[:3]
 
         return raw, label

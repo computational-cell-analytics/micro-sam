@@ -106,6 +106,20 @@ def normalize_raw(
     return normalized.astype(output_dtype, copy=False)
 
 
+def normalize_raw_per_channel(raw: np.ndarray) -> np.ndarray:
+    """Percentile-normalize each channel of channel-first raw data to [0, 1], see `normalize_raw`.
+
+    This matches the normalization of `to_image`, which the inference applies to images with channels.
+
+    Args:
+        raw: The raw data with shape (C, Y, X) or (C, Z, Y, X).
+
+    Returns:
+        The normalized data in float32.
+    """
+    return normalize_raw(raw, axis=tuple(range(1, np.ndim(raw))))
+
+
 def to_image(image: np.ndarray) -> np.ndarray:
     """Map a 2D or channel-last image to percentile-normalized, channel-last uint8 RGB.
 

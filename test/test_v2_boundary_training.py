@@ -241,3 +241,17 @@ def test_joint_multi_gpu_forwards_boundary_configuration(monkeypatch):
 
     assert "with_boundaries" not in captured
     assert captured["boundary_dice_weight"] == 0.75
+
+
+def test_geodesic_targets_of_objects_with_flat_faces():
+    # A rectangle fills its bounding box, so its boundary is only visible in the full label image.
+    labels = np.zeros((48, 48), dtype="uint32")
+    labels[10:30, 10:30] = 1
+    distances = GeodesicHybridDistanceTransform(apply_label=False, foreground=False)(labels)
+    assert distances.shape == (3, 48, 48)
+    y_distances, x_distances = distances[1][labels == 1], distances[2][labels == 1]
+    assert len(np.unique(y_distances)) > 10 and len(np.unique(x_distances)) > 10
+    # The distances vanish on the boundary and are largest in between.
+    magnitude = np.sqrt((distances ** 2).sum(axis=0))
+    assert magnitude[10, 10:30].max() == 0 and magnitude[10:30, 29].max() == 0
+    assert magnitude[15, 15] > 0.3

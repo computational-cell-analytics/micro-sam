@@ -71,3 +71,36 @@ def test_load_decoder_state_rejects_other_entries():
     model = HieraUSAM2(DummyEncoder())
     with pytest.raises(RuntimeError, match="do not belong"):
         model.load_decoder_state(model.state_dict())
+
+
+class RecordingEncoder(DummyEncoder):
+    """Keeps the images that it gets."""
+    def forward(self, x):
+        self.image = x.detach().clone()
+        return super().forward(x)
+
+
+def test_padding_comes_before_the_normalization():
+    from micro_sam.v2.models.hiera_u import PIXEL_MEAN, PIXEL_STD
+
+    encoder = RecordingEncoder()
+    model = HieraUSAM2(encoder, img_size=64)
+    mean, std = torch.tensor(PIXEL_MEAN).view(1, 3, 1, 1), torch.tensor(PIXEL_STD).view(1, 3, 1, 1)
+
+    # The longest side has the size of the encoder, so the image is not resized and gets 24 rows of padding.
+    x = torch.rand(2, 3, 40, 64)
+    expected = (torch.nn.functional.pad(x, (0, 0, 0, 24)) - mean) / std
+    features, input_shape = model.encode(x)
+    assert tuple(input_shape) == (1, 40, 64)
+    # The encoder gets the padding in image space, as in the inference: it is not zero after the normalization.
+    torch.testing.assert_close(encoder.image, expected)
+    torch.testing.assert_close(encoder.image[:, :, 40:], (-mean / std).expand(2, 3, 24, 64))
+    # The decoder gets the same image with zero padding.
+    torch.testing.assert_close(features["image"][:, :, :40], expected[:, :, :40])
+    assert not features["image"][:, :, 40:].any()
+
+    # The training of the encoder works with the padded image.
+    output = model(x)
+    assert output.shape == (2, 5, 40, 64)
+    output.square().mean().backward()
+    assert model.encoder.inner.scale.grad.abs() > 0

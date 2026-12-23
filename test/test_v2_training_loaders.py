@@ -1,4 +1,5 @@
 import os
+import warnings
 
 import h5py
 import pytest
@@ -174,6 +175,32 @@ def test_arrays():
     data = [_data(SHAPE_2D, seed=i) for i in range(2)]
     dataset = default_sam2_dataset([d[0] for d in data], None, [d[1] for d in data], None, PATCH_2D, "automatic")
     _check_sample(dataset, "automatic", depth=1)
+
+
+@pytest.mark.parametrize("n_channels", [2, 3, 4])
+def test_channels_match_the_inference(n_channels):
+    from micro_sam.v2.normalization import to_image
+
+    # The channels have different intensity ranges. The patch is the full image, so that the training
+    # and the inference normalize the same data.
+    raw, labels = _data(SHAPE_2D, seed=3)
+    # Arrays have the channels first.
+    raw = np.stack([raw.astype("float32") * (channel + 1) + 1000 * channel for channel in range(n_channels)])
+    dataset = default_sam2_dataset([raw], None, [labels], None, SHAPE_2D, "interactive")
+    x, _ = dataset[0]
+    assert x.shape == (3, 1) + SHAPE_2D
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # The inference warns that it uses the first three of four channels.
+        expected = to_image(raw.transpose(1, 2, 0)).transpose(2, 0, 1).astype("float32") / 255
+    # The dataset flips and rotates the image, so compare the sorted values of each channel.
+    actual = np.sort(x[:, 0].numpy().reshape(3, -1), axis=1)
+    np.testing.assert_allclose(actual, np.sort(expected.reshape(3, -1), axis=1), atol=1 / 255, rtol=0)
+    # Each channel uses its full range. A missing third channel is empty.
+    for channel in range(min(n_channels, 3)):
+        assert float(x[channel].min()) == 0.0 and float(x[channel].max()) == 1.0
+    if n_channels == 2:
+        assert not x[2].any()
 
 
 def test_loader(data_folder):

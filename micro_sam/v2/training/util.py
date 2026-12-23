@@ -60,10 +60,14 @@ def sam2_train_class():
     The function builds the class once. It imports the SAM2 training package, which exists only in
     training environments.
     """
+    from sam2.modeling.sam2_utils import get_next_point
     from training.model.sam2 import SAM2Train
 
     class MicroSAM2Train(SAM2Train):
         """SAM2Train with optional bidirectional 3D propagation.
+
+        The trainer draws the start frame of each step with `sample_start_frame` and passes it to
+        `ConvertToSam2VideoBatch`, which samples the objects that are visible on it, and to `forward`.
 
         With ``bidirectional`` set, each 3D training step samples a random start frame. The model
         propagates forward from the start frame to the last frame. Then it propagates backward from the
@@ -74,26 +78,77 @@ def sam2_train_class():
 
         bidirectional = False
 
+        def sample_start_frame(self, num_frames: int) -> int:
+            """Draw the frame that a training step starts from, i.e. its first conditioning frame.
+
+            The trainer draws it before the conversion of the batch, so that `ConvertToSam2VideoBatch` can
+            sample the objects that are visible on it. Only the bidirectional training of volumes starts from
+            a random frame. All other cases start from the first frame.
+
+            Args:
+                num_frames: The number of frames of the batch.
+
+            Returns:
+                The index of the start frame.
+            """
+            if not (self.bidirectional and self.training and num_frames > 1):
+                return 0
+            # Clamp so there are always enough forward frames for num_init_cond_frames.
+            # prepare_prompt_inputs samples (num_init_cond_frames - 1) additional cond
+            # frames from range(start + 1, T), which is empty if start >= T - 1 when
+            # num_init_cond_frames > 1.
+            max_start = max(0, num_frames - self.num_init_cond_frames_for_train)
+            return int(self.rng.integers(0, max_start + 1))
+
         def prepare_prompt_inputs(self, backbone_out, input, start_frame_idx=0):
             # A frame with a mask prompt returns this mask and has no gradients. So the model must predict one frame.
             name = f"num_init_cond_frames_for_{'train' if self.training else 'eval'}"
             num_init_cond_frames = getattr(self, name)
             setattr(self, name, min(num_init_cond_frames, max(1, input.num_frames - 1)))
             try:
-                return super().prepare_prompt_inputs(backbone_out, input, start_frame_idx)
+                backbone_out = super().prepare_prompt_inputs(backbone_out, input, start_frame_idx)
             finally:
                 setattr(self, name, num_init_cond_frames)
+            self._replace_boxes_of_absent_objects(backbone_out)
+            return backbone_out
 
-        def forward(self, input):
+        def _replace_boxes_of_absent_objects(self, backbone_out):
+            """Replace the box prompt of each object that is absent on a conditioning frame by a negative click.
+
+            The box of an empty mask is not defined: SAM2 returns inverted corners for it. A click prompt of an
+            absent object is a negative click in the background, so the box becomes this click and a padding point.
+            """
+            for frame_idx, point_inputs in backbone_out["point_inputs_per_frame"].items():
+                labels = point_inputs["point_labels"]
+                if labels.shape[1] != 2 or not bool((labels[:, 0] == 2).all()):  # This frame has no box prompts.
+                    continue
+                gt_masks = backbone_out["gt_masks_per_frame"][frame_idx]
+                absent = ~gt_masks.flatten(1).any(dim=1)
+                if not bool(absent.any()):
+                    continue
+                # For an empty mask this is a negative click (label 0) at a random position.
+                points, point_labels = get_next_point(gt_masks=gt_masks[absent], pred_masks=None, method="uniform")
+                coords, labels = point_inputs["point_coords"].clone(), labels.clone()
+                coords[absent, 0] = points[:, 0].to(coords.dtype)
+                labels[absent, 0] = point_labels[:, 0].to(labels.dtype)
+                # The prompt encoder ignores points with the label -1.
+                coords[absent, 1] = 0.0
+                labels[absent, 1] = -1
+                point_inputs["point_coords"], point_inputs["point_labels"] = coords, labels
+
+        def forward(self, input, start_frame_idx=None):
+            """Run a training or validation step.
+
+            Args:
+                input: The batch from `ConvertToSam2VideoBatch`.
+                start_frame_idx: The start frame from `sample_start_frame`, which the objects of the batch
+                    were sampled for. By default the model draws it. Only the bidirectional training uses it.
+            """
             if not (self.bidirectional and self.training and input.num_frames > 1):
                 return super().forward(input)
+            if start_frame_idx is None:
+                start_frame_idx = self.sample_start_frame(input.num_frames)
             backbone_out = self.forward_image(input.flat_img_batch)
-            # Clamp so there are always enough forward frames for num_init_cond_frames.
-            # prepare_prompt_inputs samples (num_init_cond_frames - 1) additional cond
-            # frames from range(start + 1, T), which is empty if start >= T - 1 when
-            # num_init_cond_frames > 1.
-            max_start = max(0, input.num_frames - self.num_init_cond_frames_for_train)
-            start_frame_idx = int(self.rng.integers(0, max_start + 1))
             backbone_out = self.prepare_prompt_inputs(backbone_out, input, start_frame_idx)
             return self._forward_bidirectional(backbone_out, input, start_frame_idx)
 
@@ -364,7 +419,8 @@ class ConvertToSam2VideoBatch:
         max_num_objects: Maximum number of objects to sample per image/volume.
             Excess objects are randomly subsampled.
         largest_first: Fill half the object slots with the largest instances and the rest
-            at random, instead of sampling all of them at random.
+            at random, instead of sampling all of them at random. For volumes, the size is the area on
+            the start frame.
         augmentor: Optional augmentation, called as ``augmentor(x, y)`` and returning the
             augmented pair. Must apply spatial transforms to both, or the masks stop matching
             the image. See :class:`~micro_sam.v2.transforms.raw.VideoAugment`.
@@ -427,11 +483,14 @@ class ConvertToSam2VideoBatch:
         random_ids = ids[sorted_idx[n_largest:]][perm]
         return torch.cat([largest_ids, random_ids])
 
-    def __call__(self, x: torch.Tensor, y: torch.Tensor):
+    def __call__(self, x: torch.Tensor, y: torch.Tensor, start_frame: int = 0):
         """
         Args:
             x: Images - (B,C,H,W) for 2D or (B,C,Z,H,W) for 3D, in [0, 1].
             y: Instance labels - (B,1,H,W) or (B,1,Z,H,W) with integer IDs.
+            start_frame: The frame that the model starts from, see `MicroSAM2Train.sample_start_frame`.
+                For 3D, the objects are sampled from the objects that are visible on this frame, so that each
+                of them gets a prompt on it. A volume without objects on this frame uses the objects of all frames.
 
         Returns:
             BatchedVideoDatapoint compatible with SAM2Train.forward().
@@ -458,11 +517,13 @@ class ConvertToSam2VideoBatch:
 
         y = y.squeeze(1)  # (B,H,W) or (B,Z,H,W)
 
-        # For 3D: sample from the union of IDs across all z-slices so that it includes objects
-        # present in any frame (frame 0 alone can be empty at patch boundaries).
-        obj_ids_per_b = [
-            self._sample_obj_ids(y[b].flatten() if is_3d else y[b]) for b in range(B)
-        ]
+        obj_ids_per_b = [self._sample_obj_ids(y[b, start_frame] if is_3d else y[b]) for b in range(B)]
+        if is_3d:
+            # The start frame can be empty, e.g. at patch boundaries. Then sample from the union of IDs across
+            # all z-slices. These objects have no positive prompt on the start frame.
+            obj_ids_per_b = [
+                ids if len(ids) > 0 else self._sample_obj_ids(y[b].flatten()) for b, ids in enumerate(obj_ids_per_b)
+            ]
         # The sampled IDs do not depend on the time step, so emptiness is the same for all of them.
         n_objects = sum(len(ids) for ids in obj_ids_per_b)
         if n_objects == 0:
