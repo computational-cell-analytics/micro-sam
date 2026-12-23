@@ -8,7 +8,7 @@ defaults) and of 'evaluate_interactive_segmentation.py' (first prompt only) for 
 micro-sam2, and the automatic references CellposeSAM (LIVECell, GoNuclear) and SegNeuron (CREMI).
 
 Each sample is timed once, after one untimed warm-up run per loaded model. The parts are:
-- automatic: 'encoder' (image embeddings), 'decoder' (UniSAM2 decoder), 'postprocessing' (instances from the
+- automatic: 'encoder' (image embeddings), 'decoder' (Hiera-U decoder), 'postprocessing' (instances from the
   decoder output; for APG also the prompting of SAM2 with the decoder seeds). The references have 'network'
   instead of 'encoder' and 'decoder'. 'total' is the time of the whole call, so 'total' minus the parts is the
   time spent outside of them.
@@ -237,7 +237,7 @@ def automatic_runner(method, size, dataset, device, timer):
 
         def run(raw):
             times = {}
-            # The encoder is the embedding of the image or of the volume, the decoder the UniSAM2 decoder on it.
+            # The encoder is the embedding of the image or of the volume, the decoder the Hiera-U decoder on it.
             originals = [
                 (model, "_encode", timed_method(model, "_encode", timer, times, "encoder")),
                 (
@@ -268,7 +268,7 @@ def automatic_runner(method, size, dataset, device, timer):
         return run
 
     # AIS runs like the first stage of APG: the embeddings of the image or of the volume (once per slice, untiled),
-    # then the UniSAM2 decoder on them, then the AIS postprocessing.
+    # then the Hiera-U decoder on them, then the AIS postprocessing.
     from micro_sam.util import make_temp_embedding_path
     model = common.build_model(
         "apg", size, device, ndim, checkpoint_path=decoder,
@@ -293,7 +293,7 @@ def automatic_runner(method, size, dataset, device, timer):
                 with timer(times, "decoder"):
                     InstanceSegmentationWithDecoder.initialize(model, raw, ndim=ndim, image_embeddings=embeddings)
                 with timer(times, "postprocessing"):
-                    seg = common.postprocess_unisam2(model.get_state()["prediction"], dataset, model_type=size)
+                    seg = common.postprocess_ais(model.get_state()["prediction"], dataset, model_type=size)
         finally:
             model.clear_state()
             if path is not None:

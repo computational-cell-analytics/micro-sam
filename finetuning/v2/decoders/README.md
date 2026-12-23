@@ -1,11 +1,10 @@
 # Decoder training on frozen uSAM2 encoders
 
-Training of a hybrid 2D/3D segmentation decoder for automatic instance segmentation on top of the image encoder
+Training of the Hiera-U segmentation decoder for automatic instance segmentation on top of the image encoder
 of a trained uSAM2 model. The encoder is frozen, only the decoder is updated.
 
-- Decoders: the Hiera U-Net decoder (`hiera_u`, default) and the C3F2 decoder (`c3f2`, `--decoder`), implemented
-  in `torch_em.model.hybrid_unetr`.
-- Library code: `micro_sam/v2/training/decoder_training.py` (`FrozenEncoderHybridUNETR`, `DecoderTrainer`,
+- Decoder: the Hiera U-Net decoder (`hiera_u`), implemented in `torch_em.model.hybrid_unetr`.
+- Library code: `micro_sam/v2/training/decoder_training.py` (`FrozenEncoderHieraU`, `DecoderTrainer`,
   `train_decoder`), tests in `test/test_v2_decoder_training.py`.
 - Outputs: `/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/decoder_training`
   (`data_check/`, `calibration/`, `checkpoints/<run>/`, `logs/`, `jobs/`, `tuning/`, `evaluation/`). Override with
@@ -60,9 +59,9 @@ are the ones of the joint training of the model.
 | `hvit_s_em_mito` | mitochondria (`em_mito`) | 13,695 / 8,392 | 8,735 | 140 |
 | `hvit_s_em_nuclei` | nuclei (`em_nucleus`) | 8,135 / 7,105 | 7,309 | 160 |
 
-The checkpoints (`checkpoints/<run>/{best,latest,epoch-*}.pt`, run = `<decoder>_<model>`) hold only the decoder
+The checkpoints (`checkpoints/<run>/{best,latest,epoch-*}.pt`, run = `hiera_u_<model>`) hold only the decoder
 weights (`model_state` and `decoder_state`, both with the prefix `decoder.`), the `decoder_config` and the
-`encoder_model_type`. Load them with `FrozenEncoderHybridUNETR.load_decoder_state(checkpoint["decoder_state"])`.
+`encoder_model_type`. Load them with `FrozenEncoderHieraU.load_decoder_state(checkpoint["decoder_state"])`.
 
 ## Training
 
@@ -163,12 +162,12 @@ datasets in `SUPPLEMENT_DATASETS`: 86 datasets (48 for 2d, 23 for 3d, 15 for den
 
 - The pipeline is the one of `finetuning/v2/evaluation/evaluate_automatic_segmentation.py` (`run_evaluation`): the
   same test samples and crops, padding, upscaling, tiling of large images (384 + 2 x 64 pixels), postprocessing and
-  metrics. The decoder model has the input and output convention of the UniSAM2 model.
+  metrics.
 - Volumes are predicted in blocks of 10 + 2 x 2 = 14 slices, the number of slices of the training (`--z_tile`,
-  `--z_halo`; the UniSAM2 models use 4 + 2 x 2). These blocks need about 9.1 GiB of GPU memory and
+  `--z_halo`). These blocks need about 9.1 GiB of GPU memory and
   `PYTORCH_ALLOC_CONF=expandable_segments:True` (set by the script).
 - Postprocessing parameters: without `--params` the library defaults of `hvit_t_cells` (`DEFAULT_MODEL_TYPE`),
-  which were tuned for the UNETR decoder (results `..._ais_default_...`). With `--params` the result of the search
+  which were tuned for an earlier decoder (results `..._ais_default_...`). With `--params` the result of the search
   for the checkpoint (results `..._ais_tuned_...`): the best parameters of the setting of a dataset, with the
   `min_size` of the dataset itself where it has tuning data. The parameters must belong to the checkpoint
   (checksum), and a dataset without a session is an error.
@@ -198,14 +197,13 @@ job that takes tasks of the same search and scores the other half of the test sa
 
 ## Results for hvit_t_cells
 
-Test of the two decoders on the frozen `hvit_t_cells` encoder, each with the parameters of its own search, next to
-the UniSAM2 decoder of `hvit_t_cells` with the library defaults. Means over the test datasets:
+Test of the two decoders on the frozen `hvit_t_cells` encoder, each with the parameters of its own search.
+Means over the test datasets:
 
 | Decoder | 2D mSA (48 datasets) | 3D mSA (22 datasets) | Dense CREMI (15 datasets, lower is better) |
 |---|---|---|---|
 | Hiera-U, epoch 29 of 75 | 0.410 | 0.398 | 0.567 |
 | C3F2, epoch 18 | 0.386 | 0.416 | 0.558 |
-| UniSAM2 decoder (`hvit_t_cells`) | 0.384 | 0.395 | 0.504 |
 
-`cartocell` is reported by SA50 and not part of the 3D mean: 0.337 (Hiera-U), 0.359 (C3F2), 0.154 (UniSAM2
-decoder). Hiera-U is the decoder that is trained for the other encoders.
+`cartocell` is reported by SA50 and not part of the 3D mean: 0.337 (Hiera-U), 0.359 (C3F2).
+Hiera-U is the only decoder that the training code supports now.

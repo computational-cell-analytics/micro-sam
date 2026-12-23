@@ -58,7 +58,7 @@ def build_common(
         lr=1e-5,  # single LR for all parameters
         save_root=save_root,
         checkpoint_path=None,  # downloads default SAM2 weights if None
-        max_num_objects=max_num_objects,  # lower than interactive-only (8): joint also holds the UNETR decoder
+        max_num_objects=max_num_objects,  # lower than interactive-only (8): joint also holds the Hiera-U decoder
         prob_to_use_pt_input=1.0,  # always point/box prompts, never the GT mask
         prob_to_use_box_input=0.5,  # conditional prob of a box instead of a click
         num_frames_to_correct=2,  # max frames per volume receiving correction clicks
@@ -75,7 +75,6 @@ def build_common(
         use_object_score_loss=True,  # supervise object presence (needed for 3D propagation)
         average_over_frames=False,  # sum over frames so 3D keeps its per-slice weight
         peft_kwargs=peft_kwargs,  # None = full finetuning; set above to use LoRA / late finetuning
-        initial_features=32,  # decoder bottleneck matches the hvit_t embed_dim
         distance_type="geodesic",  # regression target of the automatic branch
         with_boundaries=True,  # the object-boundary channel of the automatic branch (v5b, v6)
         boundary_dice_weight=boundary_dice_weight,

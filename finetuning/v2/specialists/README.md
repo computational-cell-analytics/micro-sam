@@ -7,10 +7,10 @@ Code for finetuning SAM2 on one microscopy dataset per task. Every task folder h
 - `interactive_segmentation/`: Finetuning SAM2 with its native prompting, for point and box prompts with correction clicks.
     - `train_livecell_2d.py`: Finetuning on LIVECell data.
     - `train_lucchi_3d.py`: Finetuning on Lucchi data.
-- `instance_segmentation/`: Finetuning UniSAM2, a UNETR decoder on the SAM2 image encoder, for automatic instance segmentation.
+- `instance_segmentation/`: Finetuning the SAM2 image encoder and the Hiera-U decoder for automatic instance segmentation.
     - `train_livecell_2d.py`: Finetuning on LIVECell data.
     - `train_lucchi_3d.py`: Finetuning on Lucchi data.
-- `semantic_segmentation/`: Finetuning SemanticSAM2, the same decoder with a three class head: background, object boundary and object interior.
+- `semantic_segmentation/`: Finetuning the same model with a three class head: background, object boundary and object interior.
     - `train_livecell_2d.py`: Finetuning on LIVECell data.
     - `train_lucchi_3d.py`: Finetuning on Lucchi data.
     - `run_inference_livecell_2d.py`: Prediction and scoring on the LIVECell test split.

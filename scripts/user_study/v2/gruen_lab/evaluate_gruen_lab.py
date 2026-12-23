@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: the 'encoder' argument of 'get_decoder' and a decoder file in the UNETR format. Update the
-# script before you run it.
 """Evaluate the registry 'hvit_l_cells' and the Gruen lab finetuned checkpoints on all three crops.
 
 Every model runs the same setup on every crop, the two training crops and the validation crop:
@@ -24,7 +21,6 @@ import torch
 from elf.evaluation import mean_segmentation_accuracy
 
 from micro_sam.v2.normalization import normalize_raw
-from micro_sam.v2.models.util import joint_unetr_state
 from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 from micro_sam.v2.instance_segmentation import get_decoder, get_instance_segmentation_generator
 from micro_sam.v2.util import get_sam2_model, get_sam2_image_predictor, _download_finetuned_sam2_model
@@ -79,7 +75,8 @@ def get_weights(model_name, weight_dir):
     if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
         os.makedirs(weight_dir, exist_ok=True)
         torch.save({"model": state["model_state"], "model_type": BACKBONE}, interactive_path)
-        torch.save(joint_unetr_state(state), decoder_path)
+        decoder_keys = ("decoder_state", "decoder_config", "encoder_model_type")
+        torch.save({key: state[key] for key in decoder_keys}, decoder_path)
     return interactive_path, decoder_path, iteration
 
 
@@ -95,7 +92,7 @@ def get_segmenter(interactive_path, decoder_path, engine, ndim, device):
         checkpoint_path=interactive_path,
     )
     predictor = model if use_video else get_sam2_image_predictor(model)
-    decoder = get_decoder(MODEL_TYPE, checkpoint=decoder_path, device=device, encoder=model.image_encoder)
+    decoder = get_decoder(MODEL_TYPE, checkpoint=decoder_path, device=device)
     segmenter = get_instance_segmentation_generator(
         model=model, decoder=decoder, segmentation_mode=engine, device=device, ndim=ndim,
     )

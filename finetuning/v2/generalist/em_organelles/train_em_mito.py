@@ -65,7 +65,6 @@ def build_common(model_type, n_epochs, n_iterations, batch_size, use_compile=Fal
         use_object_score_loss=True,  # supervise object presence (needed for 3D propagation)
         average_over_frames=False,  # sum over frames so 3D keeps its per-slice weight
         peft_kwargs=None,  # full finetuning
-        initial_features=32,  # decoder bottleneck matches the hvit_t embed_dim
         distance_type="geodesic",  # regression target of the automatic branch
         with_boundaries=True,  # the object-boundary channel of the automatic branch
         boundary_dice_weight=boundary_dice_weight,

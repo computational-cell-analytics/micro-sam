@@ -1,4 +1,4 @@
-"""Automatic semantic segmentation with a SAM2 based UNETR.
+"""Automatic semantic segmentation with a SAM2 image encoder and the Hiera-U decoder.
 
 The models predict one class id per voxel. The class layout comes from the label transform that the model
 was trained with. :func:`micro_sam.v2.transforms.labels.semantic_labels` derives the three class layout of
@@ -14,12 +14,12 @@ import torch
 
 from torch_em.util.prediction import predict_with_halo
 
-from micro_sam.v2.models.util import SemanticSAM2
+from micro_sam.v2.models.hiera_u import HieraUSAM2
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.util import (
     autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO,
-    _build_sam2_backbone,
+    _build_sam2_backbone, get_sam2_model,
 )
 
 # The z tile and z halo for the tiled prediction of a volume. A tile with its halo on each side has
@@ -33,9 +33,8 @@ def get_semantic_model(
     num_classes: int = 3,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
     device: Optional[Union[str, torch.device]] = None,
-    initial_features: int = 32,
 ) -> torch.nn.Module:
-    """Get a SemanticSAM2 model for inference.
+    """Get a Hiera-U model for semantic segmentation.
 
     Args:
         model_type: The SAM2 encoder variant the model was trained with.
@@ -46,22 +45,33 @@ def get_semantic_model(
             weight, so the pretrained weights of `model_type` are not downloaded. The model keeps the pretrained
             SAM2 encoder and an untrained decoder if this is None.
         device: The device to load the model on. Auto-selects if None.
-        initial_features: Width of the convolutional decoder the model was trained with.
 
     Returns:
         The model in evaluation mode.
     """
     device = get_device(device)
-    encoder, model_state = model_type, None
-    if checkpoint_path is not None:
-        model_state = load_checkpoint(checkpoint_path, map_location=device)["model_state"]
+    if checkpoint_path is None:
+        model_state = None
+        encoder = get_sam2_model(model_type=model_type, input_type="images", device=device).image_encoder
+    else:
+        checkpoint = load_checkpoint(checkpoint_path, map_location=device)
+        model_state = checkpoint["model_state"]
+        if "decoder.out_conv.weight" not in model_state:
+            raise ValueError(f"'{checkpoint_path}' holds no model for semantic segmentation.")
         prefix = "encoder.inner."
         encoder_state = {"image_encoder." + k[len(prefix):]: v for k, v in model_state.items() if k.startswith(prefix)}
         backbone = detect_sam2_backbone(encoder_state)
         if backbone != model_type[:6]:
             print(f"The checkpoint holds a '{backbone}' model, so it is used instead of '{model_type[:6]}'.")
-        encoder = _build_sam2_backbone(CFG_PATHS[backbone], None, device, "images").image_encoder
-    model = SemanticSAM2(encoder=encoder, num_classes=num_classes, initial_features=initial_features, device=device)
+            model_type = backbone + model_type[6:]
+        sam2_model = _build_sam2_backbone(CFG_PATHS[backbone], None, device, "images")
+        if checkpoint.get("peft_kwargs") is not None:
+            from micro_sam.models.peft import deserialize_peft_kwargs
+            from micro_sam.v2.models.peft_sam2 import PEFT_MODULES, PEFT_Sam2
+            sam2_model = PEFT_Sam2(sam2_model, **deserialize_peft_kwargs(checkpoint["peft_kwargs"], PEFT_MODULES)).sam
+        encoder = sam2_model.image_encoder
+
+    model = HieraUSAM2(encoder=encoder, out_channels=num_classes, model_type=model_type).to(device)
     if model_state is not None:
         model.load_state_dict(model_state)
     model.eval()

@@ -73,6 +73,16 @@ def sam2_train_class():
 
         bidirectional = False
 
+        def prepare_prompt_inputs(self, backbone_out, input, start_frame_idx=0):
+            # A frame with a mask prompt returns this mask and has no gradients. So the model must predict one frame.
+            name = f"num_init_cond_frames_for_{'train' if self.training else 'eval'}"
+            num_init_cond_frames = getattr(self, name)
+            setattr(self, name, min(num_init_cond_frames, max(1, input.num_frames - 1)))
+            try:
+                return super().prepare_prompt_inputs(backbone_out, input, start_frame_idx)
+            finally:
+                setattr(self, name, num_init_cond_frames)
+
         def forward(self, input):
             if not (self.bidirectional and self.training and input.num_frames > 1):
                 return super().forward(input)
@@ -331,6 +341,7 @@ def get_sam2_train_model(
 
     model.__class__ = sam2_train_class()
     model.bidirectional = bidirectional
+    model.model_type = model_type
 
     return model
 

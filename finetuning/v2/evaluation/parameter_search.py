@@ -72,7 +72,7 @@ from common import (
     check_data_download, dataset_slivers, drop_severed_objects, em_roi, exclude_slivers, has_scored_objects,
     cut_objects, get_data_paths, has_val_split, keep_labelled_objects, load_data, load_evaluation_sample_2d,
     object_sizes,
-    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_unisam2, scoring_marker,
+    load_evaluation_sample_3d, n_samples, pad_to_min_shape, predict_ais, scoring_marker,
     read_tuned_params, resolve_checkpoint_identity, sorted_path_pairs, use_tmpdir_for_embeddings, val_z_range,
     _read_crops, _read_window,
 )
@@ -688,9 +688,9 @@ def predict_sample(model, raw, ndim, device, predict_kwargs=None, min_shape=None
     predict_kwargs = predict_kwargs or {}
     if min_shape is not None and ndim == 2 and min(raw.shape[:2]) < min(min_shape):
         padded, crop = pad_to_min_shape(raw, min_shape)
-        prediction = predict_unisam2(model, padded, ndim=ndim, device=device, **predict_kwargs)
+        prediction = predict_ais(model, padded, ndim=ndim, device=device, **predict_kwargs)
         return np.ascontiguousarray(prediction[(slice(None),) + tuple(crop)])
-    return predict_unisam2(model, raw, ndim=ndim, device=device, **predict_kwargs)
+    return predict_ais(model, raw, ndim=ndim, device=device, **predict_kwargs)
 
 
 def cached_prediction(cache_dir, index, model, raw, ndim, device, predict_kwargs=None, min_shape=None):
@@ -698,7 +698,7 @@ def cached_prediction(cache_dir, index, model, raw, ndim, device, predict_kwargs
 
     Without a cache directory the model always runs. With one, a missing output is predicted and
     written there, through a temporary file so that a concurrent reader never sees half of it.
-    'predict_kwargs' go to `predict_unisam2`, e.g. the tiling of volumes; for 'min_shape' see `predict_sample`.
+    'predict_kwargs' go to `predict_ais`, e.g. the tiling of volumes; for 'min_shape' see `predict_sample`.
     """
     if cache_dir is None:
         return predict_sample(model, raw, ndim, device, predict_kwargs, min_shape)
@@ -896,7 +896,7 @@ def tune_parameters(
             sweep that finds every output there needs no model, so it runs on a CPU node.
         cache_only: Only write the decoder outputs to 'prediction_cache', do not sweep.
         params_file: A JSON list of parameter dicts to sweep instead of the grid.
-        predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+        predict_kwargs: Keyword arguments for `predict_ais` (AIS only), e.g. the tiling of volumes.
         min_shape: AIS only. Pad smaller images to this (y, x) shape for the prediction, see `predict_sample`.
 
     Returns:

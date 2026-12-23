@@ -1,0 +1,133 @@
+"""The trainable Hiera-U model: the SAM2 image encoder with the Hiera-U segmentation decoder."""
+
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from torch_em.model.hybrid_unetr import HybridUNETR
+
+DECODER_PREFIX = "decoder."
+
+
+class SAM2MultiScaleEncoder(nn.Module):
+    """Wrap the SAM2 image encoder so that it returns the features at stride 4, 8 and 16.
+
+    The output follows the convention of `torch_em.model.vit.ViT_Sam2`, which `torch_em.model.HybridUNETR` expects.
+    All feature levels have 256 channels; the projections of the stride-4 and stride-8 levels
+    (`conv_s0` and `conv_s1` of the SAM2 mask decoder) are part of the decoder.
+
+    Args:
+        sam2_image_encoder: The SAM2 image encoder.
+        img_size: The input size of the image encoder.
+        max_batch_size: The maximal number of images that are passed to the image encoder at once. Larger batches
+            are encoded in chunks. The windowed attention of Hiera folds the windows into the batch axis
+            (1024 windows per image in the first stage), and the attention kernel fails for 65536 or more
+            windows, i.e. for 64 or more images ('CUDA error: invalid configuration argument').
+            Chunking is only valid for an encoder that is not trained. By default the encoder gets the full batch.
+    """
+    def __init__(self, sam2_image_encoder: nn.Module, img_size: int = 1024, max_batch_size: Optional[int] = None):
+        super().__init__()
+        self.inner = sam2_image_encoder
+        self.img_size = img_size
+        self.max_batch_size = max_batch_size
+
+    def _encode(self, x: torch.Tensor) -> List[torch.Tensor]:
+        levels = list(self.inner(x)["backbone_fpn"])
+        if len(levels) != 3:
+            raise RuntimeError(f"Expected three feature levels from the SAM2 image encoder, got {len(levels)}.")
+        return levels
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Encode a batch of images.
+
+        Args:
+            x: The preprocessed images with shape (N, 3, H, W).
+
+        Returns:
+            The features at stride 16.
+            The list of features at stride 4, 8 and 16.
+        """
+        if self.max_batch_size is None or x.shape[0] <= self.max_batch_size:
+            levels = self._encode(x)
+        else:
+            chunks = [self._encode(chunk) for chunk in torch.split(x, self.max_batch_size)]
+            levels = [torch.cat(level, dim=0) for level in zip(*chunks)]
+        return levels[-1], levels
+
+
+class HieraUSAM2(HybridUNETR):
+    """The SAM2 image encoder with the Hiera-U decoder, for automatic instance and semantic segmentation.
+
+    The model takes images with shape (B, C, Y, X) and volumes with shape (B, C, Z, Y, X).
+
+    Args:
+        encoder: The SAM2 image encoder. The joint training shares it with the interactive SAM2 model.
+        out_channels: The number of output channels. Automatic instance segmentation has the five channels foreground,
+            three directed distances and boundaries. Semantic segmentation has one channel per class.
+        final_activation: The activation of the output. Automatic instance segmentation uses
+            `micro_sam.v2.models.util.CustomActivation`. Without an activation the model returns the logits.
+        model_type: The SAM2 model of the encoder. The checkpoints store it, see `decoder_checkpoint`.
+        img_size: The input size of the image encoder.
+        max_batch_size: The maximal batch size for a frozen encoder, see `SAM2MultiScaleEncoder`.
+        perform_range_checks: Whether to validate the input value range on each forward pass.
+    """
+    def __init__(
+        self,
+        encoder: nn.Module,
+        out_channels: int = 5,
+        final_activation: Optional[nn.Module] = None,
+        model_type: str = "hvit_t",
+        img_size: int = 1024,
+        max_batch_size: Optional[int] = None,
+        perform_range_checks: bool = True,
+    ):
+        super().__init__(
+            img_size=img_size,
+            backbone="sam2",
+            encoder=SAM2MultiScaleEncoder(encoder, img_size=img_size, max_batch_size=max_batch_size),
+            decoder="hiera_u",
+            out_channels=out_channels,
+            use_sam_stats=True,
+            final_activation=final_activation,
+            perform_range_checks=perform_range_checks,
+        )
+        self.init_kwargs = {
+            "encoder": encoder, "out_channels": out_channels, "final_activation": final_activation,
+            "model_type": model_type, "img_size": img_size, "max_batch_size": max_batch_size,
+            "perform_range_checks": perform_range_checks,
+        }
+        self.model_type = model_type
+
+    @property
+    def decoder_config(self) -> dict:
+        """The arguments that rebuild the decoder, see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`.
+        """
+        return {"decoder": "hiera_u", "decoder_kwargs": {}, "out_channels": self.out_channels}
+
+    def decoder_parameters(self) -> List[nn.Parameter]:
+        """The parameters of the decoder, without the image encoder."""
+        return list(self.decoder.parameters())
+
+    def decoder_state(self) -> Dict[str, torch.Tensor]:
+        """The state of the decoder, with the prefix 'decoder.' of the full model state."""
+        return {DECODER_PREFIX + key: value for key, value in self.decoder.state_dict().items()}
+
+    def load_decoder_state(self, state: Dict[str, torch.Tensor]) -> None:
+        """Load the state of the decoder.
+
+        Args:
+            state: The decoder state, as returned by `decoder_state`. Other entries are not allowed.
+        """
+        unexpected = [key for key in state if not key.startswith(DECODER_PREFIX)]
+        if unexpected:
+            raise RuntimeError(f"The decoder state contains entries that do not belong to the decoder: {unexpected}.")
+        self.decoder.load_state_dict({key[len(DECODER_PREFIX):]: value for key, value in state.items()})
+
+    def decoder_checkpoint(self) -> dict:
+        """The checkpoint entries that `micro_sam.v2.instance_segmentation.get_decoder` rebuilds the decoder from."""
+        return {
+            "decoder_state": self.decoder_state(),
+            "decoder_config": self.decoder_config,
+            "encoder_model_type": self.model_type,
+        }

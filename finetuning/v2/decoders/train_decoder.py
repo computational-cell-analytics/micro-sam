@@ -1,4 +1,4 @@
-"""Train a hybrid 2D/3D segmentation decoder on top of the frozen image encoder of a uSAM2 model.
+"""Train the Hiera-U segmentation decoder on top of the frozen image encoder of a uSAM2 model.
 
 The data and the training settings are the ones of the automatic segmentation branch in the joint training
 of the model that provides the encoder (finetuning/v2/generalist/train_joint.py for the cells models,
@@ -18,8 +18,7 @@ import common
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model_type", default="hvit_t_cells", help="The SAM2 model that provides the encoder.")
-    parser.add_argument("--decoder", default="hiera_u", choices=["hiera_u", "c3f2"])
-    parser.add_argument("--name", default=None, help="The name of the run. By default '<decoder>_<model_type>'.")
+    parser.add_argument("--name", default=None, help="The name of the run. By default 'hiera_u_<model_type>'.")
     parser.add_argument("--batch_size_2d", type=int, default=None, help="By default the value of the joint training.")
     parser.add_argument("--z_slice", type=int, default=None, help="By default the value of the joint training.")
     parser.add_argument("--batch_size_3d", type=int, default=1)
@@ -46,7 +45,7 @@ def main():
     z_slice = joint_z_slice if args.z_slice is None else args.z_slice
     n_epochs = common.n_epochs(args.model_type) if args.n_epochs is None else args.n_epochs
     dataset_choice = common.dataset_choice(args.model_type) if args.dataset_choice is None else args.dataset_choice
-    name = common.run_name(args.model_type, args.decoder) if args.name is None else args.name
+    name = common.run_name(args.model_type) if args.name is None else args.name
 
     common.log_host_memory()
     train_loader, val_loader = common.build_loaders(
@@ -70,7 +69,7 @@ def main():
 
     train_decoder(
         name=name, train_loader=train_loader, val_loader=val_loader, model_type=args.model_type,
-        decoder=args.decoder, n_epochs=n_epochs, lr=args.lr, save_root=args.save_root,
+        n_epochs=n_epochs, lr=args.lr, save_root=args.save_root,
         save_every_kth_epoch=args.save_every_kth_epoch, resume=args.resume,
         boundary_dice_weight=common.BOUNDARY_DICE_WEIGHT,
         scheduler_kwargs={

@@ -1,7 +1,7 @@
 """Evaluation of micro-sam2 automatic segmentation, for 2d and 3d, LM and EM.
 
 Two modes share one pipeline:
-  ais: the jointly finetuned UniSAM2 decoder, turned into instances by the flow / multicut postprocessing.
+  ais: the jointly finetuned Hiera-U decoder, turned into instances by the flow / multicut postprocessing.
   apg: the same decoder proposes candidates, which the interactive branch turns into masks.
 
 The parameters are tuned separately, once per dataset and mode, by `parameter_search.py`. This
@@ -31,7 +31,7 @@ from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder
 from common import (
     DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS, build_model,
     check_data_download, check_experiment_variables, evaluate_samples, has_val_split, load_apg_overrides,
-    postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params,
+    postprocess_ais, predict_ais, pad_to_min_shape, read_tuned_params,
     resolve_checkpoint_identity, result_is_current, use_tmpdir_for_embeddings,
 )
 
@@ -66,7 +66,7 @@ def segment(
 
     With 'min_shape' (y, x), a 2d image smaller than it is padded with zeros to that shape, as PathoSAM does with the
     256 x 256 PanNuke tiles, and the segmentation is cropped back. A volume is padded in y and x, slice by slice.
-    'predict_kwargs' go to `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+    'predict_kwargs' go to `predict_ais` (AIS only), e.g. the tiling of volumes.
     """
     if min_shape is not None and ndim == 2 and min(raw.shape[:2]) < min(min_shape):
         from skimage.segmentation import relabel_sequential
@@ -91,8 +91,8 @@ def segment(
         volume_params = {"spacing": spacing} if ndim == 3 else {}
         return model.generate(**{**volume_params, **params}).astype("uint32")
 
-    prediction = predict_unisam2(model, raw, ndim=ndim, device=device, devices=devices, **(predict_kwargs or {}))
-    return postprocess_unisam2(prediction, dataset_name, model_type=model_type, params=params)
+    prediction = predict_ais(model, raw, ndim=ndim, device=device, devices=devices, **(predict_kwargs or {}))
+    return postprocess_ais(prediction, dataset_name, model_type=model_type, params=params)
 
 
 def run_evaluation(
@@ -127,7 +127,7 @@ def run_evaluation(
         sample_index: The index of the only sample to score, for one array task. See `common.evaluate_samples`.
         shard: (shard_index, n_shards) to score one stride of the samples, for one array task.
         min_shape: Pad smaller images to this (y, x) shape, see `segment`.
-        predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+        predict_kwargs: Keyword arguments for `predict_ais` (AIS only), e.g. the tiling of volumes.
 
     Returns:
         The results as a DataFrame, or None while the rows of other samples are missing.

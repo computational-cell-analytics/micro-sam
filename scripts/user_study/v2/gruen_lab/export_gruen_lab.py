@@ -1,9 +1,6 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: it exports models with a UNETR decoder, which the library does not load any more.
-# Update the script before you run it.
 """Export the gruen lab finetuned models and normalized crops for checking them in the annotator.
 
-The models are single files with the SAM2 weights and the UniSAM2 decoder, so the annotator loads both from
+The models are single files with the SAM2 weights and the Hiera-U decoder, so the annotator loads both from
 '-m hvit_l -c <file>'. The crops are (Z, Y, X, 3) uint8 tifs in the training channel order (membrane, nuclei,
 cell body), normalized per channel over the volume with the 2/98 percentiles used for validation.
 """
@@ -29,6 +26,7 @@ def export_models(out_dir):
         out_path = os.path.join(out_dir, f"gruen_lab_hvit_l_{name}_it{state['iteration']}.pt")
         export = {
             "model": model_state, "model_state": model_state, "decoder_state": state["decoder_state"],
+            "decoder_config": state["decoder_config"], "encoder_model_type": state["encoder_model_type"],
             "model_type": "hvit_l",
         }
         torch.save(export, out_path)

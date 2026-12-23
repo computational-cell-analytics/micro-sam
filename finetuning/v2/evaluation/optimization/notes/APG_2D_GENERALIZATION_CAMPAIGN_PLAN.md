@@ -188,7 +188,7 @@ in `CAMPAIGN_OPERATIONS.md`, "Session 3". Outcome: P0 done (production and devel
 built (epoch 4, `41abe8ca…`), screened on the eleven datasets and the holdout, and re-screened on joint/v4 geodesic: none
 passes the gate (best: arbitration, a wash; fusion −1 to −4%; box prompts −5 to −10%; the adaptive threshold degenerates
 to a fixed 0.4). No production run, no timing trials. Side result: joint/v4 geodesic with the registry defaults is
-+9-10% over v2 on the primary and holdout manifests; the v4 decoders needed a `UniSAM2` width fix to load.
++9-10% over v2 on the primary and holdout manifests; the v4 decoders needed a width fix to load.
 
 ## Status on this branch
 

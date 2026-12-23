@@ -1,6 +1,3 @@
-# NOTE: This script is outdated. It uses the training interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: it starts the UNETR decoder from the decoder of 'hvit_l_cells', which is a Hiera-U
-# decoder now. Update the script before you run it.
 """Finetune the joint micro-sam2 model 'hvit_l_cells' on the Gruen lab crops.
 
 The three labeled crops are (16, 512, 512) stacks with three channels and 3d instance labels. The crop with the
@@ -24,13 +21,12 @@ import torch_em
 from torch_em.data import MinInstanceSampler, ConcatDataset
 
 from micro_sam.util import get_device
-from micro_sam.v2.models.util import UniSAM2
 from micro_sam.v2.datasets.wrapper import UniDataWrapper
 from micro_sam.v2.transforms.raw import _normalize_percentile
 from micro_sam.v2.loss.custom_sam2_loss import CustomSAM2Loss
 from micro_sam.v2.transforms.labels import _JointGeodesicLabelTransform
 from micro_sam.v2.loss.directed_distance_based import DirectedDistanceLoss
-from micro_sam.v2.training.training import _init_sam2_decoder, _configure_joint_speed, _check_compile
+from micro_sam.v2.training.training import _build_hiera_u_model, _configure_training_speed, _check_compile
 from micro_sam.v2.datasets.generalist_loader import _configure_training_normalization, _prepare_data_loader
 from micro_sam.v2.training import get_sam2_train_model, ConvertToSam2VideoBatch, JointSam2Trainer, JointSam2Logger
 
@@ -150,7 +146,7 @@ def get_loaders(data_dir, n_samples_2d, n_samples_3d, n_val_samples_2d, n_val_sa
 
 
 def get_models(device, compile):
-    """Build the interactive SAM2Train and the automatic UniSAM2 model with a shared image encoder.
+    """Build the interactive SAM2Train and the automatic Hiera-U model with a shared image encoder.
 
     Both start from the registered 'hvit_l_cells' weights and decoder. The prompt settings match the v6 recipe.
     """
@@ -166,13 +162,9 @@ def get_models(device, compile):
         num_init_cond_frames_for_train=2,
         bidirectional=True,
     )
-    unetr = UniSAM2(
-        encoder=sam2_model.image_encoder, output_channels=5, initial_features=32, device=device,
-        perform_range_checks=False,
-    )
-    _init_sam2_decoder(unetr, MODEL_TYPE)
-    _configure_joint_speed(sam2_model, unetr, _check_compile(compile))
-    return sam2_model, unetr
+    hiera_u = _build_hiera_u_model(sam2_model, out_channels=5, perform_range_checks=False)
+    _configure_training_speed(hiera_u, _check_compile(compile))
+    return sam2_model, hiera_u
 
 
 def train(args):
@@ -182,12 +174,12 @@ def train(args):
         args.n_workers,
     )
     compile = ["encoder", "decoder", "loss"] if args.compile else None
-    sam2_model, unetr = get_models(device, compile)
+    sam2_model, hiera_u = get_models(device, compile)
 
     sam2_params = list(sam2_model.parameters())
-    unetr_decoder_params = [p for n, p in unetr.named_parameters() if not n.startswith("encoder")]
+    decoder_params = hiera_u.decoder_parameters()
     optimizer = torch.optim.AdamW(
-        sam2_params + unetr_decoder_params, lr=args.lr, fused=torch.device(device).type == "cuda"
+        sam2_params + decoder_params, lr=args.lr, fused=torch.device(device).type == "cuda"
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.9, patience=args.patience)
 
@@ -206,7 +198,7 @@ def train(args):
         mixed_precision_dtype="bfloat16",
         early_stopping=args.early_stopping,
         save_root=args.save_root,
-        unetr=unetr,
+        hiera_u=hiera_u,
         convert_inputs=ConvertToSam2VideoBatch(max_num_objects=MAX_NUM_OBJECTS, largest_first=False),
         interactive_loss=CustomSAM2Loss(
             use_focal_loss=True, focal_weight=1.0, use_object_score_loss=True, average_over_frames=False,

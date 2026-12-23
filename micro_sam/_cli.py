@@ -1193,7 +1193,7 @@ def train_generalist(
     input_path, model_type, save_root, name, dataset_choice, n_epochs, n_iterations,
     batch_size, batch_size_2d, z_slices, checkpoint_path,
 ):
-    """Train a joint SAM2 + UniSAM2 `micro-sam2` model on the generalist datasets."""
+    """Train a joint SAM2 + Hiera-U `micro-sam2` model on the generalist datasets."""
     import torch
 
     n_gpus = torch.cuda.device_count()

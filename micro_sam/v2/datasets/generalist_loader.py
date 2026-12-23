@@ -4699,7 +4699,7 @@ def get_dataloaders(
     n_workers=32,
     with_boundaries=False,
 ):
-    """Get generalist dataloaders for training UniSAM2.
+    """Get generalist dataloaders for training the Hiera-U model.
 
     Args:
         input_path: Root path to the data.
@@ -4849,7 +4849,7 @@ def get_interactive_dataloaders(
 
 
 def _build_automatic_datasets(input_path, z_slices, dataset_choice, with_boundaries=False):
-    """Build train/val ConcatDatasets for automatic UniSAM2 training.
+    """Build train/val ConcatDatasets for automatic training.
 
     Separated from :func:`get_dataloaders` so that each DDP rank can
     independently construct its own dataset (required by

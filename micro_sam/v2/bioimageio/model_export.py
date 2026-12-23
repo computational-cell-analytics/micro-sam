@@ -77,8 +77,6 @@ def _get_weights(model_type, checkpoint_path, decoder_path, tmp_dir):
 
     weights = {"model_state": model_state}
     if with_decoder:
-        if "decoder_config" not in decoder:
-            raise ValueError("SAM2 no longer supports UNETR decoders. Supply a Hiera-U checkpoint.")
         # The decoder holds no image encoder. It needs the features of the encoder that it was trained with.
         if decoder["encoder_model_type"][:6] != backbone:
             raise ValueError(

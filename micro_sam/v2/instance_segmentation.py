@@ -756,7 +756,7 @@ def get_decoder(model_type, checkpoint=None, device=None):
         The segmentation decoder in evaluation mode. Its attribute 'checkpoint_hash' identifies the decoder file.
     """
     from micro_sam.util import _compute_hash
-    from micro_sam.v2.util import has_registered_decoder, models, strip_wrapper_prefixes
+    from micro_sam.v2.util import has_registered_decoder, models
 
     if checkpoint is None:
         if not has_registered_decoder(model_type):
@@ -767,9 +767,6 @@ def get_decoder(model_type, checkpoint=None, device=None):
 
     state = load_checkpoint(checkpoint)
     if "decoder_config" not in state:
-        weights = state.get("decoder_state", state.get("unetr_state", state.get("model_state", state)))
-        if "out_conv.weight" in strip_wrapper_prefixes(weights):
-            raise ValueError("SAM2 no longer supports UNETR decoders. Supply a Hiera-U checkpoint.")
         raise NoDecoderError(checkpoint)
 
     decoder = SegmentationDecoder(model_type, state["encoder_model_type"], state["decoder_config"])

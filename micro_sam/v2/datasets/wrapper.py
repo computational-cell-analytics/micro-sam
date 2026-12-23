@@ -1,4 +1,4 @@
-"""Wrapper for ensuring all inputs are in a 3d pyramid structure for training UniSAM2.
+"""Wrapper for ensuring all inputs are in a 3d pyramid structure for training the Hiera-U model.
 """
 
 import numpy as np

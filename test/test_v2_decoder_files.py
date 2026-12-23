@@ -356,12 +356,3 @@ def test_load_hiera_u_decoder(tmp_path, monkeypatch):
         get_decoder("hvit_s_cells", decoder_path)
     with pytest.warns(UserWarning, match=MODEL_TYPE):
         get_decoder("hvit_t", decoder_path)
-
-
-def test_reject_unetr_decoder(tmp_path):
-    from micro_sam.v2.instance_segmentation import get_decoder
-
-    path = tmp_path / "old_decoder.pt"
-    torch.save({"out_conv.weight": torch.empty(5, 64, 1, 1, 1)}, path)
-    with pytest.raises(ValueError, match="UNETR"):
-        get_decoder(MODEL_TYPE, path)

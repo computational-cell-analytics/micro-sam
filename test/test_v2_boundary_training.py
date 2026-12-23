@@ -193,8 +193,8 @@ def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundari
 
     captured = {}
 
-    def build_model(*args, **kwargs):
-        captured["output_channels"] = kwargs["output_channels"]
+    def build_model(sam2_model, out_channels, *args, **kwargs):
+        captured["output_channels"] = out_channels
         return torch.nn.Identity()
 
     class Trainer:
@@ -206,7 +206,8 @@ def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundari
         return Trainer()
 
     monkeypatch.setattr(training, "get_device", lambda device: torch.device("cpu"))
-    monkeypatch.setattr(training, "_build_unisam2_model", build_model)
+    monkeypatch.setattr(training, "_get_start_sam2_model", lambda *args, **kwargs: None)
+    monkeypatch.setattr(training, "_build_hiera_u_model", build_model)
     with unittest.mock.patch("torch_em.default_segmentation_trainer", side_effect=build_trainer):
         training.train_automatic(
             name="boundary-wiring-test",

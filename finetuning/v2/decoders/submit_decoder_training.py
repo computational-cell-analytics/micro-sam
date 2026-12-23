@@ -94,7 +94,6 @@ def main():
     parser.add_argument("mode", choices=["calibrate", "train"])
     parser.add_argument("--model_type", nargs="+", default=["hvit_t_cells"],
                         help="The model(s) that provide the encoder. Each model gets its own job(s).")
-    parser.add_argument("--decoder", default="hiera_u")
     parser.add_argument("--batch_size_2d", type=int, default=None)
     parser.add_argument("--z_slice", type=int, default=None)
     parser.add_argument("--z_slices", type=int, nargs="+", default=[14],
@@ -138,7 +137,7 @@ def main():
 
     if args.mode == "calibrate":
         for model_type in args.model_type:
-            model = f"--model_type {model_type} --decoder {args.decoder}"
+            model = f"--model_type {model_type}"
             commands = []
             if not args.skip_data_check:
                 z_slices = " ".join(str(z) for z in args.z_slices)
@@ -153,7 +152,7 @@ def main():
             else:
                 commands.append(f"python calibrate_decoder.py both {model} {workers}")
             qos = "2h" if (args.qos is None and args.time is None) else args.qos
-            submit(args.root, code, f"deccal_{args.decoder}_{model_type}", commands, args.time or "02:00:00",
+            submit(args.root, code, f"deccal_hiera_u_{model_type}", commands, args.time or "02:00:00",
                    extra="" if qos is None else f"#SBATCH --qos={qos}", **resources)
         return
 
@@ -163,7 +162,7 @@ def main():
         raise ValueError("'--after' names the previous job of one chain; submit the models separately.")
     for model_type in args.model_type:
         command = (
-            f"python train_decoder.py --model_type {model_type} --decoder {args.decoder} {workers} "
+            f"python train_decoder.py --model_type {model_type} {workers} "
             f"--batch_size_2d {args.batch_size_2d} --z_slice {args.z_slice}"
         )
         if args.n_epochs is not None:
@@ -178,7 +177,7 @@ def main():
             if args.qos is not None:
                 extra += f"\n#SBATCH --qos={args.qos}"
             previous = submit(
-                args.root, code, f"dectrain_{args.decoder}_{model_type}_{i}",
+                args.root, code, f"dectrain_hiera_u_{model_type}_{i}",
                 [command + (" --resume" if resume else "")], args.time or "48:00:00", extra=extra, **resources,
             )
             if previous is None:  # Dry run.

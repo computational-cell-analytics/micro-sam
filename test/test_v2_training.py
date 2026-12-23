@@ -35,8 +35,8 @@ def _resume_worker(rank, world_size, port, checkpoint_path, result_dir):
 
         class Base:
             def load_checkpoint(self, checkpoint="best"):
-                self.model.load_state_dict(self.saved["model_state"])
-                return self.saved
+                self.model.load_state_dict(checkpoint["model_state"])
+                return checkpoint
 
         class Trainer(CheckpointAdapter, Base):
             def __init__(self, model):
@@ -44,8 +44,7 @@ def _resume_worker(rank, world_size, port, checkpoint_path, result_dir):
 
         wrapped = torch.nn.parallel.DistributedDataParallel(nn.Linear(4, 4, bias=False))
         trainer = Trainer(wrapped)
-        trainer.saved = torch.load(checkpoint_path, weights_only=False)
-        trainer.load_checkpoint()
+        trainer.load_checkpoint(checkpoint_path)
 
         torch.save(wrapped.module.weight.detach().clone(), os.path.join(result_dir, f"resumed{rank}.pt"))
     finally:
@@ -60,19 +59,19 @@ def _sync_grads_worker(rank, world_size, port, result_dir):
     try:
         from micro_sam.v2.training.joint_sam2_trainer import JointSam2Trainer
 
-        unetr = nn.Module()
-        unetr.encoder = nn.Linear(2, 2, bias=False)
-        unetr.decoder = nn.Linear(2, 2, bias=False)
+        hiera_u = nn.Module()
+        hiera_u.encoder = nn.Linear(2, 2, bias=False)
+        hiera_u.decoder = nn.Linear(2, 2, bias=False)
         # Rank 0 gets gradient 1.0, rank 1 gets 2.0, so a correct all-reduce yields 1.5 on both.
-        for module in (unetr.encoder, unetr.decoder):
+        for module in (hiera_u.encoder, hiera_u.decoder):
             module.weight.grad = torch.full((2, 2), float(rank + 1))
 
-        JointSam2Trainer._sync_automatic_grads(types.SimpleNamespace(unetr=unetr))
+        JointSam2Trainer._sync_automatic_grads(types.SimpleNamespace(hiera_u=hiera_u))
 
         torch.save(
             {
-                "encoder": unetr.encoder.weight.grad.clone(),
-                "decoder": unetr.decoder.weight.grad.clone(),
+                "encoder": hiera_u.encoder.weight.grad.clone(),
+                "decoder": hiera_u.decoder.weight.grad.clone(),
             },
             os.path.join(result_dir, f"rank{rank}.pt"),
         )
@@ -354,8 +353,8 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
             self.saved = {"model_state": state, **extra_save_dict}
 
         def load_checkpoint(self, checkpoint="best"):
-            self.model.load_state_dict(self.saved["model_state"])
-            return self.saved
+            self.model.load_state_dict(checkpoint["model_state"])
+            return checkpoint
 
     def _trainer_cls(self):
         from micro_sam.v2.training.sam2_trainer import CheckpointAdapter
@@ -387,14 +386,13 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
 
             # DDP -> non-DDP.
             plain_trainer = Trainer(plain)
-            plain_trainer.saved = ddp_trainer.saved
-            plain_trainer.load_checkpoint()
+            plain_trainer.load_checkpoint(ddp_trainer.saved)
             self.assertTrue(torch.allclose(plain.weight, torch.full((4, 4), 3.0)))
 
             # DDP -> DDP, the case that used to fail.
             with torch.no_grad():
                 wrapped.module.weight.zero_()
-            ddp_trainer.load_checkpoint()
+            ddp_trainer.load_checkpoint(ddp_trainer.saved)
             self.assertTrue(torch.allclose(wrapped.module.weight, torch.full((4, 4), 3.0)))
 
             # Single-GPU -> DDP: a checkpoint written by a non-DDP trainer must resume under DDP.
@@ -406,8 +404,7 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
 
             with torch.no_grad():
                 wrapped.module.weight.zero_()
-            ddp_trainer.saved = single_trainer.saved
-            ddp_trainer.load_checkpoint()
+            ddp_trainer.load_checkpoint(single_trainer.saved)
             self.assertTrue(torch.allclose(wrapped.module.weight, torch.full((4, 4), 7.0)))
 
             # Without unwrapping, the wrapper rejects the unprefixed keys.
@@ -443,7 +440,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
     """Automatic validation must also be deterministic when data loading is synchronous."""
 
     def test_zero_worker_validation_is_deterministic_and_restores_rng(self):
-        from micro_sam.v2.training.sam2_trainer import UniSAM2Trainer
+        from micro_sam.v2.training.sam2_trainer import SegmentationTrainer
 
         class RandomValidationDataset(torch.utils.data.Dataset):
             def __len__(self):
@@ -469,7 +466,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
         random.seed(123)
         np.random.seed(123)
         torch.manual_seed(123)
-        first_metric = UniSAM2Trainer._validate_impl(trainer, contextlib.nullcontext)
+        first_metric = SegmentationTrainer._validate_impl(trainer, contextlib.nullcontext)
         actual_next = (random.random(), np.random.random(), torch.rand(()).item())
 
         random.seed(123)
@@ -482,7 +479,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
         random.seed(987)
         np.random.seed(987)
         torch.manual_seed(987)
-        second_metric = UniSAM2Trainer._validate_impl(trainer, contextlib.nullcontext)
+        second_metric = SegmentationTrainer._validate_impl(trainer, contextlib.nullcontext)
         self.assertEqual(first_metric, second_metric)
 
 
@@ -644,3 +641,49 @@ def test_the_trainer_rejects_inputs_in_the_8bit_range():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("num_frames, expected", [(1, {1}), (2, {1}), (3, {1, 2})])
+def test_one_frame_is_predicted_with_mask_prompts(training, num_frames, expected):
+    from micro_sam.v2.training.util import sam2_train_class
+
+    model_class = sam2_train_class()
+    model = model_class.__new__(model_class)
+    torch.nn.Module.__init__(model)
+    model.train(training)
+    for split in ("train", "eval"):
+        setattr(model, f"prob_to_use_pt_input_for_{split}", 0.0)
+        setattr(model, f"prob_to_use_box_input_for_{split}", 1.0)
+        setattr(model, f"num_frames_to_correct_for_{split}", 2)
+        setattr(model, f"rand_frames_to_correct_for_{split}", True)
+        setattr(model, f"num_init_cond_frames_for_{split}", 2)
+        setattr(model, f"rand_init_cond_frames_for_{split}", True)
+    model.rng = np.random.default_rng(0)
+
+    masks = torch.zeros(num_frames, 1, 16, 16, dtype=torch.bool)
+    masks[..., 4:8, 4:8] = True
+    inputs = types.SimpleNamespace(num_frames=num_frames, masks=masks)
+    counts = {len(model.prepare_prompt_inputs({}, inputs)["init_cond_frames"]) for _ in range(20)}
+    assert counts == expected
+    assert model.num_init_cond_frames_for_train == model.num_init_cond_frames_for_eval == 2
+
+
+def test_checkpoints_load_by_path_and_by_name(tmp_path):
+    from micro_sam.v2.training.sam2_trainer import CheckpointAdapter
+
+    class Base:
+        def load_checkpoint(self, checkpoint="best"):
+            return checkpoint
+
+    class Trainer(CheckpointAdapter, Base):
+        model = None
+        checkpoint_folder = str(tmp_path)
+
+    path = tmp_path / "latest.pt"
+    torch.save({"iteration": 3}, path)
+    for checkpoint in (path, str(path), "latest", {"iteration": 3}):
+        assert Trainer().load_checkpoint(checkpoint) == {"iteration": 3}
+    for checkpoint in ("best", tmp_path / "missing.pt"):
+        with pytest.raises(FileNotFoundError, match="Cannot resume"):
+            Trainer().load_checkpoint(checkpoint)
