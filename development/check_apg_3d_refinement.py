@@ -55,14 +55,14 @@ def _load(path, key):
 
 def _load_model(model_type, checkpoint, device):
     """Both halves of a joint checkpoint. A volume is prompted with the video predictor."""
-    from common import export_joint_checkpoint, load_unisam2_model
+    from common import export_joint_checkpoint, load_segmentation_decoder
     from micro_sam.v2.util import get_sam2_model
 
     interactive_path, decoder_path = export_joint_checkpoint(model_type, checkpoint)
     model = get_sam2_model(
         model_type=model_type, device=device, checkpoint_path=interactive_path, input_type="videos",
     )
-    return model, load_unisam2_model(decoder_path, device, encoder=model.image_encoder)
+    return model, load_segmentation_decoder(decoder_path, device, model_type=model_type)
 
 
 def _score(segmentation, labels):

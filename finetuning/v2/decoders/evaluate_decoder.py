@@ -6,13 +6,12 @@ The decoder is scored on the test data of the automatic segmentation panels of F
 tiling of large images, postprocessing and metrics. In-domain datasets outside the panels are scored as well
 (SUPPLEMENT_DATASETS).
 
-The decoder model ('FrozenEncoderHybridUNETR') takes and returns the same as the UniSAM2 model: three channels in
-[0, 1], resized to 1024 pixels inside the model, and the five output channels foreground, three directed distances
-and boundaries. The only difference in the pipeline is the z-context of volumes: the decoder was trained on stacks
-of 14 slices and processes blocks of 10 + 2 * 2 slices (Z_TILE, Z_HALO), the UniSAM2 model blocks of 4 + 2 * 2 slices.
+The decoder model ('FrozenEncoderHieraU') takes three channels in [0, 1], resizes them to 1024 pixels inside the
+model, and returns the five channels foreground, three directed distances and boundaries. The decoder was trained on
+stacks of 14 slices, so volumes are processed in blocks of 10 + 2 * 2 slices (Z_TILE, Z_HALO).
 
 Postprocessing: without '--params' the library defaults of hvit_t_cells (see DEFAULT_MODEL_TYPE), which were tuned
-for the UNETR decoder. With '--params' the parameters that 'tune_decoder.py' found for the checkpoint: the best
+for an earlier decoder. With '--params' the parameters that 'tune_decoder.py' found for the checkpoint: the best
 ones over the tuning datasets of a setting (2d, 3d, dense), with the 'min_size' of the dataset where it has tuning
 data.
 
@@ -62,11 +61,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The model type that names the result files and selects the default postprocessing parameters. 'hvit_t' uses the
 # defaults of the cells models, i.e. those of 'hvit_t_cells' (micro_sam._model_settings.DEFAULT_POSTPROCESSING).
-# These AIS defaults were tuned for the UNETR decoder; '--params' replaces them with tuned parameters.
+# These AIS defaults were tuned for an earlier decoder; '--params' replaces them with tuned parameters.
 DEFAULT_MODEL_TYPE = "hvit_t"
 
 # The z tile and halo of volumes: blocks of 10 + 2 * 2 = 14 slices, the number of slices of the training. The y and x
-# tiles are the ones of the UniSAM2 model (384 + 2 * 64 = 512 pixels, the size of the training patches).
+# tiles are the ones of the evaluation (384 + 2 * 64 = 512 pixels, the size of the training patches).
 Z_TILE, Z_HALO = 10, 2
 VOLUME_TILING = {"tile_shape_3d": (Z_TILE, 384, 384), "halo_3d": (Z_HALO, 64, 64)}
 
@@ -206,27 +205,22 @@ def dataset_parameters(tuned, dataset):
 
 
 # The entries of a training checkpoint that the evaluation keeps.
-_EVALUATION_KEYS = ("epoch", "best_metric", "decoder_state", "decoder_config", "encoder_model_type")
-
-
 def load_training_checkpoint(checkpoint_path):
-    """Load the entries of a decoder training checkpoint that the evaluation needs.
+    """Load the entries of a decoder training checkpoint that the evaluation needs."""
+    from micro_sam.v2.models.segmentation_decoder import DECODER_CHECKPOINT_KEYS
+    from micro_sam.v2.training import load_training_checkpoint as load_checkpoint
 
-    torch_em stores the datasets of the loaders in the checkpoints ('init'), and loading them in full rebuilds all
-    datasets of the training, which takes minutes and many GB. They are replaced by stubs here.
-    """
-    from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-
-    checkpoint = load_decoder_checkpoint(checkpoint_path)
-    return {key: checkpoint[key] for key in _EVALUATION_KEYS if key in checkpoint}
+    checkpoint = load_checkpoint(checkpoint_path)
+    keys = ("epoch", "best_metric", *DECODER_CHECKPOINT_KEYS)
+    return {key: checkpoint[key] for key in keys if key in checkpoint}
 
 
 def stage_checkpoint(checkpoint_path, experiment_folder):
     """Copy the decoder of a training checkpoint into the experiment folder and return the copy, its id and content.
 
     The training overwrites 'best.pt' and 'latest.pt', so the evaluation reads a fixed copy. The copy keeps only
-    the entries in _EVALUATION_KEYS. Its id is the checksum of the training checkpoint it was made from, so a
-    checkpoint is staged once.
+    the entries that `load_training_checkpoint` returns. Its id is the checksum of the training checkpoint it was
+    made from, so a checkpoint is staged once.
     """
     import torch
 
@@ -270,7 +264,7 @@ def stage_checkpoint(checkpoint_path, experiment_folder):
 def load_decoder_model(checkpoint_path, device):
     """Load the SAM2 model and the trained decoder of a staged checkpoint for the evaluation.
 
-    The prediction runs through the library, see `common.load_unisam2_model` and `common.predict_unisam2` in
+    The prediction runs through the library, see `common.load_ais_model` and `common.predict_ais` in
     'finetuning/v2/evaluation'.
 
     Args:
@@ -281,7 +275,7 @@ def load_decoder_model(checkpoint_path, device):
         The segmenter with the SAM2 model of the checkpoint ('encoder_model_type') and the decoder.
     """
     _, evaluation_common = import_evaluation()
-    return evaluation_common.load_unisam2_model(checkpoint_path, device, encoder=DEFAULT_MODEL_TYPE)
+    return evaluation_common.load_ais_model(checkpoint_path, device)
 
 
 class VolumePromptGenerator:

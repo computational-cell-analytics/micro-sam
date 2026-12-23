@@ -24,20 +24,20 @@ import numpy as np
 import torch
 
 import torch_em
-from torch_em.model.hybrid_unetr import HybridUNETR
 from torch_em.data import MinInstanceSampler, ConcatDataset
 
 from micro_sam.util import get_device
-from micro_sam.v2.models.util import CustomActivation
+from micro_sam.v2.models.hiera_u import HieraUSAM2
 from micro_sam.v2.datasets.wrapper import UniDataWrapper
 from micro_sam.v2.transforms.raw import _normalize_percentile
 from micro_sam.v2.loss.custom_sam2_loss import CustomSAM2Loss
 from micro_sam.v2.transforms.labels import _JointGeodesicLabelTransform
 from micro_sam.v2.loss.directed_distance_based import DirectedDistanceLoss
-from micro_sam.v2.training.training import _configure_joint_speed, _check_compile
-from micro_sam.v2.training.decoder_training import SAM2MultiScaleEncoder, load_decoder_checkpoint
+from micro_sam.v2.training.training import _configure_training_speed, _check_compile
 from micro_sam.v2.datasets.generalist_loader import _configure_training_normalization, _prepare_data_loader
-from micro_sam.v2.training import get_sam2_train_model, ConvertToSam2VideoBatch, JointSam2Trainer, JointSam2Logger
+from micro_sam.v2.training import (
+    get_sam2_train_model, load_training_checkpoint, ConvertToSam2VideoBatch, JointSam2Trainer, JointSam2Logger,
+)
 
 
 DATA_ROOT = "/mnt/vast-nhr/projects/cidas/cca/data/gruen_lab_data/round_2_annotation/manual_annotation141226"
@@ -242,42 +242,25 @@ def get_models(device, compile, model_type, init_checkpoint=None):
         num_init_cond_frames_for_train=2,
         bidirectional=True,
     )
-    # No chunks for the encoder: the joint training trains it.
-    encoder = SAM2MultiScaleEncoder(sam2_model.image_encoder, img_size=sam2_model.image_size, max_batch_size=None)
-    unetr = HybridUNETR(
-        backbone="sam2", encoder=encoder, decoder=DECODER, out_channels=5, use_sam_stats=True,
-        final_activation=CustomActivation(), perform_range_checks=False,
+    hiera_u = HieraUSAM2(
+        encoder=sam2_model.image_encoder, model_type=model_type, img_size=sam2_model.image_size,
+        perform_range_checks=False,
     )
 
     decoder_checkpoint = get_decoder_checkpoint(model_type) if init_checkpoint is None else init_checkpoint
-    checkpoint = load_decoder_checkpoint(decoder_checkpoint)
+    checkpoint = load_training_checkpoint(decoder_checkpoint)
     assert checkpoint["encoder_model_type"] == model_type, checkpoint["encoder_model_type"]
-    assert checkpoint["decoder_config"] == unetr.decoder_config, checkpoint["decoder_config"]
-    prefix = "decoder."
-    unetr.decoder.load_state_dict({k[len(prefix):]: v for k, v in checkpoint["decoder_state"].items()})
+    assert checkpoint["decoder_config"] == hiera_u.decoder_config, checkpoint["decoder_config"]
+    hiera_u.load_decoder_state(checkpoint["decoder_state"])
     print(f"Decoder from '{decoder_checkpoint}', epoch {checkpoint['epoch'] + 1}.")
     if init_checkpoint is not None:
         # The encoder is part of the SAM2 model, so this also sets the encoder of the decoder.
         sam2_model.load_state_dict(checkpoint["model_state"])
         print(f"SAM2 model from '{init_checkpoint}'.")
-    unetr.to(device)
+    hiera_u.to(device)
 
-    _configure_joint_speed(sam2_model, unetr, _check_compile(compile))
-    return sam2_model, unetr
-
-
-class HybridJointSam2Trainer(JointSam2Trainer):
-    """The joint trainer that also stores the decoder config and the model type, as the decoder training does.
-
-    The model type is set as the attribute 'encoder_model_type' after the trainer is built: an extra constructor
-    argument would break the serialization of the trainer arguments in torch_em.
-    """
-    encoder_model_type = MODEL_TYPE
-
-    def save_checkpoint(self, name, current_metric, best_metric, **extra_save_dict):
-        extra_save_dict.setdefault("decoder_config", self.unetr.decoder_config)
-        extra_save_dict.setdefault("encoder_model_type", self.encoder_model_type)
-        super().save_checkpoint(name, current_metric, best_metric, **extra_save_dict)
+    _configure_training_speed(hiera_u, _check_compile(compile))
+    return sam2_model, hiera_u
 
 
 def train(args):
@@ -293,16 +276,16 @@ def train(args):
     compile = None
     if args.compile:
         compile = ["encoder", "loss"] + (["decoder"] if args.compile_decoder else [])
-    sam2_model, unetr = get_models(device, compile, args.model_type, args.init_checkpoint)
+    sam2_model, hiera_u = get_models(device, compile, args.model_type, args.init_checkpoint)
 
     sam2_params = list(sam2_model.parameters())
-    unetr_decoder_params = [p for n, p in unetr.named_parameters() if not n.startswith("encoder")]
+    decoder_params = hiera_u.decoder_parameters()
     optimizer = torch.optim.AdamW(
-        sam2_params + unetr_decoder_params, lr=args.lr, fused=torch.device(device).type == "cuda"
+        sam2_params + decoder_params, lr=args.lr, fused=torch.device(device).type == "cuda"
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.9, patience=args.patience)
 
-    trainer = HybridJointSam2Trainer(
+    trainer = JointSam2Trainer(
         name=args.name or get_run_name(args.model_type, args.channels),
         model=sam2_model,
         train_loader=train_loader,
@@ -317,7 +300,7 @@ def train(args):
         mixed_precision_dtype="bfloat16",
         early_stopping=args.early_stopping,
         save_root=args.save_root,
-        unetr=unetr,
+        hiera_u=hiera_u,
         convert_inputs=ConvertToSam2VideoBatch(max_num_objects=MAX_NUM_OBJECTS, largest_first=False),
         interactive_loss=CustomSAM2Loss(
             use_focal_loss=True, focal_weight=1.0, use_object_score_loss=True, average_over_frames=False,
@@ -328,18 +311,18 @@ def train(args):
         ),
         automatic_metric_weight=0.25,
     )
-    trainer.encoder_model_type = args.model_type
     fit_kwargs = {"epochs": args.n_epochs} if args.n_iterations is None else {"iterations": args.n_iterations}
     latest = os.path.join(args.save_root, "checkpoints", trainer.name, "latest.pt")
     if args.resume and os.path.exists(latest):
         assert args.n_iterations is None, "Resume works with epochs only."
         # The trainer counts the epochs from the checkpoint on, so pass the missing ones.
-        finished = load_decoder_checkpoint(latest)["epoch"] + 1
+        checkpoint = load_training_checkpoint(latest)
+        finished = checkpoint["epoch"] + 1
         if finished >= args.n_epochs:
             print(f"'{trainer.name}' has already finished {finished} epochs.")
             return
         print(f"Resume '{trainer.name}' after {finished} epochs.")
-        fit_kwargs.update(epochs=args.n_epochs - finished, load_from_checkpoint="latest")
+        fit_kwargs.update(epochs=args.n_epochs - finished, load_from_checkpoint=checkpoint)
     trainer.fit(**fit_kwargs, overwrite_training=True)
 
 

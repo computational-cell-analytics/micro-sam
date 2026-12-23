@@ -34,7 +34,7 @@ from micro_sam.v2.normalization import normalize_raw
 from micro_sam.v2.util import get_sam2_model, _download_finetuned_sam2_model
 from micro_sam.v2.instance_segmentation import get_ais_segmenter, get_decoder
 from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
-from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
+from micro_sam.v2.training import load_training_checkpoint
 from micro_sam.v2.evaluation.inference import (
     get_prediction_dir_2d, get_prediction_paths_3d, run_interactive_segmentation_2d, run_interactive_segmentation_3d,
 )
@@ -141,7 +141,7 @@ def get_weights(model_name, weight_dir):
         return registry_path, registry_decoder_path, None
 
     # The checkpoints hold the torch_em datasets, which this loader does not rebuild.
-    checkpoint = load_decoder_checkpoint(MODELS[model_name])
+    checkpoint = load_training_checkpoint(MODELS[model_name])
     assert checkpoint["encoder_model_type"] == MODEL_TYPE, checkpoint["encoder_model_type"]
     epoch = checkpoint["epoch"] + 1
     os.makedirs(weight_dir, exist_ok=True)

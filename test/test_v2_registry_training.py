@@ -2,107 +2,106 @@ import pytest
 
 import torch
 
-from torch_em.util import get_constructor_arguments
-
+from micro_sam.v2.models.hiera_u import HieraUSAM2
 from micro_sam.v2 import util as registry_util
 from micro_sam.v2.training import util as training_util, training
-from micro_sam.v2.models.util import UniSAM2, SemanticSAM2, SAM2EncoderAdapter
+
+MODEL_TYPE = "hvit_t_cells"
 
 
-class DecoderModel(torch.nn.Module):
-    def __init__(self, channels=5, features=2):
-        super().__init__()
-        self.encoder = torch.nn.Linear(2, 2)
-        self.decoder = torch.nn.Conv3d(3, features, 1)
-        self.out_conv = torch.nn.Conv3d(features, channels, 1)
+def _model(out_channels=5, semantic=False):
+    return HieraUSAM2(torch.nn.Linear(2, 2), out_channels=out_channels, semantic=semantic, model_type=MODEL_TYPE)
 
 
-@pytest.mark.parametrize("model_class, channel_argument", [(UniSAM2, "output_channels"), (SemanticSAM2, "num_classes")])
-def test_subclass_metadata_preserves_constructor_arguments(model_class, channel_argument):
-    encoder = torch.nn.Linear(2, 2)
-    model = model_class(
-        encoder=encoder, img_size=64, initial_features=4, encoder_checkpoint=None,
-        resize_input=False, **{channel_argument: 5},
-    )
-    arguments = get_constructor_arguments(model)
-    assert arguments["encoder"] is encoder
-    assert arguments[channel_argument] == 5
-    assert "backbone" not in arguments
-    assert "encoder_checkpoint" not in arguments
-
-    restored = model_class(**arguments)
-    assert isinstance(restored.encoder, SAM2EncoderAdapter)
-    assert restored.encoder.inner is encoder
-    assert restored.img_size == 64
-    assert restored.initial_features == 4
-    assert restored.resize_input is False
-    restored.load_state_dict(model.state_dict())
+def _sam2_model():
+    model = torch.nn.Module()
+    model.image_encoder = torch.nn.Linear(2, 2)
+    model.sam_mask_decoder = torch.nn.Module()
+    model.sam_mask_decoder.conv_s0 = torch.nn.Conv2d(256, 32, 1)
+    model.sam_mask_decoder.conv_s1 = torch.nn.Conv2d(256, 64, 1)
+    model.model_type, model.image_size = MODEL_TYPE, 1024
+    return model
 
 
 @pytest.fixture
 def registered_decoder(tmp_path, monkeypatch):
-    model = DecoderModel()
+    model = _model()
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.fill_(0.25)
     checkpoint = tmp_path / "decoder.pt"
-    torch.save({"model_state": model.state_dict()}, checkpoint)
+    torch.save(model.decoder_checkpoint(), checkpoint)
     monkeypatch.setattr(
         registry_util, "_download_finetuned_sam2_model", lambda model_type: ("encoder.pt", "hash", checkpoint)
     )
     return model
 
 
-def test_registered_decoder_loading_preserves_shared_encoder(registered_decoder):
-    model = DecoderModel()
-    encoder = model.encoder
-    encoder_state = {key: value.clone() for key, value in encoder.state_dict().items()}
-    training._init_sam2_decoder(model, "hvit_t_cells")
+def test_automatic_model_starts_from_registered_decoder(registered_decoder):
+    sam2_model = _sam2_model()
+    encoder_state = {key: value.clone() for key, value in sam2_model.image_encoder.state_dict().items()}
+    model = training._build_hiera_u_model(sam2_model)
 
-    assert model.encoder is encoder
-    for key, value in encoder_state.items():
-        torch.testing.assert_close(encoder.state_dict()[key], value)
-    for key, value in registered_decoder.state_dict().items():
-        if not key.startswith("encoder."):
-            torch.testing.assert_close(model.state_dict()[key], value)
+    assert model.out_channels == 5 and not model.semantic
+    assert model.encoder.inner is sam2_model.image_encoder
+    torch.testing.assert_close(dict(sam2_model.image_encoder.state_dict()), encoder_state)
+    torch.testing.assert_close(model.decoder_state(), registered_decoder.decoder_state())
 
 
-def test_semantic_initialization_preserves_output_head(registered_decoder):
-    model = DecoderModel(channels=3)
-    head_state = {key: value.clone() for key, value in model.out_conv.state_dict().items()}
-    training._init_sam2_decoder(model, "hvit_t_cells", skip_output_head=True)
-
-    for key, value in registered_decoder.decoder.state_dict().items():
-        torch.testing.assert_close(model.decoder.state_dict()[key], value)
-    for key, value in head_state.items():
-        torch.testing.assert_close(model.out_conv.state_dict()[key], value)
-
-
-@pytest.mark.parametrize("options", [{"channels": 4}, {"features": 3}])
-def test_registered_decoder_rejects_incompatible_architecture(registered_decoder, options):
-    with pytest.raises(ValueError, match="initial_features.*with_boundaries"):
-        training._init_sam2_decoder(DecoderModel(**options), "hvit_t_cells")
+@pytest.mark.parametrize("num_classes", [3, 5])
+def test_semantic_model_has_a_new_output_head(registered_decoder, num_classes):
+    model = training._build_hiera_u_model(_sam2_model(), num_classes=num_classes)
+    assert model.semantic and model.final_activation is None
+    expected = registered_decoder.decoder_state()
+    for key, value in model.decoder_state().items():
+        if key == "decoder.out_conv.weight":
+            assert value.shape[0] == num_classes and not (value == 0.25).any()
+        elif not key.startswith("decoder.out_conv."):
+            torch.testing.assert_close(value, expected[key])
 
 
-def test_hiera_u_decoder_is_rejected(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "decoder.pt"
-    torch.save({"decoder_state": {}, "decoder_config": {"decoder": "hiera_u"}}, checkpoint)
-    monkeypatch.setattr(
-        registry_util, "_download_finetuned_sam2_model", lambda model_type: ("encoder.pt", "hash", checkpoint)
-    )
-    for kwargs in ({}, {"checkpoint_path": checkpoint}):
-        with pytest.raises(ValueError, match="Hiera-U"):
-            training._init_sam2_decoder(DecoderModel(), "hvit_t_cells", **kwargs)
+def test_new_decoder_starts_from_the_sam2_projections():
+    sam2_model = _sam2_model()
+    sam2_model.model_type = "hvit_t"
+    model = training._build_hiera_u_model(sam2_model)
+    assert torch.equal(model.decoder.proj_s4.weight, sam2_model.sam_mask_decoder.conv_s0.weight)
+    assert torch.equal(model.decoder.proj_s8.weight, sam2_model.sam_mask_decoder.conv_s1.weight)
 
 
-def test_automatic_builder_loads_registered_decoder(monkeypatch, registered_decoder):
-    from micro_sam.v2.models import util as models_util
+def test_decoder_with_other_channels_is_rejected(registered_decoder):
+    with pytest.raises(ValueError, match="does not match the model"):
+        training._init_decoder(_model(out_channels=4), MODEL_TYPE)
 
-    monkeypatch.setattr(models_util, "UniSAM2", lambda **kwargs: DecoderModel())
-    model = training._build_unisam2_model("hvit_t_cells", device="cpu", output_channels=5, initial_features=2)
-    for key, value in registered_decoder.state_dict().items():
-        if not key.startswith("encoder."):
-            torch.testing.assert_close(model.state_dict()[key], value)
+
+def test_semantic_decoder_does_not_start_an_instance_decoder(tmp_path):
+    # Five classes give the shapes of the decoder for instance segmentation, so only the task tells them apart.
+    checkpoint = tmp_path / "semantic.pt"
+    torch.save(_model(semantic=True).decoder_checkpoint(), checkpoint)
+    with pytest.raises(ValueError, match="semantic segmentation"):
+        training._init_decoder(_model(), MODEL_TYPE, checkpoint_path=checkpoint)
+    training._init_decoder(_model(semantic=True), MODEL_TYPE, checkpoint_path=checkpoint)
+
+
+@pytest.mark.parametrize("key", ["decoder_state", "unetr_state", "model_state"])
+def test_unetr_decoder_does_not_start_a_training(tmp_path, key):
+    checkpoint = tmp_path / "unetr.pt"
+    torch.save({key: {"out_conv.weight": torch.empty(5, 32, 1, 1, 1)}}, checkpoint)
+    with pytest.raises(ValueError, match="UNETR"):
+        training._init_decoder(_model(), MODEL_TYPE, checkpoint_path=checkpoint)
+
+
+def test_all_ranks_get_the_same_data_group():
+    # The manual gradient reduction of the joint training relies on this: the z layers have no gradients in 2D.
+    from micro_sam.v2.datasets.sampler import DistributedUniBatchSampler
+
+    groups = [2] * 37 + [(3, 8)] * 23
+    sequences = []
+    for rank in range(3):
+        sampler = DistributedUniBatchSampler(groups, 1, {2: 4}, drop_last=True, rank=rank, world_size=3)
+        sampler.set_epoch(1)
+        sequences.append([groups[batch[0]] for batch in sampler])
+    assert len(set(sequences[0])) == 2
+    assert sequences[0] == sequences[1] == sequences[2]
 
 
 def test_interactive_training_resolves_registry_checkpoint(monkeypatch):

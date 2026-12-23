@@ -23,10 +23,10 @@ CANDIDATES_2D = (14, 24, 32, 40, 48, 64)
 CANDIDATES_3D = (8, 14, 16, 24, 32)
 
 
-def get_training_step(model_type, decoder, device):
+def get_training_step(model_type, device):
     from micro_sam.v2.training import get_decoder_train_model, get_decoder_trainer
 
-    model = get_decoder_train_model(model_type, decoder=decoder, device=device)
+    model = get_decoder_train_model(model_type, device=device)
     # The trainer is only used to get the optimizer and the loss with the settings of the training.
     trainer = get_decoder_trainer("calibration", model, None, None, device=device)
     optimizer, loss_function = trainer.optimizer, trainer.loss
@@ -112,7 +112,7 @@ def sweep(args):
             break
     del train_loader
 
-    model, step, _ = get_training_step(args.model_type, args.decoder, device)
+    model, step, _ = get_training_step(args.model_type, device)
     results = {"gpu": properties.name, "total_gib": total_gib, "limit_gib": limit_gib, "2d": {}, "3d": {}}
     for key, candidates, dim in (("2d", CANDIDATES_2D, 0), ("3d", CANDIDATES_3D, 2)):
         x, y = batches[int(key[0])]
@@ -135,7 +135,7 @@ def sweep(args):
     results["eligible_z_slices"] = eligible
     results["selected"] = {"batch_size_2d": select("2d"), "z_slice": select("3d", eligible)}
     print("Selected:", results["selected"], "- eligible z:", eligible)
-    common.write_json(os.path.join(args.output, f"sweep_{args.decoder}_{args.model_type}.json"), results)
+    common.write_json(os.path.join(args.output, f"sweep_hiera_u_{args.model_type}.json"), results)
     return results["selected"]
 
 
@@ -146,7 +146,7 @@ def loop(args, batch_size_2d, z_slice):
         dataset_choice=args.dataset_choice,
     )
     train_info = common.describe_loader(train_loader)
-    model, step, validation_step = get_training_step(args.model_type, args.decoder, device)
+    model, step, validation_step = get_training_step(args.model_type, device)
 
     torch.cuda.reset_peak_memory_stats()
     times = {2: {"wait": [], "step": []}, 3: {"wait": [], "step": []}}
@@ -168,7 +168,7 @@ def loop(args, batch_size_2d, z_slice):
     train_seconds = last - start
     peak_gib = torch.cuda.max_memory_reserved() / 2 ** 30
 
-    name = f"loop_{args.decoder}_{args.model_type}_b{batch_size_2d}_z{z_slice}_w{args.n_workers}.json"
+    name = f"loop_hiera_u_{args.model_type}_b{batch_size_2d}_z{z_slice}_w{args.n_workers}.json"
     # The training part is stored before the validation pass, in case the job ends during the validation.
     partial = {
         "batch_size_2d": batch_size_2d, "z_slice": z_slice, "seconds_per_iteration": train_seconds / args.iterations,
@@ -224,7 +224,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["sweep", "loop", "both"])
     parser.add_argument("--model_type", default="hvit_t_cells")
-    parser.add_argument("--decoder", default="hiera_u")
     parser.add_argument("--batch_size_2d", type=int, default=None)
     parser.add_argument("--z_slice", type=int, default=None)
     parser.add_argument("--memory_fraction", type=float, default=0.8,
@@ -246,7 +245,7 @@ def main():
         selected = sweep(args)
     if args.mode in ("loop", "both"):
         if args.mode == "loop" and None in selected.values():
-            path = os.path.join(args.output, f"sweep_{args.decoder}_{args.model_type}.json")
+            path = os.path.join(args.output, f"sweep_hiera_u_{args.model_type}.json")
             with open(path) as f:
                 swept = json.load(f)["selected"]
             selected = {key: swept[key] if value is None else value for key, value in selected.items()}

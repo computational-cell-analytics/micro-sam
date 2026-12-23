@@ -77,9 +77,9 @@ class DirectedDistanceLoss(nn.Module):
         fg_target = fg_target * valid
         fg_loss = self.foreground_loss(fg_input * valid, fg_target)
 
-        # Check whether the input is 2d or not.
+        # Check whether the input is 2d or not: a batch of images (B, C, Y, X) or of volumes with a single slice.
         # For 2d inputs, we avoid computing gradients for masked (pseudo) z-distances.
-        is_3d = (target.shape[2] != 1)
+        is_3d = (target.ndim == 5 and target.shape[2] != 1)
 
         if self.mask_distances_in_bg:
             # The all-zero mask zeroes out the z-term (and its gradient) for 2d inputs.

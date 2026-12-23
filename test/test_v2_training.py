@@ -19,6 +19,46 @@ from micro_sam.v2.transforms.raw import VideoAugment
 from micro_sam.v2.loss.directed_distance_based import _masked_mse, DirectedDistanceLoss
 
 
+def _sam2_data_utils_stub():
+    """Stub SAM2's datapoint types, which need the tensordict dependency."""
+    module = types.ModuleType("training.utils.data_utils")
+
+    class Record(dict):
+        def __init__(self, **kwargs):
+            super().__init__(kwargs)
+
+    module.BatchedVideoDatapoint = Record
+    module.BatchedVideoMetaData = Record
+    return {"training.utils.data_utils": module}
+
+
+def _sam2_train_model(training=True, **attributes):
+    """Build the SAM2 training model of micro_sam without its weights, to test the sampling of the prompts."""
+    from micro_sam.v2.training.util import sam2_train_class
+
+    try:
+        import tensordict  # noqa
+        model_class = sam2_train_class()
+    except ImportError:
+        with unittest.mock.patch.dict("sys.modules", _sam2_data_utils_stub()):
+            model_class = sam2_train_class()
+
+    model = model_class.__new__(model_class)
+    torch.nn.Module.__init__(model)
+    model.train(training)
+    settings = {
+        "prob_to_use_pt_input": 1.0, "prob_to_use_box_input": 1.0, "num_frames_to_correct": 1,
+        "rand_frames_to_correct": False, "num_init_cond_frames": 1, "rand_init_cond_frames": False,
+    }
+    settings.update(attributes)
+    for split in ("train", "eval"):
+        for name, value in settings.items():
+            setattr(model, f"{name}_for_{split}", value)
+    model.pt_sampling_for_eval = "uniform"
+    model.rng = np.random.default_rng(0)
+    return model
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -35,8 +75,8 @@ def _resume_worker(rank, world_size, port, checkpoint_path, result_dir):
 
         class Base:
             def load_checkpoint(self, checkpoint="best"):
-                self.model.load_state_dict(self.saved["model_state"])
-                return self.saved
+                self.model.load_state_dict(checkpoint["model_state"])
+                return checkpoint
 
         class Trainer(CheckpointAdapter, Base):
             def __init__(self, model):
@@ -44,8 +84,7 @@ def _resume_worker(rank, world_size, port, checkpoint_path, result_dir):
 
         wrapped = torch.nn.parallel.DistributedDataParallel(nn.Linear(4, 4, bias=False))
         trainer = Trainer(wrapped)
-        trainer.saved = torch.load(checkpoint_path, weights_only=False)
-        trainer.load_checkpoint()
+        trainer.load_checkpoint(checkpoint_path)
 
         torch.save(wrapped.module.weight.detach().clone(), os.path.join(result_dir, f"resumed{rank}.pt"))
     finally:
@@ -60,19 +99,19 @@ def _sync_grads_worker(rank, world_size, port, result_dir):
     try:
         from micro_sam.v2.training.joint_sam2_trainer import JointSam2Trainer
 
-        unetr = nn.Module()
-        unetr.encoder = nn.Linear(2, 2, bias=False)
-        unetr.decoder = nn.Linear(2, 2, bias=False)
+        hiera_u = nn.Module()
+        hiera_u.encoder = nn.Linear(2, 2, bias=False)
+        hiera_u.decoder = nn.Linear(2, 2, bias=False)
         # Rank 0 gets gradient 1.0, rank 1 gets 2.0, so a correct all-reduce yields 1.5 on both.
-        for module in (unetr.encoder, unetr.decoder):
+        for module in (hiera_u.encoder, hiera_u.decoder):
             module.weight.grad = torch.full((2, 2), float(rank + 1))
 
-        JointSam2Trainer._sync_automatic_grads(types.SimpleNamespace(unetr=unetr))
+        JointSam2Trainer._sync_automatic_grads(types.SimpleNamespace(hiera_u=hiera_u))
 
         torch.save(
             {
-                "encoder": unetr.encoder.weight.grad.clone(),
-                "decoder": unetr.decoder.weight.grad.clone(),
+                "encoder": hiera_u.encoder.weight.grad.clone(),
+                "decoder": hiera_u.decoder.weight.grad.clone(),
             },
             os.path.join(result_dir, f"rank{rank}.pt"),
         )
@@ -207,21 +246,10 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
     would silently corrupt every prompt derived from it.
     """
 
-    def _fake_sam2_data_utils(self):
-        """Stub SAM2's datapoint types so the converter runs without the tensordict dependency."""
-        module = types.ModuleType("training.utils.data_utils")
-
-        class Record(dict):
-            def __init__(self, **kwargs):
-                super().__init__(kwargs)
-
-        module.BatchedVideoDatapoint = Record
-        module.BatchedVideoMetaData = Record
-        return {"training.utils.data_utils": module}
-
-    def _convert(self, converter, x, y):
-        with unittest.mock.patch.dict("sys.modules", self._fake_sam2_data_utils()):
-            return converter(x, y)
+    def _convert(self, converter, x, y, **kwargs):
+        # The stub lets the converter run without the tensordict dependency.
+        with unittest.mock.patch.dict("sys.modules", _sam2_data_utils_stub()):
+            return converter(x, y, **kwargs)
 
     def _reference_masks(self, converter, y, is_3d, T, B, obj_ids_per_b):
         """The original per-(frame, batch item), per-object mask construction."""
@@ -240,17 +268,15 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
             step_masks.append(torch.stack(masks_t))
         return torch.stack(step_masks)
 
-    def _check(self, x, y, is_3d, T, B):
+    def _check(self, x, y, is_3d, T, B, expected_ids, start_frame=0):
         from micro_sam.v2.training.util import ConvertToSam2VideoBatch
 
         converter = ConvertToSam2VideoBatch(max_num_objects=20)
-        out = self._convert(converter, x, y)
+        out = self._convert(converter, x, y, start_frame=start_frame)
 
         size = converter._SAM2_SIZE
         y_squeezed = y.squeeze(1)
-        obj_ids_per_b = [
-            converter._sample_obj_ids(y_squeezed[b].flatten() if is_3d else y_squeezed[b]) for b in range(B)
-        ]
+        obj_ids_per_b = [torch.tensor(ids) for ids in expected_ids]
         n_objects = sum(len(ids) for ids in obj_ids_per_b)
 
         self.assertEqual(tuple(out["img_batch"].shape), (T, B, 3, size, size))
@@ -288,17 +314,27 @@ class TestConvertToSam2VideoBatch(unittest.TestCase):
         y[0, 0, 2:8, 3:9] = 1
         y[0, 0, 12:18, 14:20] = 4
         y[1, 0, 5:11, 5:11] = 2
-        self._check(x, y, is_3d=False, T=1, B=2)
+        self._check(x, y, is_3d=False, T=1, B=2, expected_ids=[[1, 4], [2]])
 
-    def test_matches_reference_3d(self):
+    def _volume_batch(self):
         torch.manual_seed(0)
         x = torch.rand(2, 1, 3, 24, 32)
         y = torch.zeros(2, 1, 3, 24, 32, dtype=torch.int64)
         y[0, 0, :, 2:8, 3:9] = 1
-        # An object that is absent on the first frame must still get a slot on every frame.
         y[0, 0, 2, 12:18, 14:20] = 5
         y[1, 0, :2, 5:11, 5:11] = 3
-        self._check(x, y, is_3d=True, T=3, B=2)
+        return x, y
+
+    def test_matches_reference_3d(self):
+        x, y = self._volume_batch()
+        # Object 5 is absent on the start frame, so it would get no prompt there. It is not sampled.
+        self._check(x, y, is_3d=True, T=3, B=2, expected_ids=[[1], [3]])
+
+    def test_samples_the_objects_of_the_start_frame(self):
+        x, y = self._volume_batch()
+        # Object 5 is visible on the last frame. The second volume has no object there, so it uses the
+        # objects of all frames. An object keeps its slot on every frame, also where it is absent.
+        self._check(x, y, is_3d=True, T=3, B=2, expected_ids=[[1, 5], [3]], start_frame=2)
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
     def test_gpu_conversion_matches_cpu(self):
@@ -354,8 +390,8 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
             self.saved = {"model_state": state, **extra_save_dict}
 
         def load_checkpoint(self, checkpoint="best"):
-            self.model.load_state_dict(self.saved["model_state"])
-            return self.saved
+            self.model.load_state_dict(checkpoint["model_state"])
+            return checkpoint
 
     def _trainer_cls(self):
         from micro_sam.v2.training.sam2_trainer import CheckpointAdapter
@@ -387,14 +423,13 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
 
             # DDP -> non-DDP.
             plain_trainer = Trainer(plain)
-            plain_trainer.saved = ddp_trainer.saved
-            plain_trainer.load_checkpoint()
+            plain_trainer.load_checkpoint(ddp_trainer.saved)
             self.assertTrue(torch.allclose(plain.weight, torch.full((4, 4), 3.0)))
 
             # DDP -> DDP, the case that used to fail.
             with torch.no_grad():
                 wrapped.module.weight.zero_()
-            ddp_trainer.load_checkpoint()
+            ddp_trainer.load_checkpoint(ddp_trainer.saved)
             self.assertTrue(torch.allclose(wrapped.module.weight, torch.full((4, 4), 3.0)))
 
             # Single-GPU -> DDP: a checkpoint written by a non-DDP trainer must resume under DDP.
@@ -406,8 +441,7 @@ class TestDdpCheckpointRoundTrip(unittest.TestCase):
 
             with torch.no_grad():
                 wrapped.module.weight.zero_()
-            ddp_trainer.saved = single_trainer.saved
-            ddp_trainer.load_checkpoint()
+            ddp_trainer.load_checkpoint(single_trainer.saved)
             self.assertTrue(torch.allclose(wrapped.module.weight, torch.full((4, 4), 7.0)))
 
             # Without unwrapping, the wrapper rejects the unprefixed keys.
@@ -443,7 +477,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
     """Automatic validation must also be deterministic when data loading is synchronous."""
 
     def test_zero_worker_validation_is_deterministic_and_restores_rng(self):
-        from micro_sam.v2.training.sam2_trainer import UniSAM2Trainer
+        from micro_sam.v2.training.sam2_trainer import SegmentationTrainer
 
         class RandomValidationDataset(torch.utils.data.Dataset):
             def __len__(self):
@@ -469,7 +503,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
         random.seed(123)
         np.random.seed(123)
         torch.manual_seed(123)
-        first_metric = UniSAM2Trainer._validate_impl(trainer, contextlib.nullcontext)
+        first_metric = SegmentationTrainer._validate_impl(trainer, contextlib.nullcontext)
         actual_next = (random.random(), np.random.random(), torch.rand(()).item())
 
         random.seed(123)
@@ -482,7 +516,7 @@ class TestAutomaticValidationRng(unittest.TestCase):
         random.seed(987)
         np.random.seed(987)
         torch.manual_seed(987)
-        second_metric = UniSAM2Trainer._validate_impl(trainer, contextlib.nullcontext)
+        second_metric = SegmentationTrainer._validate_impl(trainer, contextlib.nullcontext)
         self.assertEqual(first_metric, second_metric)
 
 
@@ -640,6 +674,159 @@ def test_the_trainer_rejects_inputs_in_the_8bit_range():
         trainer._check_input_normalization(255 * torch.rand(1, 1, 8, 8), False)
     with pytest.warns(UserWarning, match="minimum"):
         trainer._check_input_normalization(torch.rand(1, 1, 8, 8) - 0.5, False)
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("num_frames, expected", [(1, {1}), (2, {1}), (3, {1, 2})])
+def test_one_frame_is_predicted_with_mask_prompts(training, num_frames, expected):
+    model = _sam2_train_model(
+        training, prob_to_use_pt_input=0.0, num_frames_to_correct=2, rand_frames_to_correct=True,
+        num_init_cond_frames=2, rand_init_cond_frames=True,
+    )
+
+    masks = torch.zeros(num_frames, 1, 16, 16, dtype=torch.bool)
+    masks[..., 4:8, 4:8] = True
+    inputs = types.SimpleNamespace(num_frames=num_frames, masks=masks)
+    counts = {len(model.prepare_prompt_inputs({}, inputs)["init_cond_frames"]) for _ in range(20)}
+    assert counts == expected
+    assert model.num_init_cond_frames_for_train == model.num_init_cond_frames_for_eval == 2
+
+
+def _masks_with_absent_object():
+    # Two frames and two objects. The second object is absent on the first frame.
+    masks = torch.zeros(2, 2, 32, 32, dtype=torch.bool)
+    masks[:, 0, 4:12, 6:16] = True
+    masks[1, 1, 20:28, 18:26] = True
+    return masks
+
+
+def test_box_of_an_absent_object_becomes_a_negative_click():
+    model = _sam2_train_model()
+    inputs = types.SimpleNamespace(num_frames=2, masks=_masks_with_absent_object())
+    for _ in range(5):
+        prompts = model.prepare_prompt_inputs({}, inputs)["point_inputs_per_frame"]
+        assert list(prompts) == [0]
+        coords, labels = prompts[0]["point_coords"], prompts[0]["point_labels"]
+        assert coords.shape == (2, 2, 2) and labels.shape == (2, 2)
+        # The object on the frame keeps its box: the top left corner (label 2) and the bottom right corner (3).
+        assert labels[0].tolist() == [2, 3]
+        assert (coords[0, 0] < coords[0, 1]).all()
+        # The absent object gets a negative click and a padding point, not the corners of an empty mask.
+        assert labels[1].tolist() == [0, -1]
+        assert ((coords[1, 0] >= 0) & (coords[1, 0] < 32)).all()
+        assert (coords[1, 1] == 0).all()
+
+    # On the second frame both objects are visible and keep their box.
+    prompts = model.prepare_prompt_inputs({}, inputs, start_frame_idx=1)["point_inputs_per_frame"]
+    assert prompts[1]["point_labels"].tolist() == [[2, 3], [2, 3]]
+
+
+def test_bidirectional_forward_uses_the_given_start_frame():
+    model = _sam2_train_model(num_init_cond_frames=2, num_frames_to_correct=2)
+    model.bidirectional = True
+    model.forward_image = lambda images: {}
+    model._forward_bidirectional = lambda backbone_out, input, start_frame_idx: (backbone_out, start_frame_idx)
+
+    masks = torch.zeros(6, 1, 16, 16, dtype=torch.bool)
+    masks[..., 4:8, 4:8] = True
+    inputs = types.SimpleNamespace(num_frames=6, masks=masks, flat_img_batch=None)
+    for start_frame in (0, 3):
+        backbone_out, used = model.forward(inputs, start_frame_idx=start_frame)
+        assert used == start_frame
+        assert backbone_out["init_cond_frames"][0] == start_frame
+        assert all(frame > start_frame for frame in backbone_out["init_cond_frames"][1:])
+    # Without a start frame the model draws one.
+    assert {model.forward(inputs)[1] for _ in range(50)} == set(range(5))
+
+
+def test_checkpoints_load_by_path_and_by_name(tmp_path):
+    from micro_sam.v2.training.sam2_trainer import CheckpointAdapter
+
+    class Base:
+        def load_checkpoint(self, checkpoint="best"):
+            return checkpoint
+
+    class Trainer(CheckpointAdapter, Base):
+        model = None
+        checkpoint_folder = str(tmp_path)
+
+    path = tmp_path / "latest.pt"
+    torch.save({"iteration": 3}, path)
+    for checkpoint in (path, str(path), "latest", {"iteration": 3}):
+        assert Trainer().load_checkpoint(checkpoint) == {"iteration": 3}
+    for checkpoint in ("best", tmp_path / "missing.pt"):
+        with pytest.raises(FileNotFoundError, match="Cannot resume"):
+            Trainer().load_checkpoint(checkpoint)
+
+
+def test_training_checkpoint_loads_without_its_datasets(tmp_path, monkeypatch):
+    import sys
+    from micro_sam.v2.training import load_training_checkpoint
+
+    # A dataset class whose module is gone, as a stand-in for a dataset that is expensive to rebuild.
+    module = types.ModuleType("removed_dataset_module")
+    module.Dataset = type("Dataset", (), {"__module__": module.__name__})
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    path = tmp_path / "latest.pt"
+    weight = torch.arange(4.0)
+    torch.save({"epoch": 3, "model_state": {"weight": weight}, "init": {"train_dataset": module.Dataset()}}, path)
+    monkeypatch.delitem(sys.modules, module.__name__)
+
+    with pytest.raises(ModuleNotFoundError):
+        torch.load(path, weights_only=False)
+    checkpoint = load_training_checkpoint(path)
+    assert checkpoint["epoch"] == 3
+    assert torch.equal(checkpoint["model_state"]["weight"], weight)
+
+
+def test_joint_checkpoint_is_split(tmp_path):
+    from micro_sam.v2.models.hiera_u import HieraUSAM2
+    from micro_sam.v2.instance_segmentation import get_decoder
+    from micro_sam.v2.training import split_joint_checkpoint
+    from micro_sam.v2.models.segmentation_decoder import DECODER_CHECKPOINT_KEYS
+
+    hiera_u = HieraUSAM2(nn.Linear(2, 2), model_type="hvit_t_cells")
+    weight = torch.arange(4.0)
+    sam2_keys = ["image_encoder.weight", "sam_prompt_encoder.weight", "sam_mask_decoder.weight"]
+    joint = {
+        "model_state": {f"module.{key}": weight for key in sam2_keys},
+        "optimizer_state": {}, "peft_kwargs": {"rank": 4},
+        **hiera_u.decoder_checkpoint(),
+    }
+    path = tmp_path / "best.pt"
+    torch.save(joint, path)
+
+    for i, checkpoint in enumerate((path, joint)):
+        folder = tmp_path / f"export{i}"
+        model_path, decoder_path = folder / "model.pt", folder / "model_decoder.pt"
+        split_joint_checkpoint(checkpoint, model_path, decoder_path)
+        assert sorted(os.listdir(folder)) == ["model.pt", "model_decoder.pt"]
+
+        model = torch.load(model_path, weights_only=True)
+        assert set(model) == {"model", "model_type", "peft_kwargs"}
+        assert model["model_type"] == "hvit_t" and model["peft_kwargs"] == {"rank": 4}
+        assert list(model["model"]) == sam2_keys
+        assert torch.equal(model["model"]["image_encoder.weight"], weight)
+
+        assert set(torch.load(decoder_path, weights_only=True)) == set(DECODER_CHECKPOINT_KEYS)
+        decoder = get_decoder("hvit_t_cells", decoder_path, device="cpu")
+        torch.testing.assert_close(decoder.state_dict(), hiera_u.decoder_state())
+
+    split_joint_checkpoint(path, tmp_path / "model.pt", tmp_path / "model_decoder.pt", model_type="hvit_t_cells")
+    assert torch.load(tmp_path / "model.pt", weights_only=True)["model_type"] == "hvit_t_cells"
+
+    outputs = (tmp_path / "invalid.pt", tmp_path / "invalid_decoder.pt")
+    with pytest.raises(ValueError, match="UNETR"):
+        split_joint_checkpoint({"model_state": {}, "decoder_state": {"out_conv.weight": weight}}, *outputs)
+    with pytest.raises(ValueError, match="not a checkpoint of the joint training"):
+        split_joint_checkpoint({"model_state": {}}, *outputs)
+    # The checkpoints of the automatic, the decoder and the semantic training.
+    invalid = [{**joint, "model_state": hiera_u.state_dict()}, {**joint, "model_state": hiera_u.decoder_state()}]
+    invalid.append({**joint, "decoder_task": "semantic"})
+    for checkpoint in invalid:
+        with pytest.raises(ValueError, match="not a checkpoint of the joint training"):
+            split_joint_checkpoint(checkpoint, *outputs)
+    assert not any(output.exists() for output in outputs)
 
 
 if __name__ == "__main__":

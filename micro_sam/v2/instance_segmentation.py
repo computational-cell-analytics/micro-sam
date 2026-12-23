@@ -34,7 +34,7 @@ from bioimage_cpp.utils import Blocking
 
 from micro_sam.v1.inference import _merge_segmentations
 from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
-from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder
+from micro_sam.v2.models.segmentation_decoder import SegmentationDecoder, read_decoder_entries
 from micro_sam.v2.postprocessing import (
     check_postprocessing_mode, create_intermediates, flow_instance_segmentation, multicut_segmentation,
 )
@@ -756,7 +756,7 @@ def get_decoder(model_type, checkpoint=None, device=None):
         The segmentation decoder in evaluation mode. Its attribute 'checkpoint_hash' identifies the decoder file.
     """
     from micro_sam.util import _compute_hash
-    from micro_sam.v2.util import has_registered_decoder, models, strip_wrapper_prefixes
+    from micro_sam.v2.util import has_registered_decoder, models
 
     if checkpoint is None:
         if not has_registered_decoder(model_type):
@@ -765,15 +765,17 @@ def get_decoder(model_type, checkpoint=None, device=None):
     else:
         checkpoint = find_decoder_checkpoint(checkpoint) or checkpoint
 
-    state = load_checkpoint(checkpoint)
-    if "decoder_config" not in state:
-        weights = state.get("decoder_state", state.get("unetr_state", state.get("model_state", state)))
-        if "out_conv.weight" in strip_wrapper_prefixes(weights):
-            raise ValueError("SAM2 no longer supports UNETR decoders. Supply a Hiera-U checkpoint.")
+    entries = read_decoder_entries(load_checkpoint(checkpoint), checkpoint)
+    if entries is None:
         raise NoDecoderError(checkpoint)
+    if entries["decoder_task"] != "instance":
+        raise ValueError(
+            f"'{checkpoint}' holds a decoder for semantic segmentation. "
+            "Load the model with 'micro_sam.v2.semantic_segmentation.get_semantic_model'."
+        )
 
-    decoder = SegmentationDecoder(model_type, state["encoder_model_type"], state["decoder_config"])
-    decoder.load_state_dict(state["decoder_state"])
+    decoder = SegmentationDecoder(model_type, entries["encoder_model_type"], entries["decoder_config"])
+    decoder.load_state_dict(entries["decoder_state"])
     decoder.checkpoint_hash = _compute_hash(checkpoint)
     return decoder.to(device).eval()
 

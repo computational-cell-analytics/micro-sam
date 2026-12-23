@@ -20,9 +20,10 @@ def registry_files():
 
 
 @pytest.fixture(scope="module")
-def image(tmp_path_factory):
+def image():
     from micro_sam.sample_data import fetch_livecell_example_data
-    return imageio.imread(fetch_livecell_example_data(tmp_path_factory.mktemp("sample_data")))
+    from micro_sam.util import get_cache_directory
+    return imageio.imread(fetch_livecell_example_data(get_cache_directory() / "sample_data"))
 
 
 def _predict(package, inputs):

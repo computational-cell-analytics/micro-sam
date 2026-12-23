@@ -2101,11 +2101,11 @@ dynamicnuclearnet −1.0%, dic_hepg2 +35-42% on a 0.018 base); arbitration decod
 ### P5 blocker and fix (20:50): the v4 decoders could not be loaded by this environment
 
 Every v4 run failed at model load: the joint v4 checkpoints (`initial_features=32` in `train_automatic`) have a
-half-width UNETR3D decoder (`out_conv` 4×32, first block 256), while the installed `torch_em` 0.10.1 hardcodes the
-width at 64 and silently swallows the `initial_features` argument that `UniSAM2` and `get_unisam2_model` pass
-through. Fix in `micro_sam/v2/models/util.py` (not a checksum file, so epoch 4 stands): `UniSAM2` takes
+half-width decoder (`out_conv` 4×32, first block 256), while the installed `torch_em` 0.10.1 hardcodes the
+width at 64 and silently swallows the `initial_features` argument that the
+library passes through. Fix in `micro_sam/v2/models/util.py` (not a checksum file, so epoch 4 stands): the model takes
 `initial_features` explicitly and, when the built `out_conv` width differs, rebuilds the decoder tail at the
-requested width from torch_em's own blocks (`_rebuild_decoder`, mirroring `UNETR3D.__init__`). The v4 geodesic
+requested width from torch_em's own blocks (`_rebuild_decoder`). The v4 geodesic
 export then loads strictly with every tensor equal; v2 loads as before. This also means a `train_automatic` run in
 this environment now really trains at the width it asks for. v4 controls resubmitted (`s5b_v4_controls_*`,
 15732478/79/80) with the v4 cache (`s5b_v4_cache`, 15732481, primary + training_extra) for the replay-based sign
@@ -2167,7 +2167,7 @@ where the next gain is.
 
 No candidate reached the production splits or the timing trials; the 23-dataset production run was not opened.
 Library: the hooks stay opt-in and default-off (checksum epoch 4, bit-identical when off on 630 images and two
-checkpoints); `UniSAM2` now loads the half-width v4 decoders. Nothing committed.
+checkpoints); the library now loads the half-width v4 decoders. Nothing committed.
 
 ### Refinement re-examination (2026-09-03, 21:40): the recommended `points+boxes` on eleven datasets and on v4
 
@@ -2417,7 +2417,7 @@ the structural hooks of epoch 4 (`prompt_type`, `arbitration`, `fusion`, `recove
 `decoder_basins`, `fuse_with_instances`, `residual_point_prompts`, the arbitrating `merge_by_score`), the
 refinement kwargs of epoch 5 (`protect_neighbours`, `negative_scope`, `gate="isolated"`, `isolated_fallback`,
 `touch_radius`, `IMAGE_ONLY_REFINEMENT_KWARGS`), the learned selector / gate path of the earlier campaigns, and the
-refinement mode itself. The `UniSAM2(initial_features=...)` width fix in `models/util.py` is the one library change
+refinement mode itself. The `initial_features` width fix in `models/util.py` is the one library change
 of this session that is needed regardless (v4 checkpoints cannot be loaded without it). The evaluation harness
 additions (`screen_apg_structural.py`, `report_refinement_screen.py`, `visualize_refinement_cases.py`, the
 `apg_s_*` / `apg_r_*` configs) and the result caches under `structural_2d/` (5.2 GB) document the campaigns and can

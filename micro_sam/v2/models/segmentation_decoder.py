@@ -1,12 +1,52 @@
 """The Hiera-U segmentation decoder for automatic instance segmentation with SAM2."""
 
+import os
 import warnings
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
 
-from micro_sam.v2.models.util import CustomActivation
-from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS
+from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS, strip_wrapper_prefixes
+
+# The entries of a checkpoint that hold a Hiera-U decoder. 'decoder_task' is 'instance' or 'semantic'.
+DECODER_CHECKPOINT_KEYS = ("decoder_state", "decoder_config", "encoder_model_type", "decoder_task")
+
+
+class CustomActivation(torch.nn.Module):
+    """Apply sigmoid to foreground and optional auxiliary channels, and tanh to distances."""
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # In bfloat16 the sigmoid saturates to exactly one from a logit of 6.5, which zeroes the loss gradient.
+        x = x.float()
+        return torch.cat([torch.sigmoid(x[:, :1]), torch.tanh(x[:, 1:4]), torch.sigmoid(x[:, 4:])], dim=1)
+
+
+def read_decoder_entries(state: dict, source: Union[str, os.PathLike]) -> Optional[dict]:
+    """Read the entries of a Hiera-U decoder from a loaded checkpoint.
+
+    Args:
+        state: The content of the checkpoint.
+        source: The name of the checkpoint for the error message.
+
+    Returns:
+        The entries in `DECODER_CHECKPOINT_KEYS`, or None if the checkpoint holds no decoder.
+        A decoder without 'decoder_task' is a decoder for instance segmentation.
+
+    Raises:
+        ValueError: If the checkpoint holds a UNETR decoder, from before the Hiera-U decoder.
+    """
+    if "decoder_config" in state:
+        entries = {key: state[key] for key in DECODER_CHECKPOINT_KEYS[:3]}
+        entries["decoder_task"] = state.get("decoder_task", "instance")
+        return entries
+
+    weights = state.get("model_state", state)
+    has_unetr_weights = isinstance(weights, dict) and "out_conv.weight" in strip_wrapper_prefixes(weights)
+    if "decoder_state" in state or "unetr_state" in state or has_unetr_weights:
+        raise ValueError(
+            f"'{source}' holds a UNETR decoder. SAM2 no longer supports UNETR decoders. "
+            "Supply a checkpoint with a Hiera-U decoder."
+        )
+    return None
 
 
 class SegmentationDecoder(torch.nn.Module):

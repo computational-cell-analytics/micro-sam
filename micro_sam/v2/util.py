@@ -763,8 +763,8 @@ def _read_sam2_checkpoint(checkpoint_path):
 
     Args:
         checkpoint_path: The path to the checkpoint. It holds the weights directly, or under 'model'
-            (the SAM2 and registry format) or 'model_state' (the training format). A UniSAM2 decoder
-            checkpoint holds only the image encoder of the SAM2 model.
+            (the SAM2 and registry format) or 'model_state' (the training format). A checkpoint of the
+            automatic training holds only the image encoder of the SAM2 model.
 
     Returns:
         The full checkpoint, the weights of the SAM2 model, and whether these are only the image encoder.
@@ -785,7 +785,7 @@ def _read_sam2_checkpoint(checkpoint_path):
 
     encoder_only = "image_encoder.trunk.patch_embed.proj.weight" not in model_state
     if encoder_only:
-        # UniSAM2 holds the SAM2 image encoder under 'encoder.inner'.
+        # The Hiera-U model holds the SAM2 image encoder under 'encoder.inner'.
         prefix = "encoder.inner."
         model_state = {"image_encoder." + k[len(prefix):]: v for k, v in model_state.items() if k.startswith(prefix)}
     if "image_encoder.trunk.patch_embed.proj.weight" not in model_state:

@@ -71,9 +71,9 @@ def method_model(method, model_type, decoder_checkpoint=None):
 def build_hiera_u_segmenter(decoder_checkpoint, decoder_params, dataset_name, ndim, device):
     """Get a function that segments one frame with a Hiera-U decoder (AIS) and its tuned parameters."""
     import json
-    from common import load_unisam2_model, postprocess_unisam2, predict_unisam2
+    from common import load_ais_model, postprocess_ais, predict_ais
 
-    model = load_unisam2_model(decoder_checkpoint, device, encoder="hvit_t")
+    model = load_ais_model(decoder_checkpoint, device, encoder="hvit_t")
     setting = "3d" if ndim == 3 else "2d"
     entries = [json.load(open(path)) for path in decoder_params]
     params = next((entry["params"] for entry in entries if entry["data"] == setting), None)
@@ -82,8 +82,8 @@ def build_hiera_u_segmenter(decoder_checkpoint, decoder_params, dataset_name, nd
     tiling = HIERA_U_TILING if ndim == 3 else {}
 
     def segment(frame):
-        prediction = predict_unisam2(model, frame, ndim, device, **tiling)
-        return postprocess_unisam2(prediction, dataset_name, model_type="hvit_t", params=params)
+        prediction = predict_ais(model, frame, ndim, device, **tiling)
+        return postprocess_ais(prediction, dataset_name, model_type="hvit_t", params=params)
     return segment
 
 

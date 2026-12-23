@@ -104,13 +104,15 @@ jobs:
         id: configure
         run: echo "MICRO_SAM_SKIP_STANDALONE_MASK_PROMPT=1" >> "$GITHUB_ENV"
 
-      # The tests download the models into this folder. The cache avoids the downloads in later runs.
+      # The tests download the models and sample data into these folders. The cache avoids the downloads in later runs.
       - name: Restore the model cache
         id: model-cache
         uses: actions/cache/restore@v6
         with:
-          path: .micro_sam_cache/models
-          key: models-pip-${{ runner.os }}-${{ hashFiles('micro_sam/v1/util.py', 'micro_sam/v2/util.py') }}
+          path: |
+            .micro_sam_cache/models
+            .micro_sam_cache/sample_data
+          key: models-pip-${{ runner.os }}-${{ hashFiles('micro_sam/v1/util.py', 'micro_sam/v2/util.py', 'micro_sam/sample_data.py') }}
           restore-keys: models-pip-${{ runner.os }}-
 
       # The non-gui tests run in two parts: the SAM1 tests (marked with 'pytest.mark.v1') and the
@@ -127,10 +129,12 @@ jobs:
           run: pytest -m "not v1 and not gui"
 
       # A cache entry cannot be updated later. Save it only after all tests passed,
-      # so that it holds all models that the tests use.
+      # so that it holds all files that the tests use.
       - name: Save the model cache
         if: ${{ success() && steps.model-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
-          path: .micro_sam_cache/models
+          path: |
+            .micro_sam_cache/models
+            .micro_sam_cache/sample_data
           key: ${{ steps.model-cache.outputs.cache-primary-key }}

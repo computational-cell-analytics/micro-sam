@@ -929,37 +929,6 @@ def test_get_decoder_requires_a_source():
         get_decoder("hvit_t")
 
 
-def test_unisam2_string_encoder_defaults_to_cpu(monkeypatch):
-    from micro_sam.v2.models import util as models_util
-
-    requested_devices = []
-
-    def get_sam2_model(**kwargs):
-        requested_devices.append(kwargs["device"])
-        return types.SimpleNamespace(image_encoder=torch.nn.Linear(1, 1))
-
-    monkeypatch.setattr(models_util, "get_sam2_model", get_sam2_model)
-
-    model = models_util.UniSAM2(encoder="hvit_t", initial_features=4)
-
-    assert requested_devices == [torch.device("cpu")]
-    assert {parameter.device.type for parameter in model.parameters()} == {"cpu"}
-
-
-def test_unisam2_uses_one_device(monkeypatch):
-    from micro_sam.v2.models import util as models_util
-
-    def get_sam2_model(**kwargs):
-        return types.SimpleNamespace(image_encoder=torch.nn.Linear(1, 1, device=kwargs["device"]))
-
-    monkeypatch.setattr(models_util, "get_device", lambda device: device)
-    monkeypatch.setattr(models_util, "get_sam2_model", get_sam2_model)
-
-    model = models_util.UniSAM2(encoder="hvit_t", initial_features=4, device="meta")
-
-    assert {parameter.device.type for parameter in model.parameters()} == {"meta"}
-
-
 def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):
     from micro_sam.v2 import automatic_segmentation
 

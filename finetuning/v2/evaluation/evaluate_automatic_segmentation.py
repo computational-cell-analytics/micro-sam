@@ -1,7 +1,7 @@
 """Evaluation of micro-sam2 automatic segmentation, for 2d and 3d, LM and EM.
 
 Two modes share one pipeline:
-  ais: the jointly finetuned UniSAM2 decoder, turned into instances by the flow / multicut postprocessing.
+  ais: the jointly finetuned Hiera-U decoder, turned into instances by the flow / multicut postprocessing.
   apg: the same decoder proposes candidates, which the interactive branch turns into masks.
 
 The parameters are tuned separately, once per dataset and mode, by `parameter_search.py`. This
@@ -33,7 +33,7 @@ from common import (
     DATA_ROOT, DATASETS_2D, DATASETS_3D, DATASETS_DENSE, DATASET_SPACING, MODEL_TYPES, MODES, VOLUME_SPEED_OPTIONS,
     build_model,
     check_data_download, check_experiment_variables, evaluate_samples, has_val_split, load_apg_overrides,
-    postprocess_unisam2, predict_unisam2, pad_to_min_shape, read_tuned_params, registry_weight_paths,
+    postprocess_ais, predict_ais, pad_to_min_shape, read_tuned_params, registry_weight_paths,
     resize_segmentation_back, resize_to_scale, resolve_checkpoint_identity, result_is_current, scaled_spacing,
     use_tmpdir_for_embeddings,
 )
@@ -69,7 +69,7 @@ def segment(
 
     With 'min_shape' (y, x), a 2d image smaller than it is padded with zeros to that shape, as PathoSAM does with the
     256 x 256 PanNuke tiles, and the segmentation is cropped back. A volume is padded in y and x, slice by slice.
-    'predict_kwargs' go to `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+    'predict_kwargs' go to `predict_ais` (AIS only), e.g. the tiling of volumes.
     With an 'inference_scale' other than 1 (see `common.INFERENCE_SCALES`), a volume is resized in y and x by the
     scale, segmented with the same parameters, and the segmentation is resized back to the grid of the volume. The z
     spacing is corrected for the scale. Sparse volumes only.
@@ -106,8 +106,8 @@ def segment(
         volume_params = {"spacing": spacing} if ndim == 3 else {}
         return model.generate(**{**volume_params, **params}).astype("uint32")
 
-    prediction = predict_unisam2(model, raw, ndim=ndim, device=device, devices=devices, **(predict_kwargs or {}))
-    return postprocess_unisam2(prediction, dataset_name, model_type=model_type, params=params)
+    prediction = predict_ais(model, raw, ndim=ndim, device=device, devices=devices, **(predict_kwargs or {}))
+    return postprocess_ais(prediction, dataset_name, model_type=model_type, params=params)
 
 
 def _segment_resized(
@@ -118,8 +118,8 @@ def _segment_resized(
         model.clear_state()
         model.initialize(resized, ndim=3, **VOLUME_SPEED_OPTIONS)
         return model.generate(spacing=scaled_spacing(spacing, inference_scale), **params).astype("uint32")
-    prediction = predict_unisam2(model, resized, ndim=3, device=device, devices=devices, **(predict_kwargs or {}))
-    return postprocess_unisam2(
+    prediction = predict_ais(model, resized, ndim=3, device=device, devices=devices, **(predict_kwargs or {}))
+    return postprocess_ais(
         prediction, dataset_name, model_type=model_type, params=params, inference_scale=inference_scale
     )
 
@@ -156,7 +156,7 @@ def run_evaluation(
         sample_index: The index of the only sample to score, for one array task. See `common.evaluate_samples`.
         shard: (shard_index, n_shards) to score one stride of the samples, for one array task.
         min_shape: Pad smaller images to this (y, x) shape, see `segment`.
-        predict_kwargs: Keyword arguments for `predict_unisam2` (AIS only), e.g. the tiling of volumes.
+        predict_kwargs: Keyword arguments for `predict_ais` (AIS only), e.g. the tiling of volumes.
         inference_scale: The inference scale that was tuned for the dataset (`parameter_search.tune_inference_scale`),
             see `segment`. It is stored in the results. None for a run without a tuned scale, which runs at scale 1.
 

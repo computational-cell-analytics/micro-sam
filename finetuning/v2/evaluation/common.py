@@ -1,7 +1,3 @@
-# NOTE: The AIS functions of this module use the Hiera-U segmentation decoder through the library
-# ('load_unisam2_model', 'predict_unisam2'). The joint checkpoints hold a UNETR decoder, which the library does not
-# load any more. So 'build_model' and the APG builders need a Hiera-U decoder file ('checkpoint_path' /
-# 'decoder_path'), and 'build_ais_model_from_checkpoint' / 'build_apg_model_from_checkpoint' do not work.
 import os
 import ast
 import csv
@@ -20,7 +16,6 @@ import imageio.v3 as imageio
 from sklearn.model_selection import train_test_split
 from skimage.measure import label as connected_components
 
-import torch
 
 from elf.io import open_file
 
@@ -2738,10 +2733,6 @@ def load_volume(
     return raw.astype("float32"), labels.astype("uint32"), valid_roi
 
 
-UNISAM2_ROOT = "/mnt/vast-nhr/projects/cidas/cca/models/micro_sam2/automatic/v1"
-UNISAM2_CHECKPOINT = os.path.join(UNISAM2_ROOT, "checkpoints", "unisam2-both", "best.pt")
-
-
 def get_joint_checkpoint(model_type: str, checkpoint: str = "best") -> str:
     """Return the joint trainer checkpoint for a model type, e.g. 'hvit_b'.
 
@@ -2778,17 +2769,6 @@ def registered_model_types(family: str) -> List[str]:
     return [model_type for model_type in MODEL_TYPES if has_registered_decoder(f"{model_type}_{family}")]
 
 
-def _save_atomic(obj, path: str) -> None:
-    """Save to a process-unique temporary file first, so concurrent jobs never read a partial file."""
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    torch.save(obj, tmp_path)
-    os.replace(tmp_path, path)
-
-
-def _strip_ddp_prefix(state_dict):
-    return {(k[len("module."):] if k.startswith("module.") else k): v for k, v in state_dict.items()}
-
-
 def checkpoint_checksum(path: str) -> str:
     """Return the xxh128 checksum of a checkpoint without loading it into memory."""
     checksum = xxhash.xxh128()
@@ -2815,10 +2795,10 @@ def export_joint_checkpoint(
 ) -> Tuple[str, str]:
     """Split a joint checkpoint into an interactive and an automatic weight file.
 
-    The joint trainer bundles the SAM2 weights ('model_state'), the UniSAM2 decoder weights
-    ('decoder_state', 'unetr_state' before v6) and pickled trainer state in a single file. That file cannot be loaded by
+    The joint trainer bundles the SAM2 weights ('model_state'), the Hiera-U decoder
+    ('decoder_state', with its config) and pickled trainer state in a single file. That file cannot be loaded by
     `sam2.build_sam`, which reads `torch.load(...)['model']` with `weights_only=True`. Both
-    exported files are plain tensor dicts, mirroring `scripts/model_export/export_sam2_cells_model.py`.
+    exported files hold no trainer state, mirroring `scripts/model_export/export_sam2_cells_model.py`.
 
     The checksum in the name records which checkpoint an export came from, so an export is reused
     only for that content. Every training version has a 'best' checkpoint, so a plain
@@ -2832,9 +2812,8 @@ def export_joint_checkpoint(
         source_checksum: A previously computed checksum, to avoid reading the checkpoint twice.
 
     Returns:
-        The paths to the interactive (SAM2) and the automatic (UniSAM2 decoder) weight files.
+        The paths to the interactive (SAM2) and the automatic (Hiera-U decoder) weight files.
     """
-    from micro_sam.v2.models.util import joint_unetr_state
     export_root = export_root or _joint_export_root()
     checkpoint_path = get_joint_checkpoint(model_type, checkpoint)
     source_checksum = source_checksum or checkpoint_checksum(checkpoint_path)
@@ -2844,13 +2823,9 @@ def export_joint_checkpoint(
     if os.path.exists(interactive_path) and os.path.exists(decoder_path):
         return interactive_path, decoder_path
 
-    state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if "model_state" not in state or not ("decoder_state" in state or "unetr_state" in state):
-        raise RuntimeError(f"'{checkpoint_path}' is not a joint checkpoint.")
+    from micro_sam.v2.training import split_joint_checkpoint
 
-    os.makedirs(export_root, exist_ok=True)
-    _save_atomic({"model": _strip_ddp_prefix(state["model_state"]), "model_type": model_type}, interactive_path)
-    _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
+    split_joint_checkpoint(checkpoint_path, interactive_path, decoder_path, model_type)
     print(f"Exported '{checkpoint_path}' to '{interactive_path}' and '{decoder_path}'.")
     return interactive_path, decoder_path
 
@@ -3078,27 +3053,44 @@ def load_segmentation_decoder(checkpoint_path, device, model_type="hvit_t"):
         return get_decoder(model_type, checkpoint=checkpoint_path, device=device)
 
 
-def load_unisam2_model(checkpoint_path, device, encoder="hvit_t", devices=None):
+def load_ais_model(checkpoint_path, device, encoder=None, devices=None, interactive_checkpoint_path=None):
     """Load the model for automatic instance segmentation (AIS) with the Hiera-U decoder of a checkpoint.
 
-    The decoder runs on the features of the SAM2 image encoder that it was trained with ('encoder_model_type' in
-    the checkpoint). The function loads this SAM2 model from the model registry.
+    The decoder runs on the features of the SAM2 image encoder that it was trained with. The joint and the automatic
+    training also train this encoder, so it comes from `interactive_checkpoint_path`, or from `checkpoint_path` if
+    this file holds it. The training of the decoder alone keeps the encoder, so it comes from the model registry
+    ('encoder_model_type' in the checkpoint).
 
     Args:
         checkpoint_path: The filepath of the decoder checkpoint, see `load_segmentation_decoder`.
         device: The torch device.
-        encoder: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'.
+        encoder: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'. By default the
+            model that the decoder was trained with.
         devices: The devices inference spreads over. By default the device of the model.
+        interactive_checkpoint_path: The interactive half of a joint checkpoint, see `export_joint_checkpoint`.
 
     Returns:
         The segmenter (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`) with the SAM2 model
-        and the decoder. `predict_unisam2` runs it. Its attribute 'model_type' is `encoder`.
+        and the decoder. `predict_ais` runs it. Its attribute 'model_type' is `encoder`.
     """
     from micro_sam.v2.util import get_sam2_model
     from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
 
+    if encoder is None or interactive_checkpoint_path is None:
+        # Read the checkpoint once for the name of its model and for whether it also holds the image encoder.
+        from micro_sam.v2.training import load_training_checkpoint
+
+        state = load_training_checkpoint(checkpoint_path)
+        if encoder is None:
+            encoder = state["encoder_model_type"]
+        model_state = state.get("model_state", {})
+        if interactive_checkpoint_path is None and any(
+            key.startswith(("image_encoder.", "encoder.inner.")) for key in model_state
+        ):
+            interactive_checkpoint_path = checkpoint_path
+        del state, model_state
     decoder = load_segmentation_decoder(checkpoint_path, device, model_type=encoder)
-    model = get_sam2_model(decoder.encoder_model_type, device=device)
+    model = get_sam2_model(decoder.encoder_model_type, device=device, checkpoint_path=interactive_checkpoint_path)
     kwargs = {} if devices is None else {"inference_device": devices}
     segmenter = InstanceSegmentationWithDecoder(decoder, model, device=device, **kwargs)
     segmenter.model_type = encoder
@@ -3199,7 +3191,7 @@ def build_model(
         devices: The devices inference spreads over. All visible GPUs by default.
 
     Returns:
-        The segmenter for 'ais' (see `load_unisam2_model`), or the prompt generator for 'apg'.
+        The segmenter for 'ais' (see `load_ais_model`), or the prompt generator for 'apg'.
     """
     if mode == "apg":
         return build_apg_segmenter(
@@ -3208,87 +3200,70 @@ def build_model(
             devices=devices,
         )
 
-    decoder_path = checkpoint_path or export_joint_checkpoint(
+    if checkpoint_path is not None:
+        return load_ais_model(checkpoint_path, device, encoder=model_type, devices=devices)
+    interactive_path, decoder_path = export_joint_checkpoint(
         model_type[:6], joint_checkpoint, source_checksum=joint_checksum
-    )[1]
-    return load_unisam2_model(decoder_path, device, encoder=model_type, devices=devices)
+    )
+    return load_ais_model(
+        decoder_path, device, encoder=model_type, devices=devices, interactive_checkpoint_path=interactive_path,
+    )
 
 
-def build_ais_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", ndim=2, cache_dir=None):
-    """Build the AIS (UniSAM2) model from a specific joint-trainer checkpoint file, by explicit path.
+def _split_to_cache(joint_checkpoint_path, model_type, cache_dir=None):
+    """Split a joint checkpoint into its two weight files in a cache folder.
 
-    Unlike `build_model`, which resolves a checkpoint through `_joint_checkpoint_root()` /
-    `_joint_export_root()` and the `joint_sam2_{model_type}_multi_gpu` naming convention, this loads
-    `joint_checkpoint_path` directly - handy for a one-off checkpoint that lives outside that
-    directory layout (e.g. a checkpoint from an ad hoc experiment).
+    The size and the time of the checkpoint are part of the file names, so a newer 'latest.pt' is split again.
+    """
+    cache_dir = "/tmp/micro_sam2_checkpoint_cache" if cache_dir is None else cache_dir
+    stat = os.stat(joint_checkpoint_path)
+    key = xxhash.xxh64(f"{joint_checkpoint_path}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
+    interactive_path = os.path.join(cache_dir, f"{model_type}_{key}_interactive.pt")
+    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
+    if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
+        from micro_sam.v2.training import split_joint_checkpoint
+
+        split_joint_checkpoint(joint_checkpoint_path, interactive_path, decoder_path, model_type)
+    return interactive_path, decoder_path
+
+
+def build_ais_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", cache_dir=None):
+    """Build the AIS model from a joint checkpoint, by explicit path.
+
+    Unlike `build_model`, which finds a checkpoint through `_joint_checkpoint_root()` and the
+    `joint_sam2_{model_type}_multi_gpu` naming convention, this loads `joint_checkpoint_path` directly.
 
     Args:
-        joint_checkpoint_path: Absolute path to a joint checkpoint (has 'model_state' and 'decoder_state').
+        joint_checkpoint_path: The path to a joint checkpoint with a Hiera-U decoder.
         model_type: The SAM2 backbone, e.g. 'hvit_t'.
         device: The torch device.
-        ndim: The number of spatial dimensions, 2 or 3.
-        cache_dir: Where to write the extracted decoder-only file. Defaults to a shared tmp dir.
+        cache_dir: Where to write the split weight files. Defaults to a shared tmp dir.
 
     Returns:
-        The UniSAM2 decoder in eval mode, loaded from exactly this checkpoint.
+        The segmenter, see `load_ais_model`.
     """
-    from micro_sam.v2.models.util import joint_unetr_state
-    if cache_dir is None:
-        cache_dir = "/tmp/micro_sam2_checkpoint_cache"
-    os.makedirs(cache_dir, exist_ok=True)
-
-    key = xxhash.xxh64(joint_checkpoint_path.encode()).hexdigest()
-    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
-
-    if not os.path.exists(decoder_path):
-        state = torch.load(joint_checkpoint_path, map_location="cpu", weights_only=False)
-        _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
-
-    return build_model(mode="ais", model_type=model_type, device=device, ndim=ndim, checkpoint_path=decoder_path)
+    interactive_path, decoder_path = _split_to_cache(joint_checkpoint_path, model_type, cache_dir)
+    return load_ais_model(decoder_path, device, encoder=model_type, interactive_checkpoint_path=interactive_path)
 
 
 def build_apg_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", ndim=2, cache_dir=None):
-    """Build the APG (prompt generator) from a specific joint-trainer checkpoint file, by explicit path.
+    """Build the APG (prompt generator) from a joint checkpoint, by explicit path.
 
-    Mirrors `build_apg_segmenter`, but loads both halves (interactive model_state and decoder
-    unetr_state) directly from `joint_checkpoint_path` instead of through `_joint_checkpoint_root()` /
-    `_joint_export_root()` and the `joint_sam2_{model_type}_multi_gpu` naming convention - handy for a
-    one-off checkpoint that lives outside that directory layout.
+    The counterpart of `build_ais_model_from_checkpoint` for `build_apg_segmenter`.
 
     Args:
-        joint_checkpoint_path: Absolute path to a joint checkpoint (has 'model_state' and 'decoder_state').
+        joint_checkpoint_path: The path to a joint checkpoint with a Hiera-U decoder.
         model_type: The SAM2 backbone, e.g. 'hvit_t'.
         device: The torch device.
         ndim: The number of spatial dimensions, 2 or 3.
-        cache_dir: Where to write the extracted interactive/decoder files. Defaults to a shared tmp dir.
+        cache_dir: Where to write the split weight files. Defaults to a shared tmp dir.
 
     Returns:
-        The automatic prompt generator, built through the same library factory `build_apg_segmenter` uses.
+        The automatic prompt generator.
     """
-    from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.models.util import joint_unetr_state
-    from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
-
-    if cache_dir is None:
-        cache_dir = "/tmp/micro_sam2_checkpoint_cache"
-    os.makedirs(cache_dir, exist_ok=True)
-
-    key = xxhash.xxh64(joint_checkpoint_path.encode()).hexdigest()
-    interactive_path = os.path.join(cache_dir, f"{model_type}_{key}_interactive.pt")
-    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
-
-    if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
-        state = torch.load(joint_checkpoint_path, map_location="cpu", weights_only=False)
-        _save_atomic({"model": _strip_ddp_prefix(state["model_state"]), "model_type": model_type}, interactive_path)
-        _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
-
-    model = get_sam2_model(
-        model_type=model_type, device=device, checkpoint_path=interactive_path,
-        **({"input_type": "videos"} if ndim == 3 else {}),
-    )
-    decoder = load_segmentation_decoder(decoder_path, device, model_type=model_type)
-    return get_instance_segmentation_generator(
-        model=model, decoder=decoder, segmentation_mode="apg", device=device, ndim=ndim,
+    interactive_path, decoder_path = _split_to_cache(joint_checkpoint_path, model_type, cache_dir)
+    return build_apg_segmenter(
+        model_type, ndim, device, decoder_path=decoder_path, interactive_checkpoint_path=interactive_path,
     )
 
 
@@ -3297,7 +3272,7 @@ AIS_TILE_SHAPE_2D, AIS_HALO_2D = (384, 384), (64, 64)
 AIS_TILE_SHAPE_3D, AIS_HALO_3D = (4, 384, 384), (2, 64, 64)
 
 
-def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, halo_3d=None, batch_size=None):
+def predict_ais(model, raw, ndim, device, devices=None, tile_shape_3d=None, halo_3d=None, batch_size=None):
     """Predict the five AIS channels for an image or a volume.
 
     The function runs the image encoder and the decoder through the library
@@ -3307,7 +3282,7 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
 
     Args:
-        model: The segmenter with the SAM2 model and the decoder, from `load_unisam2_model`.
+        model: The segmenter with the SAM2 model and the decoder, from `load_ais_model`.
         raw: The image or volume, with an optional trailing channel axis.
         ndim: The number of spatial dimensions, 2 or 3.
         device: The torch device. The models of the segmenter are already on it.
@@ -3347,7 +3322,7 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     return prediction
 
 
-def postprocess_unisam2(out, dataset_name, model_type, params=None, inference_scale=1.0):
+def postprocess_ais(out, dataset_name, model_type, params=None, inference_scale=1.0):
     """Turn a (5, *spatial) prediction into an instance segmentation.
 
     EM datasets use the dense (multicut) mode, all others the sparse (flow) mode. 'params' overrides

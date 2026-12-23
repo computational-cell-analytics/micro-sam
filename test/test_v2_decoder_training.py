@@ -149,10 +149,10 @@ class TestDecoderTraining(unittest.TestCase):
                 self.assertTrue(torch.allclose(new_model(x), expected, atol=1e-5))
 
             # Resuming from the checkpoint without its training set-up continues from the stored iteration.
-            from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
+            from micro_sam.v2.training import load_training_checkpoint
             resumed = get_decoder_train_model(MODEL_TYPE, device=self.device)
             trainer = get_trainer(resumed, tmp)
-            stored = load_decoder_checkpoint(checkpoint_path)
+            stored = load_training_checkpoint(checkpoint_path)
             trainer.fit(epochs=1, overwrite_training=True, load_from_checkpoint=stored)
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
             self.assertEqual(checkpoint["iteration"], 2)

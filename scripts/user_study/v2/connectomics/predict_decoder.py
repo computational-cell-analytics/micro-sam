@@ -81,6 +81,7 @@ def main():
         with h5py.File(os.path.join(args.data_root, f"{name}.h5"), "r") as f:
             raw = f["raw"][:]
         start = time.time()
+        # The frozen code copy has the old name of 'predict_ais'.
         prediction = common.predict_unisam2(model, raw, ndim=3, device=device, tile_shape_3d=TILE_SHAPE, halo_3d=HALO)
         print(f"{name}: predicted {prediction.shape} in {(time.time() - start) / 60:.1f} min", flush=True)
 

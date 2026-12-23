@@ -767,7 +767,7 @@ class _PredictionTarget:
         original_size = tuple(int(size) for size in original_size)
         input_size = get_preprocess_shape(*original_size, self.image_size)
         # The embeddings pad the image before the normalization, so the padding is not zero after it.
-        # The decoder training pads after the normalization.
+        # The decoder gets zero padding, as in its training (`micro_sam.v2.models.hiera_u.HieraUSAM2.encode`).
         image[..., input_size[0]:, :] = 0
         image[..., input_size[1]:] = 0
         original_shape = original_size if n_z is None else (n_z, *original_size)

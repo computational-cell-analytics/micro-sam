@@ -15,6 +15,7 @@ import torch_em
 from torch_em.trainer.logger_base import TorchEmLogger
 
 from micro_sam.util import training_autocast_dtype
+from .util import load_training_checkpoint
 from micro_sam.v2.loss.custom_sam2_loss import CORE_LOSS_KEY, CustomSAM2Metric
 
 # Fixed seed for the main-process randomness during validation (prompt/correction-click
@@ -48,11 +49,14 @@ def _seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
+def _unwrap_ddp(model):
+    """Return the module that a DDP wrapper holds, or the model itself."""
+    return model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+
 def _sam2_model_rng(model):
     """Return SAM2Train's private numpy Generator, unwrapping DDP. None if the model has none."""
-    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-        model = model.module
-    return getattr(model, "rng", None)
+    return getattr(_unwrap_ddp(model), "rng", None)
 
 
 @contextlib.contextmanager
@@ -126,6 +130,17 @@ class CheckpointAdapter:
             self.model = original_model
 
     def load_checkpoint(self, checkpoint="best"):
+        """Load a checkpoint: the path of a file, the name of a checkpoint of this training, or a loaded checkpoint."""
+        if not isinstance(checkpoint, dict):
+            path = os.fspath(checkpoint)
+            if not os.path.isfile(path):
+                path = os.path.join(self.checkpoint_folder, f"{checkpoint}.pt")
+            # The base trainer only warns here, so the training would start again and overwrite the checkpoints.
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Cannot resume the training: the checkpoint '{checkpoint}' does not exist.")
+            # The training set-up of the checkpoint is not used, so it is not rebuilt.
+            checkpoint = load_training_checkpoint(path)
+
         original_model = self.model
         if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
             self.model = self.model.module
@@ -241,9 +256,12 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
         # only moves the metadata tensors, which are built on the host.
         x = x.to(self.device, non_blocking=True)
         y = y.to(self.device, non_blocking=True)
-        batch = self.convert_inputs(x, y)
+        # The model draws the frame it starts from, and the objects are sampled from this frame.
+        # So each object is visible on the frame that gets its first prompt.
+        start_frame = _unwrap_ddp(self.model).sample_start_frame(x.shape[2] if x.ndim == 5 else 1)
+        batch = self.convert_inputs(x, y, start_frame=start_frame)
         batch = batch.to(self.device, non_blocking=True)
-        outputs = self.model(batch)
+        outputs = self.model(batch, start_frame_idx=start_frame)
         loss = self.interactive_loss(outputs, batch.masks)[CORE_LOSS_KEY]
         return loss, batch, outputs
 
@@ -422,16 +440,23 @@ class Sam2Logger(TorchEmLogger):
             self._log_images(step, x, y, batch, outputs, "validation")
 
 
-class UniSAM2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
-    """DefaultTrainer subclass for UniSAM2 automatic segmentation.
+class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
+    """Trainer for `micro_sam.v2.models.hiera_u.HieraUSAM2`, for automatic and semantic segmentation.
 
-    Adds two DDP-compatible behaviours on top of DefaultTrainer:
+    Adds three behaviours on top of DefaultTrainer:
     - :class:`CheckpointAdapter` saves and loads checkpoints unwrapped, so they
       transfer between DDP and non-DDP models.
     - :meth:`_validate_impl` all_reduces the validation loss across ranks
       so every rank makes the same early-stopping decision, and passes
       the last batch to the logger for image visualization.
+    - :meth:`save_checkpoint` also stores the decoder on its own, in the format of the inference.
     """
+
+    def save_checkpoint(self, name, current_metric, best_metric, **extra_save_dict):
+        is_ddp = isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
+        model = self.model.module if is_ddp else self.model
+        extra_save_dict = {**model.decoder_checkpoint(), **extra_save_dict}
+        super().save_checkpoint(name, current_metric, best_metric, **extra_save_dict)
 
     def _validate_impl(self, forward_context):
         self.model.eval()
@@ -463,8 +488,8 @@ class UniSAM2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
         return metric_val
 
 
-class UniSAM2Logger(TorchEmLogger):
-    """TensorBoard logger for UniSAM2Trainer.
+class SegmentationLogger(TorchEmLogger):
+    """TensorBoard logger for SegmentationTrainer.
 
     Only rank 0 writes; all other ranks get a no-op logger.
     Logs scalars every step and per-channel images of input, target, and

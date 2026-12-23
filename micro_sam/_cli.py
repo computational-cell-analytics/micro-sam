@@ -1165,12 +1165,10 @@ def train(
         train_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     elif mode == "automatic":
         from .v2.training import train_automatic
-        train_automatic(checkpoint_path=checkpoint_path, with_boundaries=True, **kwargs)
+        train_automatic(checkpoint_path=checkpoint_path, **kwargs)
     elif mode == "joint":
         from .v2.training import train_joint_sam2
-        train_joint_sam2(
-            checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, with_boundaries=True, **kwargs,
-        )
+        train_joint_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     else:
         from .v2.training import train_semantic
         train_semantic(checkpoint_path=checkpoint_path, num_classes=num_classes, **kwargs)
@@ -1193,7 +1191,7 @@ def train_generalist(
     input_path, model_type, save_root, name, dataset_choice, n_epochs, n_iterations,
     batch_size, batch_size_2d, z_slices, checkpoint_path,
 ):
-    """Train a joint SAM2 + UniSAM2 `micro-sam2` model on the generalist datasets."""
+    """Train a joint SAM2 + Hiera-U `micro-sam2` model on the generalist datasets."""
     import torch
 
     n_gpus = torch.cuda.device_count()

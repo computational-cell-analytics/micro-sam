@@ -31,7 +31,7 @@ def run_inference(args):
 
     model = get_semantic_model(
         model_type=args.model_type, num_classes=NUM_CLASSES,
-        checkpoint_path=args.checkpoint_path, initial_features=args.initial_features,
+        checkpoint_path=args.checkpoint_path,
     )
 
     tile_shape = None if args.z_slices is None else (args.z_slices, 512, 512)
@@ -54,7 +54,6 @@ def main():
     parser.add_argument("-m", "--model_type", default="hvit_t", choices=["hvit_t", "hvit_s", "hvit_b", "hvit_l"])
     parser.add_argument("-o", "--output_path", default=None, help="An h5 file to store the predicted class map in.")
     parser.add_argument("-z", "--z_slices", type=int, default=None, help="The number of z slices per tile.")
-    parser.add_argument("--initial_features", type=int, default=32, help="The width of the convolutional decoder.")
     args = parser.parse_args()
     run_inference(args)
 

@@ -26,8 +26,6 @@ def export_own_micro_sam2_model():
     """Export your own micro-sam2 model from joint training."""
     from micro_sam.v2.bioimageio import export_sam2_model
 
-    # NOTE: This function is outdated. A joint-training checkpoint holds a UNETR decoder, and the export supports
-    # only Hiera-U decoders (the 'decoder_path' argument of 'export_sam2_model'). Update it before you run it.
     # Automatic-training checkpoints lack the full SAM2 weights and are not supported.
     checkpoint_path = "./checkpoints/my_model/best.pt"
     if not os.path.exists(checkpoint_path):

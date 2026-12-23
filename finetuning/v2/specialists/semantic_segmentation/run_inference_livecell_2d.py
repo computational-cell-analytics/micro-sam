@@ -33,7 +33,7 @@ def run_inference(args):
 
     model = get_semantic_model(
         model_type=args.model_type, num_classes=NUM_CLASSES,
-        checkpoint_path=args.checkpoint_path, initial_features=args.initial_features,
+        checkpoint_path=args.checkpoint_path,
     )
 
     if args.output_path is not None:
@@ -64,7 +64,6 @@ def main():
     parser.add_argument("-c", "--checkpoint_path", required=True, help="The checkpoint of the trained model.")
     parser.add_argument("-m", "--model_type", default="hvit_t", choices=["hvit_t", "hvit_s", "hvit_b", "hvit_l"])
     parser.add_argument("-o", "--output_path", default=None, help="Where to store the predicted class maps.")
-    parser.add_argument("--initial_features", type=int, default=32, help="The width of the convolutional decoder.")
     parser.add_argument("--n_images", type=int, default=None, help="Predict only this many test images.")
     args = parser.parse_args()
     run_inference(args)

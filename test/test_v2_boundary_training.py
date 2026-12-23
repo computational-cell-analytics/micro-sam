@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch_em.loss import DiceLoss
 
 from micro_sam.v2.loss import DirectedDistanceLoss
-from micro_sam.v2.models.util import CustomActivation
+from micro_sam.v2.models.segmentation_decoder import CustomActivation
 from micro_sam.v2.transforms.labels import (
     object_boundaries,
     _JointLabelTransform,
@@ -187,14 +187,13 @@ def test_boundary_training_target_activation_and_backward():
     )
 
 
-@pytest.mark.parametrize("with_boundaries, expected_channels", [(False, 4), (True, 5)])
-def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundaries, expected_channels):
+def test_train_automatic_wires_boundary_configuration(monkeypatch):
     from micro_sam.v2.training import training
 
     captured = {}
 
-    def build_model(*args, **kwargs):
-        captured["output_channels"] = kwargs["output_channels"]
+    def build_model(sam2_model, checkpoint_path=None, num_classes=None, **kwargs):
+        captured["num_classes"] = num_classes
         return torch.nn.Identity()
 
     class Trainer:
@@ -206,7 +205,8 @@ def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundari
         return Trainer()
 
     monkeypatch.setattr(training, "get_device", lambda device: torch.device("cpu"))
-    monkeypatch.setattr(training, "_build_unisam2_model", build_model)
+    monkeypatch.setattr(training, "_get_start_sam2_model", lambda *args, **kwargs: None)
+    monkeypatch.setattr(training, "_build_hiera_u_model", build_model)
     with unittest.mock.patch("torch_em.default_segmentation_trainer", side_effect=build_trainer):
         training.train_automatic(
             name="boundary-wiring-test",
@@ -214,12 +214,12 @@ def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundari
             train_loader=object(),
             val_loader=object(),
             n_iterations=1,
-            with_boundaries=with_boundaries,
             boundary_dice_weight=0.25,
         )
 
-    assert captured["output_channels"] == expected_channels
-    assert captured["loss"].with_boundaries is with_boundaries
+    # The model for instance segmentation always has the boundary channel.
+    assert captured["num_classes"] is None
+    assert captured["loss"].with_boundaries is True
     assert captured["loss"].boundary_dice_weight == 0.25
     assert captured["fit_kwargs"]["iterations"] == 1
 
@@ -236,9 +236,22 @@ def test_joint_multi_gpu_forwards_boundary_configuration(monkeypatch):
         name="boundary-wiring-test",
         model_type="hvit_t",
         input_path="unused",
-        with_boundaries=True,
         boundary_dice_weight=0.75,
     )
 
-    assert captured["with_boundaries"] is True
+    assert "with_boundaries" not in captured
     assert captured["boundary_dice_weight"] == 0.75
+
+
+def test_geodesic_targets_of_objects_with_flat_faces():
+    # A rectangle fills its bounding box, so its boundary is only visible in the full label image.
+    labels = np.zeros((48, 48), dtype="uint32")
+    labels[10:30, 10:30] = 1
+    distances = GeodesicHybridDistanceTransform(apply_label=False, foreground=False)(labels)
+    assert distances.shape == (3, 48, 48)
+    y_distances, x_distances = distances[1][labels == 1], distances[2][labels == 1]
+    assert len(np.unique(y_distances)) > 10 and len(np.unique(x_distances)) > 10
+    # The distances vanish on the boundary and are largest in between.
+    magnitude = np.sqrt((distances ** 2).sum(axis=0))
+    assert magnitude[10, 10:30].max() == 0 and magnitude[10:30, 29].max() == 0
+    assert magnitude[15, 15] > 0.3

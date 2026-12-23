@@ -1,41 +1,23 @@
-# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
-# segmentation decoder: it writes a decoder file in the UNETR format, which 'get_decoder' rejects. Update the script
-# before you run it.
-"""Export a jointly-trained SAM2 + UniSAM2 checkpoint into loadable micro-sam weights.
+"""Export a jointly-trained SAM2 + Hiera-U checkpoint into loadable micro-sam weights.
 
-The joint multi-GPU trainer (`micro_sam.v2.training.joint_sam2_trainer`) stores a single
-torch_em checkpoint that bundles the interactive SAM2 weights (under 'model_state'), the
-automatic UniSAM2 decoder weights (under 'decoder_state', 'unetr_state' before v6) and a lot of non-tensor trainer state
-(optimizer, datasets, ...). That checkpoint cannot be loaded directly because:
+The joint trainer (`micro_sam.v2.training.joint_sam2_trainer`) stores a single torch_em checkpoint with the
+interactive SAM2 weights ('model_state'), the Hiera-U decoder ('decoder_state', 'decoder_config' and
+'encoder_model_type') and the state of the trainer (optimizer, datasets, ...). This script splits it into two files
+without the trainer state, which can be registered in `micro_sam.v2.util.models`:
 
-- `sam2.build_sam._load_checkpoint` reads `torch.load(...)["model"]` with `weights_only=True`,
-  so it needs the SAM2 weights under a 'model' key and rejects the pickled trainer objects.
-- `micro_sam.v2.instance_segmentation.get_unisam2_model` needs the UniSAM2 state dict.
+- `<name>.pt` -> {'model': <SAM2 weights>, 'model_type': 'hvit_t'} (interactive predictor), with the 'peft_kwargs'
+  of a model with PEFT layers
+- `<name>_decoder.pt` -> the decoder entries, see `micro_sam.v2.instance_segmentation.get_decoder`
 
-This script splits the joint checkpoint into the two-file, micro-sam-v1-style layout:
-
-- `<name>.pt` -> {'model': <SAM2 weights>, 'model_type': 'hvit_t'} (interactive predictor)
-- `<name>_decoder.pt` -> <UniSAM2 state dict> (automatic instance segmentation decoder)
-
-Both files are plain tensor dicts, so they load with `weights_only=True` and can be registered
-in the micro-sam SAM2 model download console (see `micro_sam.v2.util.models`).
+Both files load with `weights_only=True`.
 """
 
 import os
 import argparse
-from collections import OrderedDict
 
-import torch
 import xxhash
 
-from micro_sam.v2.models.util import joint_unetr_state
-
-
-def _strip_ddp_prefix(state_dict):
-    """Remove a leading 'module.' from keys, in case the checkpoint was saved DDP-wrapped."""
-    return OrderedDict(
-        (k[len("module."):] if k.startswith("module.") else k, v) for k, v in state_dict.items()
-    )
+from micro_sam.v2.training import split_joint_checkpoint
 
 
 def _compute_xxh128(path):
@@ -48,7 +30,7 @@ def _compute_xxh128(path):
 
 
 def export_joint_model(checkpoint_path, output_folder, name, base_model_type):
-    """Split a joint SAM2 + UniSAM2 checkpoint into a predictor file and a decoder file.
+    """Split a joint SAM2 + Hiera-U checkpoint into a predictor file and a decoder file.
 
     Args:
         checkpoint_path: Path to the joint trainer checkpoint (e.g. 'best.pt').
@@ -59,21 +41,9 @@ def export_joint_model(checkpoint_path, output_folder, name, base_model_type):
     Returns:
         A dict mapping each registry key to (filepath, xxh128 hash).
     """
-    state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if "model_state" not in state or not ("decoder_state" in state or "unetr_state" in state):
-        raise RuntimeError(f"Expected a joint checkpoint with 'model_state' and 'decoder_state', got {list(state)}")
-
-    model_state = _strip_ddp_prefix(state["model_state"])
-    unetr_state = _strip_ddp_prefix(joint_unetr_state(state))
-
-    os.makedirs(output_folder, exist_ok=True)
     encoder_path = os.path.join(output_folder, f"{name}.pt")
     decoder_path = os.path.join(output_folder, f"{name}_decoder.pt")
-
-    # The interactive predictor file mirrors a native SAM2 checkpoint: weights under 'model'.
-    torch.save({"model": model_state, "model_type": base_model_type}, encoder_path)
-    # The decoder file is the raw UniSAM2 state dict, mirroring the v1 '<model>_decoder.pt' layout.
-    torch.save(unetr_state, decoder_path)
+    split_joint_checkpoint(checkpoint_path, encoder_path, decoder_path, model_type=base_model_type)
 
     return {
         name: (encoder_path, _compute_xxh128(encoder_path)),
@@ -84,7 +54,7 @@ def export_joint_model(checkpoint_path, output_folder, name, base_model_type):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "-c", "--checkpoint", required=True, help="Path to the joint SAM2 + UniSAM2 trainer checkpoint.",
+        "-c", "--checkpoint", required=True, help="Path to the joint SAM2 + Hiera-U trainer checkpoint.",
     )
     parser.add_argument(
         "-o", "--output_folder", default=".",

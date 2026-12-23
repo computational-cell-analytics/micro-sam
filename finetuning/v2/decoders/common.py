@@ -39,8 +39,8 @@ def set_start_method():
     torch.multiprocessing.set_start_method("fork", force=True)
 
 
-def run_name(model_type, decoder):
-    return f"{decoder}_{model_type}"
+def run_name(model_type):
+    return f"hiera_u_{model_type}"
 
 
 def dataset_choice(model_type):
@@ -75,8 +75,7 @@ def build_loaders(batch_size_2d, z_slice, batch_size_3d=1, dataset_choice="all",
     from micro_sam.v2.datasets.generalist_loader import _build_joint_datasets, _prepare_data_loader
 
     train_ds, val_ds = _build_joint_datasets(
-        DATA_ROOT, [z_slice], dataset_choice, "geodesic", with_boundaries=True,
-        label_trafo_threads=label_trafo_threads,
+        DATA_ROOT, [z_slice], dataset_choice, "geodesic", label_trafo_threads=label_trafo_threads,
     )
     batch_size_per_group = {2: batch_size_2d} if batch_size_2d != batch_size_3d else None
     train_loader = _prepare_data_loader(
