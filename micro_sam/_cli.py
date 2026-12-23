@@ -1165,12 +1165,10 @@ def train(
         train_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     elif mode == "automatic":
         from .v2.training import train_automatic
-        train_automatic(checkpoint_path=checkpoint_path, with_boundaries=True, **kwargs)
+        train_automatic(checkpoint_path=checkpoint_path, **kwargs)
     elif mode == "joint":
         from .v2.training import train_joint_sam2
-        train_joint_sam2(
-            checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, with_boundaries=True, **kwargs,
-        )
+        train_joint_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     else:
         from .v2.training import train_semantic
         train_semantic(checkpoint_path=checkpoint_path, num_classes=num_classes, **kwargs)

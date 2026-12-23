@@ -639,10 +639,6 @@ def test_the_trainer_rejects_inputs_in_the_8bit_range():
         trainer._check_input_normalization(torch.rand(1, 1, 8, 8) - 0.5, False)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @pytest.mark.parametrize("training", [True, False])
 @pytest.mark.parametrize("num_frames, expected", [(1, {1}), (2, {1}), (3, {1, 2})])
 def test_one_frame_is_predicted_with_mask_prompts(training, num_frames, expected):
@@ -687,3 +683,69 @@ def test_checkpoints_load_by_path_and_by_name(tmp_path):
     for checkpoint in ("best", tmp_path / "missing.pt"):
         with pytest.raises(FileNotFoundError, match="Cannot resume"):
             Trainer().load_checkpoint(checkpoint)
+
+
+def test_training_checkpoint_loads_without_its_datasets(tmp_path, monkeypatch):
+    import sys
+    from micro_sam.v2.training import load_training_checkpoint
+
+    # A dataset class whose module is gone, as a stand-in for a dataset that is expensive to rebuild.
+    module = types.ModuleType("removed_dataset_module")
+    module.Dataset = type("Dataset", (), {"__module__": module.__name__})
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    path = tmp_path / "latest.pt"
+    weight = torch.arange(4.0)
+    torch.save({"epoch": 3, "model_state": {"weight": weight}, "init": {"train_dataset": module.Dataset()}}, path)
+    monkeypatch.delitem(sys.modules, module.__name__)
+
+    with pytest.raises(ModuleNotFoundError):
+        torch.load(path, weights_only=False)
+    checkpoint = load_training_checkpoint(path)
+    assert checkpoint["epoch"] == 3
+    assert torch.equal(checkpoint["model_state"]["weight"], weight)
+
+
+def test_joint_checkpoint_is_split(tmp_path):
+    from micro_sam.v2.models.hiera_u import HieraUSAM2
+    from micro_sam.v2.instance_segmentation import get_decoder
+    from micro_sam.v2.training import split_joint_checkpoint
+    from micro_sam.v2.models.segmentation_decoder import DECODER_CHECKPOINT_KEYS
+
+    hiera_u = HieraUSAM2(nn.Linear(2, 2), model_type="hvit_t_cells")
+    weight = torch.arange(4.0)
+    joint = {
+        "model_state": {"module.image_encoder.weight": weight}, "optimizer_state": {}, "peft_kwargs": {"rank": 4},
+        **hiera_u.decoder_checkpoint(),
+    }
+    path = tmp_path / "best.pt"
+    torch.save(joint, path)
+
+    for i, checkpoint in enumerate((path, joint)):
+        folder = tmp_path / f"export{i}"
+        model_path, decoder_path = folder / "model.pt", folder / "model_decoder.pt"
+        split_joint_checkpoint(checkpoint, model_path, decoder_path)
+        assert sorted(os.listdir(folder)) == ["model.pt", "model_decoder.pt"]
+
+        model = torch.load(model_path, weights_only=True)
+        assert set(model) == {"model", "model_type", "peft_kwargs"}
+        assert model["model_type"] == "hvit_t" and model["peft_kwargs"] == {"rank": 4}
+        assert list(model["model"]) == ["image_encoder.weight"]
+        assert torch.equal(model["model"]["image_encoder.weight"], weight)
+
+        assert set(torch.load(decoder_path, weights_only=True)) == set(DECODER_CHECKPOINT_KEYS)
+        decoder = get_decoder("hvit_t_cells", decoder_path, device="cpu")
+        torch.testing.assert_close(decoder.state_dict(), hiera_u.decoder_state())
+
+    split_joint_checkpoint(path, tmp_path / "model.pt", tmp_path / "model_decoder.pt", model_type="hvit_t_cells")
+    assert torch.load(tmp_path / "model.pt", weights_only=True)["model_type"] == "hvit_t_cells"
+
+    outputs = (tmp_path / "invalid.pt", tmp_path / "invalid_decoder.pt")
+    with pytest.raises(ValueError, match="UNETR"):
+        split_joint_checkpoint({"model_state": {}, "decoder_state": {"out_conv.weight": weight}}, *outputs)
+    with pytest.raises(ValueError, match="not a checkpoint of the joint training"):
+        split_joint_checkpoint({"model_state": {}}, *outputs)
+    assert not any(output.exists() for output in outputs)
+
+
+if __name__ == "__main__":
+    unittest.main()

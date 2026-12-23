@@ -13,6 +13,7 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from torch_em.trainer.logger_base import TorchEmLogger
 
+from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
 from .sam2_trainer import (
     Sam2Trainer, _colorize_instance_map, _overlay_binary_masks, _pinned_validation_rng,
     VALIDATION_SEED,
@@ -109,9 +110,10 @@ class JointSam2Trainer(Sam2Trainer):
     def load_checkpoint(self, checkpoint="best"):
         save_dict = super().load_checkpoint(checkpoint)
         if save_dict is not None:
-            if "decoder_state" not in save_dict:
+            decoder = read_decoder_entries(save_dict, "the checkpoint")
+            if decoder is None:
                 raise ValueError("The joint training cannot resume: the checkpoint holds no decoder.")
-            self.hiera_u.load_decoder_state(save_dict["decoder_state"])
+            self.hiera_u.load_decoder_state(decoder["decoder_state"])
             self.hiera_u.to(self.device)
         return save_dict
 

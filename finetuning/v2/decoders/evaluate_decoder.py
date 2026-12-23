@@ -180,27 +180,22 @@ def dataset_parameters(tuned, dataset):
 
 
 # The entries of a training checkpoint that the evaluation keeps.
-_EVALUATION_KEYS = ("epoch", "best_metric", "decoder_state", "decoder_config", "encoder_model_type")
-
-
 def load_training_checkpoint(checkpoint_path):
-    """Load the entries of a decoder training checkpoint that the evaluation needs.
+    """Load the entries of a decoder training checkpoint that the evaluation needs."""
+    from micro_sam.v2.models.segmentation_decoder import DECODER_CHECKPOINT_KEYS
+    from micro_sam.v2.training import load_training_checkpoint as load_checkpoint
 
-    torch_em stores the datasets of the loaders in the checkpoints ('init'), and loading them in full rebuilds all
-    datasets of the training, which takes minutes and many GB. They are replaced by stubs here.
-    """
-    from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-
-    checkpoint = load_decoder_checkpoint(checkpoint_path)
-    return {key: checkpoint[key] for key in _EVALUATION_KEYS if key in checkpoint}
+    checkpoint = load_checkpoint(checkpoint_path)
+    keys = ("epoch", "best_metric", *DECODER_CHECKPOINT_KEYS)
+    return {key: checkpoint[key] for key in keys if key in checkpoint}
 
 
 def stage_checkpoint(checkpoint_path, experiment_folder):
     """Copy the decoder of a training checkpoint into the experiment folder and return the copy, its id and content.
 
     The training overwrites 'best.pt' and 'latest.pt', so the evaluation reads a fixed copy. The copy keeps only
-    the entries in _EVALUATION_KEYS. Its id is the checksum of the training checkpoint it was made from, so a
-    checkpoint is staged once.
+    the entries that `load_training_checkpoint` returns. Its id is the checksum of the training checkpoint it was
+    made from, so a checkpoint is staged once.
     """
     import torch
 

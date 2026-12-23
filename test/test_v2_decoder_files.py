@@ -356,3 +356,27 @@ def test_load_hiera_u_decoder(tmp_path, monkeypatch):
         get_decoder("hvit_s_cells", decoder_path)
     with pytest.warns(UserWarning, match=MODEL_TYPE):
         get_decoder("hvit_t", decoder_path)
+
+
+@pytest.mark.parametrize("layout", ["weights", "decoder_state", "unetr_state", "model_state"])
+def test_reject_unetr_decoder(tmp_path, layout):
+    from micro_sam.v2.instance_segmentation import get_decoder, NoDecoderError
+
+    weights = {"module.out_conv.weight": torch.empty(5, 64, 1, 1, 1)}
+    path = tmp_path / "old_decoder.pt"
+    torch.save(weights if layout == "weights" else {layout: weights}, path)
+    with pytest.raises(ValueError, match="UNETR") as error:
+        get_decoder(MODEL_TYPE, path)
+    assert not isinstance(error.value, NoDecoderError)
+
+
+def test_reject_semantic_decoder(tmp_path):
+    from micro_sam.v2.models.hiera_u import HieraUSAM2
+    from micro_sam.v2.instance_segmentation import get_decoder
+
+    # Five classes give the shapes of the decoder for instance segmentation, so only the task tells them apart.
+    model = HieraUSAM2(torch.nn.Linear(2, 2), out_channels=5, semantic=True, model_type=MODEL_TYPE)
+    path = tmp_path / "semantic.pt"
+    torch.save(model.decoder_checkpoint(), path)
+    with pytest.raises(ValueError, match="semantic segmentation"):
+        get_decoder(MODEL_TYPE, path)

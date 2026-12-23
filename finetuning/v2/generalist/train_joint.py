@@ -76,7 +76,6 @@ def build_common(
         average_over_frames=False,  # sum over frames so 3D keeps its per-slice weight
         peft_kwargs=peft_kwargs,  # None = full finetuning; set above to use LoRA / late finetuning
         distance_type="geodesic",  # regression target of the automatic branch
-        with_boundaries=True,  # the object-boundary channel of the automatic branch (v5b, v6)
         boundary_dice_weight=boundary_dice_weight,
         save_every_kth_epoch=5,  # keeps fallback checkpoints next to best.pt and latest.pt
         label_trafo_threads=int(os.environ.get("LABEL_TRAFO_THREADS", 1)),  # threads per worker in the label transform

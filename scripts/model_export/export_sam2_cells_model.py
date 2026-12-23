@@ -5,27 +5,19 @@ interactive SAM2 weights ('model_state'), the Hiera-U decoder ('decoder_state', 
 'encoder_model_type') and the state of the trainer (optimizer, datasets, ...). This script splits it into two files
 without the trainer state, which can be registered in `micro_sam.v2.util.models`:
 
-- `<name>.pt` -> {'model': <SAM2 weights>, 'model_type': 'hvit_t'} (interactive predictor)
-- `<name>_decoder.pt` -> the three decoder entries, see `micro_sam.v2.instance_segmentation.get_decoder`
+- `<name>.pt` -> {'model': <SAM2 weights>, 'model_type': 'hvit_t'} (interactive predictor), with the 'peft_kwargs'
+  of a model with PEFT layers
+- `<name>_decoder.pt` -> the decoder entries, see `micro_sam.v2.instance_segmentation.get_decoder`
 
 Both files load with `weights_only=True`.
 """
 
 import os
 import argparse
-from collections import OrderedDict
 
-import torch
 import xxhash
 
-from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-
-
-def _strip_ddp_prefix(state_dict):
-    """Remove a leading 'module.' from keys, in case the checkpoint was saved DDP-wrapped."""
-    return OrderedDict(
-        (k[len("module."):] if k.startswith("module.") else k, v) for k, v in state_dict.items()
-    )
+from micro_sam.v2.training import split_joint_checkpoint
 
 
 def _compute_xxh128(path):
@@ -49,21 +41,9 @@ def export_joint_model(checkpoint_path, output_folder, name, base_model_type):
     Returns:
         A dict mapping each registry key to (filepath, xxh128 hash).
     """
-    state = load_decoder_checkpoint(checkpoint_path)
-    decoder_keys = ("decoder_state", "decoder_config", "encoder_model_type")
-    missing = [key for key in ("model_state", *decoder_keys) if key not in state]
-    if missing:
-        raise RuntimeError(f"Expected a joint checkpoint with a Hiera-U decoder. The entries {missing} are missing.")
-
-    model_state = _strip_ddp_prefix(state["model_state"])
-
-    os.makedirs(output_folder, exist_ok=True)
     encoder_path = os.path.join(output_folder, f"{name}.pt")
     decoder_path = os.path.join(output_folder, f"{name}_decoder.pt")
-
-    # The interactive predictor file mirrors a native SAM2 checkpoint: weights under 'model'.
-    torch.save({"model": model_state, "model_type": base_model_type}, encoder_path)
-    torch.save({key: state[key] for key in decoder_keys}, decoder_path)
+    split_joint_checkpoint(checkpoint_path, encoder_path, decoder_path, model_type=base_model_type)
 
     return {
         name: (encoder_path, _compute_xxh128(encoder_path)),

@@ -162,7 +162,7 @@ def get_models(device, compile):
         num_init_cond_frames_for_train=2,
         bidirectional=True,
     )
-    hiera_u = _build_hiera_u_model(sam2_model, out_channels=5, perform_range_checks=False)
+    hiera_u = _build_hiera_u_model(sam2_model, perform_range_checks=False)
     _configure_training_speed(hiera_u, _check_compile(compile))
     return sam2_model, hiera_u
 

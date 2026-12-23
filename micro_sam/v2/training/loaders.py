@@ -114,7 +114,7 @@ def _is_image_with_channels(shape):
     return len(shape) == 3 and (shape[-1] <= 4 or shape[0] <= 4)
 
 
-def _label_settings(mode, with_boundaries, num_classes):
+def _label_settings(mode, num_classes):
     """The label transform, the label dtype and the default sampler for a training mode."""
     from torch_em.data.sampler import MinInstanceSampler
     from ..transforms.labels import _instance_labels, _JointGeodesicLabelTransform, GeodesicHybridDistanceTransform
@@ -123,11 +123,11 @@ def _label_settings(mode, with_boundaries, num_classes):
         # Each connected region becomes one object, for prompting with points, boxes and masks.
         return _instance_labels, torch.int64, MinInstanceSampler(min_num_instances=2)
     if mode == "automatic":
-        transform = GeodesicHybridDistanceTransform(with_boundaries=with_boundaries)
+        transform = GeodesicHybridDistanceTransform(with_boundaries=True)
         return transform, torch.float32, MinInstanceSampler(min_num_instances=2)
     if mode == "joint":
         # The instance ids for the interactive branch, followed by the targets of the automatic branch.
-        transform = _JointGeodesicLabelTransform(with_boundaries=with_boundaries)
+        transform = _JointGeodesicLabelTransform(with_boundaries=True)
         return transform, torch.float32, MinInstanceSampler(min_num_instances=2)
     if num_classes is None:
         raise ValueError("Pass 'num_classes' for the 'semantic' training mode.")
@@ -143,7 +143,6 @@ def default_sam2_dataset(
     patch_shape: Tuple[int, ...],
     mode: str,
     ndim: Optional[int] = None,
-    with_boundaries: bool = True,
     num_classes: Optional[int] = None,
     n_samples: Optional[int] = None,
     is_train: bool = True,
@@ -174,9 +173,6 @@ def default_sam2_dataset(
             the 2d slices of volumes, and (z, y, x) to train on 3d patches of volumes.
         mode: The training mode: 'interactive', 'automatic', 'joint' or 'semantic'.
         ndim: The number of spatial dimensions to train in (2 or 3). By default, it is derived from `patch_shape`.
-        with_boundaries: Whether the targets of the automatic decoder include the object boundaries.
-            The decoders of the micro-sam2 models, e.g. 'hvit_t_cells', have them, so this must be True to
-            finetune them. Only used for the 'automatic' and the 'joint' training mode.
         num_classes: The number of classes, the background included. Only used for 'semantic' training.
         n_samples: The number of samples per epoch. By default, the number of images, or of patches that fit
             into the volumes, and at least 100 for training and 5 for validation.
@@ -243,7 +239,7 @@ def default_sam2_dataset(
         else:  # The 2d slices of a volume.
             data_patch_shape = (1,) + patch_shape[-2:]
 
-    label_transform2, label_dtype, default_sampler = _label_settings(mode, with_boundaries, num_classes)
+    label_transform2, label_dtype, default_sampler = _label_settings(mode, num_classes)
     dataset_kwargs = dict(
         raw_paths=raw_paths, raw_key=raw_key, label_paths=label_paths, label_key=label_key,
         patch_shape=data_patch_shape, raw_transform=normalize_raw, label_transform=label_transform,

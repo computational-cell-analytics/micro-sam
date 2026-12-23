@@ -1,11 +1,15 @@
 """The trainable Hiera-U model: the SAM2 image encoder with the Hiera-U segmentation decoder."""
 
+from copy import deepcopy
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from torch_em.model.hybrid_unetr import HybridUNETR
+
+from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS
+from micro_sam.v2.models.segmentation_decoder import CustomActivation
 
 DECODER_PREFIX = "decoder."
 
@@ -65,8 +69,8 @@ class HieraUSAM2(HybridUNETR):
         encoder: The SAM2 image encoder. The joint training shares it with the interactive SAM2 model.
         out_channels: The number of output channels. Automatic instance segmentation has the five channels foreground,
             three directed distances and boundaries. Semantic segmentation has one channel per class.
-        final_activation: The activation of the output. Automatic instance segmentation uses
-            `micro_sam.v2.models.util.CustomActivation`. Without an activation the model returns the logits.
+        semantic: Whether the model is for semantic segmentation. It then returns the logits. Otherwise it applies
+            `micro_sam.v2.models.segmentation_decoder.CustomActivation`.
         model_type: The SAM2 model of the encoder. The checkpoints store it, see `decoder_checkpoint`.
         img_size: The input size of the image encoder.
         max_batch_size: The maximal batch size for a frozen encoder, see `SAM2MultiScaleEncoder`.
@@ -75,8 +79,8 @@ class HieraUSAM2(HybridUNETR):
     def __init__(
         self,
         encoder: nn.Module,
-        out_channels: int = 5,
-        final_activation: Optional[nn.Module] = None,
+        out_channels: int = DECODER_OUTPUT_CHANNELS,
+        semantic: bool = False,
         model_type: str = "hvit_t",
         img_size: int = 1024,
         max_batch_size: Optional[int] = None,
@@ -89,21 +93,25 @@ class HieraUSAM2(HybridUNETR):
             decoder="hiera_u",
             out_channels=out_channels,
             use_sam_stats=True,
-            final_activation=final_activation,
+            final_activation=None if semantic else CustomActivation(),
             perform_range_checks=perform_range_checks,
         )
+        # The parent reads the config from its 'init_kwargs', which are replaced below.
+        self._decoder_config = super().decoder_config
+        # Only values, without the encoder: the trainer stores them in each checkpoint, next to the model weights.
+        # So torch_em cannot rebuild the model from them alone.
         self.init_kwargs = {
-            "encoder": encoder, "out_channels": out_channels, "final_activation": final_activation,
-            "model_type": model_type, "img_size": img_size, "max_batch_size": max_batch_size,
-            "perform_range_checks": perform_range_checks,
+            "out_channels": out_channels, "semantic": semantic, "model_type": model_type, "img_size": img_size,
+            "max_batch_size": max_batch_size, "perform_range_checks": perform_range_checks,
         }
+        self.semantic = semantic
         self.model_type = model_type
 
     @property
     def decoder_config(self) -> dict:
         """The arguments that rebuild the decoder, see `micro_sam.v2.models.segmentation_decoder.SegmentationDecoder`.
         """
-        return {"decoder": "hiera_u", "decoder_kwargs": {}, "out_channels": self.out_channels}
+        return deepcopy(self._decoder_config)
 
     def decoder_parameters(self) -> List[nn.Parameter]:
         """The parameters of the decoder, without the image encoder."""
@@ -125,9 +133,13 @@ class HieraUSAM2(HybridUNETR):
         self.decoder.load_state_dict({key[len(DECODER_PREFIX):]: value for key, value in state.items()})
 
     def decoder_checkpoint(self) -> dict:
-        """The checkpoint entries that `micro_sam.v2.instance_segmentation.get_decoder` rebuilds the decoder from."""
+        """The checkpoint entries of the decoder, see `micro_sam.v2.models.segmentation_decoder.read_decoder_entries`.
+
+        `micro_sam.v2.instance_segmentation.get_decoder` rebuilds the decoder for instance segmentation from them.
+        """
         return {
             "decoder_state": self.decoder_state(),
             "decoder_config": self.decoder_config,
             "encoder_model_type": self.model_type,
+            "decoder_task": "semantic" if self.semantic else "instance",
         }

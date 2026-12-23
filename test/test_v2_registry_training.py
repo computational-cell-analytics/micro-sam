@@ -9,8 +9,8 @@ from micro_sam.v2.training import util as training_util, training
 MODEL_TYPE = "hvit_t_cells"
 
 
-def _model(out_channels=5):
-    return HieraUSAM2(torch.nn.Linear(2, 2), out_channels=out_channels, model_type=MODEL_TYPE)
+def _model(out_channels=5, semantic=False):
+    return HieraUSAM2(torch.nn.Linear(2, 2), out_channels=out_channels, semantic=semantic, model_type=MODEL_TYPE)
 
 
 def _sam2_model():
@@ -40,8 +40,9 @@ def registered_decoder(tmp_path, monkeypatch):
 def test_automatic_model_starts_from_registered_decoder(registered_decoder):
     sam2_model = _sam2_model()
     encoder_state = {key: value.clone() for key, value in sam2_model.image_encoder.state_dict().items()}
-    model = training._build_hiera_u_model(sam2_model, out_channels=5)
+    model = training._build_hiera_u_model(sam2_model)
 
+    assert model.out_channels == 5 and not model.semantic
     assert model.encoder.inner is sam2_model.image_encoder
     torch.testing.assert_close(dict(sam2_model.image_encoder.state_dict()), encoder_state)
     torch.testing.assert_close(model.decoder_state(), registered_decoder.decoder_state())
@@ -49,8 +50,8 @@ def test_automatic_model_starts_from_registered_decoder(registered_decoder):
 
 @pytest.mark.parametrize("num_classes", [3, 5])
 def test_semantic_model_has_a_new_output_head(registered_decoder, num_classes):
-    model = training._build_hiera_u_model(_sam2_model(), out_channels=num_classes, semantic=True)
-    assert model.final_activation is None
+    model = training._build_hiera_u_model(_sam2_model(), num_classes=num_classes)
+    assert model.semantic and model.final_activation is None
     expected = registered_decoder.decoder_state()
     for key, value in model.decoder_state().items():
         if key == "decoder.out_conv.weight":
@@ -62,14 +63,31 @@ def test_semantic_model_has_a_new_output_head(registered_decoder, num_classes):
 def test_new_decoder_starts_from_the_sam2_projections():
     sam2_model = _sam2_model()
     sam2_model.model_type = "hvit_t"
-    model = training._build_hiera_u_model(sam2_model, out_channels=5)
+    model = training._build_hiera_u_model(sam2_model)
     assert torch.equal(model.decoder.proj_s4.weight, sam2_model.sam_mask_decoder.conv_s0.weight)
     assert torch.equal(model.decoder.proj_s8.weight, sam2_model.sam_mask_decoder.conv_s1.weight)
 
 
 def test_decoder_with_other_channels_is_rejected(registered_decoder):
-    with pytest.raises(ValueError, match="with_boundaries"):
+    with pytest.raises(ValueError, match="does not match the model"):
         training._init_decoder(_model(out_channels=4), MODEL_TYPE)
+
+
+def test_semantic_decoder_does_not_start_an_instance_decoder(tmp_path):
+    # Five classes give the shapes of the decoder for instance segmentation, so only the task tells them apart.
+    checkpoint = tmp_path / "semantic.pt"
+    torch.save(_model(semantic=True).decoder_checkpoint(), checkpoint)
+    with pytest.raises(ValueError, match="semantic segmentation"):
+        training._init_decoder(_model(), MODEL_TYPE, checkpoint_path=checkpoint)
+    training._init_decoder(_model(semantic=True), MODEL_TYPE, checkpoint_path=checkpoint)
+
+
+@pytest.mark.parametrize("key", ["decoder_state", "unetr_state", "model_state"])
+def test_unetr_decoder_does_not_start_a_training(tmp_path, key):
+    checkpoint = tmp_path / "unetr.pt"
+    torch.save({key: {"out_conv.weight": torch.empty(5, 32, 1, 1, 1)}}, checkpoint)
+    with pytest.raises(ValueError, match="UNETR"):
+        training._init_decoder(_model(), MODEL_TYPE, checkpoint_path=checkpoint)
 
 
 def test_all_ranks_get_the_same_data_group():

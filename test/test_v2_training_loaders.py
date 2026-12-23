@@ -274,7 +274,7 @@ def test_cli_train_containers(data_folder, captured_training):
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     kwargs = captured_training["train_automatic"]
-    assert kwargs["model_type"] == "hvit_s_cells" and kwargs["with_boundaries"]
+    assert kwargs["model_type"] == "hvit_s_cells" and "with_boundaries" not in kwargs
     x, y = next(iter(kwargs["val_loader"]))
     assert x.shape == (1, 3, 4, 64, 64) and y.shape == (1, 5, 4, 64, 64)
 

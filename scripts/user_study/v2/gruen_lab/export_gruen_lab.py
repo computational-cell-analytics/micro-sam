@@ -14,6 +14,9 @@ import torch
 import tifffile
 import numpy as np
 
+from micro_sam.v2.training import load_training_checkpoint
+from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
+
 
 CHECKPOINT_DIR = "checkpoints/gruen_lab_hvit_l_cells"
 LOWER_PERCENTILE, UPPER_PERCENTILE = 2.0, 98.0
@@ -21,13 +24,13 @@ LOWER_PERCENTILE, UPPER_PERCENTILE = 2.0, 98.0
 
 def export_models(out_dir):
     for name in ("best", "latest"):
-        state = torch.load(os.path.join(CHECKPOINT_DIR, f"{name}.pt"), map_location="cpu", weights_only=False)
+        checkpoint_path = os.path.join(CHECKPOINT_DIR, f"{name}.pt")
+        state = load_training_checkpoint(checkpoint_path)
         model_state = state["model_state"]
         out_path = os.path.join(out_dir, f"gruen_lab_hvit_l_{name}_it{state['iteration']}.pt")
         export = {
-            "model": model_state, "model_state": model_state, "decoder_state": state["decoder_state"],
-            "decoder_config": state["decoder_config"], "encoder_model_type": state["encoder_model_type"],
-            "model_type": "hvit_l",
+            "model": model_state, "model_state": model_state, "model_type": "hvit_l",
+            **read_decoder_entries(state, checkpoint_path),
         }
         torch.save(export, out_path)
         print(f"Model: {out_path}")

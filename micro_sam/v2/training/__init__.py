@@ -4,6 +4,8 @@ from .util import (  # noqa
     get_sam2_train_model,
     ConvertToSam2VideoBatch,
     MixedLoader,
+    load_training_checkpoint,
+    split_joint_checkpoint,
 )
 from .sam2_trainer import Sam2Trainer, Sam2Logger, SegmentationTrainer, SegmentationLogger  # noqa
 from .joint_sam2_trainer import JointSam2Trainer, JointSam2Logger  # noqa

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch_em.loss import DiceLoss
 
 from micro_sam.v2.loss import DirectedDistanceLoss
-from micro_sam.v2.models.util import CustomActivation
+from micro_sam.v2.models.segmentation_decoder import CustomActivation
 from micro_sam.v2.transforms.labels import (
     object_boundaries,
     _JointLabelTransform,
@@ -187,14 +187,13 @@ def test_boundary_training_target_activation_and_backward():
     )
 
 
-@pytest.mark.parametrize("with_boundaries, expected_channels", [(False, 4), (True, 5)])
-def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundaries, expected_channels):
+def test_train_automatic_wires_boundary_configuration(monkeypatch):
     from micro_sam.v2.training import training
 
     captured = {}
 
-    def build_model(sam2_model, out_channels, *args, **kwargs):
-        captured["output_channels"] = out_channels
+    def build_model(sam2_model, checkpoint_path=None, num_classes=None, **kwargs):
+        captured["num_classes"] = num_classes
         return torch.nn.Identity()
 
     class Trainer:
@@ -215,12 +214,12 @@ def test_train_automatic_wires_boundary_configuration(monkeypatch, with_boundari
             train_loader=object(),
             val_loader=object(),
             n_iterations=1,
-            with_boundaries=with_boundaries,
             boundary_dice_weight=0.25,
         )
 
-    assert captured["output_channels"] == expected_channels
-    assert captured["loss"].with_boundaries is with_boundaries
+    # The model for instance segmentation always has the boundary channel.
+    assert captured["num_classes"] is None
+    assert captured["loss"].with_boundaries is True
     assert captured["loss"].boundary_dice_weight == 0.25
     assert captured["fit_kwargs"]["iterations"] == 1
 
@@ -237,9 +236,8 @@ def test_joint_multi_gpu_forwards_boundary_configuration(monkeypatch):
         name="boundary-wiring-test",
         model_type="hvit_t",
         input_path="unused",
-        with_boundaries=True,
         boundary_dice_weight=0.75,
     )
 
-    assert captured["with_boundaries"] is True
+    assert "with_boundaries" not in captured
     assert captured["boundary_dice_weight"] == 0.75

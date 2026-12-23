@@ -15,7 +15,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from micro_sam.v2.transforms.raw import VideoAugment
-from micro_sam.v2.util import has_registered_decoder
+from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS, has_registered_decoder
 from micro_sam.v2.loss.custom_sam2_loss import CustomSAM2Loss
 from micro_sam.util import get_device, training_autocast_dtype
 from micro_sam.v2.loss.semantic_loss import CustomCombinedLoss
@@ -619,9 +619,7 @@ def _get_start_sam2_model(model_type, device, checkpoint_path=None, peft_kwargs=
     return sam2_model
 
 
-def _build_hiera_u_model(
-    sam2_model, out_channels, checkpoint_path=None, semantic=False, perform_range_checks=True,
-):
+def _build_hiera_u_model(sam2_model, checkpoint_path=None, num_classes=None, perform_range_checks=True):
     """Build the Hiera-U model on the image encoder of a SAM2 model and initialize its decoder.
 
     The decoder starts from the decoder of `checkpoint_path`, or from the registered decoder of the SAM2 model.
@@ -630,27 +628,27 @@ def _build_hiera_u_model(
 
     Args:
         sam2_model: The SAM2 model. The Hiera-U model shares its image encoder and does not copy it.
-        out_channels: The number of output channels.
         checkpoint_path: The checkpoint that the SAM2 model was loaded from, or None for the weights of its name.
-        semantic: Whether to build the model for semantic segmentation. It returns logits, and its output head
-            always starts from random weights.
+        num_classes: The number of classes of a model for semantic segmentation. It returns logits, and its
+            output head always starts from random weights. By default the model is for automatic instance
+            segmentation, with the output channels foreground, three directed distances and boundaries.
         perform_range_checks: Whether to validate the input value range on each forward pass.
 
     Returns:
         The Hiera-U model on the device of the SAM2 model.
     """
     from micro_sam.v2.models.hiera_u import HieraUSAM2
-    from micro_sam.v2.models.util import CustomActivation
 
+    semantic = num_classes is not None
     model = HieraUSAM2(
-        encoder=sam2_model.image_encoder, out_channels=out_channels,
-        final_activation=None if semantic else CustomActivation(), model_type=sam2_model.model_type,
-        img_size=sam2_model.image_size, perform_range_checks=perform_range_checks,
+        encoder=sam2_model.image_encoder, out_channels=num_classes if semantic else DECODER_OUTPUT_CHANNELS,
+        semantic=semantic, model_type=sam2_model.model_type, img_size=sam2_model.image_size,
+        perform_range_checks=perform_range_checks,
     )
     mask_decoder = sam2_model.sam_mask_decoder
     model.init_skip_projections(mask_decoder.conv_s0, mask_decoder.conv_s1)
     if checkpoint_path is not None or has_registered_decoder(sam2_model.model_type):
-        _init_decoder(model, sam2_model.model_type, checkpoint_path=checkpoint_path, skip_output_head=semantic)
+        _init_decoder(model, sam2_model.model_type, checkpoint_path=checkpoint_path)
 
     peft_config = getattr(sam2_model, "peft_config", None)
     if peft_config is not None:
@@ -673,7 +671,6 @@ def train_automatic(
     overwrite_training: bool = True,
     peft_kwargs: Optional[Dict] = None,
     load_from_checkpoint: Optional[Union[str, os.PathLike]] = None,
-    with_boundaries: bool = True,
     boundary_dice_weight: float = 1.0,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
 ) -> None:
@@ -690,7 +687,8 @@ def train_automatic(
         name: Checkpoint / log folder name.
         model_type: The SAM2 model to start from, a backbone like "hvit_t" or a registered model like
             "hvit_t_cells". A registered model initializes both the encoder and the decoder.
-        train_loader: DataLoader yielding (x, y) tuples with directed-distance targets.
+        train_loader: DataLoader yielding (x, y) tuples with the five target channels foreground,
+            three directed distances and boundaries.
         val_loader: Same format, used for validation.
         n_epochs: Number of training epochs (default 100). Ignored if n_iterations is set.
         n_iterations: If set, train for this many iterations instead of epochs.
@@ -705,8 +703,6 @@ def train_automatic(
             scheduler, epoch and iteration. Either a file path, or the name of a checkpoint of this
             training, e.g. 'latest'. `n_epochs` or `n_iterations` is then the length of the added training.
             This is distinct from checkpoint_path, which supplies the weights to start from.
-        with_boundaries: The flag to add a fifth decoder output for the full object-boundary target.
-            By default True, which matches the decoders of the registered models. The inference requires it.
         boundary_dice_weight: The Dice weight for the boundary channel. One selects Dice only. Zero selects BCE only.
         checkpoint_path: The checkpoint to start from, for example the 'best.pt' of an earlier training. It
             replaces the weights of `model_type`. Its decoder, or the decoder file next to it, initializes the
@@ -716,11 +712,11 @@ def train_automatic(
 
     device = get_device(device)
     sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
-    model = _build_hiera_u_model(sam2_model, 4 + int(with_boundaries), checkpoint_path)
+    model = _build_hiera_u_model(sam2_model, checkpoint_path)
 
     scheduler_kwargs = {"mode": "min", "factor": 0.9, "patience": 10}
     loss = DirectedDistanceLoss(
-        mask_distances_in_bg=True, with_boundaries=with_boundaries, boundary_dice_weight=boundary_dice_weight,
+        mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=boundary_dice_weight,
     )
 
     trainer = torch_em.default_segmentation_trainer(
@@ -773,7 +769,6 @@ def _train_automatic_rank(
     dataset_choice: str,
     n_workers: int,
     find_unused_parameters: bool,
-    with_boundaries: bool,
     boundary_dice_weight: float,
     peft_kwargs=None,
     checkpoint_path=None,
@@ -791,7 +786,7 @@ def _train_automatic_rank(
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
 
-    train_ds, val_ds = _build_automatic_datasets(input_path, z_slices, dataset_choice, with_boundaries=with_boundaries)
+    train_ds, val_ds = _build_automatic_datasets(input_path, z_slices, dataset_choice)
 
     batch_size_per_group = {2: batch_size_2d} if batch_size_2d != batch_size else None
 
@@ -826,12 +821,12 @@ def _train_automatic_rank(
     val_loader.shuffle = False
 
     sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
-    model = _build_hiera_u_model(sam2_model, 4 + int(with_boundaries), checkpoint_path)
+    model = _build_hiera_u_model(sam2_model, checkpoint_path)
     ddp_model = DDP(model, device_ids=[local_rank], find_unused_parameters=find_unused_parameters)
 
     scheduler_kwargs = {"mode": "min", "factor": 0.9, "patience": 10}
     loss = DirectedDistanceLoss(
-        mask_distances_in_bg=True, with_boundaries=with_boundaries, boundary_dice_weight=boundary_dice_weight,
+        mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=boundary_dice_weight,
     )
 
     trainer = torch_em.default_segmentation_trainer(
@@ -884,7 +879,6 @@ def train_automatic_multi_gpu(
     load_from_checkpoint: Optional[Union[str, os.PathLike]] = None,
     find_unused_parameters: bool = True,
     peft_kwargs: Optional[Dict] = None,
-    with_boundaries: bool = True,
     boundary_dice_weight: float = 1.0,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
 ) -> None:
@@ -917,8 +911,6 @@ def train_automatic_multi_gpu(
             This is distinct from checkpoint_path, which supplies the weights to start from.
         find_unused_parameters: Passed to DistributedDataParallel.
         peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
-        with_boundaries: The flag to add a fifth decoder output for the full object-boundary target.
-            By default True, which matches the decoders of the registered models. The inference requires it.
         boundary_dice_weight: The Dice weight for the boundary channel. One selects Dice only. Zero selects BCE only.
         checkpoint_path: The checkpoint to start from, for example the 'best.pt' of an earlier training. It
             replaces the weights of `model_type`. Its decoder, or the decoder file next to it, initializes the
@@ -957,7 +949,6 @@ def train_automatic_multi_gpu(
         dataset_choice=dataset_choice,
         n_workers=n_workers,
         find_unused_parameters=find_unused_parameters,
-        with_boundaries=with_boundaries,
         boundary_dice_weight=boundary_dice_weight,
         peft_kwargs=peft_kwargs,
         checkpoint_path=checkpoint_path,
@@ -1018,8 +1009,10 @@ def _configure_training_speed(model, compile):
         model.decoder.compile(dynamic=False)
 
 
-def _init_decoder(model, model_type, checkpoint_path=None, skip_output_head=False):
+def _init_decoder(model, model_type, checkpoint_path=None):
     """Initialize the decoder from a checkpoint or from the registered Hiera-U decoder.
+
+    A model for semantic segmentation keeps its output head, which has one channel per class.
 
     Args:
         model: The Hiera-U model.
@@ -1027,40 +1020,42 @@ def _init_decoder(model, model_type, checkpoint_path=None, skip_output_head=Fals
             Not used if `checkpoint_path` is given.
         checkpoint_path: The checkpoint to start from. The function uses its decoder, or the decoder file next to it.
             If there is no decoder, the decoder keeps its weights.
-        skip_output_head: Whether to keep the output head for semantic segmentation.
     """
     from micro_sam.util import load_checkpoint
     from micro_sam.v2.util import _download_finetuned_sam2_model
+    from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
 
     if checkpoint_path is not None:
         source = checkpoint_path
-        state = load_checkpoint(checkpoint_path).get("decoder_state")
-        if state is None:
+        decoder = read_decoder_entries(load_checkpoint(source), source)
+        if decoder is None:
             from micro_sam.v2.instance_segmentation import find_decoder_checkpoint
 
-            decoder_path = find_decoder_checkpoint(checkpoint_path)
-            if decoder_path is not None:
-                source = decoder_path
-                state = load_checkpoint(decoder_path)["decoder_state"]
-        if state is None:
+            source = find_decoder_checkpoint(checkpoint_path)
+            decoder = None if source is None else read_decoder_entries(load_checkpoint(source), source)
+        if decoder is None:
             print(f"'{checkpoint_path}' has no decoder, so the decoder starts from random weights.")
             return
     else:
         _, _, source = _download_finetuned_sam2_model(model_type)
-        state = load_checkpoint(source)["decoder_state"]
+        decoder = read_decoder_entries(load_checkpoint(source), source)
+        if decoder is None:
+            raise ValueError(f"The registered decoder of '{model_type}' holds no decoder weights.")
 
-    current = model.decoder_state()
-    if skip_output_head:
+    state, current = decoder["decoder_state"], model.decoder_state()
+    if model.semantic:
         head_prefix = "decoder.out_conv."
         head = {key: value for key, value in current.items() if key.startswith(head_prefix)}
         state = {**{key: value for key, value in state.items() if not key.startswith(head_prefix)}, **head}
+    elif decoder["decoder_task"] != "instance":
+        raise ValueError(
+            f"'{source}' holds a decoder for semantic segmentation. "
+            "It cannot initialize a decoder for automatic instance segmentation."
+        )
 
     mismatched = [key for key, value in state.items() if key in current and current[key].shape != value.shape]
     if mismatched:
-        raise ValueError(
-            f"The decoder of '{source}' does not match the model, for example at '{mismatched[0]}'. "
-            "Match 'with_boundaries' to this decoder. A semantic model cannot initialize an automatic decoder."
-        )
+        raise ValueError(f"The decoder of '{source}' does not match the model, for example at '{mismatched[0]}'.")
     model.load_decoder_state(state)
 
 
@@ -1138,7 +1133,7 @@ def train_semantic(
 
     device = get_device(device)
     sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
-    model = _build_hiera_u_model(sam2_model, num_classes, checkpoint_path, semantic=True)
+    model = _build_hiera_u_model(sam2_model, checkpoint_path, num_classes=num_classes)
     compile = _check_compile(compile)
     if "loss" in compile:
         raise ValueError("The semantic training compiles the 'encoder' and the 'decoder' only.")
@@ -1229,7 +1224,6 @@ def train_joint_sam2(
     average_over_frames: bool = False,
     automatic_metric_weight: float = 0.25,
     distance_type: str = "geodesic",
-    with_boundaries: bool = True,
     boundary_dice_weight: float = 1.0,
     label_trafo_threads: int = 1,
     compile: Optional[List[str]] = None,
@@ -1298,9 +1292,6 @@ def train_joint_sam2(
         distance_type: Directed distance target for the automatic branch. "geodesic" uses the
             geodesic hybrid field around each object's center, "directed" the euclidean vector
             to the nearest boundary. Only used with `input_path`: `default_sam2_loader` uses "geodesic".
-        with_boundaries: The flag to add a fifth automatic output for the full object-boundary target.
-            By default True, which matches the decoders of the registered models. The inference requires it.
-            It must match the targets of the loaders, and the decoder of a finetuned `model_type`.
         boundary_dice_weight: The Dice weight for the boundary channel. One selects Dice only. Zero selects BCE only.
         label_trafo_threads: Threads per loader worker that process the objects of one patch in parallel
             in the distance transform. Only pays off when the node has more cores than loader workers.
@@ -1325,8 +1316,7 @@ def train_joint_sam2(
         if batch_size_2d is None:
             batch_size_2d = batch_size
         train_ds, val_ds = _build_joint_datasets(
-            input_path, z_slices, dataset_choice, distance_type,
-            with_boundaries=with_boundaries, label_trafo_threads=label_trafo_threads,
+            input_path, z_slices, dataset_choice, distance_type, label_trafo_threads=label_trafo_threads,
         )
         bpg = {2: batch_size_2d} if batch_size_2d != batch_size else None
         train_loader = _prepare_data_loader(
@@ -1352,7 +1342,7 @@ def train_joint_sam2(
         bidirectional=bidirectional,
     )
     # The trainer checks the input range once.
-    hiera_u = _build_hiera_u_model(sam2_model, 4 + int(with_boundaries), checkpoint_path, perform_range_checks=False)
+    hiera_u = _build_hiera_u_model(sam2_model, checkpoint_path, perform_range_checks=False)
     compile = _check_compile(compile)
     _configure_training_speed(hiera_u, compile)
 
@@ -1362,7 +1352,7 @@ def train_joint_sam2(
         compile_kernels="loss" in compile,
     )
     automatic_loss = DirectedDistanceLoss(
-        mask_distances_in_bg=True, with_boundaries=with_boundaries, boundary_dice_weight=boundary_dice_weight,
+        mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=boundary_dice_weight,
     )
     convert_inputs = ConvertToSam2VideoBatch(max_num_objects=max_num_objects, largest_first=largest_first)
 
@@ -1445,7 +1435,6 @@ def _train_joint_rank(
     average_over_frames: bool = False,
     automatic_metric_weight: float = 0.25,
     distance_type: str = "geodesic",
-    with_boundaries: bool = True,
     boundary_dice_weight: float = 1.0,
     label_trafo_threads: int = 1,
     compile: Optional[List[str]] = None,
@@ -1466,8 +1455,7 @@ def _train_joint_rank(
     batch_size_per_group = {2: batch_size_2d} if batch_size_2d != batch_size else None
 
     train_ds, val_ds = _build_joint_datasets(
-        input_path, z_slices, dataset_choice, distance_type,
-        with_boundaries=with_boundaries, label_trafo_threads=label_trafo_threads,
+        input_path, z_slices, dataset_choice, distance_type, label_trafo_threads=label_trafo_threads,
     )
 
     # The trailing partial batch would have its own shape and recompile the encoder on one rank.
@@ -1511,7 +1499,7 @@ def _train_joint_rank(
     # SAM2Train seeds its prompt sampling with 42 on every rank; give each rank its own stream.
     sam2_model.rng = np.random.default_rng(42 + rank)
     # The trainer checks the input range once.
-    hiera_u = _build_hiera_u_model(sam2_model, 4 + int(with_boundaries), checkpoint_path, perform_range_checks=False)
+    hiera_u = _build_hiera_u_model(sam2_model, checkpoint_path, perform_range_checks=False)
     compile = _check_compile(compile)
     _configure_training_speed(hiera_u, compile)
 
@@ -1530,7 +1518,7 @@ def _train_joint_rank(
         compile_kernels="loss" in compile,
     )
     automatic_loss = DirectedDistanceLoss(
-        mask_distances_in_bg=True, with_boundaries=with_boundaries, boundary_dice_weight=boundary_dice_weight,
+        mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=boundary_dice_weight,
     )
     convert_inputs = ConvertToSam2VideoBatch(max_num_objects=max_num_objects, largest_first=largest_first)
 
@@ -1610,7 +1598,6 @@ def train_joint_sam2_multi_gpu(
     average_over_frames: bool = False,
     automatic_metric_weight: float = 0.25,
     distance_type: str = "geodesic",
-    with_boundaries: bool = True,
     boundary_dice_weight: float = 1.0,
     label_trafo_threads: int = 1,
     compile: Optional[List[str]] = None,
@@ -1673,8 +1660,6 @@ def train_joint_sam2_multi_gpu(
         distance_type: Directed distance target for the automatic branch. "geodesic" uses the
             geodesic hybrid field around each object's center, "directed" the euclidean vector
             to the nearest boundary.
-        with_boundaries: The flag to add a fifth automatic output for the full object-boundary target.
-            By default True, which matches the decoders of the registered models. The inference requires it.
         boundary_dice_weight: The Dice weight for the boundary channel. One selects Dice only. Zero selects BCE only.
         label_trafo_threads: Threads per loader worker that process the objects of one patch in parallel
             in the distance transform. Only pays off when the node has more cores than loader workers.
@@ -1737,7 +1722,6 @@ def train_joint_sam2_multi_gpu(
         average_over_frames=average_over_frames,
         automatic_metric_weight=automatic_metric_weight,
         distance_type=distance_type,
-        with_boundaries=with_boundaries,
         boundary_dice_weight=boundary_dice_weight,
         label_trafo_threads=label_trafo_threads,
         compile=compile,

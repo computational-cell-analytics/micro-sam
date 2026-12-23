@@ -15,6 +15,7 @@ import torch_em
 from torch_em.trainer.logger_base import TorchEmLogger
 
 from micro_sam.util import training_autocast_dtype
+from .util import load_training_checkpoint
 from micro_sam.v2.loss.custom_sam2_loss import CORE_LOSS_KEY, CustomSAM2Metric
 
 # Fixed seed for the main-process randomness during validation (prompt/correction-click
@@ -134,7 +135,8 @@ class CheckpointAdapter:
             # The base trainer only warns here, so the training would start again and overwrite the checkpoints.
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"Cannot resume the training: the checkpoint '{checkpoint}' does not exist.")
-            checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+            # The training set-up of the checkpoint is not used, so it is not rebuilt.
+            checkpoint = load_training_checkpoint(path)
 
         original_model = self.model
         if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):

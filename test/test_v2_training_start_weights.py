@@ -105,7 +105,7 @@ def test_automatic_training_starts_from_checkpoint(checkpoints, registry_states,
 
     _, _, model_state, decoder = registry_states
     sam2_model = _get_start_sam2_model("hvit_t", "cpu", checkpoints[name])
-    model = _build_hiera_u_model(sam2_model, 5, checkpoints[name])
+    model = _build_hiera_u_model(sam2_model, checkpoints[name])
     _assert_same(model.state_dict(), model_state, prefix_map=("image_encoder.", "encoder.inner."))
 
     if has_decoder:
@@ -121,7 +121,7 @@ def test_semantic_training_starts_from_checkpoint(checkpoints, registry_states):
 
     _, _, model_state, decoder = registry_states
     sam2_model = _get_start_sam2_model("hvit_t", "cpu", checkpoints["joint"])
-    state = _build_hiera_u_model(sam2_model, 3, checkpoints["joint"], semantic=True).state_dict()
+    state = _build_hiera_u_model(sam2_model, checkpoints["joint"], num_classes=3).state_dict()
     _assert_same(state, model_state, prefix_map=("image_encoder.", "encoder.inner."))
     # The decoder comes from the checkpoint. The output head for the classes is new.
     _assert_same(state, {k: v for k, v in decoder["decoder_state"].items() if not k.startswith("decoder.out_conv.")})

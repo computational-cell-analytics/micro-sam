@@ -1,4 +1,5 @@
 import os
+import pickle
 import functools
 from typing import Callable, Dict, List, Optional, Union
 
@@ -540,3 +541,99 @@ class MixedLoader:
                     yield next(iter_3d)
                 except StopIteration:
                     done_3d = True
+
+
+# The modules whose objects a training checkpoint may build. Everything else, e.g. the datasets and augmentations
+# that torch_em stores with the loaders in 'init', is replaced by a stub.
+CHECKPOINT_LOADABLE_MODULES = ("torch", "collections", "builtins", "__builtin__", "copyreg", "numpy", "_codecs")
+
+
+class _Stub:
+    """Stands in for an object of the training set-up, such as a dataset."""
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        pass
+
+
+class _StubUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module.split(".")[0] in CHECKPOINT_LOADABLE_MODULES:
+            return super().find_class(module, name)
+        return _Stub
+
+
+class _StubPickleModule:
+    """A pickle module for torch.load that does not rebuild the training datasets of a checkpoint."""
+    Unpickler = _StubUnpickler
+
+    @staticmethod
+    def load(file, **kwargs):
+        return _StubUnpickler(file, **kwargs).load()
+
+
+def load_training_checkpoint(checkpoint_path: Union[str, os.PathLike]) -> Dict:
+    """Load a checkpoint of a training without its training set-up.
+
+    torch_em stores the datasets of the loaders in the checkpoints ('init'). Loading them in full rebuilds all
+    datasets of the training, which takes minutes and many GB. Here they are replaced by stubs. The weights,
+    the optimizer, scheduler and scaler states and the counters are loaded, so the result can be passed to
+    `fit(load_from_checkpoint=...)` of the trainer.
+
+    Args:
+        checkpoint_path: The path to the checkpoint.
+
+    Returns:
+        The checkpoint, with stubs in place of the training set-up.
+    """
+    return torch.load(checkpoint_path, map_location="cpu", weights_only=False, pickle_module=_StubPickleModule)
+
+
+def _save_atomic(obj, path):
+    """Save through a temporary file, so that a concurrent reader never sees a partial file."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def split_joint_checkpoint(
+    checkpoint: Union[str, os.PathLike, Dict],
+    model_path: Union[str, os.PathLike],
+    decoder_path: Union[str, os.PathLike],
+    model_type: Optional[str] = None,
+) -> None:
+    """Split a checkpoint of the joint training into a SAM2 model file and a decoder file.
+
+    The model file has the format of the model registry: the SAM2 weights ('model'), the 'model_type' and the
+    'peft_kwargs' of a model with PEFT layers. `micro_sam.v2.util.get_sam2_model` loads it.
+    The decoder file holds the entries of the Hiera-U decoder, see
+    `micro_sam.v2.models.segmentation_decoder.read_decoder_entries`.
+    `micro_sam.v2.instance_segmentation.get_decoder` loads it. Neither file holds the state of the trainer.
+
+    Args:
+        checkpoint: The path to the joint checkpoint, or the checkpoint from `load_training_checkpoint`.
+        model_path: Where to save the SAM2 model file.
+        decoder_path: Where to save the decoder file.
+        model_type: The model type to store in the model file. By default the backbone of the trained model,
+            e.g. 'hvit_t'.
+    """
+    from micro_sam.v2.util import strip_wrapper_prefixes
+    from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
+
+    if isinstance(checkpoint, dict):
+        state, source = checkpoint, "The checkpoint"
+    else:
+        state, source = load_training_checkpoint(checkpoint), f"'{checkpoint}'"
+    decoder = read_decoder_entries(state, source.strip("'"))
+    if decoder is None or "model_state" not in state:
+        raise ValueError(f"{source} is not a checkpoint of the joint training.")
+
+    if model_type is None:
+        model_type = decoder["encoder_model_type"][:6]
+    model = {"model": strip_wrapper_prefixes(state["model_state"]), "model_type": model_type}
+    if state.get("peft_kwargs") is not None:
+        model["peft_kwargs"] = state["peft_kwargs"]
+    _save_atomic(model, model_path)
+    _save_atomic(decoder, decoder_path)

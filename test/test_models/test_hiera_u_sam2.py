@@ -4,8 +4,8 @@ import torch
 
 from torch_em.util import get_constructor_arguments
 
-from micro_sam.v2.models.util import CustomActivation
 from micro_sam.v2.models.hiera_u import HieraUSAM2
+from micro_sam.v2.models.segmentation_decoder import CustomActivation
 
 
 class DummyEncoder(torch.nn.Module):
@@ -23,10 +23,8 @@ class DummyEncoder(torch.nn.Module):
 @pytest.mark.parametrize("n_z", [1, 3])
 def test_forward_and_backward(semantic, n_z):
     out_channels = 3 if semantic else 5
-    model = HieraUSAM2(
-        DummyEncoder(), out_channels=out_channels, img_size=64,
-        final_activation=None if semantic else CustomActivation(),
-    )
+    model = HieraUSAM2(DummyEncoder(), out_channels=out_channels, semantic=semantic, img_size=64)
+    assert isinstance(model.final_activation, type(None) if semantic else CustomActivation)
     output = model(torch.rand(2, 3, n_z, 64, 64))
     assert output.shape == (2, out_channels, n_z, 64, 64)
     output.square().mean().backward()
@@ -36,14 +34,27 @@ def test_forward_and_backward(semantic, n_z):
     assert (len(unused) > 0) == (n_z == 1)
 
 
-def test_constructor_arguments_rebuild_the_model():
+def test_constructor_arguments_hold_no_modules():
+    # The trainer stores the arguments in each checkpoint, which already holds the weights of the encoder.
     encoder = DummyEncoder()
-    model = HieraUSAM2(encoder, out_channels=3, img_size=64, model_type="hvit_s", perform_range_checks=False)
+    model = HieraUSAM2(encoder, out_channels=3, semantic=True, img_size=64, model_type="hvit_s")
     arguments = get_constructor_arguments(model)
-    rebuilt = HieraUSAM2(**arguments)
-    assert rebuilt.encoder.inner is encoder
-    assert rebuilt.model_type == "hvit_s" and rebuilt.perform_range_checks is False
+    assert arguments == {
+        "out_channels": 3, "semantic": True, "model_type": "hvit_s", "img_size": 64, "max_batch_size": None,
+        "perform_range_checks": True,
+    }
+    rebuilt = HieraUSAM2(encoder, **arguments)
     rebuilt.load_state_dict(model.state_dict())
+    assert rebuilt.decoder_config == model.decoder_config == {
+        "decoder": "hiera_u", "decoder_kwargs": {}, "out_channels": 3,
+    }
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_decoder_checkpoint_names_the_task(semantic):
+    checkpoint = HieraUSAM2(DummyEncoder(), semantic=semantic, model_type="hvit_t_cells").decoder_checkpoint()
+    assert checkpoint["decoder_task"] == ("semantic" if semantic else "instance")
+    assert checkpoint["encoder_model_type"] == "hvit_t_cells"
 
 
 def test_decoder_checkpoint_loads_for_inference(tmp_path):

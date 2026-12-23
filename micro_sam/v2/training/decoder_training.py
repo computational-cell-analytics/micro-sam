@@ -4,15 +4,14 @@ The image encoder is taken from a (finetuned) SAM2 model and is not updated; onl
 """
 
 import os
-import pickle
 from typing import Dict, Optional, Union
 
 import torch
 from torch.utils.data import DataLoader
 
 from micro_sam.v2.util import get_sam2_model
-from micro_sam.v2.models.util import CustomActivation
 from micro_sam.v2.models.hiera_u import DECODER_PREFIX, HieraUSAM2
+from .util import load_training_checkpoint
 from .sam2_trainer import SegmentationLogger, SegmentationTrainer
 from micro_sam.util import get_device, training_autocast_dtype
 from micro_sam.v2.loss.directed_distance_based import DirectedDistanceLoss
@@ -22,7 +21,7 @@ class FrozenEncoderHieraU(HieraUSAM2):
     """The frozen image encoder of a SAM2 model with a trainable Hiera-U decoder.
 
     The model predicts the targets for directed distance based instance segmentation for images with
-    shape (B, C, Y, X) and volumes with shape (B, C, Z, Y, X).
+    shape (B, C, Y, X) and volumes with shape (B, C, Z, Y, X): foreground, three directed distances and boundaries.
 
     The encoder is always in evaluation mode, its parameters do not require gradients and it is applied
     without building the autograd graph. The projections of the stride-4 and stride-8 features in the decoder
@@ -30,8 +29,6 @@ class FrozenEncoderHieraU(HieraUSAM2):
 
     Args:
         model_type: The SAM2 model that provides the image encoder, e.g. 'hvit_t_cells' or 'hvit_t'.
-        out_channels: The number of output channels. The default corresponds to foreground,
-            three directed distances and boundaries.
         checkpoint_path: Optional checkpoint with the weights of the SAM2 model.
             By default the weights that belong to `model_type` are used.
         perform_range_checks: Whether to validate the input value range on each forward pass.
@@ -39,15 +36,12 @@ class FrozenEncoderHieraU(HieraUSAM2):
     def __init__(
         self,
         model_type: str = "hvit_t_cells",
-        out_channels: int = 5,
         checkpoint_path: Optional[Union[str, os.PathLike]] = None,
         perform_range_checks: bool = True,
     ):
         sam2 = get_sam2_model(model_type=model_type, device="cpu", checkpoint_path=checkpoint_path, input_type="images")
         super().__init__(
             encoder=sam2.image_encoder,
-            out_channels=out_channels,
-            final_activation=CustomActivation(),
             model_type=model_type,
             img_size=sam2.image_size,
             max_batch_size=32,
@@ -57,7 +51,7 @@ class FrozenEncoderHieraU(HieraUSAM2):
 
         # Only values that can be serialized, the trainer stores them in the checkpoints.
         self.init_kwargs = {
-            "model_type": model_type, "out_channels": out_channels,
+            "model_type": model_type,
             "checkpoint_path": None if checkpoint_path is None else str(checkpoint_path),
             "perform_range_checks": perform_range_checks,
         }
@@ -138,7 +132,6 @@ def get_decoder_train_model(
     model_type: str = "hvit_t_cells",
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
     device: Optional[Union[str, torch.device]] = None,
-    out_channels: int = 5,
 ) -> FrozenEncoderHieraU:
     """Get the model for training a segmentation decoder on top of a frozen SAM2 image encoder.
 
@@ -146,12 +139,11 @@ def get_decoder_train_model(
         model_type: The SAM2 model that provides the image encoder, e.g. 'hvit_t_cells'.
         checkpoint_path: Optional checkpoint with the weights of the SAM2 model.
         device: The device for the model.
-        out_channels: The number of output channels.
 
     Returns:
         The model.
     """
-    model = FrozenEncoderHieraU(model_type=model_type, out_channels=out_channels, checkpoint_path=checkpoint_path)
+    model = FrozenEncoderHieraU(model_type=model_type, checkpoint_path=checkpoint_path)
     return model.to(get_device(device))
 
 
@@ -201,9 +193,7 @@ def get_decoder_trainer(
 
     optimizer = torch.optim.AdamW(model.decoder_parameters(), lr=lr, fused=device.type == "cuda")
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer=optimizer, **scheduler_kwargs)
-    loss = DecoderLoss(
-        mask_distances_in_bg=True, with_boundaries=model.out_channels == 5, boundary_dice_weight=boundary_dice_weight,
-    )
+    loss = DecoderLoss(mask_distances_in_bg=True, with_boundaries=True, boundary_dice_weight=boundary_dice_weight)
 
     return DecoderTrainer(
         name=name,
@@ -226,59 +216,12 @@ def get_decoder_trainer(
     )
 
 
-# The modules whose objects a training checkpoint may build. Everything else, e.g. the datasets and augmentations
-# that torch_em stores with the loaders in 'init', is replaced by a stub.
-CHECKPOINT_LOADABLE_MODULES = ("torch", "collections", "builtins", "__builtin__", "copyreg", "numpy", "_codecs")
-
-
-class _Stub:
-    """Stands in for an object of the training set-up, such as a dataset."""
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def __setstate__(self, state):
-        pass
-
-
-class _StubUnpickler(pickle.Unpickler):
-    def find_class(self, module, name):
-        if module.split(".")[0] in CHECKPOINT_LOADABLE_MODULES:
-            return super().find_class(module, name)
-        return _Stub
-
-
-class _StubPickleModule:
-    """A pickle module for torch.load that does not rebuild the training datasets of a checkpoint."""
-    Unpickler = _StubUnpickler
-
-    @staticmethod
-    def load(file, **kwargs):
-        return _StubUnpickler(file, **kwargs).load()
-
-
-def load_decoder_checkpoint(checkpoint_path: Union[str, os.PathLike]) -> Dict:
-    """Load a checkpoint of the decoder training without its training set-up.
-
-    torch_em stores the datasets of the loaders in the checkpoints ('init'). Loading them in full rebuilds all
-    datasets of the training, which takes minutes and many GB. Here they are replaced by stubs. The weights,
-    the optimizer, scheduler and scaler states and the counters are loaded, so the result can be passed to
-    `fit(load_from_checkpoint=...)` of the trainer.
-
-    Args:
-        checkpoint_path: The path to the checkpoint.
-
-    Returns:
-        The checkpoint, with stubs in place of the training set-up.
-    """
-    return torch.load(checkpoint_path, map_location="cpu", weights_only=False, pickle_module=_StubPickleModule)
-
-
 def _finished_epochs(save_root, name, checkpoint):
     path = os.path.join("." if save_root is None else save_root, "checkpoints", name, f"{checkpoint}.pt")
     if not os.path.exists(path):
         return None
     # The stored value is the index of the last finished epoch.
-    return torch.load(path, map_location="cpu", weights_only=False)["epoch"] + 1
+    return load_training_checkpoint(path)["epoch"] + 1
 
 
 def train_decoder(
@@ -299,7 +242,7 @@ def train_decoder(
     """Train the Hiera-U segmentation decoder on top of the frozen image encoder of a SAM2 model.
 
     Pass loaders with the targets for directed distances with boundaries, for example for the datasets of
-    `micro_sam.v2.datasets.generalist_loader._build_joint_datasets` with `with_boundaries=True`.
+    `micro_sam.v2.datasets.generalist_loader._build_joint_datasets`.
 
     Args:
         name: The name of the checkpoint and log folder.

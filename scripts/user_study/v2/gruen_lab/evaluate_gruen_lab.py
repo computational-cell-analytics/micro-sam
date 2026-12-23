@@ -21,6 +21,7 @@ import torch
 from elf.evaluation import mean_segmentation_accuracy
 
 from micro_sam.v2.normalization import normalize_raw
+from micro_sam.v2.training import load_training_checkpoint, split_joint_checkpoint
 from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 from micro_sam.v2.instance_segmentation import get_decoder, get_instance_segmentation_generator
 from micro_sam.v2.util import get_sam2_model, get_sam2_image_predictor, _download_finetuned_sam2_model
@@ -68,15 +69,12 @@ def get_weights(model_name, weight_dir):
         interactive_path, _, decoder_path = _download_finetuned_sam2_model(MODEL_TYPE)
         return interactive_path, decoder_path, None
 
-    state = torch.load(MODELS[model_name], map_location="cpu", weights_only=False)
+    state = load_training_checkpoint(MODELS[model_name])
     iteration = state["iteration"]
     interactive_path = os.path.join(weight_dir, f"{model_name}_it{iteration}.pt")
     decoder_path = os.path.join(weight_dir, f"{model_name}_it{iteration}_decoder.pt")
     if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
-        os.makedirs(weight_dir, exist_ok=True)
-        torch.save({"model": state["model_state"], "model_type": BACKBONE}, interactive_path)
-        decoder_keys = ("decoder_state", "decoder_config", "encoder_model_type")
-        torch.save({key: state[key] for key in decoder_keys}, decoder_path)
+        split_joint_checkpoint(state, interactive_path, decoder_path, model_type=BACKBONE)
     return interactive_path, decoder_path, iteration
 
 

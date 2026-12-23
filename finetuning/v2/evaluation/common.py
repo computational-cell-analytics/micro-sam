@@ -15,7 +15,6 @@ import imageio.v3 as imageio
 from sklearn.model_selection import train_test_split
 from skimage.measure import label as connected_components
 
-import torch
 
 from elf.io import open_file
 
@@ -2712,17 +2711,6 @@ def registered_model_types(family: str) -> List[str]:
     return [model_type for model_type in MODEL_TYPES if has_registered_decoder(f"{model_type}_{family}")]
 
 
-def _save_atomic(obj, path: str) -> None:
-    """Save to a process-unique temporary file first, so concurrent jobs never read a partial file."""
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    torch.save(obj, tmp_path)
-    os.replace(tmp_path, path)
-
-
-def _strip_ddp_prefix(state_dict):
-    return {(k[len("module."):] if k.startswith("module.") else k): v for k, v in state_dict.items()}
-
-
 def checkpoint_checksum(path: str) -> str:
     """Return the xxh128 checksum of a checkpoint without loading it into memory."""
     checksum = xxhash.xxh128()
@@ -2741,23 +2729,6 @@ def combine_checkpoint_checksums(*checksums: str) -> str:
         combined.update(checksum.encode("ascii"))
         combined.update(b"\0")
     return combined.hexdigest()
-
-
-def _split_joint_checkpoint(checkpoint_path, interactive_path, decoder_path, model_type):
-    """Write the interactive and the decoder weight file of a joint checkpoint."""
-    from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-
-    state = load_decoder_checkpoint(checkpoint_path)
-    if "model_state" not in state or "decoder_state" not in state:
-        raise RuntimeError(f"'{checkpoint_path}' is not a joint checkpoint.")
-    decoder_keys = ("decoder_state", "decoder_config", "encoder_model_type")
-
-    os.makedirs(os.path.dirname(interactive_path), exist_ok=True)
-    interactive = {"model": _strip_ddp_prefix(state["model_state"]), "model_type": model_type}
-    if state.get("peft_kwargs") is not None:
-        interactive["peft_kwargs"] = state["peft_kwargs"]
-    _save_atomic(interactive, interactive_path)
-    _save_atomic({key: state[key] for key in decoder_keys}, decoder_path)
 
 
 def export_joint_checkpoint(
@@ -2794,7 +2765,9 @@ def export_joint_checkpoint(
     if os.path.exists(interactive_path) and os.path.exists(decoder_path):
         return interactive_path, decoder_path
 
-    _split_joint_checkpoint(checkpoint_path, interactive_path, decoder_path, model_type)
+    from micro_sam.v2.training import split_joint_checkpoint
+
+    split_joint_checkpoint(checkpoint_path, interactive_path, decoder_path, model_type)
     print(f"Exported '{checkpoint_path}' to '{interactive_path}' and '{decoder_path}'.")
     return interactive_path, decoder_path
 
@@ -2978,14 +2951,6 @@ def load_segmentation_decoder(checkpoint_path, device, model_type="hvit_t"):
         return get_decoder(model_type, checkpoint=checkpoint_path, device=device)
 
 
-def _holds_image_encoder(checkpoint_path):
-    """Whether a checkpoint holds the weights of the image encoder next to the decoder."""
-    from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-
-    model_state = load_decoder_checkpoint(checkpoint_path).get("model_state", {})
-    return any(key.startswith(("image_encoder.", "encoder.inner.")) for key in model_state)
-
-
 def load_ais_model(checkpoint_path, device, encoder=None, devices=None, interactive_checkpoint_path=None):
     """Load the model for automatic instance segmentation (AIS) with the Hiera-U decoder of a checkpoint.
 
@@ -3009,12 +2974,20 @@ def load_ais_model(checkpoint_path, device, encoder=None, devices=None, interact
     from micro_sam.v2.util import get_sam2_model
     from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
 
-    if encoder is None:
-        from micro_sam.v2.training.decoder_training import load_decoder_checkpoint
-        encoder = load_decoder_checkpoint(checkpoint_path)["encoder_model_type"]
+    if encoder is None or interactive_checkpoint_path is None:
+        # Read the checkpoint once for the name of its model and for whether it also holds the image encoder.
+        from micro_sam.v2.training import load_training_checkpoint
+
+        state = load_training_checkpoint(checkpoint_path)
+        if encoder is None:
+            encoder = state["encoder_model_type"]
+        model_state = state.get("model_state", {})
+        if interactive_checkpoint_path is None and any(
+            key.startswith(("image_encoder.", "encoder.inner.")) for key in model_state
+        ):
+            interactive_checkpoint_path = checkpoint_path
+        del state, model_state
     decoder = load_segmentation_decoder(checkpoint_path, device, model_type=encoder)
-    if interactive_checkpoint_path is None and _holds_image_encoder(checkpoint_path):
-        interactive_checkpoint_path = checkpoint_path
     model = get_sam2_model(decoder.encoder_model_type, device=device, checkpoint_path=interactive_checkpoint_path)
     kwargs = {} if devices is None else {"inference_device": devices}
     segmenter = InstanceSegmentationWithDecoder(decoder, model, device=device, **kwargs)
@@ -3145,7 +3118,9 @@ def _split_to_cache(joint_checkpoint_path, model_type, cache_dir=None):
     interactive_path = os.path.join(cache_dir, f"{model_type}_{key}_interactive.pt")
     decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
     if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
-        _split_joint_checkpoint(joint_checkpoint_path, interactive_path, decoder_path, model_type)
+        from micro_sam.v2.training import split_joint_checkpoint
+
+        split_joint_checkpoint(joint_checkpoint_path, interactive_path, decoder_path, model_type)
     return interactive_path, decoder_path
 
 

@@ -71,7 +71,7 @@ def get_semantic_model(
             sam2_model = PEFT_Sam2(sam2_model, **deserialize_peft_kwargs(checkpoint["peft_kwargs"], PEFT_MODULES)).sam
         encoder = sam2_model.image_encoder
 
-    model = HieraUSAM2(encoder=encoder, out_channels=num_classes, model_type=model_type).to(device)
+    model = HieraUSAM2(encoder=encoder, out_channels=num_classes, semantic=True, model_type=model_type).to(device)
     if model_state is not None:
         model.load_state_dict(model_state)
     model.eval()
