@@ -464,6 +464,8 @@ def _run_inference_with_iterative_prompting_for_image(
             logits_masks = torch.stack([m["logits"] for m in batched_outputs])
 
         _save_segmentation(masks, prediction_paths[iteration])
+        # Each mask is scored against its own object, see 'util.object_overlaps'.
+        util.save_object_overlaps(util.object_overlaps(masks, sampled_binary_gt), prediction_paths[iteration])
 
 
 def run_inference_with_iterative_prompting(
@@ -516,7 +518,9 @@ def run_inference_with_iterative_prompting(
 
         # We skip the images that already have been segmented
         prediction_paths = [os.path.join(prediction_dir, f"iteration{i:02}", image_name) for i in range(n_iterations)]
-        if all(os.path.exists(prediction_path) for prediction_path in prediction_paths):
+        if all(
+            os.path.exists(path) and os.path.exists(util.object_overlaps_path(path)) for path in prediction_paths
+        ):
             continue
 
         assert os.path.exists(image_path), image_path

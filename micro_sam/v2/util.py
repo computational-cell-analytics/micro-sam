@@ -18,7 +18,7 @@ from sam2.sam2_image_predictor import SAM2ImagePredictor
 from sam2.modeling.backbones.image_encoder import ImageEncoder
 
 from micro_sam.v2.models._video_predictor import _build_sam2_video_predictor
-from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, to_image
+from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
 from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
 from micro_sam.util import (
     get_device, get_model_cache_directory, _open_embeddings,
@@ -332,6 +332,41 @@ def parameter_family(model_type):
     A backbone or a cells model, e.g. 'hvit_t' or 'hvit_t_cells', uses the 'cells' defaults.
     """
     return str(model_type)[7:] or "cells"
+
+
+def default_norm_percentiles(model_type: str) -> Optional[Tuple[float, float]]:
+    """The percentiles that the input of a model is normalized between.
+
+    The model uses them for its embeddings and for automatic segmentation. These are the percentiles of the
+    parameter searches for the post-processing defaults, see `micro_sam._model_settings.DEFAULT_NORM_PERCENTILES`.
+
+    Args:
+        model_type: The model, e.g. 'hvit_t_cells' or 'hvit_s_em_nuclei'.
+
+    Returns:
+        The (lower, upper) percentiles. None for a model without a family or a family without an entry,
+        e.g. the SAM2 backbone 'hvit_t'. It uses the percentiles of the training (2nd and 98th).
+    """
+    from .._model_settings import DEFAULT_NORM_PERCENTILES
+
+    return DEFAULT_NORM_PERCENTILES.get(str(model_type)[7:])
+
+
+def model_norm_percentiles(model) -> Optional[Tuple[float, float]]:
+    """The percentiles that the input of a loaded model is normalized between.
+
+    Args:
+        model: The SAM2 model, the image predictor or the video predictor, see `get_sam2_model`.
+
+    Returns:
+        The (lower, upper) percentiles of the model, see `default_norm_percentiles`. None for the percentiles
+        of the training.
+    """
+    for candidate in (model, getattr(model, "model", None)):
+        name = getattr(candidate, "model_name", None) or getattr(candidate, "model_type", None)
+        if isinstance(name, str):
+            return default_norm_percentiles(name)
+    return None
 
 
 def _free_vram_gib(device):
@@ -1015,7 +1050,7 @@ def _write_normalization_bounds(f, norm_bounds):
 
 
 def load_normalization_bounds(
-    save_path: Union[str, os.PathLike], data_signature: Optional[str] = None,
+    save_path: Union[str, os.PathLike], data_signature: Optional[str] = None, predictor=None,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Load the normalization bounds of a volume from an embedding zarr.
 
@@ -1026,6 +1061,8 @@ def load_normalization_bounds(
         save_path: The path of the embedding zarr.
         data_signature: The signature of the volume, see `micro_sam.util._compute_data_signature`.
             If it is given, the bounds are loaded only if the embeddings belong to this volume.
+        predictor: The model for the later encoder pass. If it is given, the bounds are loaded only if the
+            embeddings were normalized with the percentiles of this model, see `model_norm_percentiles`.
 
     Returns:
         The (lower, upper) bounds. None if the zarr does not exist or holds no valid bounds.
@@ -1036,6 +1073,9 @@ def load_normalization_bounds(
 
     attrs = _open_embeddings(save_path, mode="r").attrs
     if data_signature is not None and attrs.get("data_signature") != data_signature:
+        return None
+    expected = preprocessing_tag(VIDEO_PREPROCESSING, model_norm_percentiles(predictor))
+    if predictor is not None and attrs.get("normalization") != expected:
         return None
     stored = attrs.get("normalization_bounds")
     if stored is None:
@@ -1062,6 +1102,8 @@ def _check_saved_embeddings(
     # explicitly records the current preprocessing policy. Untagged caches can use the former video
     # resize implementation and cannot be safely resumed.
     bounds_digest = _normalization_bounds_digest(norm_bounds) if preprocessing == VIDEO_PREPROCESSING else None
+    # The policy holds the percentiles of the model, so that embeddings with other percentiles are stale.
+    preprocessing = preprocessing_tag(preprocessing, model_norm_percentiles(predictor))
     if "input_size" not in f.attrs:
         normalization = f.attrs.get("normalization")
         bounds_changed = (
@@ -1117,18 +1159,20 @@ def _write_embedding_signature(
     from micro_sam.util import _write_embedding_signature as _write_common_signature
 
     _write_common_signature(f, input_, predictor, tile_shape, halo, input_size, original_size)
-    f.attrs["normalization"] = preprocessing
+    f.attrs["normalization"] = preprocessing_tag(preprocessing, model_norm_percentiles(predictor))
     if preprocessing == VIDEO_PREPROCESSING and norm_bounds is not None:
         _write_normalization_bounds(f, norm_bounds)
     # Only for the warning in `_check_saved_embeddings`.
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
 
-def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None):
+def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None, normalization=None):
     """Compute the embeddings of an image.
 
     With a `target`, the segmentation decoder runs in the same pass as the encoder and its prediction
     is written to the target, see `micro_sam.v2.batched_inference._PredictionTarget`.
+    A `normalization` function normalizes the image instead of the percentiles of the model, see
+    `micro_sam.v2.normalization.apply_normalization`.
     """
     from micro_sam.v2.batched_inference import _embedding_cache_is_complete
 
@@ -1154,15 +1198,16 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=
     # Otherwise we have to compute the embeddings.
     predictor.reset_predictor()
 
+    norm_percentiles = model_norm_percentiles(predictor)
     if target is None:
-        encode_image(predictor, to_image(input_))
+        encode_image(predictor, to_image(input_, norm_percentiles, normalization))
     else:
         from micro_sam.v2.batched_inference import _capture_encoder_output, _model_device
 
         device = _model_device(predictor.model)
         with target.on_devices([device]):
             with _capture_encoder_output(predictor.model) as captured:
-                encode_image(predictor, to_image(input_))
+                encode_image(predictor, to_image(input_, norm_percentiles, normalization))
             prediction = target.decode(device, captured["levels"], captured["image"], predictor._orig_hw[0])
         target.write((), prediction[0])
     features = predictor.get_image_embedding().cpu().numpy()
@@ -1310,7 +1355,7 @@ def precompute_image_embeddings(
         configure_image_predictor(predictor)
     elif ndim == 3 and norm_bounds is None:
         from micro_sam.v2.batched_inference import _volume_normalization_bounds
-        norm_bounds = _volume_normalization_bounds(input_)
+        norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     is_streamed = ndim == 3 or tile_shape is not None
     temporary_path = None
@@ -1348,7 +1393,7 @@ def precompute_image_embeddings(
 
     # Persist normalization metadata before any features, so a partial cache is validated the same way.
     if save_path is not None:
-        f.attrs["normalization"] = preprocessing
+        f.attrs["normalization"] = preprocessing_tag(preprocessing, model_norm_percentiles(predictor))
         if ndim == 3:
             _write_normalization_bounds(f, norm_bounds)
         f.attrs["mask_signature"] = mask_signature

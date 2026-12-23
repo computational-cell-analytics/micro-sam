@@ -59,6 +59,7 @@ import subprocess
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 import matplotlib.pyplot as plt
 from matplotlib import colors, font_manager, transforms
 
@@ -102,19 +103,22 @@ FEATURES = {
     "-": "End-to-end",
     "ilastik": "ilastik",
 }
+# SAM is in the tables but not in the figure.
 # ilastik: a random forest on the classical filter features of ilastik (Carolin Teuber, 2026-11-06).
-METHOD_ORDER = ["SAM", "SAM2", "SAM3", "DINOv3", "UNIv2", "micro-sam", "ilastik", "End-to-end", "micro-sam2"]
+METHOD_ORDER = ["SAM2", "SAM3", "DINOv3", "UNIv2", "micro-sam", "ilastik", "End-to-end", "micro-sam2"]
 # The legend name of each method. The star marks a domain-specific model (μSAM is PathoSAM, or the LM model on BBBC041).
 METHOD_LABELS = {
     "micro-sam": "\u03bcSAM*", "micro-sam2": "\u03bcSAM2", "UNIv2": "UNIv2*", "End-to-end": "ResNet18 / U-Net",
 }
 # The slot of a method: its width, the background, and the shade of the fewest labels (0 white, 1 full color).
-SLOT_WIDTH = 0.82
-# The slots are a subtle grey, and a "not applicable" slot a darker grey, as the rows of Figure 2. The text on it
+SLOT_WIDTH = 0.7
+# The slots are a subtle grey, and an "n/a" slot a darker grey, as the rows of Figure 2. The text on it
 # is darker than in Figure 2 to keep a contrast of 4.9 on the darker grey.
 SLOT_COLOR = "#fafafa"
 NOT_APPLICABLE_COLOR = "#ececec"
 NOT_APPLICABLE_TEXT_COLOR = "#666666"
+# The height of the text in its slot, over the dots of the slots next to it.
+NOT_APPLICABLE_Y = 0.85
 # The half width of the slot background; the white gap between two slots is 1 - 2 * SLOT_SPAN.
 SLOT_SPAN = 0.47
 LIGHTEST_SHADE = 0.4
@@ -125,14 +129,15 @@ KEY_WIDTH = 0.24
 KEY_COLOR = "#52514E"
 KEY_FONT_SIZE = MAX_FONT_SIZE
 # The key moves this far left (in figure width) into the gap after the third panel, to stand close to it.
-KEY_SHIFT = 0.033
-# The rank charts start this much further left (in figure width), closer to the keys, and keep their right edge.
-RANK_SHIFT = 0.0
+KEY_SHIFT = 0.022
+# The rank charts start this much further left (in figure width), and keep their right edge. A negative value moves them
+# away from the keys.
+RANK_SHIFT = -0.025
 
 # The legend has one card per group of methods. The gap between two cards is in figure width.
 # The (title, methods) of each card. The title breaks the top border of its card.
 LEGEND_GROUPS = [
-    ("General purpose", ["SAM", "SAM2", "SAM3", "DINOv3"]), ("Domain-specific", ["UNIv2", "micro-sam"]),
+    ("General purpose", ["SAM2", "SAM3", "DINOv3"]), ("Domain-specific", ["UNIv2", "micro-sam"]),
     ("Baselines", ["ilastik", "End-to-end"]), ("Ours", ["micro-sam2"]),
 ]
 # The room above the panels and below them (for the x axis label and the legend), in inches.
@@ -157,8 +162,8 @@ LEGEND_ROWS = [[0, 1, 2, 3]]
 LEGEND_ROW_STEP = 0.36
 
 # The ranks compare the feature models per dataset and label count, ilastik among them (its features go into a random
-# forest as well), without UNIv2 and the supervised baseline.
-RANK_EXCLUDED = {"UNIv2", "End-to-end"}
+# forest as well), without SAM, UNIv2 and the supervised baseline.
+RANK_EXCLUDED = {"SAM", "UNIv2", "End-to-end"}
 # The width of the slope chart relative to a line panel, and the smallest vertical distance between two names.
 SLOPE_WIDTH = 1.1
 # The right edge of the grid of panels, in figure width; the rank names stand out of it.
@@ -239,7 +244,7 @@ def plot_panel(ax, results, budgets):
         if curve.empty:
             ax.axvspan(slot - SLOT_SPAN, slot + SLOT_SPAN, color=NOT_APPLICABLE_COLOR, linewidth=0, zorder=0)
             ax.text(
-                slot, 0.5, "not applicable", transform=ax.get_xaxis_transform(), rotation=90, ha="center",
+                slot, NOT_APPLICABLE_Y, "n/a", transform=ax.get_xaxis_transform(), ha="center",
                 va="center", fontsize=MAX_FONT_SIZE, style="italic", color=NOT_APPLICABLE_TEXT_COLOR,
             )
             continue
@@ -303,12 +308,11 @@ def place_cards(fig, legends, starts, ys):
         legend.set_bbox_to_anchor((start, y, anchor.width, 0), transform=fig.transFigure)
 
 
-def add_legend(fig, left, right_axes):
-    """Add the legend as one card per group of methods, in the rows of LEGEND_ROWS, each row centered between left
-    and right.
+def add_legend(fig, left_axes, right_axes):
+    """Add the legend as one card per group of methods, in the rows of LEGEND_ROWS.
 
-    Left is the left edge of the dataset panels in figure width, and right the right edge of the drawn content of
-    'right_axes' (the rank charts), so that the cards spread under the whole figure.
+    Each row is centered on the drawn content of the figure, from the row titles of 'left_axes' (the first dataset
+    panels) to the names of 'right_axes' (the rank charts).
     """
     # The cards get their size in a draw at the dpi of the png, because text widths change with the dpi.
     dpi = fig.dpi
@@ -333,6 +337,7 @@ def add_legend(fig, left, right_axes):
             legends[index] = add_card(fig, group, width=(needed + shortfall) / fig.bbox.width, y=ys[index])
     fig.canvas.draw()
     widths = [legend.get_window_extent(renderer).width / fig.bbox.width for legend in legends]
+    left = min(ax.get_tightbbox(renderer).x0 for ax in left_axes) / fig.bbox.width
     right = max(ax.get_tightbbox(renderer).x1 for ax in right_axes) / fig.bbox.width
     starts = np.zeros(len(legends))
     for members in LEGEND_ROWS:
@@ -421,7 +426,7 @@ def plot_rank_slope(ax, tables, column_names, title=None):
                 textcoords="offset points", ha=side, va="center", fontsize=MAX_FONT_SIZE, color=TEXT_COLOR,
             )
     ax.invert_yaxis()
-    ax.set_xlim(-0.75, 1.75)
+    ax.set_xlim(-0.67, 1.64)
     ax.set_xticks([0, 1], column_names)
     ax.tick_params(axis="x", length=0, labelsize=MAX_FONT_SIZE, pad=2)
     if title:
@@ -435,7 +440,7 @@ def plot_classification():
     """Plot the object classification row over the pixel classification row."""
     fig = plt.figure(figsize=(fig2.FIGURE_WIDTH, FIGURE_HEIGHT))
     grid = fig.add_gridspec(
-        len(ROWS), 5, hspace=0.3, wspace=0.27, width_ratios=[1, 1, 1, KEY_WIDTH, SLOPE_WIDTH]
+        len(ROWS), 5, hspace=0.26, wspace=0.23, width_ratios=[1, 1, 1, KEY_WIDTH, SLOPE_WIDTH]
     )
     tables = [load_results(table) for table, _, _ in ROWS.values()]
     for row, ((_, (_, row_title, datasets)), (results, budgets)) in enumerate(zip(ROWS.items(), tables)):
@@ -466,7 +471,7 @@ def plot_classification():
         plot_key(key, budgets, unit)
     # The x axis of the dataset panels has one slot per method and no label: the legend under them names the slots
     # (Constantin Pape, 2026-11-06).
-    add_legend(fig, panels[0].get_position().x0, ranks)
+    add_legend(fig, panels[:1], ranks)
     return fig
 
 
@@ -682,15 +687,17 @@ def block_majority(classes, block, n_classes):
 # The (row, column) of each tile in the 2 x 2 grid of a slide panel.
 SLIDE_TILES = {ANNOTATIONS: (0, 0), "Test image": (1, 0), "Test reference": (0, 1), "μSAM2": (1, 1)}
 # The gaps of the layout and the height of the titles, in inches.
-SLIDE_COLUMN_GAP = 0.2
+SLIDE_COLUMN_GAP = 0.1
 SLIDE_ROW_GAP = 0.17
-SLIDE_CONE_GAP = 0.27
+SLIDE_CONE_GAP = 0.17
 SLIDE_TITLE_HEIGHT = 0.16
 # The tile titles of a slide panel are a point smaller than the other titles, so that they fit over the tiles.
 SLIDE_TILE_FONT_SIZE = MAX_FONT_SIZE
+# The height of the legend under the tiles: three rows in two columns, so that the card fits between the slides.
+SLIDE_LEGEND_HEIGHT = 0.52
 # The padding of the legend card around its rows, in inches: (sides, top and bottom). The sides get more, since the
 # legend width is measured before saving, a little narrower than drawn.
-LEGEND_CARD_PAD = (0.12, 0.05)
+LEGEND_CARD_PAD = (0.06, 0.04)
 # The smallest crop box on a slide image, in inches. A crop that is too small to see gets this box at its center.
 SLIDE_BOX_SIZE = 0.09
 # The zoom cone from the crop box to a tile: a light fill with a thin edge, over the slide image and under the tiles.
@@ -705,6 +712,32 @@ TRAINING_FRAME_WIDTH = 1.2
 # The images of a slide panel are scaled by this factor; the text keeps its size, and the zoom cones take the free
 # width. Figure 4 fits a vertical A4 page at full size.
 SLIDE_PANEL_SCALE = 1.0
+
+
+# The images of the slide panels, taken from the panels of 2026-11-05 at 1200 dpi. The data of the panels
+# ('few_shot_sam' on the scratch file system, see 'run_posthoc_classification.py') is gone, so the panels use these
+# images when it is missing. To compute the panels again, run the steps in the docstring of this script.
+SAVED_PANELS = (
+    "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments/qualitative_classification/figure4_panels"
+)
+# What the images do not hold: the macro F1 on the test crop, the (height, width) of the slide image in source pixels,
+# and the ids of the classes in the legend.
+SAVED_VALUES = {
+    "bcss": {"score": 0.78, "extent": (87648, 109472), "classes": {1, 2, 3, 4, 5}},
+    "puma": {"score": 0.71, "extent": (5120, 5120), "classes": {1, 2, 4, 5, 6, 8}},
+}
+
+
+def saved_panel(name):
+    """Return the images and the values of a slide panel from SAVED_PANELS, for 'plot_slide_panel'."""
+    def read(image):
+        return np.asarray(Image.open(os.path.join(SAVED_PANELS, name, f"{image}.png")).convert("RGB"))
+
+    tiles = {
+        ANNOTATIONS: read("annotations"), "Test image": read("test_image"), "Test reference": read("reference"),
+        "μSAM2": read("prediction"),
+    }
+    return {"tiles": tiles, "image": read("slide"), "map": read("map"), **SAVED_VALUES[name]}
 
 
 def slide_tiles(name, budget, test_stem, train_stem):
@@ -784,8 +817,8 @@ def plot_slide_panel(panel):
     extent, crop = panel["extent"], panel["crop"]
     class_names = panel["class_names"]
     shown = [c for c in range(1, len(class_names) + 1) if c in panel["classes"]]
-    # The legend stands under the tile grid, between the two slide images, in two rows.
-    legend_height = QUALITATIVE_LEGEND_HEIGHT * 1.6
+    # The legend stands under the tile grid, between the two slide images.
+    legend_height = SLIDE_LEGEND_HEIGHT
 
     # The sizes: the slide image on the left and the class map on the right span the two grid rows and the legend.
     width = fig2.FIGURE_WIDTH
@@ -870,23 +903,16 @@ def plot_slide_panel(panel):
     cone(center, -1, ours_x + side, ours_y)
     box(center)
 
-    # The legend: two rows, each centered on its own, in one card around both.
+    # The legend, in a card.
     from matplotlib.patches import FancyBboxPatch
-    handles = [Patch(color=CLASS_COLORS[c - 1], label=class_names[c - 1]) for c in shown]
-    first = int(np.ceil(len(handles) / 2))
-    center_x = (grid_left + side + SLIDE_COLUMN_GAP / 2) / width
-    legends = []
-    for row, row_handles in enumerate([handles[:first], handles[first:]]):
-        legend = fig.legend(
-            handles=row_handles, loc="center", ncol=len(row_handles), fontsize=MAX_FONT_SIZE, frameon=False,
-            handlelength=1.0, handleheight=0.8, columnspacing=1.2, borderpad=0.0, labelcolor=TEXT_COLOR,
-            bbox_to_anchor=(center_x, (legend_height * (0.64 - 0.32 * row)) / height),
-        )
-        legends.append(legend)
-    renderer = fig.canvas.get_renderer()
-    boxes = [legend.get_window_extent(renderer).transformed(fig.transFigure.inverted()) for legend in legends]
-    x0, x1 = min(b.x0 for b in boxes), max(b.x1 for b in boxes)
-    y0, y1 = min(b.y0 for b in boxes), max(b.y1 for b in boxes)
+    legend = fig.legend(
+        handles=[Patch(color=CLASS_COLORS[c - 1], label=class_names[c - 1]) for c in shown], loc="lower center",
+        ncol=2, fontsize=MAX_FONT_SIZE, frameon=False, handlelength=1.0, handleheight=0.8, handletextpad=0.5,
+        columnspacing=1.0, labelspacing=0.3, borderpad=0.0, borderaxespad=0.0, labelcolor=TEXT_COLOR,
+        bbox_to_anchor=((grid_left + side + SLIDE_COLUMN_GAP / 2) / width, (LEGEND_CARD_PAD[1] + 0.01) / height),
+    )
+    box = legend.get_window_extent(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
+    x0, x1, y0, y1 = box.x0, box.x1, box.y0, box.y1
     # The card is LEGEND_CARD_PAD around the legend rows. It is drawn in inches, so that its corners are round, with
     # the corner radius of the legend cards of panel a (0.4 times their font size).
     pad_x, pad_y = LEGEND_CARD_PAD
@@ -897,8 +923,7 @@ def plot_slide_panel(panel):
         edgecolor=CARD_EDGE_COLOR, linewidth=0.6, zorder=4,
     )
     fig.add_artist(card)
-    for legend in legends:
-        legend.set_zorder(5)
+    legend.set_zorder(5)
     return fig
 
 
@@ -910,6 +935,13 @@ def plot_classification_slide():
     import run_posthoc_classification as posthoc
     name, budget, slide = SLIDE
     class_names = posthoc.DATASETS[name][1]
+    texts = {
+        "crop": SLIDE_CROP, "class_names": class_names, "image_title": "Whole slide image (test)",
+        "pixel_size": SLIDE_PIXEL_SIZE, "scale_bar": (5000, "5 mm", TEXT_COLOR),
+        "map_title": "μSAM2 (tissue segmentation)", "label": "Pixel classification\n(BCSS)",
+    }
+    if not os.path.exists(posthoc.DATA_DIR):
+        return plot_slide_panel({**saved_panel(name), **texts})
     tiles, score, shown = slide_tiles(name, budget, QUALITATIVE[0][2], QUALITATIVE[0][3])
     with h5py.File(os.path.join(posthoc.SLIDE_DIR, f"{slide}_{name}_micro-sam2_budget{budget}.h5"), "r") as f:
         scale = int(f.attrs["downscale"])
@@ -924,10 +956,7 @@ def plot_classification_slide():
     small_thumbnail = thumbnail[:r * block, :c * block].reshape(r, block, c, block, 3).mean(axis=(1, 3))
     return plot_slide_panel({
         "tiles": tiles, "score": score, "image": small_thumbnail.astype("uint8"), "map": palette[small_classes],
-        "extent": (r * block * scale, c * block * scale), "crop": SLIDE_CROP, "class_names": class_names,
-        "classes": set(range(1, len(class_names) + 1)), "image_title": "Whole slide image (test)",
-        "pixel_size": SLIDE_PIXEL_SIZE, "scale_bar": (5000, "5 mm", TEXT_COLOR),
-        "map_title": "μSAM2 (tissue segmentation)", "label": "Pixel classification\n(BCSS)",
+        "extent": (r * block * scale, c * block * scale), "classes": set(range(1, len(class_names) + 1)), **texts,
     })
 
 
@@ -953,6 +982,13 @@ def plot_object_classification_slide():
     import run_posthoc_classification as posthoc
     name, budget, roi = "puma", PUMA_PANEL["budget"], PUMA_PANEL["roi"]
     class_names = posthoc.DATASETS[name][1]
+    texts = {
+        "crop": PUMA_PANEL["crop"], "class_names": class_names, "image_title": "Context image (test)",
+        "pixel_size": PUMA_PIXEL_SIZE, "scale_bar": (200, "200 µm", "white"),
+        "map_title": "μSAM2 (nucleus classification)", "label": "Object classification\n(PUMA)",
+    }
+    if not os.path.exists(posthoc.DATA_DIR):
+        return plot_slide_panel({**saved_panel(name), **texts})
     tiles, score, shown = slide_tiles(name, budget, f"{roi}_{PUMA_PANEL['test_tile']}", PUMA_PANEL["train_stem"])
     context = tifffile.imread(os.path.join(posthoc.CONTEXT_DIR, f"{roi}_context.tif"))[..., :3]
     with h5py.File(posthoc.context_segmentation_path(roi), "r") as f:
@@ -971,11 +1007,7 @@ def plot_object_classification_slide():
     return plot_slide_panel({
         "tiles": tiles, "score": score, "image": small(context),
         "map": small(class_overlay(faded, classes, segmentation, alpha=1.0, dark_outline=False)),
-        "extent": context.shape[:2],
-        "crop": PUMA_PANEL["crop"], "class_names": class_names, "classes": shown - {0},
-        "pixel_size": PUMA_PIXEL_SIZE, "scale_bar": (200, "200 µm", "white"),
-        "image_title": "Context image (test)", "map_title": "μSAM2 (nucleus classification)",
-        "label": "Object classification\n(PUMA)",
+        "extent": context.shape[:2], "classes": shown - {0}, **texts,
     })
 
 
@@ -1007,8 +1039,9 @@ COMBINED_PANELS = [
 COMBINED_NAME = "figure_4"
 # The resolution of the images and of the combined png. It is above the 1100 dpi of the shown tiles.
 IMAGE_DPI = 1200
-# The gap between two panels, in points. The panel letter stands in the top left corner of its panel.
-COMBINED_GAP = 7
+# The gap between two panels, in points, on top of the room of 0.1 inch that each saved plot has around it.
+# The panel letter stands in the top left corner of its panel.
+COMBINED_GAP = -5
 # The plots that hold more than one panel (Constantin Pape, 2026-11-06: object and pixel classification are panels a
 # and b): the title of the first row, and the titles of the rows that start a new panel. A new letter stands as far
 # above its row title as the letter of the plot stands above the first title.
@@ -1090,7 +1123,6 @@ def plot_combined():
     )
     # rsvg-convert writes no resolution into the png, so we add it: Google Docs and other programs take the print size
     # of the png from it.
-    from PIL import Image
     with Image.open(f"{path}.png") as image:
         image.load()
     image.save(f"{path}.png", dpi=(IMAGE_DPI, IMAGE_DPI))

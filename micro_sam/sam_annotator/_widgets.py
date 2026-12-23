@@ -5132,7 +5132,9 @@ class AutoSegmentWidget(_WidgetBase):
                 cache=getattr(embed_widget, "cache_state", False), on_disk=self.volumetric or tile_shape is not None,
             ),
             # A new encoder pass must use the normalization of the embeddings.
-            "norm_bounds": load_normalization_bounds(state.embedding_path) if self.volumetric else None,
+            "norm_bounds": (
+                load_normalization_bounds(state.embedding_path, predictor=state.predictor) if self.volumetric else None
+            ),
         }
         settings["postproc"] = self._postproc_kwargs()
         return settings

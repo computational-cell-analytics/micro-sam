@@ -225,8 +225,8 @@ def decoder_prediction_signature(
     Returns:
         The signature as a dictionary that can be stored in Zarr attributes.
     """
-    from .v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING
-    from .v2.util import _normalization_bounds_digest
+    from .v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag
+    from .v2.util import _normalization_bounds_digest, model_norm_percentiles
 
     def as_list(value):
         return None if value is None else [int(v) for v in value]
@@ -243,7 +243,10 @@ def decoder_prediction_signature(
         "halo": as_list(halo),
         "z_block": None if z_block is None else int(z_block),
         "z_halo": None if z_halo is None else int(z_halo),
-        "normalization": IMAGE_PREPROCESSING if ndim == 2 else VIDEO_PREPROCESSING,
+        # The policy holds the percentiles of the model, like the one of the embeddings.
+        "normalization": preprocessing_tag(
+            IMAGE_PREPROCESSING if ndim == 2 else VIDEO_PREPROCESSING, model_norm_percentiles(sam_model),
+        ),
         "normalization_bounds_digest": _normalization_bounds_digest(norm_bounds) if ndim == 3 else None,
         "mask_signature": mask_signature,
     }
@@ -469,7 +472,9 @@ def get_decoder_predictions(
         The image embeddings as `micro_sam.v2.util.ImageEmbeddings`, or None without `with_embeddings`.
     """
     from .v2.batched_inference import _volume_normalization_bounds, encode_and_decode, resolve_z_blocking
-    from .v2.util import DECODER_OUTPUT_CHANNELS, load_normalization_bounds, precompute_image_embeddings
+    from .v2.util import (
+        DECODER_OUTPUT_CHANNELS, load_normalization_bounds, model_norm_percentiles, precompute_image_embeddings,
+    )
 
     _check_prediction_tile_shape(tile_shape, save_path)
     slice_wise = state_index is not None
@@ -489,9 +494,9 @@ def get_decoder_predictions(
         data_signature = util._compute_data_signature(input_)
     if ndim == 3 and norm_bounds is None:
         # The bounds of stored embeddings, if they belong to this input.
-        norm_bounds = load_normalization_bounds(save_path, data_signature=data_signature)
+        norm_bounds = load_normalization_bounds(save_path, data_signature=data_signature, predictor=sam_model)
         if norm_bounds is None:
-            norm_bounds = _volume_normalization_bounds(input_)
+            norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(sam_model))
 
     signature = decoder_prediction_signature(
         input_, sam_model, decoder, ndim, tile_shape=tile_shape, halo=halo, norm_bounds=norm_bounds,

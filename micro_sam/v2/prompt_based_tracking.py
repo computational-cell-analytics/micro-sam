@@ -17,9 +17,11 @@ import numpy as np
 
 import torch
 
-from micro_sam.v2.normalization import VIDEO_PREPROCESSING
+from micro_sam.v2.normalization import VIDEO_PREPROCESSING, preprocessing_tag
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, _crop_to_original_shape
-from micro_sam.v2.util import _normalization_bounds_digest, precision_name, recommend_batch_size, warn_about_precision
+from micro_sam.v2.util import (
+    _normalization_bounds_digest, model_norm_percentiles, precision_name, recommend_batch_size, warn_about_precision,
+)
 from micro_sam.util import (
     _open_embeddings, _compute_data_signature, _create_dataset_with_data, handle_pbar, make_temp_embedding_path,
 )
@@ -121,7 +123,9 @@ class OnDemandEmbeddings(dict):
         _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
         pbar_init(len(_normalization_sample_slices(self.n_planes)) + self.n_planes, "Read timeseries")
         try:
-            self.bounds = _volume_normalization_bounds(volume, update_progress=pbar_update)
+            self.bounds = _volume_normalization_bounds(
+                volume, update_progress=pbar_update, percentiles=model_norm_percentiles(self.model),
+            )
             data_signature = _compute_data_signature(volume, update_progress=pbar_update)
         finally:
             pbar_close()
@@ -130,7 +134,7 @@ class OnDemandEmbeddings(dict):
             "data_signature": data_signature,
             "model_name": getattr(self.model, "model_type", ""),
             "model_hash": getattr(self.model, "_hash", None),
-            "normalization": VIDEO_PREPROCESSING,
+            "normalization": preprocessing_tag(VIDEO_PREPROCESSING, model_norm_percentiles(self.model)),
             "normalization_bounds_digest": _normalization_bounds_digest(self.bounds),
             # The annotator reads 'input_size' as the mark of a usable store.
             "input_size": self.image_size,

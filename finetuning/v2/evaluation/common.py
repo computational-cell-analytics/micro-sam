@@ -6,6 +6,7 @@ import os
 import ast
 import csv
 import json
+import zlib
 import warnings
 from glob import glob
 from pathlib import Path
@@ -370,15 +371,44 @@ TNBC_MITO_EXCLUDED_TEST_IMAGES = ("R20_72_G01_2913_03.tif", "R20_72_G01_2913_05.
 # The tuning crops are not adjacent in z.
 U2OS_FIBSEM_NUCLEUS_ROOT = "u2os_fibsem_nucleus"
 U2OS_FIBSEM_NUCLEUS_TUNING_CROPS = ("05", "11", "17")
-# Mock 2d slices of the in-domain 3d nucleus sets, see 'parameter_search.py prepare'.
+# Mock 2d slices of the in-domain 3d nucleus sets, see 'preprocess_data_for_evaluation.py --mock_2d'.
 EM_NUCLEUS_MOCK_2D_ROOT = "em_nucleus_mock_2d"
 DATASETS_2D_EM_NUCLEUS_MOCK = [
     f"{name}_2d" for name in ("cellmap_nucleus", "fafb_nuclei", "microns_nuclei", "platynereis_nuclei")
 ]
 DATASETS_2D_EM_NUCLEUS = ["u2os_fibsem_nucleus"] + DATASETS_2D_EM_NUCLEUS_MOCK
 DATASETS_2D_EM = ["astih", "tumor_spheroid"] + DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS
+# Mock 2d slices of the 3d volumes that the mitochondria model and the cells model (neurites) tune on, so that the 2d
+# parameter searches cover these data, see 'preprocess_data_for_evaluation.py --mock_2d'. They are tuning data only:
+# they have no test slices and are in no test list. The sources are the in-domain 3d sets of the searches
+# (`parameter_search.FAMILY_IN_DOMAIN`), without the ones that are not fully annotated in 2d: mitoemv2_mossy is
+# annotated only inside the boutons, and less than 95 % of a section of zebrafinch_j0126, liconn and xpress is
+# labelled. A correct object in a part without labels would count as a false positive there.
+EM_MITO_MOCK_2D_ROOT = "em_mito_mock_2d"
+DATASETS_2D_EM_MITO_MOCK = [
+    f"{name}_2d" for name in (
+        "densecell_mito", "lucchi", "mitoem_human", "mitoem_rat", "mitoemv2_beta", "mitoemv2_jurkat",
+        "mitoemv2_macro", "mitoemv2_podo", "mitoemv2_sperm", "mitoemv2_stem", "asem_mito", "mitonet_kidney",
+        "snemi_mito",
+    )
+]
+EM_NEURITE_MOCK_2D_ROOT = "em_neurite_mock_2d"
+DATASETS_2D_EM_NEURITE_MOCK = [f"{name}_2d" for name in ("cremi", "fafb", "hemibrain")]
+DATASETS_2D_TUNING_ONLY = DATASETS_2D_EM_MITO_MOCK + DATASETS_2D_EM_NEURITE_MOCK
+# The folder of every mock 2d dataset in the data root.
+MOCK_2D_ROOTS = {
+    **{name: EM_NUCLEUS_MOCK_2D_ROOT for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: EM_MITO_MOCK_2D_ROOT for name in DATASETS_2D_EM_MITO_MOCK},
+    **{name: EM_NEURITE_MOCK_2D_ROOT for name in DATASETS_2D_EM_NEURITE_MOCK},
+}
 
-DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM
+DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY
+
+# The smallest object of the 2d ground truth in pixels of the stored image. The labels of many datasets hold stray
+# pixels next to an object, and a crop border leaves pieces of a few pixels of an object. Relabelling makes each of
+# them an object that no method can find (14 % of the fusionx objects, 11 % of the hpa objects). Smaller objects are
+# removed from the ground truth and from the segmentations, see `drop_small_objects`.
+MIN_OBJECT_SIZE_2D = 10
 
 # Ground-truth size floor that drops the crop-severed slivers relabelling promotes to objects. It
 # defines the ground truth, so it is measured, never tuned.
@@ -387,7 +417,7 @@ GT_MIN_SIZE_2D = {
     "deepbacs_label_free": 50, "deepbacs_fluorescence": 50, "dynamicnuclearnet": 50, "tissuenet": 10,
     "u20s": 10, "vicar": 25, "yeaz": 10, "probtem": 25, "tnbc_mito": 25, "elmi_mito": 25, "lewy_mito": 25,
     "perez_mito": 25, "cardiomyocyte_tem_mito": 25, "u2os_fibsem_nucleus": 25,
-    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK + DATASETS_2D_EM_MITO_MOCK},
 }
 
 # Light microscopy, 3d, grouped as the 2d datasets. nis3d is the Drosophila pair the loader trains on. Of MorphoNet
@@ -553,15 +583,17 @@ DATASETS_SA50 = {"cartocell"}
 # `exclude_slivers`. Their volumes are scored on crops of 32 slices, which cut almost every object (99 % of the
 # plantseg_root cells), and a part of the pieces is a sliver of a cell that lies outside the crop: a quarter of the
 # plantseg_root test objects has fewer than 500 voxels, the smallest whole cell of its tuning volumes has 31000.
-# These are the light microscopy volumes and densecell, i.e. the volumes the cells models segment with the
-# flow-based post-processing. The EM organelle volumes keep the scoring of their reported results.
-SLIVER_DATASETS = frozenset(DATASETS_3D_LM + ["densecell"])
+# These are the light microscopy volumes, densecell and the EM organelle volumes, i.e. all volumes that are scored
+# per object. In the EM organelle volumes up to 12 % of the objects are such pieces (malecns_nuclei, zheng_ca3_nuclei).
+SLIVER_DATASETS = frozenset(
+    DATASETS_3D_LM + ["densecell"] + DATASETS_3D_EM_MITO + DATASETS_3D_EM_MITO_SUPPLEMENTARY + DATASETS_3D_EM_NUCLEUS
+)
 # An object that a crop face cuts is a sliver if it is smaller than this fraction of the median object of its
 # dataset: the median over the ground-truth objects in all crops of the split, measured by
-# 'parameter_search.py prepare --sliver_sizes' and stored in sliver_sizes.json (SLIVER_SIZES). The bound defines the
-# ground truth, so it is measured and never tuned. It is one size per dataset and split, since the median of a
-# single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000 voxels, and a
-# tenth of that is more than the smallest whole cell.
+# 'preprocess_data_for_evaluation.py --sliver_sizes' and stored in sliver_sizes.json (SLIVER_SIZES). The bound
+# defines the ground truth, so it is measured and never tuned. It is one size per dataset and split, since the
+# median of a single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000
+# voxels, and a tenth of that is more than the smallest whole cell.
 SLIVER_FRACTION = 0.1
 # The label that the CREMI score does not score, for every dense dataset, see `cremi_metrics`.
 # Zero marks voxels without annotation: the unlabelled parts of a partially annotated volume (up to half of the
@@ -602,8 +634,7 @@ VAL_SPLITS.update({
     "dic_hepg2": "val", "bac_mother": "val", "plantseg_ovules": "val", "cshaper": "train", "mouse_embryo": "train",
     "mouse_embryo_membrane": "train", "mucic_mda231": "val", "blastospim": "val", "bbbc010": "val", "bbbc050": "train",
     "wing_disc": None, "embedseg_mouse_skull": None, "embedseg_platy_ish": None, "nis3d": None,
-    "humanneurons": None, "bbbc032": None, "bbbc033": None, "morphonet_patiria": None, "nus_organoids": None,
-    "microns_basil": None, "ionsem": None, "cortex_human_stg": None,
+    "bbbc032": None, "bbbc033": None,
 })
 
 # Volumes whose tuning data is a z-slab of the test volume, as (file name, z-slab), following the loader; the
@@ -616,24 +647,24 @@ LM_VAL_Z_SLABS = {
     "embedseg_platy_ish": {"X02_test.tif": EMBEDSEG_VAL_Z["Platynereis-ISH-Nuclei-CBG"]},
     "nis3d": {"data.tif": NIS3D_VAL_Z},
     "nucverse3d": {NUCVERSE_GLIA_VAL_VOLUME: NUCVERSE_GLIA_VAL_Z},
-    "bbbc032": {"BMP4blastocystC3.tif": slice(0, 20)},
+    "bbbc032": {"BMP4blastocystC3.h5": slice(0, 20)},
     "bbbc033": {"BBBC033.h5": slice(0, 6)},
 }
 
 # EM: None means the tuning data is a different region (EM_ROIS, EM_VOLUME_ROIS) or different files (see
 # _get_3d_em_data_paths) of the same dataset, both disjoint from the blind test region. fib25 has no validation data
-# and is not listed.
+# and is not listed. placenta_nucleus is not listed either: it has no annotated volume apart from its test volumes.
 VAL_SPLITS.update({
     name: None for name in (
         "cremi", "snemi", "axonem", "fafb", "hemibrain", "manc", "malecns", "wafer4", "minnie65",
         "zebrafinch_j0126", "zebrafinch_j0251", "wildenberg", "liconn", "xpress", "nisb", "platynereis_cells",
         "densecell", "synapsenet_compartments", *DATASETS_3D_EM_MITO, *DATASETS_3D_EM_MITO_SUPPLEMENTARY,
-        *DATASETS_3D_EM_NUCLEUS,
+        *(name for name in DATASETS_3D_EM_NUCLEUS if name != "placenta_nucleus"),
     )
 })
 # The 2d EM resolvers return their tuning images for any split other than 'test', and a None split resolves to
 # 'test', so they need 'val' here.
-VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM})
+VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY})
 
 # Histopathology tuning splits. The 'val' splits are the loader's validation data, 'train' is used where a
 # dataset has no val split (cpm17, monuseg, glysac); both are disjoint from the scored test split. pannuke
@@ -647,9 +678,8 @@ VAL_SPLITS.update({
 
 # The tuning slab for volumes with no splits, disjoint from the slab the evaluation scores. Indices
 # count from what load_volume keeps, so snemi starts at slice 70, and gonuclear skips its sparse start.
-VAL_Z_RANGE = {
-    "humanneurons": (0, 16),
-}
+# humanneurons has no tuning slab: it is out of domain and its whole volume is scored.
+VAL_Z_RANGE = {}
 
 # The regions of the EM volumes the evaluation scores ('test', blind for training) and the parameter search tunes on
 # ('val', the loader's validation region), as (z, y, x) slices in the cached volume. Datasets whose test and tuning
@@ -781,7 +811,10 @@ def em_roi(dataset_name: str, label_path: str, split: str):
             return tuple(slice(a, b) for a, b in json.load(f)["roi"])
     if dataset_name == "synapseweb":
         region = os.path.basename(label_path).replace("synapseweb_hippocampus_", "").replace(".h5", "")
-        return SYNAPSEWEB_CORE_ROIS[region]
+        # The boxes are in pixels of the original volumes; the shrunk copy stores its factor.
+        factor = int(open_file(label_path, mode="r").attrs.get("xy_factor", 1))
+        z, y, x = SYNAPSEWEB_CORE_ROIS[region]
+        return np.s_[z, y.start // factor:y.stop // factor, x.start // factor:x.stop // factor]
     if dataset_name in EM_VOLUME_ROIS:
         return EM_VOLUME_ROIS[dataset_name][os.path.basename(label_path)][split]
     if dataset_name == "platynereis_cells" and split == "val":
@@ -1373,9 +1406,16 @@ def _get_2d_data_paths(
         ]
         return sorted(tiles), sorted(tiles), "raw", "labels"
 
-    if dataset_name in DATASETS_2D_EM_NUCLEUS_MOCK:
+    if dataset_name in MOCK_2D_ROOTS:
+        if split == "test" and dataset_name in DATASETS_2D_TUNING_ONLY:
+            raise ValueError(f"'{dataset_name}' has tuning data only, see DATASETS_2D_TUNING_ONLY.")
         prefix = "test" if split == "test" else "val"
-        paths = sorted(glob(os.path.join(p, EM_NUCLEUS_MOCK_2D_ROOT, dataset_name, f"{prefix}_*.h5")))
+        paths = sorted(glob(os.path.join(p, MOCK_2D_ROOTS[dataset_name], dataset_name, f"{prefix}_*.h5")))
+        if not paths:
+            raise RuntimeError(
+                f"'{dataset_name}' has no slices. Write them with 'python preprocess_data_for_evaluation.py "
+                f"--mock_2d -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     if dataset_name == "u2os_fibsem_nucleus":
@@ -2129,8 +2169,14 @@ def _get_3d_lm_data_paths(
 
     if dataset_name == "bbbc032":
         # Out of domain: single sparsely-instanced volume (56 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
-        img, gt = lm.bbbc032.get_bbbc032_paths(path=os.path.join(p, "bbbc032"), channel=3, download=download)
-        return img, gt, None, None
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        path = downscaled_path(dataset_name, original_data_paths(dataset_name, p, download)[0][0])
+        if not os.path.exists(path):
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {path}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
+        return [path], [path], "raw", "labels"
 
     if dataset_name == "bbbc033":
         # Out of domain: single densely-instanced volume (15 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
@@ -2272,8 +2318,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels/compartments"
 
     if dataset_name == "lucchi":
-        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS);
-        # 'load_volume' turns the binary labels into instances.
+        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS).
+        # Binary labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         path = em.lucchi.get_lucchi_paths(
             path=os.path.join(p, "lucchi"), split="train" if is_val else "test", download=download,
         )
@@ -2336,8 +2382,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "human_liver_em":
-        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255), which
-        # 'load_volume' turns into instances.
+        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255):
+        # 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = [
             em.human_liver_em.get_human_liver_em_data(os.path.join(p, "human_liver_em_boxes"), bbox, download=download)
             for bbox in HUMAN_LIVER_EM_BOXES["val" if is_val else "test"]
@@ -2360,8 +2406,8 @@ def _get_3d_em_data_paths(
         return [os.path.join(root, "microns1_im.h5")], [os.path.join(root, "microns1_mito.h5")], "main", "main"
 
     if dataset_name == "macrophage_a431_mito":
-        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels, which 'load_volume'
-        # turns into instances.
+        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels: 'load_volume' reads
+        # their instances, see NECK_WATERSHED_DATASETS.
         path = os.path.join(p, MACROPHAGE_A431_MITO_PATH)
         return [path], [path], "raw", "labels/mitochondria"
 
@@ -2443,7 +2489,7 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "placenta_nucleus":
-        # Both volumes are scored and also tune: the dataset has no other annotated volume.
+        # Both volumes are scored. The dataset has no other annotated volume, so it has no tuning data.
         paths = sorted(glob(os.path.join(p, PLACENTA_NUCLEUS_ROOT, "placenta*.h5")))
         return paths, paths, "raw", "labels/nuclei"
 
@@ -2473,7 +2519,7 @@ def _get_3d_em_data_paths(
 
     if dataset_name == "asem_mito":
         # The ASEM evaluation crops (64 and the 61 hold-out block), scored and tuned in the regions of
-        # EM_VOLUME_ROIS. Semantic labels, which 'load_volume' turns into instances.
+        # EM_VOLUME_ROIS. Semantic labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = datasets.asem.get_asem_paths(
             os.path.join(p, "asem"), list(ASEM_MITO_EVAL_VOLUMES), download=download, organelles="mito",
             bounding_boxes={volume: ASEM_MITO_BOXES[volume] for volume in ASEM_MITO_EVAL_VOLUMES},
@@ -2501,7 +2547,14 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "synapseweb":
-        paths = sorted(glob(os.path.join(p, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        paths = [downscaled_path(dataset_name, path) for path in original_data_paths(dataset_name, p)[0]]
+        missing = [path for path in paths if not os.path.exists(path)]
+        if missing:
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {missing}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     raise ValueError(f"Unknown 3D EM dataset: {dataset_name!r}")
@@ -2582,6 +2635,7 @@ def load_volume(
     z_range: Optional[Tuple[int, int]] = None,
     split: str = "test",
     crop_start: Optional[Tuple[int, ...]] = None,
+    trim_z: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Load a 3D volume, apply dataset-specific preprocessing, and center-crop.
 
@@ -2592,12 +2646,16 @@ def load_volume(
     'split' selects the test or the tuning region of the EM volumes, see EM_ROIS. 'z_range' restricts the
     volume to a z-slab before the center crop, which is how a dataset without splits holds tuning data out
     of the evaluated slab. See VAL_Z_RANGE. 'crop_start' places the crop at these stored array coordinates
-    instead of the center. See EVAL_CROPS.
+    instead of the center. See EVAL_CROPS. Without 'trim_z' the window keeps its slices without labels, so that
+    its z axis maps to the stored volume (preprocess_data_for_evaluation.py).
     """
     # Only the scored region is read: the dataset roi, the z-slab and the center crop are composed into one
     # window first, so the multi-gigavoxel connectome volumes are never loaded whole.
     raw_source = load_image(raw_path) if raw_key is None else open_file(raw_path, mode="r")[raw_key]
     label_source = load_image(label_path) if label_key is None else open_file(label_path, mode="r")[label_key]
+    if dataset_name in NECK_WATERSHED_DATASETS:
+        # The instances of the semantic labels. They exist only in the region of the split.
+        label_source = instance_label_source(dataset_name, label_path, split, label_source.shape)
     roi = em_roi(dataset_name, label_path, split)
     if crop_start is None:
         window = _read_window(label_source.shape, roi, z_range, crop_shape)
@@ -2666,7 +2724,7 @@ def load_volume(
 
     # Restrict to the annotated z-range. Interior empty slices stay, or the volume is not contiguous.
     annotated = np.any(labels != 0, axis=tuple(range(1, labels.ndim)))
-    if annotated.any():
+    if trim_z and annotated.any():
         z_start = int(np.argmax(annotated))
         z_stop = len(annotated) - int(np.argmax(annotated[::-1]))
         raw, labels = raw[z_start:z_stop], labels[z_start:z_stop]
@@ -2847,6 +2905,50 @@ DATASET_SPACING: dict = {
     "synapsenet_compartments": (1, 1, 1),  # electron tomography, isotropic
     "nisb": (2.2, 1, 1),  # synthetic: 20 nm sections, 9 nm pixels
 }
+
+
+# The inference scales of micro-sam2 that are compared per dataset on its tuning crops (user, 2026-12-16), like the
+# inference scale of MitoNet and NucleoNet ('tune_empanada_scale' of evaluate_automatic_baselines.py): a volume is
+# resized in y and x by the scale, segmented, and the segmentation is resized back to the grid of the volume, where
+# it is scored. The mitochondria of the out-of-domain volumes are up to several times smaller or larger in pixels
+# than the ones of the training data, and the decoder then finds no foreground for most of them. Scale 1 stays
+# unless another scale gains more than INFERENCE_SCALE_MIN_GAIN in the mean score of the tuning crops, the rule of
+# the baselines (EMPANADA_MIN_GAIN). See `parameter_search.tune_inference_scale`.
+INFERENCE_SCALES = (0.5, 1.0, 2.0)
+INFERENCE_SCALE_MIN_GAIN = 0.02
+
+
+def resize_to_scale(volume, inference_scale):
+    """Resize a volume (Z, Y, X) in y and x by an inference scale, with linear interpolation. The z axis stays."""
+    from scipy import ndimage
+
+    if volume.ndim != 3:
+        raise ValueError(f"The inference scale is for volumes (Z, Y, X) without channels, got shape {volume.shape}.")
+    return ndimage.zoom(volume, (1, inference_scale, inference_scale), order=1)
+
+
+def resize_segmentation_back(seg, shape):
+    """Resize the segmentation of a resized volume back to the y and x shape of the volume (nearest neighbor)."""
+    index = [
+        np.minimum(((np.arange(n) + 0.5) * m / n).astype(int), m - 1) for n, m in zip(shape[1:], seg.shape[1:])
+    ]
+    return np.ascontiguousarray(seg[:, index[0]][:, :, index[1]])
+
+
+def scaled_spacing(spacing, inference_scale):
+    """The voxel spacing (z, y, x) of a volume that was resized in y and x by an inference scale.
+
+    The spacing is given in units of the pixel size in y and x, so the z spacing grows by the scale.
+    """
+    if inference_scale == 1:
+        return spacing
+    return ((spacing[0] if spacing else 1.0) * inference_scale, 1, 1)
+
+
+def read_inference_scale(path):
+    """The inference scale that `parameter_search.tune_inference_scale` stored for a dataset."""
+    with open(path) as f:
+        return float(json.load(f)["inference_scale"])
 
 
 # The parameters `AutomaticPromptGenerator.generate` accepts, so a run can be described by one dict.
@@ -3041,8 +3143,9 @@ def build_apg_segmenter(
         interactive_path, exported_decoder = export_joint_checkpoint(
             model_type[:6], joint_checkpoint, source_checksum=joint_checksum, **export_kwargs
         )
+    # The model keeps its full name, so that the library normalizes the input with the percentiles of its family.
     model = get_sam2_model(
-        model_type=model_type[:6], device=device, checkpoint_path=interactive_path,
+        model_type=model_type, device=device, checkpoint_path=interactive_path,
         **({"input_type": "videos"} if ndim == 3 else {}),
     )
     decoder = load_segmentation_decoder(decoder_path or exported_decoder, device, model_type=model_type)
@@ -3198,9 +3301,10 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     """Predict the five AIS channels for an image or a volume.
 
     The function runs the image encoder and the decoder through the library
-    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the evaluation:
-    an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D, and a volume is
-    always tiled. This differs from the defaults of the library (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
+    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the
+    evaluation: an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D,
+    and a volume is always tiled. This differs from the defaults of the library
+    (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
 
     Args:
         model: The segmenter with the SAM2 model and the decoder, from `load_unisam2_model`.
@@ -3243,7 +3347,7 @@ def predict_unisam2(model, raw, ndim, device, devices=None, tile_shape_3d=None, 
     return prediction
 
 
-def postprocess_unisam2(out, dataset_name, model_type, params=None):
+def postprocess_unisam2(out, dataset_name, model_type, params=None, inference_scale=1.0):
     """Turn a (5, *spatial) prediction into an instance segmentation.
 
     EM datasets use the dense (multicut) mode, all others the sparse (flow) mode. 'params' overrides
@@ -3251,12 +3355,14 @@ def postprocess_unisam2(out, dataset_name, model_type, params=None):
     Without 'params', 'model_type' selects the per-model library default. The boundary channel 4 is
     used only if a boundary parameter is set. In the dense mode the parameter 'boundary_weight' mixes it into
     the boundary map of the multicut, see `micro_sam.v2.postprocessing.multicut_boundary_map`.
+    'inference_scale' is the scale of the predicted volume in y and x (see INFERENCE_SCALES), which the z spacing of
+    the sparse mode is corrected for (`scaled_spacing`).
     """
     from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
     params = {} if params is None else dict(params)
     if dataset_name in DATASETS_DENSE:
         return multicut_segmentation(out, model_type=model_type, **params)
-    spacing = DATASET_SPACING.get(dataset_name, None)
+    spacing = scaled_spacing(DATASET_SPACING.get(dataset_name, None), inference_scale)
     return flow_instance_segmentation(out, model_type=model_type, spacing=spacing, **params)
 
 
@@ -3336,7 +3442,8 @@ def sample_row_path(save_path: str, sample_index: int) -> str:
 # The datasets that label only some of their nuclei (e.g. the central cell of a ROI). Their predicted objects that do
 # not touch a labelled object are removed before scoring, so that unlabelled nuclei do not count as false positives.
 # Splits and merges of the labelled objects still count (user, 2026-11-05).
-LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus"}
+# mito_anf labels only the mitochondria of traced nerve fibers, so it is scored the same way (user, 2026-12-16).
+LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus", "mito_anf"}
 
 
 def keep_labelled_objects(seg, labels):
@@ -3429,9 +3536,14 @@ def evaluate_samples(
         if dataset_name in LABELLED_ONLY_DATASETS:
             seg = keep_labelled_objects(seg, labels)
         if ndim == 2:
-            # The ground truth has no severed objects either, so predicting one is not a false positive.
+            # The ground truth has no small or severed objects either, so predicting one is not a false positive.
+            seg = drop_small_objects(seg, min_object_size_2d(dataset_name))
             seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
         else:
+            if dataset_name not in DATASETS_DENSE:
+                # The ground truth has no objects below this size either. The dense datasets keep every segment:
+                # a removed segment would become label zero, which the CREMI score counts as one segment.
+                seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
             if sample_slivers is not None:
                 # The slivers of cut objects are scored neither in the ground truth nor in the segmentation.
                 labels, seg, n_slivers = exclude_slivers(labels, seg, sample_slivers)
@@ -3675,7 +3787,14 @@ upscale_override = os.environ.get("EVAL_UPSCALE_2D")
 
 # The 2d datasets scored on the whole stored image instead of the center crop, e.g. the TEM benchmark images (most of
 # them 1024 x 1024, whose center crop drops half of the mitochondria).
-FULL_IMAGE_2D = frozenset(DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + list(GRID_TILE_SHAPE_2D) + ["hpa"])
+FULL_IMAGE_2D = frozenset(
+    DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + DATASETS_2D_TUNING_ONLY + list(GRID_TILE_SHAPE_2D) + ["hpa"]
+)
+
+# The smallest object of the 3d ground truth in voxels, for the datasets without a larger floor in GT_MIN_SIZE_3D.
+# It removes the pieces of a few voxels that the labels hold next to the objects, like MIN_OBJECT_SIZE_2D. The
+# segmentations of the datasets with instance metrics are filtered with it as well, see `drop_small_objects`.
+MIN_OBJECT_SIZE_3D = 10
 
 # Ground-truth size floor of 3d datasets whose instances come from semantic labels: the connected components of
 # a semantic mask include specks of a few voxels that are no objects.
@@ -3691,7 +3810,64 @@ GT_MIN_SIZE_3D = {
     "morphonet_patiria": 500,
     # The nuclei have at least 500 voxels; some labels are specks of a few voxels.
     "nus_organoids": 100,
+    # Specks of a few voxels next to the objects, which have thousands of voxels: 60 % of the labels of
+    # mitolab_salivary_gland, 28 % of embedseg_organoid, 22 % of wing_disc, 12 % of nucverse3d, 4 % of blastospim.
+    **{name: 100 for name in [
+        "mitolab_c_elegans", "mitolab_fly_brain", "mitolab_glycolytic_muscle", "mitolab_hela_cell",
+        "mitolab_salivary_gland", "embedseg_organoid", "wing_disc", "nucverse3d", "blastospim",
+    ]},
 }
+
+
+# The 3d mitochondria datasets with semantic labels whose instances come from the neck watershed. It separates
+# mitochondria that touch, which connected components would merge into one object. The instance labels are written
+# by 'preprocess_data_for_evaluation.py --instance_labels'. snemi_mito also has semantic labels and stays on
+# connected components: the watershed changes only two of its objects, and one of the two splits is doubtful.
+NECK_WATERSHED_DATASETS = ("lucchi", "asem_mito", "human_liver_em", "macrophage_a431_mito")
+INSTANCE_LABELS_ROOT = os.path.join(EVAL_CACHE_ROOT, "instance_labels")
+
+
+# The datasets whose evaluation data is a copy shrunk in y and x, because their objects are much larger than the
+# objects of the training data. The copy is written by 'preprocess_data_for_evaluation.py --downscale', which holds
+# the factors (XY_DOWNSCALE). Every method is evaluated on the copy.
+# synapseweb: 2 x 2 x 50 nm against 4 to 9 nm pixels of the training data (user, 2026-12-16).
+DOWNSCALED_DATASETS = ("bbbc032", "synapseweb")
+DOWNSCALED_ROOT = os.path.join(EVAL_CACHE_ROOT, "downscaled")
+
+
+def original_data_paths(dataset_name, data_root, download=False):
+    """Return the raw and label files of the original data of one of DOWNSCALED_DATASETS, each in a list."""
+    if dataset_name == "bbbc032":
+        img, gt = datasets.light_microscopy.bbbc032.get_bbbc032_paths(
+            path=os.path.join(data_root, "bbbc032"), channel=3, download=download,
+        )
+        return img, gt
+    if dataset_name == "synapseweb":
+        paths = sorted(glob(os.path.join(data_root, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        return paths, paths
+    raise ValueError(f"'{dataset_name}' is not one of DOWNSCALED_DATASETS.")
+
+
+def downscaled_path(dataset_name, raw_path):
+    """Return the file with the shrunk raw data ('raw') and labels ('labels') of one volume of DOWNSCALED_DATASETS."""
+    return os.path.join(DOWNSCALED_ROOT, dataset_name, f"{Path(raw_path).stem}.h5")
+
+
+def instance_labels_path(dataset_name, label_path):
+    """Return the file with the instance labels of one volume of NECK_WATERSHED_DATASETS."""
+    return os.path.join(INSTANCE_LABELS_ROOT, dataset_name, f"{os.path.basename(label_path)}.h5")
+
+
+def instance_label_source(dataset_name, label_path, split, shape):
+    """Open the instance labels of the region of a split, as an array with the shape of the stored labels."""
+    path = instance_labels_path(dataset_name, label_path)
+    command = f"'python preprocess_data_for_evaluation.py --instance_labels -d {dataset_name}'"
+    if not os.path.exists(path):
+        raise RuntimeError(f"'{dataset_name}' has no instance labels at {path}. Write them with {command}.")
+    source = open_file(path, mode="r")
+    if split not in source or tuple(source[split].shape) != tuple(shape):
+        raise RuntimeError(f"The instance labels at {path} do not match the {split} labels. Rewrite them: {command}.")
+    return source[split]
 
 
 # The fixed crops per dataset: the crop shape of the dataset and the (crop start, crop shape) pairs per sample, in
@@ -3713,7 +3889,7 @@ def _read_crops(file_name):
 
 # The test crops replace the center crop, and also hold the rule that placed them and a note per dataset.
 EVAL_CROPS = _read_crops("eval_crops.json")
-# The tuning crops, see 'parameter_search.py prepare'.
+# The tuning crops, see 'preprocess_data_for_evaluation.py'.
 TUNING_CROPS = _read_crops("tuning_crops.json")
 
 
@@ -3819,6 +3995,125 @@ def interactive_run_tag(ndim=2, use_masks=True, mask_threshold=0.0, min_size=0, 
     return tag
 
 
+# Interactive segmentation is scored per object (issue #1460): each predicted mask is compared with its own
+# ground-truth object, from the counts that the inference saves next to each prediction
+# ('micro_sam.util.object_overlaps'). A segmentation that merges all masks would hide a mask where it overlaps with
+# another one. The mean over all objects of a dataset is reported for each iteration: IoU (mIoU), Dice, pixel
+# precision and recall, and the share of objects with an IoU of at least each of OBJECT_IOU_THRESHOLDS
+# ('IoU50' ... 'IoU95', and their mean 'IoU_over_thresholds'). The number of clicks (iterations) until an object
+# reaches an IoU of t, or the number of iterations if it never does, is 'NoC<t>'; the share of objects that never
+# reach it is 'Failure<t>', for t in NOC_THRESHOLDS. Both are the same in the files of all iterations of a run.
+OBJECT_IOU_THRESHOLDS = tuple(round(0.5 + 0.05 * i, 2) for i in range(10))
+NOC_THRESHOLDS = (0.85, 0.9)
+
+
+def object_ious(overlaps):
+    """Return the IoU of each object, from counts with the last axis (ground-truth size, predicted size, overlap)."""
+    overlaps = np.asarray(overlaps, dtype="float64")
+    gt, pred, overlap = overlaps[..., 0], overlaps[..., 1], overlaps[..., 2]
+    return overlap / np.maximum(gt + pred - overlap, 1)
+
+
+def object_metrics(overlaps):
+    """Return the per-object metrics of one iteration, averaged over the objects, from counts of shape (n, 3)."""
+    overlaps = np.asarray(overlaps, dtype="float64").reshape(-1, 3)
+    gt, pred, overlap = overlaps[:, 0], overlaps[:, 1], overlaps[:, 2]
+    if len(overlaps) == 0:
+        return {"mIoU": np.nan, "n_objects": 0}
+    iou = object_ious(overlaps)
+    row = {
+        "mIoU": iou.mean(),
+        "Dice": (2 * overlap / np.maximum(gt + pred, 1)).mean(),
+        "Precision": np.where(pred > 0, overlap / np.maximum(pred, 1), 0.0).mean(),
+        "Recall": (overlap / np.maximum(gt, 1)).mean(),
+    }
+    shares = [(iou >= threshold).mean() for threshold in OBJECT_IOU_THRESHOLDS]
+    row.update({f"IoU{round(100 * t)}": share for t, share in zip(OBJECT_IOU_THRESHOLDS, shares)})
+    row["IoU_over_thresholds"] = float(np.mean(shares))
+    row["n_objects"] = len(overlaps)
+    return row
+
+
+def clicks_to_iou(ious):
+    """Return 'NoC<t>' and 'Failure<t>' for each of NOC_THRESHOLDS, from the IoUs of shape (n_objects, n_iterations)."""
+    ious = np.asarray(ious, dtype="float64")
+    row = {}
+    for threshold in NOC_THRESHOLDS:
+        reached = ious >= threshold
+        clicks = np.where(reached.any(axis=1), reached.argmax(axis=1) + 1, ious.shape[1])
+        name = round(100 * threshold)
+        row[f"NoC{name}"] = clicks.mean() if len(ious) else np.nan
+        row[f"Failure{name}"] = (~reached.any(axis=1)).mean() if len(ious) else np.nan
+    return row
+
+
+def object_scores_path(save_paths):
+    """Return the file with the rows of all objects and iterations of an interactive run, next to its results."""
+    folder, name = os.path.split(save_paths[0])
+    return os.path.join(folder, "per_object", name.replace(".csv", "_all_iterations.csv"))
+
+
+def object_scores_done(save_paths):
+    """Return whether an interactive run is scored per object: its per-object file is written last."""
+    return all(os.path.exists(path) for path in save_paths) and os.path.exists(object_scores_path(save_paths))
+
+
+def load_object_overlaps(prediction_paths):
+    """Load the counts that the inference saved next to the prediction of each iteration of one sample.
+
+    Returns:
+        The counts, with the shape (n_iterations, n_objects, 3).
+    """
+    from micro_sam.util import object_overlaps_path
+    overlaps = [np.load(object_overlaps_path(path)).reshape(-1, 3) for path in prediction_paths]
+    if len({len(o) for o in overlaps}) != 1:
+        raise RuntimeError(f"The iterations of '{prediction_paths[0]}' have different numbers of objects.")
+    return np.stack(overlaps)
+
+
+def write_object_scores(overlaps_per_sample, save_paths, sample_ids=None):
+    """Score an interactive run per object and write one result CSV per iteration and one file with all objects.
+
+    Args:
+        overlaps_per_sample: The counts of each sample, with the shape (n_iterations, n_objects, 3).
+        save_paths: The result CSV of each iteration.
+        sample_ids: The id of each sample, for the per-object file. By default the position.
+
+    Returns:
+        The results of the last iteration.
+    """
+    import pandas as pd
+    n_iterations = len(save_paths)
+    sample_ids = list(range(len(overlaps_per_sample))) if sample_ids is None else list(sample_ids)
+    per_iteration = [
+        np.concatenate([o[iteration] for o in overlaps_per_sample]) if overlaps_per_sample
+        else np.zeros((0, 3), dtype="int64")
+        for iteration in range(n_iterations)
+    ]
+    clicks = clicks_to_iou(object_ious(np.stack(per_iteration, axis=1)))
+    os.makedirs(os.path.dirname(save_paths[0]), exist_ok=True)
+    results = None
+    for iteration, save_path in enumerate(save_paths):
+        results = pd.DataFrame([{**object_metrics(per_iteration[iteration]), **clicks}])
+        tmp_path = f"{save_path}.{os.getpid()}.tmp"
+        results.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, save_path)
+        print(f"Iteration {iteration:02d}: {results.to_dict('records')[0]}")
+
+    rows = []
+    for sample_id, overlaps in zip(sample_ids, overlaps_per_sample):
+        for iteration in range(n_iterations):
+            for index, (gt, pred, overlap) in enumerate(np.asarray(overlaps[iteration]).reshape(-1, 3)):
+                rows.append((sample_id, index, iteration, gt, pred, overlap))
+    table = pd.DataFrame(rows, columns=["sample", "object", "iteration", "gt_size", "pred_size", "overlap"])
+    table["iou"] = object_ious(table[["gt_size", "pred_size", "overlap"]].to_numpy())
+    path = object_scores_path(save_paths)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    table.to_csv(f"{path}.{os.getpid()}.tmp", index=False)
+    os.replace(f"{path}.{os.getpid()}.tmp", path)
+    return results
+
+
 def apply_min_size(labels, min_size, dataset_name):
     """Drop ground-truth objects below 'min_size' pixels, and warn if that removes too many.
 
@@ -3837,6 +4132,23 @@ def apply_min_size(labels, min_size, dataset_name):
             f"for this dataset and is discarding real annotations."
         )
     return filtered
+
+
+def drop_small_objects(labels, min_size):
+    """Remove the objects with fewer than 'min_size' pixels, in a ground truth or a prediction."""
+    ids, sizes = object_sizes(labels)
+    small = ids[sizes < min_size]
+    if small.size == 0:
+        return labels
+    labels = labels.copy()
+    labels[np.isin(labels, small)] = 0
+    return labels
+
+
+def min_object_size_2d(dataset_name):
+    """The smallest scored object of a 2d dataset, in pixels of the image the methods segment (see UPSCALE_2D)."""
+    factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
+    return MIN_OBJECT_SIZE_2D * factor ** 2
 
 
 def drop_severed_objects(labels, min_size):
@@ -3901,7 +4213,7 @@ def sliver_min_size(dataset_name, split="test"):
     except KeyError:
         raise RuntimeError(
             f"sliver_sizes.json has no size for the {split} split of '{dataset_name}'. "
-            f"Measure it with 'parameter_search.py prepare --sliver_sizes -d {dataset_name}'."
+            f"Measure it with 'preprocess_data_for_evaluation.py --sliver_sizes -d {dataset_name}'."
         )
 
 
@@ -3930,11 +4242,23 @@ def dataset_slivers(dataset_name, labels, split="test"):
     return find_slivers(labels, sliver_min_size(dataset_name, split))
 
 
+def without_slivers(dataset_name, labels, split="test"):
+    """Return the ground truth of a volume without its slivers (see `find_slivers`), for the interactive evaluation.
+
+    The interactive evaluation prompts every object of the ground truth. A sliver is no object to prompt, like it
+    is no object to score in the automatic evaluation.
+    """
+    slivers = dataset_slivers(dataset_name, labels, split)
+    if slivers is None or slivers[2] == 0:
+        return labels
+    return np.where(slivers[1], 0, labels).astype(labels.dtype, copy=False)
+
+
 def has_scored_objects(labels, slivers=None):
     """Return whether a ground truth holds an object that is scored, i.e. one that is no sliver."""
     if slivers is None or slivers[2] == 0:
         return bool(labels.max() > 0)
-    return bool(labels[~slivers[1]].max() > 0)
+    return bool(np.any(labels[~slivers[1]] > 0))
 
 
 def exclude_slivers(labels, seg, slivers):
@@ -4100,6 +4424,7 @@ def load_evaluation_sample_2d(
     elif dataset_name == "lewy_mito":
         labels = _lewy_mito_instances(labels)
     gt = connected_components(labels).astype("uint32")
+    gt = drop_small_objects(gt, MIN_OBJECT_SIZE_2D)
     gt = drop_severed_objects(gt, GT_MIN_SIZE_2D.get(dataset_name, 0))
     image = image[roi]
     factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
@@ -4119,13 +4444,13 @@ def load_evaluation_sample_3d(
         raw_path, label_path, raw_key, label_key, dataset_name, crop_shape, z_range=z_range, split=split,
         crop_start=crop_start,
     )
-    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, 0))
+    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, MIN_OBJECT_SIZE_3D))
     return raw, apply_min_size(labels, min_size, dataset_name), valid_roi
 
 
 def load_data(
     dataset_name, data_root, ndim, min_size=0, split="test", crop_shape=None, z_range=None, normalize=True,
-    sample_ids=None,
+    sample_ids=None, drop_slivers=False, max_objects=None,
 ):
     """Yield (image_or_volume, labels, valid_roi) triples for the given dataset.
 
@@ -4148,6 +4473,11 @@ def load_data(
         normalize: Percentile-normalize the image, 2d only. See `load_evaluation_sample_2d`.
         sample_ids: Load and yield only the samples at these positions of the full sequence. The other
             samples are skipped without being read.
+        drop_slivers: Remove the slivers of cut objects from the labels of a volume, see `without_slivers`. The
+            automatic evaluation keeps them and leaves them out when it scores (`exclude_slivers`).
+        max_objects: Keep at most this many objects of a volume, chosen at random or, for the EM neurites
+            (LARGEST_OBJECTS_DATASETS), the largest ones, see `select_objects` (3d only).
+            The interactive evaluation uses INTERACTIVE_MAX_OBJECTS_3D.
 
     Yields:
         One (image_or_volume, labels, valid_roi) triple per sample.
@@ -4161,10 +4491,18 @@ def load_data(
                 sample_id += 1
                 if sample_ids is not None and sample_id not in sample_ids:
                     continue
-                yield load_evaluation_sample_3d(
+                raw, labels, valid_roi = load_evaluation_sample_3d(
                     raw_path, label_path, raw_key, label_key, dataset_name, crop_shape=sample_crop_shape,
                     z_range=sample_z_range, min_size=min_size, split=split, crop_start=crop_start,
                 )
+                if drop_slivers:
+                    labels = without_slivers(dataset_name, labels, split)
+                if max_objects is not None:
+                    labels = select_objects(
+                        labels, max_objects, f"{dataset_name}:{split}:{sample_id}",
+                        largest=dataset_name in LARGEST_OBJECTS_DATASETS,
+                    )
+                yield raw, labels, valid_roi
         else:
             for crop_start, crop_shape_2d in crops_2d(dataset_name, raw_path, split):
                 sample_id += 1
@@ -4191,6 +4529,50 @@ def n_samples(dataset_name, data_root, split="test"):
 # one by one over all iterations, so the datasets with many crops would take most of the compute. The automatic
 # evaluation scores all crops.
 INTERACTIVE_MAX_CROPS_3D = 8
+
+
+# The interactive evaluation scores at most this many objects of a 3d crop (user, 2026-12-11). Every object is
+# prompted and corrected on its own over all iterations, so the dense crops (plant tissue, EM neurites, dense nuclei)
+# with hundreds of objects would take most of the compute and dominate the panel means. 25 objects per crop and at
+# most INTERACTIVE_MAX_CROPS_3D crops give at most 200 objects per dataset. The 2d evaluation scores all objects.
+INTERACTIVE_MAX_OBJECTS_3D = 25
+
+
+# The EM neurite datasets keep the largest objects of a crop instead of a random choice (user, 2026-12-11). Their crops
+# hold hundreds to thousands of segments, most of them small pieces of neurites that pass through the crop. A random
+# choice scores mostly these pieces; the largest objects are the neurites that the crop shows.
+LARGEST_OBJECTS_DATASETS = set(
+    DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
+)
+
+
+def select_objects(labels, max_objects, key, largest=False):
+    """Keep at most 'max_objects' objects of the labels and set the others to background.
+
+    The objects are chosen at random, or, with 'largest', the objects with the most voxels are kept (ties go to
+    the smaller id). The choice depends only on the labels and on 'key', so every method and every rerun scores
+    the same objects. Each object is prompted and scored on its own, so the other objects do not change its result.
+
+    Args:
+        labels: The label volume.
+        max_objects: The number of objects to keep.
+        key: The text that seeds the random choice, e.g. '<dataset>:<split>:<sample id>'.
+        largest: Keep the largest objects instead of a random choice.
+
+    Returns:
+        The labels with the kept objects only.
+    """
+    ids, counts = np.unique(labels, return_counts=True)
+    counts, ids = counts[ids != 0], ids[ids != 0]
+    if len(ids) <= max_objects:
+        return labels
+    if largest:
+        # Sort by size, descending, and by id for equal sizes.
+        keep = np.sort(ids[np.lexsort((ids, -counts))[:max_objects]])
+    else:
+        rng = np.random.default_rng(zlib.crc32(key.encode()))
+        keep = np.sort(rng.choice(ids, size=max_objects, replace=False))
+    return np.where(np.isin(labels, keep), labels, 0).astype(labels.dtype)
 
 
 def interactive_sample_ids_3d(dataset_name, data_root, limit=None):

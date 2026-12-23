@@ -13,6 +13,16 @@ the decoder of a training checkpoint instead, in blocks of 14 slices for volumes
     # Further (small) jobs that take tasks of a running search, so that it needs no full node.
     python tune_decoder.py worker -e <session folder> --threads 16
 
+    # After the search: the inference scale of the datasets of a setting, see below.
+    python tune_decoder.py scale --checkpoint <staged checkpoint> --data 3d --datasets <datasets>
+
+Inference scale ('scale', sparse volumes): per dataset, the scale in `common.INFERENCE_SCALES` of the evaluation with
+the best mean score on its tuning crops, with the tuned parameters of the session
+(`parameter_search.tune_inference_scale`). It is for the test datasets of the checkpoint, in and out of domain: the
+out-of-domain datasets have tuning crops for it in tuning_crops.json, and no parameter is searched on them. The scale
+is written to '<session folder>/inference_scale/<mode>/<dataset>.json', which 'evaluate_decoder.py --params' reads.
+With '--mode apg' the scale is chosen for APG with the library defaults, see evaluate_decoder.py.
+
 A session writes '<session folder>/best_parameters.json' with the best parameters over the datasets and the
 'min_size' per dataset, which 'evaluate_decoder.py --params' reads. Finished sweeps are kept, so a search that is
 started again continues. The sessions of a checkpoint are in '<DECODER_SAVE_ROOT>/tuning/<staged checkpoint>/<data>'.
@@ -43,6 +53,9 @@ LONG_SWEEPS = (
     "livecell", "pnas_arabidopsis", "dynamicnuclearnet", "orgline", "plantseg_root", "gonuclear", "tissuenet",
     "embedseg_organoid", "pannuke",
 )
+# The variable with the percentiles of the input normalization ('lower,upper'), see normalization_grid_search.py.
+# Unset means the percentiles of the training. A session belongs to one value of it.
+NORM_ENV = "EVAL_NORM_PERCENTILES"
 # With this variable set, the search runs on small grids, to check the pipeline.
 CHECK_ENV = "TUNE_DECODER_CHECK"
 CHECK_GRIDS = {
@@ -51,6 +64,11 @@ CHECK_GRIDS = {
         "n_iter": [50], "dt": [1.0], "foreground_weight": [0.5, 0.9],
     },
     "dense": {"beta": [0.4, 0.5], "density_threshold": [3.0], "sigma": [0.5], "n_iter": [25, 50], "dt": [0.5]},
+    "apg": {
+        "foreground_threshold": [0.5], "candidate_threshold": [1.0, 2.0], "n_iter": [50], "dt": [0.5],
+        "sigma": [1.0], "min_candidate_size": [4], "score_threshold": [0.5, 0.7], "max_overlap": [0.3],
+        "min_size": [25], "refinement": [None],
+    },
 }
 
 
@@ -61,6 +79,7 @@ def import_search():
         search.BROAD_GRIDS_2D["sparse"] = CHECK_GRIDS["sparse"]
         search.BROAD_GRIDS_3D["sparse_3d"] = CHECK_GRIDS["sparse"]
         search.BROAD_GRIDS_3D["dense"] = CHECK_GRIDS["dense"]
+        search.BROAD_GRIDS_2D["apg"] = CHECK_GRIDS["apg"]
         search.BOUNDARY_TOP.update({"sparse": 2, "dense": 1})
     return search, search_common
 
@@ -75,13 +94,23 @@ def resolve_checkpoint(checkpoint_path):
         return checkpoint_path, json.load(f)["checksum"]
 
 
+def checkpoint_family(staged):
+    """The model family of the encoder of a staged checkpoint, e.g. 'em_mito' for 'hvit_s_em_mito'.
+
+    The family selects the tuning data (`parameter_search.FAMILY_IN_DOMAIN`).
+    """
+    search, _ = import_search()
+    with open(staged + ".json") as f:
+        return search.model_family(json.load(f)["encoder_model_type"])
+
+
 def session_folder(staged, data):
     return os.path.join(TUNING_ROOT, os.path.basename(staged)[:-len(".pt")], data)
 
 
-def make_context(search, search_common, args, checksum):
-    """The context of `parameter_search.search` for one session."""
-    datasets = search.search_datasets(args.datasets, [args.data], "cells")
+def make_context(search, search_common, args, checksum, family="cells"):
+    """The context of `parameter_search.search` for one session, on the tuning data of the model family."""
+    datasets = search.search_datasets(args.datasets, [args.data], family)
     if not datasets[args.data]:
         raise SystemExit(f"No tuning dataset for '{args.data}'.")
     return {
@@ -122,6 +151,12 @@ def check_predictions(search_common, marker, dataset):
             f"The stored predictions of '{dataset}' belong to other tuning crops ({os.path.dirname(marker)}). "
             "Use a new session folder (-e), or remove these predictions and the sweeps of the dataset in the session."
         )
+    if stored.get("norm_percentiles") != os.environ.get(NORM_ENV):
+        raise SystemExit(
+            f"The stored predictions of '{dataset}' were made with {NORM_ENV}={stored.get('norm_percentiles')}, "
+            f"but this run has {NORM_ENV}={os.environ.get(NORM_ENV)} ({os.path.dirname(marker)}). Use one session "
+            "folder (-e) per normalization."
+        )
 
 
 def predict_command(args):
@@ -132,7 +167,7 @@ def predict_command(args):
     evaluation, _ = evaluate_decoder.import_evaluation()
     staged, checksum = resolve_checkpoint(args.checkpoint)
     args.experiment_folder = args.experiment_folder or session_folder(staged, args.data)
-    context = make_context(search, search_common, args, checksum)
+    context = make_context(search, search_common, args, checksum, checkpoint_family(staged))
 
     # A sweep skips a sample that fails with a warning. Here that would leave a hole in the stored predictions,
     # e.g. after running out of GPU memory, so it is an error.
@@ -140,7 +175,7 @@ def predict_command(args):
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
-    print(f"Checkpoint {staged} ({checksum}).")
+    print(f"Checkpoint {staged} ({checksum}), {NORM_ENV}={os.environ.get(NORM_ENV)}.")
     model = None
     for dataset in context["datasets"][args.data]:
         marker = os.path.join(cache_dir(context["experiment_folder"], checksum, dataset), COMPLETE)
@@ -168,15 +203,46 @@ def predict_command(args):
         with open(marker, "w") as f:
             json.dump({
                 "n_predictions": n_predictions, "subsample": options["subsample"], "checksum": checksum,
-                "crops": tuning_crops_id(search_common, dataset),
+                "crops": tuning_crops_id(search_common, dataset), "norm_percentiles": os.environ.get(NORM_ENV),
             }, f)
         print(f"{dataset}: {n_predictions} predictions ({time.time() - t0:.0f} s)", flush=True)
 
 
-def sweep_command(args):
-    """One task of the queue: sweep a grid or a list of combos on one dataset, from the cached predictions."""
+def apg_generator(staged, ndim=2, device="cuda"):
+    """The APG generator of a staged checkpoint: its Hiera-U decoder proposes the prompts, and the SAM2 model of
+    the registry model whose image encoder the decoder was trained on segments them (2026-12-16).
+
+    The generator is built by `common.build_apg_segmenter` of the evaluation. For volumes it is the one of the
+    evaluation (`evaluate_decoder.VolumePromptGenerator`), which decodes in the Z blocks of the AIS evaluation.
+    """
+    import torch
+
     search, search_common = import_search()
-    _, checksum = resolve_checkpoint(args.checkpoint)
+    checkpoint = torch.load(staged, map_location="cpu", weights_only=True)
+    if ndim == 3:
+        return evaluate_decoder.load_apg_model(checkpoint, staged, device)[0]
+    encoder = checkpoint["encoder_model_type"]
+    interactive = search.registry_weights(encoder)["interactive_checkpoint"]
+    return search_common.build_apg_segmenter(
+        encoder, 2, device, decoder_path=staged, interactive_checkpoint_path=interactive,
+    )
+
+
+def sweep_command(args):
+    """One task of the queue: sweep a grid or a list of combos on one dataset, from the cached predictions (AIS), or
+    with the APG generator on the GPU (APG), which has no cache: each combo segments with SAM2."""
+    search, search_common = import_search()
+    staged, checksum = resolve_checkpoint(args.checkpoint)
+    if args.mode == "apg":
+        ndim = 2 if search.data_type(args.dataset) == "2d" else 3
+        search.tune_parameters(
+            apg_generator(staged, ndim), "apg", args.dataset, search_common.DATA_ROOT, MODEL,
+            os.path.join(args.tuning_root, "apg"), "cuda", n_threads=args.n_threads,
+            crop_shape=tuple(args.crop_3d) if args.crop_3d else None, checkpoint_id=checksum,
+            shard_index=args.shard_index, num_shards=args.num_shards, grid_preset="broad", subsample=args.subsample,
+            params_file=args.params_file,
+        )
+        return
     marker = os.path.join(cache_dir(args.experiment_folder, checksum, args.dataset), COMPLETE)
     # A sweep skips the samples it cannot load a prediction for, so an incomplete cache would go unnoticed.
     if not os.path.exists(marker):
@@ -213,6 +279,7 @@ def make_runner(search, context, staged, threads, slots, max_shards):
             command = [
                 sys.executable, os.path.abspath(__file__), "sweep", "-d", sweep["dataset"],
                 "-e", context["experiment_folder"], "--checkpoint", staged, "--tuning_root", sweep["root"],
+                "--mode", sweep["mode"],
             ]
             if sweep["params_file"]:
                 command += ["--params_file", sweep["params_file"]]
@@ -252,27 +319,71 @@ def search_command(args):
     search, search_common = import_search()
     staged, checksum = resolve_checkpoint(args.checkpoint)
     args.experiment_folder = args.experiment_folder or session_folder(staged, args.data)
-    context = make_context(search, search_common, args, checksum)
+    context = make_context(search, search_common, args, checksum, checkpoint_family(staged))
     print(f"Checkpoint {staged} ({checksum}), {args.data}: {context['datasets'][args.data]}", flush=True)
 
     claims = os.path.join(context["experiment_folder"], "queue", "claims")
     if args.retry_failed and os.path.isdir(claims):
+        # Only the claims of tasks (named by their index) are retried. A claim that is renamed here keeps a 'failed'
+        # marker, so it must not be renamed again at the next start: the name would grow until it is too long.
         for name in os.listdir(claims):
-            if os.path.exists(os.path.join(claims, name, "failed")):
+            if name.isdigit() and os.path.exists(os.path.join(claims, name, "failed")):
                 os.rename(os.path.join(claims, name), os.path.join(claims, f"{name}.failed.{time.time():.0f}"))
 
     runner = make_runner(search, context, staged, args.threads, args.slots, args.max_shards)
-    summary = search.search(context, runner, MODEL, "ais", args.data)
+    if args.mode == "apg" and args.data == "dense":
+        raise SystemExit("There is no APG search for the dense setting.")
+    summary = search.search(context, runner, MODEL, args.mode, args.data)
     path = os.path.join(context["experiment_folder"], "best_parameters.json")
     with open(path + ".tmp", "w") as f:
         json.dump({
             "checkpoint": staged, "checksum": checksum, "data": args.data, "params": summary["params"],
             "min_size_per_dataset": summary.get("min_size_per_dataset", {}),
             "datasets": context["datasets"][args.data], "check": bool(os.environ.get(CHECK_ENV)),
-            "n_samples": args.n_samples, "summary": summary,
+            "norm_percentiles": os.environ.get(NORM_ENV), "n_samples": args.n_samples, "mode": args.mode,
+            "summary": summary,
         }, f, indent=1)
     os.replace(path + ".tmp", path)
     print(f"Written to {path}")
+
+
+def scale_command(args):
+    """Choose the inference scale of the given datasets on their tuning crops, with the parameters of the session."""
+    import torch
+
+    search, search_common = import_search()
+    evaluation, _ = evaluate_decoder.import_evaluation()
+    staged, checksum = resolve_checkpoint(args.checkpoint)
+    session = args.experiment_folder or session_folder(staged, args.data)
+    tuned = evaluate_decoder.load_tuned_parameters([os.path.join(session, "best_parameters.json")], checksum)
+    wrong = [name for name in args.datasets if search.data_type(name) != args.data]
+    if wrong:
+        raise SystemExit(f"These datasets are not of the setting '{args.data}': {wrong}.")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
+    print(f"Checkpoint {staged} ({checksum}), {NORM_ENV}={os.environ.get(NORM_ENV)}, mode {args.mode}.")
+    checkpoint = torch.load(staged, map_location="cpu", weights_only=True)
+    if args.mode == "apg":
+        model, _ = evaluate_decoder.load_apg_model(checkpoint, staged, device)
+    else:
+        model = evaluate_decoder.load_decoder_model(staged, device)
+    for dataset in args.datasets:
+        search_common.check_data_download(dataset, search_common.DATA_ROOT, download=False, split="val")
+        # AIS: the tuned parameters of the dataset. APG: the library defaults.
+        params = evaluate_decoder.dataset_parameters(tuned, dataset) if args.mode == "ais" else {}
+
+        def segment(raw, scale):
+            return evaluation.segment(
+                model, args.mode, raw, 3, dataset, MODEL, params, device,
+                spacing=search_common.DATASET_SPACING.get(dataset), predict_kwargs=evaluate_decoder.VOLUME_TILING,
+                inference_scale=scale,
+            )
+
+        search.tune_inference_scale(
+            segment, dataset, search_common.DATA_ROOT,
+            evaluate_decoder.inference_scale_path(session, args.mode, dataset),
+        )
 
 
 def worker_command(args):
@@ -340,9 +451,12 @@ def main():
     sub.add_argument("--max_shards", type=int, default=16, help="Split the sweep of a dataset into this many tasks.")
     sub.add_argument("--retry_failed", action="store_true", help="Run the failed tasks of an earlier run again.")
     sub.add_argument("--check", action="store_true", help="Small grids, to check the pipeline.")
+    sub.add_argument("--mode", default="ais", choices=("ais", "apg"),
+                     help="The segmentation mode to tune. APG runs its sweeps on the GPU (2d and 3d, 2026-12-21).")
 
     sub = commands.add_parser("sweep", help="One task of a search.")
     sub.add_argument("-d", "--dataset", required=True)
+    sub.add_argument("--mode", default="ais", choices=("ais", "apg"))
     sub.add_argument("-e", "--experiment_folder", required=True)
     sub.add_argument("--checkpoint", required=True)
     sub.add_argument("--tuning_root", required=True)
@@ -353,6 +467,14 @@ def main():
     sub.add_argument("--num_shards", type=int, default=1)
     sub.add_argument("--shard_index", type=int, default=0)
     sub.add_argument("--n_threads", type=int, default=2)
+
+    sub = commands.add_parser("scale", help="Choose the inference scale of datasets on their tuning crops (GPU).")
+    sub.add_argument("--checkpoint", required=True, help="The training checkpoint or its staged copy.")
+    sub.add_argument("--data", default="3d", choices=("3d",), help="The setting of the session: sparse volumes.")
+    sub.add_argument("-e", "--experiment_folder", default=None,
+                     help="The folder of the session. Default: <DECODER_SAVE_ROOT>/tuning/<checkpoint>/<data>.")
+    sub.add_argument("--datasets", nargs="+", required=True, help="The datasets to choose the scale for.")
+    sub.add_argument("--mode", default="ais", choices=("ais", "apg"), help="The segmentation mode of the scale.")
 
     sub = commands.add_parser("worker", help="Take tasks of a running search, as a further (small) job.")
     sub.add_argument("-e", "--experiment_folder", required=True, help="The folder of the session.")
@@ -366,6 +488,7 @@ def main():
         args.slots = max(1, args.threads // 2)
     {
         "predict": predict_command, "search": search_command, "sweep": sweep_command, "worker": worker_command,
+        "scale": scale_command,
     }[args.command](args)
 
 

@@ -1,9 +1,11 @@
 """Plots for Figure 2 of the micro-sam2 paper.
 
 The figure compares 2d automatic and interactive instance segmentation of micro-sam2 (hvit_l) with the baselines.
+micro-sam2 segments automatically with its Hiera-U decoder (AIS), with the parameters of its grid search.
 The script writes these plots to 'figures/figure2/<automatic|interactive>/<quantitative|qualitative>':
 - 'automatic_2d': the mSA of each method per modality, for the in-domain and the out-of-domain datasets.
-- 'interactive_2d': the mSA over the correction iterations, with a point or a box as the first prompt.
+- 'interactive_2d': the mean IoU per object over the correction iterations, with a point or a box as the first
+  prompt.
 - 'automatic_2d_qualitative': one test image per modality and domain, with the reference and the predictions.
 - 'interactive_2d_qualitative': the crops of one object per modality and domain, segmented from one prompt.
 - 'figure_2' (in 'figures/final'): the four plots in one figure, as panels a to d.
@@ -14,9 +16,11 @@ Usage:
     python plots_for_figure2.py --only automatic_2d_qualitative interactive_2d_qualitative
 
 The inputs are:
-- RESULTS_CSV and INTERACTIVE_CSV: the scores from the scripts in 'finetuning/v2/evaluation'.
+- RESULTS_CSV and INTERACTIVE_CSV: the final scores, collected by 'hiera_u/collect_figure2_results.py'.
 - QUALITATIVE_PREDICTIONS: the predictions for the automatic qualitative plot. To make them, write the script with
   '--write_prediction_script run.sh' and run it on a GPU node.
+- HIERA_U_PREDICTIONS: the predictions of micro-sam2 for the automatic qualitative plot, and their images and
+  labels, from 'hiera_u/predict_figure2_samples.py' (also in the script of '--write_prediction_script').
 - SINGLE_PROMPT_RUNS: the single-prompt predictions for the interactive qualitative plot, from
   'run_posthoc_scripts.py first_prompt'.
 
@@ -36,7 +40,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from skimage.segmentation import find_boundaries
-from scipy.ndimage import binary_dilation, grey_dilation
+from scipy.ndimage import binary_dilation, gaussian_filter, grey_dilation
 
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
@@ -48,18 +52,18 @@ from elf.evaluation import mean_segmentation_accuracy
 
 from plot_style import MAX_FONT_SIZE, METHOD_COLORS, TEXT_COLOR, set_style
 
-# The labels that have little room (the values and ranks next to the bars, the mode tags in the bars and the scores
-# on the images) are a half point smaller than all other text, which is MAX_FONT_SIZE (Constantin Pape, 2026-11-06:
-# bigger fonts).
-SMALL_FONT_SIZE = MAX_FONT_SIZE - 0.5
+# The labels that have little room: the values and ranks next to the bars, the mode tags in the bars and the scores on
+# the images. They are as large as all other text.
+SMALL_FONT_SIZE = MAX_FONT_SIZE
 
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-RESULTS_CSV = os.path.join(ROOT, "figures", "cells_automatic_segmentation_2d_results.csv")
-INTERACTIVE_CSV = os.path.join(ROOT, "figures", "cells_interactive_segmentation_2d_results.csv")
+RESULTS_CSV = os.path.join(ROOT, "hiera_u", "cells_automatic_segmentation_2d_results.csv")
+INTERACTIVE_CSV = os.path.join(ROOT, "hiera_u", "cells_interactive_segmentation_2d_results.csv")
 OUTPUT_DIR = os.path.join(ROOT, "figures", "figure2")
 EXPERIMENTS = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments"
 QUALITATIVE_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_2d", "out")
+HIERA_U_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_2d", "out_hiera_u")
 SINGLE_PROMPT_RUNS = os.path.join(EXPERIMENTS, "qualitative_single_prompt_{dataset}")
 EVALUATION = os.path.join(ROOT, "..", "..", "..", "..", "finetuning", "v2", "evaluation")
 
@@ -75,7 +79,7 @@ METHODS = {
     "CellposeSAM": ("cellpose", ("cpsam",), None),
     "CellViT++": ("cellvitpp", ("sam_h_x40_amp",), None),
     "SAM3": ("sam3", ("sam3.1",), None),
-    "micro-sam2": ("micro-sam2", ("hvit_l",), "apg"),
+    "micro-sam2": ("micro-sam2", ("hvit_l",), "ais"),
 }
 
 PANELS = {
@@ -101,8 +105,8 @@ PANEL_METHODS = {
     ],
 }
 
-# micro-sam shows only AIS, its default mode, in the automatic plot.
-FIGURE_MODES = {"micro-sam": "ais"}
+# micro-sam shows only AIS, its default mode, in the automatic plot. The final results of micro-sam2 are AIS only.
+FIGURE_MODES = {"micro-sam": "ais", "micro-sam2": "ais"}
 
 MODES = ["ais", "apg"]
 MODE_METHODS = ["micro-sam", "micro-sam2"]
@@ -153,6 +157,13 @@ VALUE_STEP = 0.05
 VALUE_ROOM = 0.01
 # The room for the mean rank after the longest bar, and the number of bars that show their mean rank.
 RANK_ROOM = 0.1
+# The value and the rank of a bar may reach into the gap to the next panel, up to LABEL_CLEARANCE inches before it.
+# After the last panel they may pass the end of the axis by LABEL_OVERHANG inches.
+LABEL_CLEARANCE = 0.05
+LABEL_OVERHANG = 0.05
+
+# The Nature figure guide asks to avoid background gridlines, so the plots have none.
+GRID_LINES = False
 
 BAR_HEIGHT = 0.72
 FOUNDATION_MODELS = {"SAM", "SAM2", "SAM3"}
@@ -334,17 +345,12 @@ def plot_domain(ax, results, domain, methods, value_max, positions, tick_step, r
             if mode and mode != MODES[-1]:
                 tint = MODE_TINTS.get(mode, SUB_BAR_TINT)
                 color = colors.to_hex([1 - tint * (1 - c) for c in colors.to_rgb(color)])
-            bar = ax.barh(position, values[method, mode], height=BAR_HEIGHT, color=color, linewidth=0, zorder=2)[0]
-            if method == "micro-sam2":
-                bar.set_hatch("///")
-                bar.set_edgecolor("white")
+            ax.barh(position, values[method, mode], height=BAR_HEIGHT, color=color, linewidth=0, zorder=2)
             short = mode and values[method, mode] < tag_width
             if mode and not short:
-                # The patch in the bar color covers the hatch under the mode name.
                 ax.text(
                     0, position, MODE_NAMES[mode], ha="left", va="center", fontsize=SMALL_FONT_SIZE, fontweight="bold",
                     color=label_color(color), zorder=4,
-                    bbox={"boxstyle": "square,pad=0.08", "facecolor": color, "linewidth": 0},
                     transform=transforms.offset_copy(ax.transData, fig=ax.figure, x=2, units="points"),
                 )
             elif short:
@@ -370,7 +376,8 @@ def plot_domain(ax, results, domain, methods, value_max, positions, tick_step, r
     ax.set_xlim(0, value_max)
     ax.set_xticks(np.arange(0, value_max + 1e-6, tick_step))
     ax.xaxis.set_major_formatter(tick_formatter(tick_step))
-    ax.grid(axis="x", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
+    if GRID_LINES:
+        ax.grid(axis="x", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
     ax.set_axisbelow(True)
     ax.tick_params(axis="y", length=0)
     ax.tick_params(axis="x", labelsize=MAX_FONT_SIZE)
@@ -398,6 +405,8 @@ TICK_WIDTH = 0.3
 NOT_APPLICABLE_COLOR = "#f7f7f7"
 NOT_APPLICABLE_TEXT_COLOR = "#717171"
 SCORE_LABEL = "Mean segmentation accuracy ↑"
+# The interactive runs are scored per object: the IoU of each mask with its own object, averaged over the objects.
+INTERACTIVE_SCORE_LABEL = "Mean IoU ↑"
 SUB_BAR_TINT = 0.55
 # The tint of the sub-bars of single modes, in place of SUB_BAR_TINT, e.g. one tint per model size.
 MODE_TINTS = {}
@@ -463,6 +472,18 @@ def draw_title(fig, left, right, y, title):
     )
 
 
+def value_label_width(fig, ranks):
+    """Return the width of the value of a bar, with its mean rank if 'ranks', in inches."""
+    renderer = fig.canvas.get_renderer()
+    width = 0.0
+    for label in ["0.000"] + (["(0.0)"] if ranks else []):
+        text = fig.text(0, 0, label, fontsize=SMALL_FONT_SIZE)
+        width += text.get_window_extent(renderer).width / fig.dpi
+        text.remove()
+    # The rank stands 1.5 points after the value.
+    return width + (1.5 / 72 if ranks else 0)
+
+
 def plot_row(
     fig, results, cells, methods, panels, starred, bottom, height, n_columns, scope, right_margin, grid, title_line,
     ranks, group_gap,
@@ -506,7 +527,17 @@ def plot_row(
         shared = shared[shared["method"].isin(shown)]
         highest = shared.groupby(["modality", "domain", "method", "mode"])["score"].mean().max()
         room = VALUE_ROOM + (RANK_ROOM if ranks else 0)
-        value_max = np.ceil(round((highest + room) / VALUE_STEP, 6)) * VALUE_STEP
+        # The axis is long enough for the labels of the longest bar of every panel: a label starts 0.01 after its
+        # bar and may leave its panel by 'overhang' inches.
+        needed = highest + room
+        text_width = value_label_width(fig, ranks)
+        for modality, longest in shared.groupby(["modality", "domain", "method", "mode"])["score"].mean().groupby(
+            "modality"
+        ).max().items():
+            is_last = scope.index(modality) == n_columns - 1
+            overhang = LABEL_OVERHANG if is_last else gap - LABEL_CLEARANCE
+            needed = max(needed, (longest + 0.01) / (1 - max(text_width - overhang, 0) / width))
+        value_max = np.ceil(round(needed / VALUE_STEP, 6)) * VALUE_STEP
         left = label_width + column * (width + gap)
         ax = fig.add_axes([
             left / FIGURE_WIDTH, bottom / height_of(fig), width / FIGURE_WIDTH, height / height_of(fig),
@@ -531,7 +562,7 @@ def plot_row(
                 )
                 # A narrow panel uses a smaller label, so that the label fits the band.
                 ax.text(
-                    value_max / 2, rows[method], "not applicable", ha="center", va="center",
+                    value_max / 2, rows[method], "n/a", ha="center", va="center",
                     fontsize=MAX_FONT_SIZE, style="italic", color=NOT_APPLICABLE_TEXT_COLOR,
                 )
         if axes:
@@ -663,7 +694,7 @@ INTERACTIVE_METHODS = {
 PROMPT_NAMES = {"box": "Box", "point": "Point"}
 
 
-def load_interactive(category, structure, datasets, path=INTERACTIVE_CSV, methods=None, metric="msa"):
+def load_interactive(category, structure, datasets, path=INTERACTIVE_CSV, methods=None, metric="miou"):
     """Load the scores of the interactive methods for one modality, per dataset, first prompt and iteration.
 
     Args:
@@ -698,10 +729,31 @@ LEGEND_BORDER_COLOR = "#cfcdc6"
 # The first prompt and the first 4 corrections.
 N_INTERACTIVE_ITERATIONS = 5
 BOX_OFFSET = N_INTERACTIVE_ITERATIONS + 1
-BOX_BAND_COLOR = "#f4f3ef"
 AXIS_PRECISION = 0.05
 INTERACTIVE_TICK_STEPS = [0.05, 0.1, 0.2, 0.25, 0.5]
 MAX_TICKS = 8
+# The steps of 'space_value_ticks', and the smallest distance between two of its ticks, in inches.
+SPACED_TICK_STEPS = [0.05, 0.1, 0.2, 0.5]
+SPACED_TICK_GAP = 0.118
+
+
+def space_value_ticks(axes, panel_height):
+    """Give the value ticks of low panels the smallest step that keeps their labels apart. The value ranges stay.
+
+    Args:
+        axes: The axes. Axes without value ticks are left out.
+        panel_height: The height of the axes, in inches.
+    """
+    for ax in axes:
+        if len(ax.get_yticks()) == 0:
+            continue
+        low, high = ax.get_ylim()
+        step = next(s for s in SPACED_TICK_STEPS if panel_height * s / (high - low) >= SPACED_TICK_GAP)
+        ax.set_yticks(np.arange(np.ceil(low / step - 1e-6), np.floor(high / step + 1e-6) + 1) * step)
+        ax.yaxis.set_major_formatter(tick_formatter(step))
+        ax.set_ylim(low, high)
+
+
 INTERACTIVE_LABEL_WIDTH = 0.5
 INTERACTIVE_SCORE_X = 0.12
 INTERACTIVE_DOMAIN_WIDTH = 0.3
@@ -729,8 +781,8 @@ def add_score_arrow(ax, label, arrow, fontsize=MAX_FONT_SIZE):
 def plot_interactive_by_domain(
     results, modalities, titles, starred=None, methods=None, score_labels=None, placeholder=False,
     panel_height=PANEL_HEIGHT, region=None, legend_panel=None, grid=None, title_line=False, legend_left=False,
-    room_below=(), shared_rows=False, show_titles=True, score_gap=None, row_gap=None, band_color=BOX_BAND_COLOR,
-    legend_wide=False, prompts_on_top=False, x_label=None,
+    room_below=(), shared_rows=False, show_titles=True, score_gap=None, row_gap=None, band_color=None,
+    legend_wide=False, prompts_on_top=False, x_label=None, legend_bottom=False,
 ):
     """Plot the mean score over the correction iterations of all modalities in one figure.
 
@@ -753,13 +805,14 @@ def plot_interactive_by_domain(
         legend_left: Whether the legend stands in the upper left corner, with the value axis raised for it.
         legend_wide: Whether the legend spans the top of its panel, with the value axis raised for it.
         prompts_on_top: Whether the prompt names stand once, over the halves of the first row, clear of the curves.
+        legend_bottom: Whether the legend spans the bottom of its panel, where the panel must have room for it.
         x_label: The label of the iteration axis, once under all panels, as the score label of the automatic plot.
         room_below: The (domain, modality) of the panels with a lowered value axis.
         shared_rows: Whether the panels of a row with the shared score label share one value range.
         show_titles: Whether the panels show the modality titles.
         score_gap: The distance from the shared score label to the panels, in inches.
         row_gap: The room between the rows, in inches.
-        band_color: The color of the box half of a panel.
+        band_color: The background color of the box half of a panel. By default, it has none.
 
     Returns:
         The figure.
@@ -815,7 +868,8 @@ def plot_interactive_by_domain(
             left = lefts[column]
             ax = fig.add_axes([left / FIGURE_WIDTH, bottom / height, width / FIGURE_WIDTH, panel_height / height])
             last = BOX_OFFSET + n_iterations - 1
-            ax.axvspan(BOX_OFFSET - 0.6, last + 0.6, color=band_color, linewidth=0, zorder=0)
+            if band_color is not None:
+                ax.axvspan(BOX_OFFSET - 0.6, last + 0.6, color=band_color, linewidth=0, zorder=0)
             average = averages[name]
             for method in [] if pending else methods:
                 ours = method == "micro-sam2"
@@ -893,7 +947,8 @@ def plot_interactive_by_domain(
             if not pending:
                 ax.set_yticks(np.arange(first_tick(low, step), high + 1e-6, step))
                 ax.yaxis.set_major_formatter(tick_formatter(step))
-            ax.grid(axis="y", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
+            if GRID_LINES:
+                ax.grid(axis="y", color="#e6e5e0", linewidth=0.5, linestyle=(0, (3, 3)), zorder=0)
             ax.set_axisbelow(True)
             if in_shared_row:
                 shared_axes.append((ax, step))
@@ -910,7 +965,9 @@ def plot_interactive_by_domain(
             if score_labels[name] != shared_label:
                 own_label_axes.setdefault(name, []).append(ax)
             if legend_panel == (domain, name):
-                legend = add_panel_legend(ax, methods, starred, left=legend_left, wide=legend_wide)
+                legend = add_panel_legend(
+                    ax, methods, starred, left=legend_left, wide=legend_wide, bottom=legend_bottom
+                )
                 if (legend_left or legend_wide) and not pending:
                     make_room_above(ax, legend, highest, step)
         # A panel raised for the legend raises the other panels of its shared row alike.
@@ -918,8 +975,11 @@ def plot_interactive_by_domain(
             axis_low = min(ax.get_ylim()[0] for ax, _ in shared_axes)
             axis_top = max(ax.get_ylim()[1] for ax, _ in shared_axes)
             for ax, step in shared_axes:
+                # A raised axis gets wider tick steps, so that the tick labels do not crowd.
+                step = next(s for s in INTERACTIVE_TICK_STEPS if s >= step and (axis_top - axis_low) / s <= MAX_TICKS)
                 ax.set_ylim(axis_low, axis_top)
-                ax.set_yticks(np.arange(first_tick(axis_low, step), axis_top - 0.5 * step + 1e-6, step))
+                ax.yaxis.set_major_formatter(tick_formatter(step))
+                set_raised_ticks(ax, axis_low, axis_top, step)
         x = (FIGURE_WIDTH - right_margin + INTERACTIVE_DOMAIN_OFFSET) / FIGURE_WIDTH
         low, high = (bottom + 0.05) / height, (bottom + panel_height - 0.05) / height
         fig.add_artist(plt.Line2D([x, x], [low, high], color=GROUP_COLOR, linewidth=0.6))
@@ -937,7 +997,9 @@ def plot_interactive_by_domain(
             -OWN_LABEL_OFFSET / (lower.width * FIGURE_WIDTH), ((upper.y1 + lower.y0) / 2 - lower.y0) / lower.height
         )
         add_score_arrow(ax, ax.yaxis.label, score_labels[name][-1], fontsize=MAX_FONT_SIZE)
-    middle = 0.5 * (height - LEGEND_HEIGHT) / height
+    # The shared score label is centered on the panels, from the top of the first row to the bottom of the last.
+    boxes = [ax.get_position() for ax in fig.axes]
+    middle = (max(box.y1 for box in boxes) + min(box.y0 for box in boxes)) / 2
     score_x = INTERACTIVE_SCORE_X if score_gap is None else grid[0] - score_gap
     score = fig.text(
         score_x / FIGURE_WIDTH, middle, shared_label[:-2], rotation=90, ha="left", va="center", fontsize=MAX_FONT_SIZE,
@@ -952,7 +1014,7 @@ def plot_interactive_by_domain(
     return fig
 
 
-def add_panel_legend(ax, methods, starred, left=False, wide=False):
+def add_panel_legend(ax, methods, starred, left=False, wide=False, bottom=False):
     """Add the legend of the interactive plot to a panel, in two columns.
 
     Args:
@@ -961,6 +1023,7 @@ def add_panel_legend(ax, methods, starred, left=False, wide=False):
         starred: The methods with a star.
         left: Whether the legend stands in the upper left corner. By default, it stands in the lower right corner.
         wide: Whether the legend spans the top of the panel in three columns.
+        bottom: Whether the legend spans the bottom of the panel in three columns, with closer rows.
 
     Returns:
         The legend.
@@ -975,19 +1038,32 @@ def add_panel_legend(ax, methods, starred, left=False, wide=False):
     ]
     if wide:
         place = dict(loc="upper left", bbox_to_anchor=(0.01, 0.985, 0.98, 0), mode="expand", ncol=3)
+    elif bottom:
+        place = dict(loc="lower left", bbox_to_anchor=(0.02, 0.025, 0.96, 0), mode="expand", ncol=3, borderaxespad=0)
     elif left:
         place = dict(loc="upper left", bbox_to_anchor=(0.01, 0.985), ncol=2)
     else:
         place = dict(loc="lower right", bbox_to_anchor=(0.995, 0.09), ncol=2)
     legend = ax.legend(
         handles, [names[method] for method in methods], **place,
-        fontsize=MAX_FONT_SIZE, handlelength=1.1, handletextpad=0.3, columnspacing=0.5, labelspacing=0.15,
-        borderpad=0.25,
+        fontsize=MAX_FONT_SIZE, handlelength=1.1, handletextpad=0.3, columnspacing=0.5,
+        labelspacing=0.02 if bottom else 0.15, borderpad=0.15 if bottom else 0.25,
         frameon=True, framealpha=1, facecolor="white", edgecolor=LEGEND_BORDER_COLOR,
     )
     legend.get_frame().set_linewidth(0.6)
     legend.set_zorder(5)
     return legend
+
+
+def set_raised_ticks(ax, low, top, step):
+    """Set the value ticks of 'step' on an axis raised to 'top' for the legend.
+
+    The scores are at most 1, so the ticks and the axis line end there, also where the panel reaches higher.
+    """
+    ticks = np.arange(first_tick(low, step), top - 0.5 * step + 1e-6, step)
+    ax.set_yticks(ticks[ticks <= 1 + 1e-6])
+    if top > 1:
+        ax.spines["left"].set_bounds(low, 1)
 
 
 def make_room_above(ax, legend, highest, step):
@@ -999,13 +1075,16 @@ def make_room_above(ax, legend, highest, step):
     fig.canvas.draw()
     box = legend.get_window_extent().transformed(ax.transAxes.inverted())
     low, high = ax.get_ylim()
-    # Leave a small gap under the legend.
-    share = box.y0 - 0.03
+    # Leave a small gap under the legend, which holds the markers of the highest curve in a low panel.
+    axis_height = ax.get_window_extent().height / fig.dpi
+    share = box.y0 - max(0.03, 0.07 / axis_height)
     top = low + (highest - low) / share
     if top > high:
         top = np.ceil(round(top / AXIS_PRECISION, 6)) * AXIS_PRECISION
+        step = next(s for s in INTERACTIVE_TICK_STEPS if s >= step and (top - low) / s <= MAX_TICKS)
         ax.set_ylim(low, top)
-        ax.set_yticks(np.arange(first_tick(low, step), top - 0.5 * step + 1e-6, step))
+        set_raised_ticks(ax, low, top, step)
+        ax.yaxis.set_major_formatter(tick_formatter(step))
 
 
 def save_figure(fig, name, kind, style="quantitative", dpi=None):
@@ -1098,7 +1177,7 @@ AUTOMATIC_QUALITATIVE = [
     ("vicar", 47, "label_free_cells", "ID"),
     ("yeastsam", 42, "label_free_cells", "OOD"),
     ("tissuenet", 1151, "fluorescence_cells", "ID"),
-    ("hpa", 1, "fluorescence_cells", "OOD"),
+    ("hpa", 7, "fluorescence_cells", "OOD"),
     ("cellbindb", 10, "fluorescence_nuclei", "ID"),
     ("arvidsson", 9, "fluorescence_nuclei", "OOD"),
     ("cpm17", 2, "histopathology_nuclei", "ID"),
@@ -1106,7 +1185,10 @@ AUTOMATIC_QUALITATIVE = [
 ]
 
 QUALITATIVE_METHODS = ["CellposeSAM", "micro-sam2"]
-PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "micro-sam2": "microsam2_apg"}
+PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "micro-sam2": "microsam2_hiera_u"}
+# The files that are not in QUALITATIVE_PREDICTIONS: the prediction of micro-sam2, and the image and the labels of
+# the final evaluation protocol that it was made and scored with.
+PREDICTION_FOLDERS = {name: HIERA_U_PREDICTIONS for name in ("image", "labels", "microsam2_hiera_u")}
 
 # The layout of the automatic qualitative plot, in inches.
 QUALITATIVE_LABEL_WIDTH = 0.2
@@ -1126,17 +1208,23 @@ PALETTE = [
     "#ff5e9e", "#c8b6ff",
 ]
 SEED = 0
+# The images are drawn with at least this resolution: the ones with fewer pixels are enlarged with smooth pixels, and
+# their masks with smooth outlines (a gaussian of MASK_SMOOTHING pixels). The scores use the original masks.
+IMAGE_MIN_DPI = 600
+MASK_SMOOTHING = 0.7
 REFERENCE_NAME = "Reference"
 
 
 def load_segmentation(dataset, sample, name):
     """Return the labels ('labels') or the prediction of a method (see PREDICTION_NAMES) of a sample."""
-    return tifffile.imread(os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"{name}_{sample}.tif"))
+    folder = PREDICTION_FOLDERS.get(name, QUALITATIVE_PREDICTIONS)
+    return tifffile.imread(os.path.join(folder, dataset, f"{name}_{sample}.tif"))
 
 
 def load_image(dataset, sample):
     """Return the image of a sample as RGB in [0, 1]."""
-    image = tifffile.imread(os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"image_{sample}.tif"))
+    folder = PREDICTION_FOLDERS.get("image", QUALITATIVE_PREDICTIONS)
+    image = tifffile.imread(os.path.join(folder, dataset, f"image_{sample}.tif"))
     return to_rgb(image, load_segmentation(dataset, sample, "labels").shape, dataset in RED_TO_MAGENTA)
 
 
@@ -1168,7 +1256,45 @@ def distinct_colors(segmentation):
     return lut
 
 
-def overlay(image, segmentation, fill=True, width=1):
+def enlargement(n_pixels, inches):
+    """Return the integer factor that brings 'n_pixels' over 'inches' to at least IMAGE_MIN_DPI."""
+    return max(1, int(np.ceil(IMAGE_MIN_DPI * inches / n_pixels - 1e-6)))
+
+
+def enlarge_image(image, factor):
+    """Enlarge an RGB image in [0, 1] by an integer factor, with smooth pixels."""
+    if factor == 1:
+        return image
+    size = (image.shape[1] * factor, image.shape[0] * factor)
+    channels = [
+        np.asarray(Image.fromarray(image[..., c].astype("float32")).resize(size, Image.BICUBIC)) for c in range(3)
+    ]
+    return np.clip(np.stack(channels, axis=-1), 0, 1)
+
+
+def enlarge_mask(mask, factor):
+    """Enlarge a mask by an integer factor to a field that is above 0.5 inside, without the steps of its pixels."""
+    field = mask.astype("float32")
+    if factor == 1:
+        return field
+    size = (mask.shape[1] * factor, mask.shape[0] * factor)
+    return np.asarray(Image.fromarray(gaussian_filter(field, MASK_SMOOTHING)).resize(size, Image.BICUBIC))
+
+
+def enlarge_labels(labels, factor):
+    """Enlarge an instance segmentation by an integer factor: each pixel gets the label with the largest field."""
+    if factor == 1:
+        return labels
+    best = np.zeros([n * factor for n in labels.shape], "float32")
+    result = np.zeros(best.shape, labels.dtype)
+    for label in np.unique(labels):
+        field = enlarge_mask(labels == label, factor)
+        larger = field > best
+        best[larger], result[larger] = field[larger], label
+    return result
+
+
+def overlay(image, segmentation, fill=True, width=1, lut=None):
     """Overlay an instance segmentation on an image.
 
     Args:
@@ -1176,13 +1302,14 @@ def overlay(image, segmentation, fill=True, width=1):
         segmentation: The instance segmentation.
         fill: Whether to fill each object in its own color. Otherwise, draw the outlines in REFERENCE_COLOR.
         width: The width of the outlines, in pixels.
+        lut: The color of each object id. By default from 'distinct_colors'.
 
     Returns:
         The RGB image with the overlay.
     """
     out = image.copy()
     if fill:
-        lut = distinct_colors(segmentation)
+        lut = distinct_colors(segmentation) if lut is None else lut
         inside = segmentation > 0
         out[inside] = (1 - QUALITATIVE_FILL_ALPHA) * out[inside] + QUALITATIVE_FILL_ALPHA * lut[segmentation[inside]]
         return out
@@ -1259,10 +1386,14 @@ def plot_automatic_qualitative(methods_of, region=None, aspect=1.0, grid=None, s
     for column, (dataset, sample, modality, domain) in enumerate(chosen_images):
         image = load_image(dataset, sample)
         labels = load_segmentation(dataset, sample, "labels")
+        factor = enlargement(crop_to(image, aspect).shape[1], size)
+        large = enlarge_image(image, factor)
         for row, method in enumerate(rows):
             ax = framed_axes(fig, lefts[column], center(row) - row_size / 2, size, row_size)
             if row == 0:
-                outlined = overlay(image, labels, fill=False, width=OUTLINE_WIDTHS.get(dataset, 1))
+                outlined = overlay(
+                    large, enlarge_labels(labels, factor), fill=False, width=factor * OUTLINE_WIDTHS.get(dataset, 1)
+                )
                 ax.imshow(crop_to(outlined, aspect), interpolation="none", aspect="auto")
                 # The dataset name is in italics for in-domain and in bold for out-of-domain.
                 in_domain = domain == "ID"
@@ -1273,7 +1404,8 @@ def plot_automatic_qualitative(methods_of, region=None, aspect=1.0, grid=None, s
                 )
             elif method in methods_of[modality]:
                 segmentation = load_segmentation(dataset, sample, PREDICTION_NAMES[method])
-                ax.imshow(crop_to(overlay(image, segmentation), aspect), interpolation="none", aspect="auto")
+                filled = overlay(large, enlarge_labels(segmentation, factor), lut=distinct_colors(segmentation))
+                ax.imshow(crop_to(filled, aspect), interpolation="none", aspect="auto")
                 draw_score(ax, mean_segmentation_accuracy(segmentation, labels))
 
     for row, method in enumerate(rows):
@@ -1292,23 +1424,18 @@ def plot_automatic_qualitative(methods_of, region=None, aspect=1.0, grid=None, s
 def write_prediction_script(path):
     """Write the shell script that makes the predictions for the automatic qualitative plot."""
     python = "micromamba run -n super python"
-    args = {
-        "CellposeSAM": "evaluate_automatic_baselines.py --method cellpose -m cpsam",
-        "micro-sam2": (
-            "evaluate_automatic_segmentation.py -m hvit_l --mode apg --skip_tuning "
-            "-c /user/archit/u12090/.cache/micro_sam/models/hvit_l_cells_decoder "
-            "--interactive_checkpoint /user/archit/u12090/.cache/micro_sam/models/hvit_l_cells"
-        ),
-    }
+    args = {"CellposeSAM": "evaluate_automatic_baselines.py --method cellpose -m cpsam"}
     lines = ["#!/bin/bash", "export HF_HUB_OFFLINE=1", f"cd {os.path.abspath(EVALUATION)}"]
     experiments = os.path.join(os.path.dirname(QUALITATIVE_PREDICTIONS), "experiments")
     for dataset, sample, modality, *_ in AUTOMATIC_QUALITATIVE:
         env = f"SAMPLES={sample} OUT_DIR={os.path.join(QUALITATIVE_PREDICTIONS, dataset)}"
-        for method in [method for method in PANEL_METHODS[modality] if method in QUALITATIVE_METHODS]:
+        for method in [method for method in PANEL_METHODS[modality] if method in args]:
             lines.append(
                 f"{env} {python} {os.path.join(ROOT, 'run_posthoc_scripts.py')} predict_samples "
                 f"{PREDICTION_NAMES[method]} {args[method]} -d {dataset} -e {experiments}"
             )
+    # micro-sam2: the Hiera-U decoder of the final tests, on all images in one run.
+    lines.append(f"{python} {os.path.join(ROOT, 'hiera_u', 'predict_figure2_samples.py')} {HIERA_U_PREDICTIONS}")
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"Wrote {len(lines) - 3} prediction runs to '{path}'.")
@@ -1335,9 +1462,10 @@ INTERACTIVE_QUALITATIVE = {
 }
 # The gamma of the images of a dataset whose bright structures are saturated.
 ZOOM_GAMMA = {}
-# A crop is a square of ZOOM_CROP_SCALE times the longer side of the object box, and at least ZOOM_MIN_CROP pixels.
+# A crop is a square of ZOOM_CROP_SCALE times the longer side of the object box, and at least ZOOM_MIN_CROP pixels:
+# about 200 dpi in Figure 2. A larger crop would make the smallest nuclei too small to see their masks.
 ZOOM_CROP_SCALE = 2.2
-ZOOM_MIN_CROP = 40
+ZOOM_MIN_CROP = 84
 # A tighter crop for large objects.
 ZOOM_CROP_SCALES = {"neurips_cellseg_label_free": 1.5}
 ZOOM_METHODS = ["micro-sam", "micro-sam2"]
@@ -1469,7 +1597,10 @@ def plot_zoom_block(fig, left, bottom, size, image_side, dataset, image_name, ob
     window = np.s_[top:top + side, crop_left:crop_left + side]
 
     ax = framed_axes(fig, left, bottom + (2 * size + ZOOM_GAP - image_side) / 2, image_side, image_side)
-    ax.imshow(image, interpolation="none")
+    extent = (-0.5, image.shape[1] - 0.5, image.shape[0] - 0.5, -0.5)
+    ax.imshow(
+        enlarge_image(image, enlargement(image.shape[1], image_side)), interpolation="none", extent=extent
+    )
     # Keep the crop mark inside the image, so that the frame does not hide it.
     inset = image.shape[1] / (72 * image_side) / 2
     x0, y0 = max(crop_left - 0.5, inset - 0.5), max(top - 0.5, inset - 0.5)
@@ -1490,19 +1621,24 @@ def plot_zoom_block(fig, left, bottom, size, image_side, dataset, image_name, ob
     # The prompt marks have a fixed size, so that they look the same in crops of any size.
     crops_left = left + image_side + ZOOM_GAP
     rgb = np.array(colors.to_rgb(ZOOM_OBJECT_COLOR))
+    factor = enlargement(side, size)
+    crop, reference_field = enlarge_image(image[window], factor), enlarge_mask(reference[window], factor)
+    # The centers of the enlarged pixels, in pixels of the crop.
+    centers = (np.arange(side * factor) + 0.5) / factor - 0.5
     for row, prompt in enumerate(ZOOM_PROMPTS):
         y = bottom + (1 - row) * (size + ZOOM_GAP)
         for col, method in enumerate(ZOOM_METHODS):
             x = crops_left + col * (size + ZOOM_GAP)
             mask = data[prompt, method]["masks"][index]
-            out = image.copy()
-            out[mask] = (1 - ZOOM_FILL_ALPHA) * out[mask] + ZOOM_FILL_ALPHA * rgb
+            out, inside = crop.copy(), enlarge_mask(mask[window], factor) > 0.5
+            out[inside] = (1 - ZOOM_FILL_ALPHA) * out[inside] + ZOOM_FILL_ALPHA * rgb
             ax = framed_axes(fig, x, y, size, size)
-            ax.imshow(out[window], interpolation="none")
+            ax.imshow(out, interpolation="none", extent=(-0.5, side - 0.5, side - 0.5, -0.5))
             ax.set_xlim(-0.5, side - 0.5)
             ax.set_ylim(side - 0.5, -0.5)
             contour = ax.contour(
-                reference[window], levels=[0.5], colors=REFERENCE_COLOR, linewidths=ZOOM_REFERENCE_WIDTH
+                centers, centers, reference_field, levels=[0.5], colors=REFERENCE_COLOR,
+                linewidths=ZOOM_REFERENCE_WIDTH
             )
             contour.set(path_effects=[patheffects.withStroke(linewidth=2 * ZOOM_REFERENCE_WIDTH, foreground="black")])
             if prompt == "point":
@@ -1542,7 +1678,8 @@ def check_inputs(names):
     if "automatic_2d_qualitative" in names:
         for dataset, sample, *_ in AUTOMATIC_QUALITATIVE:
             paths += [
-                os.path.join(QUALITATIVE_PREDICTIONS, dataset, f"{name}_{sample}.tif") for name in ["image", "labels"]
+                os.path.join(PREDICTION_FOLDERS.get(name, QUALITATIVE_PREDICTIONS), dataset, f"{name}_{sample}.tif")
+                for name in ["image", "labels", *PREDICTION_NAMES.values()]
             ]
     if "interactive_2d_qualitative" in names:
         paths += [
@@ -1572,8 +1709,6 @@ COMBINED_ROW_HEIGHT = 0.14
 FIGURE_ROW_HEIGHT = 0.105
 COMBINED_GROUP_GAP = 0.25
 COMBINED_ROW_GAP = 0.1
-# A lighter box half, so that the curves stand out.
-COMBINED_BAND_COLOR = "#f8f7f3"
 COMBINED_PANEL_HEIGHT = 0.85
 COMBINED_ASPECT = 2 / 3
 # The modality columns of all plots (left room, right room, gap), so that the columns align.
@@ -1618,11 +1753,12 @@ def make_plot(name, region=None, compact=False):
         }
         return plot_interactive_by_domain(
             results, modalities, titles, region=region,
+            score_labels={modality: INTERACTIVE_SCORE_LABEL for modality in modalities},
             panel_height=COMBINED_PANEL_HEIGHT if compact else PANEL_HEIGHT,
             legend_panel=("OOD", "histopathology_nuclei"), grid=COMBINED_GRID if compact else None,
             title_line=compact, shared_rows=True, show_titles=not compact, score_gap=0.32 if compact else None,
             row_gap=COMBINED_ROW_GAP if compact else None,
-            band_color=COMBINED_BAND_COLOR if compact else BOX_BAND_COLOR, prompts_on_top=True,
+            prompts_on_top=True,
             x_label=ITERATION_LABEL,
         )
     if name == "automatic_2d_qualitative":

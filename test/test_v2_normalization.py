@@ -62,6 +62,17 @@ class TestNormalizePercentile(unittest.TestCase):
         self.assertEqual(result.stdout.strip().splitlines()[-1], "False")
 
 
+class TestPercentileBounds(unittest.TestCase):
+    def test_bounds_equal_separate_float32_percentiles(self):
+        image = np.random.default_rng(0).normal(100, 20, size=(64, 48, 3)).astype("float32")
+        for axis in (None, (0, 1)):
+            bounds = compute_percentile_bounds(image, 1.0, 99.5, axis=axis)
+            for bound, percentile in zip(bounds, (1.0, 99.5)):
+                expected = np.percentile(image, percentile, axis=axis, keepdims=True)
+                self.assertEqual(bound.dtype, np.dtype("float32"))
+                np.testing.assert_array_equal(bound, expected)
+
+
 class TestImageNormalization(unittest.TestCase):
     def test_image_preprocessing_matches_training(self):
         from micro_sam.v2.normalization import to_image
