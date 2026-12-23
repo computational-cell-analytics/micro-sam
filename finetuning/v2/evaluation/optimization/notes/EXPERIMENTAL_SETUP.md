@@ -198,7 +198,7 @@ Constants: `DEEP_DEPTH = 32` (`MIN_REALIZED_DEPTH = 24` slices of annotation mak
     scored without slivers, in the test and in the parameter search (`common.exclude_slivers`): an object that a
     face of the crop cuts and that is smaller than a tenth of the median object of its dataset
     (`common.SLIVER_FRACTION`; the size per dataset and split is measured on the ground truth of all crops and
-    stored in `sliver_sizes.json`, `parameter_search.py prepare --sliver_sizes`) is cleared in the ground truth,
+    stored in `sliver_sizes.json`, `preprocess_data_for_evaluation.py --sliver_sizes`) is cleared in the ground truth,
     the segmentation is cleared in its place, and the predicted objects on a face below the same size are dropped.
     A crop whose objects are all slivers is skipped. Their results hold `gt_slivers` (the number of
     ground-truth slivers left out). A stored result, sample row or sweep without `gt_slivers` is computed again

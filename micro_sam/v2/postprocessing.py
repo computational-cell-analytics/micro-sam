@@ -50,7 +50,9 @@ def check_postprocessing_mode(mode: str) -> None:
         raise ValueError(f"Invalid postprocessing mode '{mode}'. Choose 'sparse' or 'dense'.")
 
 
-def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False) -> dict:
+def default_postprocessing(
+    model_type: str = DEFAULT_MODEL, mode: str = "sparse", is_volume: bool = False, preset: Optional[str] = None,
+) -> dict:
     """The default postprocessing parameters for one model, mode and dimensionality.
 
     Args:
@@ -59,17 +61,21 @@ def default_postprocessing(model_type: str = DEFAULT_MODEL, mode: str = "sparse"
         mode: 'sparse' (`flow_instance_segmentation`) or 'dense' (`multicut_segmentation`).
         is_volume: Whether to use the '3d' table of the 'sparse' mode instead of the '2d' one. The 'dense'
             mode has one table for both.
+        preset: A named parameter set to use instead of the default one. The 'dense' mode has the preset 'tem'
+            for neurites in serial-section TEM volumes. By default the default set is used.
 
     Returns:
         The default parameter dict for that model, mode and dimensionality.
     """
     family, backbone = parameter_family(model_type), model_type[:6]
-    params = DEFAULT_POSTPROCESSING.get(family, {}).get(backbone, {}).get(mode)
+    key = mode if preset is None else f"{mode}_{preset}"
+    params = DEFAULT_POSTPROCESSING.get(family, {}).get(backbone, {}).get(key)
     if params is None:
+        name = mode if preset is None else f"{mode} ('{preset}' preset)"
         raise ValueError(
-            f"No default {mode} postprocessing parameters for model type '{model_type}'. They exist for "
+            f"No default {name} postprocessing parameters for model type '{model_type}'. They exist for "
             + ", ".join(
-                f"{family_name}: {sorted(b for b, modes in table.items() if mode in modes)}"
+                f"{family_name}: {sorted(b for b, modes in table.items() if key in modes)}"
                 for family_name, table in DEFAULT_POSTPROCESSING.items()
             ) + "."
         )
@@ -326,9 +332,37 @@ def _seeded_watershed(hmap, seeds, fg_mask, boundary, boundary_mask_threshold):
     return watershed(hmap, markers=first, mask=fg_mask)
 
 
-def _flow_segmentation(foreground, distances, boundary, parameters, n_threads):
+def _seed_unseeded_regions(seeds: np.ndarray, fg_mask: np.ndarray) -> np.ndarray:
+    """Add each connected foreground region that touches the border and contains no seed as a seed of its own.
+
+    Only regions at the border of the image or volume are added: there an object can lose its seed because it is
+    cut and its centre lies outside. An unseeded region inside is mostly debris or a faint fragment (2026-12-15: 49 of
+    50 such regions in the medussa test images were false positives), so it stays background.
+
+    Args:
+        seeds: The labelled seeds, shape (*spatial).
+        fg_mask: The boolean foreground mask, same shape.
+
+    Returns:
+        The seeds with the unseeded border regions added, with labels after the existing ones.
+    """
+    regions = label(fg_mask)
+    seeded = np.unique(regions[seeds > 0])
+    faces = [np.take(regions, index, axis=axis) for axis in range(regions.ndim) for index in (0, -1)]
+    at_border = np.unique(np.concatenate([face.ravel() for face in faces]))
+    unseeded = (regions > 0) & ~np.isin(regions, seeded) & np.isin(regions, at_border)
+    if not unseeded.any():
+        return seeds
+    extra = label(unseeded).astype(seeds.dtype)
+    offset = seeds.dtype.type(seeds.max())
+    return np.where(unseeded, extra + offset, seeds).astype(seeds.dtype)
+
+
+def _flow_segmentation(foreground, distances, boundary, parameters, n_threads, fill_unseeded=True):
     fg_mask = foreground > parameters["foreground_threshold"]
     seeds = label(_flow_seed_mask(fg_mask, distances, parameters, n_threads))
+    if fill_unseeded:
+        seeds = _seed_unseeded_regions(seeds, fg_mask)
     hmap = _flow_heightmap(foreground, distances, boundary, parameters)
     seg = _seeded_watershed(hmap, seeds, fg_mask, boundary, parameters["boundary_mask_threshold"])
 
@@ -436,6 +470,7 @@ def flow_instance_segmentation(
     verbose: bool = True,
     pbar_init: Optional[Callable] = None,
     pbar_update: Optional[Callable] = None,
+    fill_unseeded: bool = True,
     **parameters,
 ):
     """Instance segmentation from the decoder prediction via flow following.
@@ -475,6 +510,11 @@ def flow_instance_segmentation(
         pbar_init: Callback that starts an external progress bar with '(total, description)'.
             It is called once for each pass of the block-wise path and replaces the progress bar.
         pbar_update: Callback that advances the external progress bar. Give it together with 'pbar_init'.
+        fill_unseeded: Make each connected foreground region that touches the border of the image or volume and has
+            no seed one object of its own. An object that is cut by the border can have its centre, where its flow
+            converges, outside, so that its density stays below 'density_threshold' and it gets no seed. Unseeded
+            regions inside stay background. False keeps only the seeded objects.
+            Only the in-memory path applies it, the block-wise path keeps only the seeded objects.
         parameters: The post-processing parameters:
             foreground_threshold: Foreground binarisation threshold.
             n_iter: Number of flow-integration steps.
@@ -510,7 +550,9 @@ def flow_instance_segmentation(
     foreground = _read_channel(prediction, 0)
     distances = np.stack([_read_channel(prediction, channel) for channel in range(4 - ndim, 4)])
     boundary = _read_channel(prediction, 4) if _uses_boundary(parameters) else None
-    segmentation = _flow_segmentation(foreground, distances, boundary, parameters, n_threads=num_workers)
+    segmentation = _flow_segmentation(
+        foreground, distances, boundary, parameters, n_threads=num_workers, fill_unseeded=fill_unseeded,
+    )
     if output is None:
         return segmentation.astype("uint32", copy=False)
     output = _get_container(output, spatial_shape, "uint32", "output")
@@ -673,6 +715,7 @@ def multicut_segmentation(
     output=None,
     *,
     model_type: str = DEFAULT_MODEL,
+    preset: Optional[str] = None,
     block_shape: Optional[Tuple[int, ...]] = None,
     oversegmentation=None,
     mask: Optional[np.ndarray] = None,
@@ -702,6 +745,9 @@ def multicut_segmentation(
         model_type: The model the prediction came from, e.g. 'hvit_t_cells'. Selects the default
             for each parameter below that is not given, see `default_postprocessing`. None also selects the
             default, except for 'boundary_weight': None switches it off, also if the model has a default for it.
+        preset: A named set of defaults to use instead of the default one. 'tem' is for neurites in
+            serial-section TEM volumes: it merges more and does not use the predicted boundary.
+            The parameters below that are given still replace the values of the preset.
         block_shape: The block shape for the block-wise path, see `default_block_shape`. It must be a multiple
             of the chunk shape of each on-disk container. None selects the in-memory path.
         oversegmentation: The container for the over-segmentation in uint32. By default a numpy array is
@@ -728,7 +774,7 @@ def multicut_segmentation(
     """
     _spatial_shape(prediction)
     parameters = _resolve_parameters(
-        parameters, default_postprocessing(model_type, "dense"), optional=DENSE_OPTIONAL,
+        parameters, default_postprocessing(model_type, "dense", preset=preset), optional=DENSE_OPTIONAL,
     )
     boundary_weight = parameters.pop("boundary_weight")
     progress = _progress(verbose, pbar_init, pbar_update)

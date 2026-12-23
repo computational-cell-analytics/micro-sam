@@ -86,8 +86,9 @@ class SAM2PredictorAdaptor(nn.Module):
         if self._cached_image is not None and np.array_equal(self._cached_image, image):
             return
         from micro_sam.v2.normalization import to_image
-        from micro_sam.v2.util import encode_image
-        encode_image(self._get_predictor(), to_image(image))
+        from micro_sam.v2.util import encode_image, model_norm_percentiles
+        predictor = self._get_predictor()
+        encode_image(predictor, to_image(image, model_norm_percentiles(predictor)))
         self._cached_image = image.copy()
 
     def _automatic_instance_segmentation(self, image: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor]:

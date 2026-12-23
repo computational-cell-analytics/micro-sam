@@ -15,6 +15,15 @@ for an earlier decoder. With '--params' the parameters that 'tune_decoder.py' fo
 ones over the tuning datasets of a setting (2d, 3d, dense), with the 'min_size' of the dataset where it has tuning
 data.
 
+Inference scale: a session can hold an inference scale per dataset ('tune_decoder.py scale', see
+`common.INFERENCE_SCALES` of the evaluation). With '--params', a dataset with a stored scale is segmented at this scale
+and the result holds it ('inference_scale'). A dataset without a stored scale runs at scale 1.
+
+APG ('--mode apg', sparse volumes only): the decoder proposes the prompts from its own prediction, the one of the AIS
+evaluation, and the SAM2 model of the registry model whose image encoder the decoder was trained on segments them
+(`VolumePromptGenerator`). The parameters are the library defaults of that registry model: the APG search of the
+decoders is for 2d only. '--params' then only gives the session with the inference scales of APG.
+
 Usage:
 
     # Score the first two samples of every dataset with the current best checkpoint.
@@ -164,8 +173,24 @@ def load_tuned_parameters(paths, checksum, allow_check=False):
             raise RuntimeError(f"{path} is the result of a check (small grid or few samples).")
         if entry["data"] in tuned:
             raise RuntimeError(f"Got two parameter files for '{entry['data']}'.")
+        entry["session_folder"] = os.path.dirname(os.path.abspath(path))
         tuned[entry["data"]] = entry
     return tuned
+
+
+def inference_scale_path(session_folder, mode, dataset):
+    """The file with the inference scale of a dataset and mode in a tuning session ('tune_decoder.py scale')."""
+    return os.path.join(session_folder, "inference_scale", mode, f"{dataset}.json")
+
+
+def dataset_inference_scale(tuned, dataset, mode="ais"):
+    """The inference scale that the session of a dataset stored for it, or None if it has none."""
+    search, evaluation_common = import_search()
+    setting = search.data_type(dataset)
+    if setting not in tuned:
+        return None
+    path = inference_scale_path(tuned[setting]["session_folder"], mode, dataset)
+    return evaluation_common.read_inference_scale(path) if os.path.exists(path) else None
 
 
 def dataset_parameters(tuned, dataset):
@@ -253,6 +278,51 @@ def load_decoder_model(checkpoint_path, device):
     return evaluation_common.load_ais_model(checkpoint_path, device)
 
 
+class VolumePromptGenerator:
+    """APG for volumes with a Hiera-U decoder, with the interface of `AutomaticPromptGenerator` that the evaluation
+    uses ('clear_state', 'initialize', 'generate').
+
+    The library generator decodes the volume and computes the embeddings for the prompts in one pass. This class
+    gives the decoder the Z blocks of the AIS evaluation (Z_TILE, Z_HALO). The planes are not tiled, other than in
+    the AIS evaluation (VOLUME_TILING): the library generator does not tile.
+    """
+
+    def __init__(self, generator):
+        self.generator = generator
+
+    def clear_state(self):
+        self.generator.clear_state()
+
+    def initialize(self, volume, ndim=3, **kwargs):
+        if ndim != 3:
+            raise ValueError("The APG evaluation of the decoders is for volumes only.")
+        self.generator.initialize(volume, ndim=3, z_block=Z_TILE, z_halo=Z_HALO, **kwargs)
+
+    def generate(self, **params):
+        return self.generator.generate(**params)
+
+
+def load_apg_model(checkpoint, checkpoint_path, device):
+    """Build the APG generator for volumes of a decoder checkpoint, see `VolumePromptGenerator`.
+
+    Args:
+        checkpoint: The loaded checkpoint of the decoder training.
+        checkpoint_path: The staged copy of the checkpoint, see `stage_checkpoint`.
+        device: The device for the models.
+
+    Returns:
+        The generator, and the checksum of the SAM2 weights that segment the prompts.
+    """
+    search, evaluation_common = import_search()
+    # The defaults of the prompt generation are looked up by the model type: the ones of the registry model.
+    encoder = checkpoint["encoder_model_type"]
+    interactive = search.registry_weights(encoder)["interactive_checkpoint"]
+    generator = evaluation_common.build_apg_segmenter(
+        encoder, 3, device, decoder_path=checkpoint_path, interactive_checkpoint_path=interactive,
+    )
+    return VolumePromptGenerator(generator), evaluation_common.checkpoint_checksum(interactive)
+
+
 def default_experiment_folder(checkpoint_path):
     return os.path.join(SAVE_ROOT, "evaluation", os.path.basename(os.path.dirname(os.path.abspath(checkpoint_path))))
 
@@ -281,8 +351,14 @@ def run(args):
         tuned = load_tuned_parameters(args.params, checksum, allow_check=args.n_samples is not None)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print("Device:", torch.cuda.get_device_name() if device == "cuda" else "CPU")
+    checkpoint_id = checksum
+    if args.mode == "apg":
+        model, interactive_checksum = load_apg_model(checkpoint, staged, device)
+        # The identity of an APG result covers the SAM2 weights and the decoder, like for the registry models.
+        checkpoint_id = evaluation_common.combine_checkpoint_checksums(interactive_checksum, checksum)
+    else:
+        model = load_decoder_model(staged, device)
     del checkpoint
-    model = load_decoder_model(staged, device)
 
     shard = None if args.n_shards is None else (args.shard_index, args.n_shards)
     failed_path = os.path.join(experiment_folder, "failed.json")
@@ -300,15 +376,21 @@ def run(args):
         start = time.time()
         try:
             evaluation_common.check_data_download(dataset, DATA_ROOT, download=False)
-            # Without tuned parameters the postprocessing uses the defaults of DEFAULT_MODEL_TYPE.
-            params = None if tuned is None else dataset_parameters(tuned, dataset)
-            if params is not None:
-                print(f"{dataset}: {params}")
+            if args.mode == "apg" and (ndim != 3 or dataset in evaluation_common.DATASETS_DENSE):
+                raise ValueError(f"The APG evaluation of the decoders is for sparse volumes only, not '{dataset}'.")
+            # Without tuned parameters the postprocessing uses the defaults of DEFAULT_MODEL_TYPE. APG uses the
+            # library defaults of the registry model of the encoder.
+            is_tuned = tuned is not None and args.mode == "ais"
+            params = dataset_parameters(tuned, dataset) if is_tuned else None
+            inference_scale = None if tuned is None else dataset_inference_scale(tuned, dataset, args.mode)
+            if params is not None or inference_scale is not None:
+                print(f"{dataset}: {params}, inference scale {inference_scale}")
             evaluation.run_evaluation(
-                model, "ais", dataset, DATA_ROOT, experiment_folder, DEFAULT_MODEL_TYPE, params, device,
-                args.n_samples, checkpoint_id=checksum, tuned=tuned is not None,
+                model, args.mode, dataset, DATA_ROOT, experiment_folder, DEFAULT_MODEL_TYPE, params, device,
+                args.n_samples, checkpoint_id=checkpoint_id, tuned=is_tuned,
                 result_tag=_result_tag(args.z_tile, args.z_halo), shard=shard,
                 min_shape=evaluation.TRAINING_SCALE_MIN_SHAPE_2D.get(dataset), predict_kwargs=predict_kwargs,
+                inference_scale=inference_scale,
             )
             failed.pop(key, None)
         except Exception as e:
@@ -358,6 +440,9 @@ def main():
     parser.add_argument("--params", nargs="+", default=None,
                         help="The 'best_parameters.json' of the tuning sessions (tune_decoder.py). The datasets are "
                         "then segmented with the tuned parameters of their setting. Default: the library defaults.")
+    parser.add_argument("--mode", default="ais", choices=("ais", "apg"),
+                        help="The segmentation mode. APG is for sparse volumes and uses the library defaults; "
+                        "'--params' then only gives the session with its inference scales.")
     parser.add_argument("--z_tile", type=int, default=Z_TILE, help="The z tile of volumes.")
     parser.add_argument("--z_halo", type=int, default=Z_HALO, help="The z halo of volumes.")
     parser.add_argument("--n_samples", type=int, default=None, help="Score only the first N samples, for a check.")
@@ -368,6 +453,8 @@ def main():
     args = parser.parse_args()
     if (args.n_shards is None) != (args.shard_index is None):
         parser.error("Pass both --n_shards and --shard_index, or neither.")
+    if args.mode == "apg" and (args.z_tile, args.z_halo) != (Z_TILE, Z_HALO):
+        parser.error("--mode apg uses the default z tile and halo.")
     run(args)
 
 

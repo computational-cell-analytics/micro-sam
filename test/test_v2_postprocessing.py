@@ -94,7 +94,11 @@ def test_blockwise_segmentation_with_a_block_larger_than_the_volume(tmp_path, mo
     segment = flow_instance_segmentation if mode == "sparse" else multicut_segmentation
     parameters = {"model_type": "hvit_t", "verbose": False}
     if mode == "sparse":
-        parameters.update(n_iter=20, min_size=30, dt=1.0)
+        # All parameters are given, so that the agreement of the two paths does not depend on the model defaults.
+        parameters.update(
+            foreground_threshold=0.5, density_threshold=80.0, min_size=30, sigma=0.5, n_iter=20, dt=1.0,
+            foreground_weight=0.9, boundary_weight=1.0,
+        )
     expected = segment(prediction, **parameters)
 
     f = z5py.ZarrFile(str(tmp_path / "data.zarr"), mode="a", zarr_format=3)
@@ -112,7 +116,7 @@ def test_none_switches_an_optional_parameter_off(monkeypatch):
     """An explicit None for a boundary parameter is not replaced by the default of the model."""
     from micro_sam.v2 import postprocessing
 
-    defaults = postprocessing.default_postprocessing("hvit_t_cells", "sparse")
+    defaults = postprocessing.default_postprocessing("hvit_s_cells", "sparse")
     assert defaults["boundary_mask_threshold"] == 0.5
 
     seen = []
@@ -124,8 +128,8 @@ def test_none_switches_an_optional_parameter_off(monkeypatch):
     monkeypatch.setattr(postprocessing, "_seeded_watershed", record)
     prediction = np.random.default_rng(0).random((5, 16, 16)).astype("float32")
 
-    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0)
-    flow_instance_segmentation(prediction, model_type="hvit_t_cells", min_size=0, boundary_mask_threshold=None)
+    flow_instance_segmentation(prediction, model_type="hvit_s_cells", min_size=0)
+    flow_instance_segmentation(prediction, model_type="hvit_s_cells", min_size=0, boundary_mask_threshold=None)
     # The boundary is read only if a boundary parameter uses it. The default weight of the model is zero.
     assert seen == [(True, 0.5), (False, None)]
 

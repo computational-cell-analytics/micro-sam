@@ -33,6 +33,7 @@ class FrozenEncoderHieraU(HieraUSAM2):
             By default the weights that belong to `model_type` are used.
         perform_range_checks: Whether to validate the input value range on each forward pass.
     """
+
     def __init__(
         self,
         model_type: str = "hvit_t_cells",
@@ -216,14 +217,6 @@ def get_decoder_trainer(
     )
 
 
-def _finished_epochs(save_root, name, checkpoint):
-    path = os.path.join("." if save_root is None else save_root, "checkpoints", name, f"{checkpoint}.pt")
-    if not os.path.exists(path):
-        return None
-    # The stored value is the index of the last finished epoch.
-    return load_training_checkpoint(path)["epoch"] + 1
-
-
 def train_decoder(
     name: str,
     train_loader: DataLoader,
@@ -269,12 +262,15 @@ def train_decoder(
     )
 
     fit_kwargs = {"epochs": n_epochs, "overwrite_training": True}
-    finished = _finished_epochs(save_root, name, "latest") if resume else None
-    if finished is not None:
+    latest = os.path.join("." if save_root is None else save_root, "checkpoints", name, "latest.pt")
+    if resume and os.path.exists(latest):
+        checkpoint = load_training_checkpoint(latest)
+        # The stored value is the index of the last finished epoch.
+        finished = checkpoint["epoch"] + 1
         if finished >= n_epochs:
             print(f"The training '{name}' has already finished {finished} epochs.")
             return
-        fit_kwargs.update(epochs=n_epochs - finished, load_from_checkpoint="latest")
+        fit_kwargs.update(epochs=n_epochs - finished, load_from_checkpoint=checkpoint)
     if save_every_kth_epoch is not None:
         fit_kwargs["save_every_kth_epoch"] = save_every_kth_epoch
     trainer.fit(**fit_kwargs)

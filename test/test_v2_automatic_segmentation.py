@@ -10,7 +10,9 @@ import numpy as np
 import torch
 
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
-from micro_sam.v2.postprocessing import default_postprocessing, multicut_segmentation
+from micro_sam.v2.postprocessing import (
+    default_postprocessing, flow_instance_segmentation, multicut_boundary_map, multicut_segmentation,
+)
 from micro_sam.v2.util import ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
     _set_image_predictor_from_backbone, AutomaticMaskGenerationSegmenter, InstanceSegmentationWithDecoder,
@@ -43,6 +45,33 @@ def test_defaults_are_selected_by_model_family():
         default_postprocessing("hvit_t_em_mito", "sparse")
 
 
+def test_dense_tem_preset_replaces_the_dense_defaults(monkeypatch):
+    """The 'tem' preset selects its own multicut parameters, and a given parameter still replaces its value."""
+    from micro_sam.v2 import postprocessing
+
+    for backbone, modes in DEFAULT_POSTPROCESSING["cells"].items():
+        assert default_postprocessing(f"{backbone}_cells", "dense", preset="tem") == modes["dense_tem"]
+        assert modes["dense_tem"] != modes["dense"]
+    for model_type, mode, preset in (("hvit_s_em_mito", "dense", "tem"), ("hvit_s_cells", "dense", "sem")):
+        with pytest.raises(ValueError):
+            default_postprocessing(model_type, mode, preset=preset)
+
+    seen = []
+
+    def record(parameters, defaults, optional=()):
+        seen.append(dict(defaults, **parameters))
+        raise RuntimeError("resolved")
+
+    monkeypatch.setattr(postprocessing, "_resolve_parameters", record)
+    prediction = np.zeros((5, 2, 16, 16), dtype="float32")
+    for kwargs in ({}, {"preset": "tem"}, {"preset": "tem", "beta": 0.3}):
+        with pytest.raises(RuntimeError, match="resolved"):
+            multicut_segmentation(prediction, model_type="hvit_s_cells", verbose=False, **kwargs)
+    tables = DEFAULT_POSTPROCESSING["cells"]["hvit_s"]
+    assert seen == [tables["dense"], tables["dense_tem"], dict(tables["dense_tem"], beta=0.3)]
+    assert "preset" in postprocessing.postprocessing_parameter_names("hvit_s_cells", "dense")
+
+
 def test_multicut_segmentation_reports_slice_progress_to_callbacks(capsys):
     rng = np.random.default_rng(0)
     prediction = rng.random((5, 3, 16, 16)).astype("float32")
@@ -60,6 +89,88 @@ def test_multicut_segmentation_reports_slice_progress_to_callbacks(capsys):
     # The over-segmentation reports one step per slice to the callbacks and not to the terminal.
     assert ["Slice-wise oversegmentation", 3, 3] in stages
     assert "Slice-wise oversegmentation" not in capsys.readouterr().err
+
+
+def _cut_object(shape=(8, 24, 24)):
+    """An object that fills the volume, with its flow pointing out of the volume (its centre lies outside)."""
+    foreground = np.ones(shape, dtype="float32")
+    distances = np.zeros((3, *shape), dtype="float32")
+    distances[2] = 1.0  # The flow is the negated distance: every voxel moves towards x = 0 and leaves the volume.
+    return foreground, distances
+
+
+def _flow_segmentation(foreground, distances, **parameters):
+    prediction = np.concatenate([foreground[None], distances, np.zeros_like(foreground)[None]])
+    return flow_instance_segmentation(
+        prediction, foreground_threshold=0.5, dt=1.0, sigma=1.0, min_size=10, foreground_weight=1.0,
+        spacing=None, boundary_weight=None, boundary_mask_threshold=None, verbose=False, **parameters,
+    )
+
+
+def test_flow_segmentation_keeps_an_object_without_a_seed():
+    foreground, distances = _cut_object()
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6)
+    assert np.unique(seg[seg > 0]).tolist() == [1]
+    assert (seg > 0).all()
+
+
+def test_flow_segmentation_drops_an_object_without_a_seed_when_disabled():
+    foreground, distances = _cut_object()
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6, fill_unseeded=False)
+    assert seg.max() == 0
+
+
+def test_flow_segmentation_seeds_only_the_regions_without_a_seed():
+    # Two separate objects: the left one has a seed at its centre; the right one touches the border at x = 47 and
+    # its flow leaves the volume there, so it has none.
+    shape = (8, 24, 48)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[:, 4:20, 2:20] = 1.0
+    foreground[:, 4:20, 28:48] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    zz, yy, xx = np.meshgrid(*(np.arange(n, dtype="float32") for n in shape), indexing="ij")
+    left = foreground.astype(bool) & (xx < 24)
+    for axis, (grid, centre) in enumerate(zip((zz, yy, xx), (3.5, 11.5, 10.5))):
+        distances[axis][left] = (grid - centre)[left] / 10.0
+    distances[2][foreground.astype(bool) & (xx >= 24)] = -1.0
+    seg = _flow_segmentation(foreground, distances, n_iter=50, density_threshold=50.0)
+    assert len(np.unique(seg[:, 4:20, 2:20])) == 1 and seg[4, 12, 10] > 0
+    assert len(np.unique(seg[:, 4:20, 28:48])) == 1 and seg[4, 12, 37] > 0
+    assert seg[4, 12, 10] != seg[4, 12, 37]
+
+
+def test_flow_segmentation_does_not_fill_an_unseeded_region_inside():
+    # A blob inside the volume whose flow converges nowhere gets no seed and stays background.
+    shape = (8, 24, 24)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[2:6, 8:16, 8:16] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6)
+    assert seg.max() == 0
+
+
+def test_multicut_boundary_map_inverts_and_scales_the_foreground():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    expected = np.array([[1.0, 0.0], [0.5, 1.0]], dtype="float32")
+    for weight in (None, 0):
+        np.testing.assert_allclose(multicut_boundary_map(foreground, None, weight), expected, atol=1e-6)
+
+
+def test_multicut_boundary_map_mixes_in_the_clipped_boundary():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    boundary = np.array([[0.0, 1.5], [0.5, -0.5]], dtype="float32")
+    boundary_map = multicut_boundary_map(foreground, boundary, 0.25)
+    expected = 0.75 * np.array([[1.0, 0.0], [0.5, 1.0]]) + 0.25 * np.array([[0.0, 1.0], [0.5, 0.0]])
+    np.testing.assert_allclose(boundary_map, expected, atol=1e-6)
+    assert boundary_map.dtype == np.float32
+
+
+def test_multicut_boundary_map_rejects_a_missing_or_mismatched_boundary():
+    foreground = np.zeros((4, 4), dtype="float32")
+    with pytest.raises(ValueError, match="needs the predicted boundary"):
+        multicut_boundary_map(foreground, None, 0.5)
+    with pytest.raises(ValueError, match="must have the shape"):
+        multicut_boundary_map(foreground, np.zeros((4, 5), dtype="float32"), 0.5)
 
 
 class _FakeSAM2Model:
@@ -471,6 +582,31 @@ def test_decoder_based_segmenter_gets_a_prediction_store(tmp_path, shape, ndim, 
         assert not os.path.exists(segmenter.save_path)
 
 
+@pytest.mark.parametrize("is_large", [False, True])
+def test_ais_keeps_the_prediction_of_a_small_volume_in_memory(monkeypatch, is_large):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    save_paths = []
+
+    def initialize(image, ndim, save_path, **kwargs):
+        save_paths.append(save_path)
+
+    if is_large:
+        monkeypatch.setattr("micro_sam.v2.postprocessing.MAX_IN_MEMORY_VOXELS", 1)
+    segmenter = InstanceSegmentationWithDecoder(object(), model=object(), device="cpu")
+    segmenter.initialize = initialize
+    monkeypatch.setattr(
+        "micro_sam.v2.automatic_segmentation.postprocess_prediction",
+        lambda segmenter, mode, spatial_shape, **kwargs: np.ones(spatial_shape, dtype="uint32"),
+    )
+    automatic_instance_segmentation(
+        predictor=object(), segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"), ndim=3,
+        device="cpu", verbose=False,
+    )
+    assert len(save_paths) == 1
+    assert (save_paths[0] is not None) == is_large
+
+
 def test_inference_device_intent():
     # The 'devices=None' fallback: default pins to the model device. The front end's auto (None)
     # intent fans out (None); an explicit device/list is used as given.
@@ -497,12 +633,12 @@ def test_automatic_ais_resolves_the_inference_devices(monkeypatch, configured_de
 
     calls = {}
 
-    def fake_predictions(predictor, decoder, input_, ndim, save_path, **kwargs):
+    def fake_predictions(predictor, decoder, input_, ndim, **kwargs):
         calls.update(kwargs)
-        return np.zeros((5, *input_.shape), dtype="float32"), None
+        return np.zeros((5, *input_.shape), dtype="float32")
 
     # The front end passes the device selection on. `initialize` resolves it with the device intent.
-    monkeypatch.setattr("micro_sam.precompute_state.get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr("micro_sam.v2.batched_inference.encode_and_decode", fake_predictions)
     segmenter = InstanceSegmentationWithDecoder(
         object(), model=object(), device="cuda:0", inference_device=configured_device,
     )
@@ -512,6 +648,65 @@ def test_automatic_ais_resolves_the_inference_devices(monkeypatch, configured_de
         device=device, devices=devices,
     )
     assert calls["devices"] == expected
+
+
+def test_a_model_normalizes_with_the_percentiles_of_its_family(tmp_path):
+    """The embeddings and the decoder prediction of a model use the percentiles of its family."""
+    from micro_sam._model_settings import DEFAULT_NORM_PERCENTILES
+    from micro_sam.precompute_state import decoder_prediction_signature
+    from micro_sam.util import _open_embeddings
+    from micro_sam.v2.batched_inference import _volume_normalization_bounds
+    from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
+    from micro_sam.v2.util import (
+        _write_normalization_bounds, default_norm_percentiles, load_normalization_bounds, model_norm_percentiles,
+    )
+
+    assert default_norm_percentiles("hvit_t_cells") == (1.0, 99.5)
+    assert default_norm_percentiles("hvit_s_em_nuclei") == (0.0, 98.0)
+    assert default_norm_percentiles("hvit_s_em_mito") == (2.0, 98.0)
+    # A SAM2 backbone without a family keeps the percentiles of the training.
+    assert default_norm_percentiles("hvit_t") is None
+    assert set(DEFAULT_NORM_PERCENTILES) == set(DEFAULT_POSTPROCESSING)
+
+    def model(name):
+        return types.SimpleNamespace(model_name=name, _hash="h")
+
+    # The model, the image predictor around it and the video predictor give the same percentiles.
+    assert model_norm_percentiles(model("hvit_l_cells")) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model=model("hvit_l_cells"))) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model_type="hvit_s_em_nuclei")) == (0.0, 98.0)
+    assert model_norm_percentiles(model("hvit_t")) is None and model_norm_percentiles(object()) is None
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 4000, size=(64, 64)).astype("uint16")
+    assert np.array_equal(to_image(image), to_image(image, (2, 98)))
+    assert not np.array_equal(to_image(image), to_image(image, (1, 99.5)))
+    assert (to_image(image, (0, 98)) == 0).sum() < (to_image(image) == 0).sum()
+    with pytest.raises(ValueError):
+        to_image(image, (98, 2))
+    volume = rng.integers(0, 4000, size=(4, 64, 64)).astype("uint16")
+    default_bounds = _volume_normalization_bounds(volume)
+    bounds = _volume_normalization_bounds(volume, percentiles=(1, 99.5))
+    assert bounds[0] < default_bounds[0] and bounds[1] > default_bounds[1]
+
+    # Stored results are valid only for their percentiles. The training percentiles keep the old policy.
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (2, 98)) == IMAGE_PREPROCESSING
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (1, 99.5)) == IMAGE_PREPROCESSING + "_p1_99.5"
+    signatures = {
+        name: decoder_prediction_signature(image, model(name), object(), 2)["normalization"]
+        for name in ("hvit_t", "hvit_s_em_mito", "hvit_s_cells", "hvit_s_em_nuclei")
+    }
+    assert signatures["hvit_t"] == signatures["hvit_s_em_mito"] == IMAGE_PREPROCESSING
+    assert len(set(signatures.values())) == 3
+
+    # The bounds of embeddings with the percentiles of the training are not used for a cells model.
+    path = str(tmp_path / "embeddings.zarr")
+    f = _open_embeddings(path, mode="a")
+    f.attrs["normalization"] = VIDEO_PREPROCESSING
+    _write_normalization_bounds(f, default_bounds)
+    assert load_normalization_bounds(path) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_em_mito")) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_cells")) is None
 
 
 def test_automatic_ais_reuses_the_tiling_of_stored_predictions(tmp_path, monkeypatch):

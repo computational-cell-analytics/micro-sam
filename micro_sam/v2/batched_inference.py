@@ -28,7 +28,9 @@ from .transforms.resize import get_preprocess_shape
 from .util import (
     DECODER_OUTPUT_CHANNELS, Devices, autocast, clamp_z_blocking, recommend_batch_size, to_float32, _free_memory_gib,
 )
-from .normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, to_image
+from .normalization import (
+    IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, compute_percentile_bounds, resolve_percentiles, to_image,
+)
 
 
 STOP = object()
@@ -66,6 +68,7 @@ def _normalization_sample_slices(n_slices: int) -> np.ndarray:
 
 def _volume_normalization_bounds(
     input_: np.ndarray, update_progress: Optional[Callable] = None,
+    percentiles: Optional[Tuple[float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Percentile bounds from a sample of z slices spanning the whole volume.
 
@@ -76,7 +79,10 @@ def _volume_normalization_bounds(
     Args:
         input_: The volume.
         update_progress: The callback for the progress. It gets the number of new sampled slices.
+        percentiles: The (lower, upper) percentiles of the model, see `micro_sam.v2.util.model_norm_percentiles`.
+            By default the 2nd and 98th percentile of the training.
     """
+    percentiles = resolve_percentiles(percentiles) or ()
     slices = _normalization_sample_slices(int(input_.shape[0]))
     pixels_per_slice = int(input_.shape[1]) * int(input_.shape[2])
     in_plane_step = int(np.ceil(np.sqrt(pixels_per_slice * len(slices) / NORMALIZATION_SAMPLE_PIXELS)))
@@ -89,9 +95,9 @@ def _volume_normalization_bounds(
             update_progress(1)
     sample = np.stack(sample)
     if sample.ndim == 4:
-        bounds = compute_percentile_bounds(sample, axis=(0, 1, 2))
+        bounds = compute_percentile_bounds(sample, *percentiles, axis=(0, 1, 2))
         return tuple(bound[0] for bound in bounds)
-    return compute_percentile_bounds(sample)
+    return compute_percentile_bounds(sample, *percentiles)
 
 
 class _PipelineAborted(Exception):
@@ -256,7 +262,9 @@ def _prepare_models(
     return models
 
 
-def _release_model_replicas(model_devices: List[Tuple[torch.nn.Module, torch.device]]) -> None:
+def _release_model_replicas(
+    model_devices: List[Tuple[torch.nn.Module, torch.device]], source_model: Optional[torch.nn.Module] = None,
+) -> None:
     """Drop the replicas built by `_prepare_models` and free their GPU memory.
 
     Clearing the list releases only the per-device copies; the caller's own model stays alive
@@ -264,12 +272,17 @@ def _release_model_replicas(model_devices: List[Tuple[torch.nn.Module, torch.dev
 
     Args:
         model_devices: The (model, device) pairs returned by `_prepare_models`. Cleared in place.
+        source_model: The model that `_prepare_models` replicated. If all pairs hold this model, there is no
+            replica to free, so the garbage collection and the clearing of the CUDA cache are skipped. They are a
+            large part of the time for a single image. By default both always run.
     """
     device_types = {device.type for _, device in model_devices}
+    has_replicas = source_model is None or any(model is not source_model for model, _ in model_devices)
     model_devices.clear()
-    gc.collect()
-    if "cuda" in device_types:
-        torch.cuda.empty_cache()
+    if has_replicas:
+        gc.collect()
+        if "cuda" in device_types:
+            torch.cuda.empty_cache()
     # MPS keeps the decoder activations cached otherwise, which pushes the following steps into swap.
     if "mps" in device_types:
         torch.mps.empty_cache()
@@ -702,7 +715,7 @@ class _PredictionTarget:
             yield
         finally:
             self._decoders = {}
-            _release_model_replicas(model_devices)
+            _release_model_replicas(model_devices, source_model=self.decoder)
 
     def limit_write_workers(self, num_write_workers: int, tile_shape: Optional[Sequence[int]] = None) -> int:
         """Use a single writer if parallel writers could overwrite each other in a chunk of the prediction.
@@ -1304,6 +1317,7 @@ def _compute_tiled_2d(
     num_write_workers: int = 2,
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute 2d tile embeddings with batched encoders and queued input / output I/O.
 
@@ -1327,6 +1341,8 @@ def _compute_tiled_2d(
             the same pass as the encoder, and the inner tiles are written to the target.
         mask: An optional boolean foreground mask. The tiles without mask foreground in the tile or its halo
             are not computed: they have no embeddings and their prediction is not written.
+        normalization: A function that normalizes each tile instead of the percentile normalization, see
+            `micro_sam.v2.normalization.apply_normalization`.
 
     Returns:
         The tiled image embeddings. 'features' and 'high_res_feats' are the zarr groups holding the
@@ -1368,10 +1384,16 @@ def _compute_tiled_2d(
         num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
     feature_sizes = predictor._bb_feat_sizes
 
+    from micro_sam.v2.util import model_norm_percentiles
+    norm_percentiles = model_norm_percentiles(predictor)
+
     def load_tile(tile_id):
         # The encoder gets the tile in its full size. Each tile is normalized with its own percentiles.
         outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
-        return _tile_item(np.asarray(input_[outer]), padding, lambda tile: predictor._transforms(to_image(tile)))
+        return _tile_item(
+            np.asarray(input_[outer]), padding,
+            lambda tile: predictor._transforms(to_image(tile, norm_percentiles, normalization)),
+        )
 
     forward = partial(_forward_image_batch, feature_sizes=feature_sizes)
 
@@ -1445,10 +1467,10 @@ def _compute_tiled_2d(
     return embeddings
 
 
-def _prepare_video_frame(raw: np.ndarray, image_size: int, bounds=None) -> torch.Tensor:
+def _prepare_video_frame(raw: np.ndarray, image_size: int, bounds=None, normalization=None) -> torch.Tensor:
     from micro_sam.v2.models._video_predictor import _prepare_frame
 
-    return _prepare_frame(np.asarray(raw), image_size, bounds=bounds)
+    return _prepare_frame(np.asarray(raw), image_size, bounds=bounds, normalization=normalization)
 
 
 def _forward_video_batch(
@@ -1655,6 +1677,7 @@ def _compute_3d(
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute volume embeddings by batching slices and overlapping preprocessing and zarr writes.
 
@@ -1682,6 +1705,8 @@ def _compute_3d(
         mask: An optional boolean foreground mask. Without stored embeddings, the slices or the Z blocks
             without mask foreground in their Z context are not computed. The embeddings need every slice,
             so with stored embeddings the mask has no effect here.
+        normalization: A function that normalizes each slice instead of the percentile normalization, see
+            `micro_sam.v2.normalization.apply_normalization`.
 
     Returns:
         The volume embeddings, with the per-slice 'features', 'pos_enc' and 'fpn' outputs of the
@@ -1733,8 +1758,9 @@ def _compute_3d(
 
     # Computed once over the whole volume, so every slice normalizes against the same statistics
     # instead of each one estimating its own percentiles.
-    if norm_bounds is None:
-        norm_bounds = _volume_normalization_bounds(input_)
+    if norm_bounds is None and normalization is None:
+        from micro_sam.v2.util import model_norm_percentiles
+        norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     in_memory = store and save_path is None
     if in_memory:
@@ -1751,7 +1777,7 @@ def _compute_3d(
     def load_slice(z):
         raw = np.asarray(input_[z])
         return {
-            "tensor": _prepare_video_frame(raw, image_size, bounds=norm_bounds),
+            "tensor": _prepare_video_frame(raw, image_size, bounds=norm_bounds, normalization=normalization),
             "original_size": tuple(int(value) for value in raw.shape[:2]),
         }
 
@@ -1845,6 +1871,7 @@ def _compute_tiled_3d(
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute tile / slice embeddings as one pipelined job stream across all available GPUs.
 
@@ -1876,6 +1903,8 @@ def _compute_tiled_3d(
         mask: An optional boolean foreground mask. The tiles without mask foreground in any slice of the tile
             or its halo are not computed. Without stored embeddings, the slices or the Z blocks of a tile without
             mask foreground in their Z context are also not computed.
+        normalization: A function that normalizes each slice of each tile instead of the percentile normalization, see
+            `micro_sam.v2.normalization.apply_normalization`.
 
     Returns:
         The tiled volume embeddings. 'features', 'pos_enc' and 'fpn' are the zarr groups holding the
@@ -1930,8 +1959,9 @@ def _compute_tiled_3d(
 
     # Computed once over the whole volume, so every tile normalizes against the same statistics
     # instead of each one estimating its own percentiles from its own, smaller crop.
-    if norm_bounds is None:
-        norm_bounds = _volume_normalization_bounds(input_)
+    if norm_bounds is None and normalization is None:
+        from micro_sam.v2.util import model_norm_percentiles
+        norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, tile_ids, devices, in_mask)
     # The streams already hold only the Z blocks in the mask. The pipeline uses the jobs only without streams.
@@ -1955,7 +1985,7 @@ def _compute_tiled_3d(
         outer, padding, _, _ = tiles[tile_id]
         return _tile_item(
             np.asarray(input_[z, outer[0], outer[1]]), padding,
-            lambda tile: _prepare_video_frame(tile, image_size, bounds=norm_bounds),
+            lambda tile: _prepare_video_frame(tile, image_size, bounds=norm_bounds, normalization=normalization),
         )
 
     # The tool creates a tile's datasets from its first slice, so only their creation is serialized. The
@@ -2030,6 +2060,7 @@ def _compute_embeddings(
     target: Optional[_PredictionTarget] = None,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     mask: Optional[np.ndarray] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     **inference_kwargs,
 ) -> Optional[Dict]:
     """Compute the embeddings and / or the decoder prediction for an image or a volume, with or without tiling.
@@ -2051,6 +2082,9 @@ def _compute_embeddings(
         mask: An optional boolean foreground mask. The tiles, slices or Z blocks without mask foreground are not
             computed, see `_compute_tiled_2d`, `_compute_3d` and `_compute_tiled_3d`. An image without tiling and
             without stored embeddings is not computed if the mask is empty.
+        normalization: A function that normalizes each image, tile or slice instead of the percentile
+            normalization, see `micro_sam.v2.normalization.apply_normalization`. Embeddings cannot be stored
+            with it, because their preprocessing tag would not describe them.
         inference_kwargs: The arguments 'batch_size', 'devices', 'num_prefetch_workers' and 'num_write_workers'
             for the batched pipelines. An image without tiling is a single encoder call and does not use them.
 
@@ -2058,6 +2092,9 @@ def _compute_embeddings(
         The embeddings. None if `root` is None.
     """
     from micro_sam.v2.util import _compute_2d
+
+    if normalization is not None and root is not None:
+        raise ValueError("Embeddings cannot be stored with a custom normalization. Pass 'normalization' or 'root'.")
 
     tiled = tile_shape is not None
     if target is not None and _embedding_cache_is_complete(root, save_path, tiled):
@@ -2072,21 +2109,23 @@ def _compute_embeddings(
     if ndim == 2 and not tiled:
         if root is None and mask is not None and not mask.any():
             return None
-        return _compute_2d(input_, predictor, root, save_path, pbar_init, pbar_update, target=target)
+        return _compute_2d(
+            input_, predictor, root, save_path, pbar_init, pbar_update, target=target, normalization=normalization,
+        )
     if ndim == 2:
         return _compute_tiled_2d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, target=target,
-            mask=mask, **inference_kwargs,
+            mask=mask, normalization=normalization, **inference_kwargs,
         )
     if ndim == 3 and not tiled:
         return _compute_3d(
             input_, predictor, root, save_path, lazy_loading, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, mask=mask, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, **inference_kwargs,
         )
     if ndim == 3:
         return _compute_tiled_3d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, mask=mask, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, **inference_kwargs,
         )
     raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
 
@@ -2111,6 +2150,7 @@ def encode_and_decode(
     pbar_update: Optional[Callable] = None,
     slice_wise: bool = False,
     mask: Optional[np.ndarray] = None,
+    normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ):
     """Run the SAM2 image encoder and the segmentation decoder in one pass, without storing embeddings.
 
@@ -2146,6 +2186,11 @@ def encode_and_decode(
         mask: An optional boolean foreground mask with the spatial shape of the input. The foreground of the
             prediction is zero outside of the mask. The tiles, slices or Z blocks without mask foreground
             are not computed and their prediction is zero.
+        normalization: A function that normalizes the input instead of the percentile normalization. It is
+            called for each image, for each tile of a tiled image and for each slice of a volume or of its tiles,
+            with the data as it is read from the input, (Y, X) or (Y, X, C). It returns the data with the same
+            shape in the range from 0 to 1, see `micro_sam.v2.normalization.apply_normalization`.
+            'norm_bounds' is not used with it.
 
     Returns:
         The prediction container. The channels are foreground, three directed distances (z, y, x) and boundaries.
@@ -2173,7 +2218,7 @@ def encode_and_decode(
     try:
         _compute_embeddings(
             input_, predictor, ndim, tile_shape, halo, None, None, False, pbar_init, pbar_update, target=target,
-            norm_bounds=norm_bounds, batch_size=batch_size, devices=devices,
+            norm_bounds=norm_bounds, normalization=normalization, batch_size=batch_size, devices=devices,
             num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers, mask=mask,
         )
     finally:

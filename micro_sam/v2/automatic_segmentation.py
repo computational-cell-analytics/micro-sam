@@ -392,16 +392,21 @@ def automatic_instance_segmentation(
     _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs)
 
     if is_decoder_based:
+        from .postprocessing import default_block_shape
+
         # A tile shape with three entries also sets the Z block. Otherwise the segmenter selects it.
         z_block = z_halo = None
         if ndim == 3 and is_tiled and requested_tile_shape is not None and len(requested_tile_shape) == 3:
             z_block = int(requested_tile_shape[0])
             z_halo = int(requested_halo[0]) if requested_halo is not None and len(requested_halo) == 3 else 0
 
-        # A volume or a tiled image keeps the prediction on disk. A store that the caller did not select
-        # is removed after the call.
+        # A large volume or tiled image keeps the prediction on disk. A store that the caller did not select
+        # is removed after the call. An input that is small enough for the in-memory post-processing also keeps
+        # its prediction in memory, because writing and removing the store takes longer than the decoder.
+        # APG also stores its image embeddings, so it always gets a store.
         store, temporary_store = decoder_prediction_path, None
-        if store is None and (ndim == 3 or tile_shape is not None):
+        in_memory = takes_mode and postprocessing_block_shape is None and default_block_shape(spatial_shape) is None
+        if store is None and (ndim == 3 or tile_shape is not None) and not in_memory:
             store = temporary_store = make_temp_embedding_path()
         try:
             segmenter.initialize(

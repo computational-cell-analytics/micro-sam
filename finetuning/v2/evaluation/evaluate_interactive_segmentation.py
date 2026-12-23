@@ -7,6 +7,7 @@ between the two numbers, which is what makes them comparable.
 The model is prompted iteratively: the first prompt is a box or a point on
 every ground-truth object, and every later iteration adds a correction click derived from the error
 of the previous one. One CSV is written per iteration, so the whole correction curve is reported.
+Each predicted mask is scored against its own ground-truth object, see 'common.write_object_scores'.
 
 There is nothing to tune here. The settings that change the numbers are fixed to the combination the
 model was trained for: the previous mask logits are fed back on every 2d correction click (SAM2 is
@@ -18,13 +19,13 @@ Usage examples:
     python evaluate_interactive_segmentation.py -d livecell -m hvit_b -e <exp> -p point --no-use_masks
     python evaluate_interactive_segmentation.py -d embedseg -m hvit_b -e <exp> -p box
     python evaluate_interactive_segmentation.py -d livecell -m hvit_t -e <exp> --weights pretrained
+    python evaluate_interactive_segmentation.py -d livecell -m hvit_t_cells -e <exp>    # the registry weights
 """
 
 import os
 import uuid
 import shutil
 import argparse
-import warnings
 from itertools import islice
 
 import numpy as np
@@ -33,17 +34,22 @@ import imageio.v3 as imageio
 
 import torch
 
+from micro_sam.util import object_overlaps_path
 from micro_sam.v2.normalization import normalize_raw
+from micro_sam.v2.util import FINETUNED_MODELS
 from micro_sam.v2.evaluation.inference import (
     get_prediction_dir_2d, get_prediction_paths_3d, run_interactive_segmentation_2d, run_interactive_segmentation_3d,
 )
 
 from common import (
-    CLICK_PROTOCOLS, DATA_ROOT, DATASETS_2D, DATASETS_3D, MODEL_TYPES, CHECKPOINT_PATHS,
+    CLICK_PROTOCOLS, DATA_ROOT, INTERACTIVE_MAX_OBJECTS_3D, DATASETS_2D, DATASETS_3D, MODEL_TYPES, CHECKPOINT_PATHS,
     check_data_download, check_experiment_variables, checkpoint_checksum, export_joint_checkpoint, get_joint_checkpoint,
-    interactive_result_name, interactive_run_tag, interactive_sample_ids_3d, load_data, n_samples,
-    run_dataset_evaluation,
+    interactive_result_name, interactive_run_tag, interactive_sample_ids_3d, load_data, load_object_overlaps,
+    n_samples, object_scores_done, registry_weight_paths, write_object_scores,
 )
+
+# The registry models, e.g. 'hvit_t_cells'.
+REGISTRY_MODELS = list(FINETUNED_MODELS)
 
 
 def resolve_weights(weights: str, model_type: str, joint_checkpoint: str, checkpoint=None):
@@ -74,19 +80,6 @@ def resolve_weights(weights: str, model_type: str, joint_checkpoint: str, checkp
     source_checksum = checkpoint_checksum(get_joint_checkpoint(model_type, joint_checkpoint))
     path = export_joint_checkpoint(model_type, joint_checkpoint, source_checksum=source_checksum)[0]
     return path, f"{legacy_tag}_ckpt-{source_checksum}", legacy_tag
-
-
-def completed_result_paths(save_paths, legacy_paths):
-    """Return a complete exact or legacy result set, preferring checksum-qualified results."""
-    if all(os.path.exists(path) for path in save_paths):
-        return save_paths
-    if all(os.path.exists(path) for path in legacy_paths):
-        warnings.warn(
-            f"Using legacy evaluation results in '{os.path.dirname(legacy_paths[0])}'. They have no "
-            "checkpoint checksum, so their weights cannot be verified."
-        )
-        return legacy_paths
-    return None
 
 
 def to_uint8(raw):
@@ -151,15 +144,7 @@ def run_interactive_evaluation_2d(
         ))
         for iteration in range(n_iterations)
     ]
-    legacy_paths = [
-        os.path.join(results_dir, interactive_result_name(
-            dataset_name, legacy_tag, model_type, prompt, iteration,
-            ndim=2, use_masks=use_masks, mask_threshold=mask_threshold, min_size=min_size,
-            click_protocol=click_protocol,
-        ))
-        for iteration in range(n_iterations)
-    ]
-    if completed_result_paths(save_paths, legacy_paths) is not None:
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
@@ -187,7 +172,9 @@ def run_interactive_evaluation_2d(
         missing = [
             path for path in image_paths
             if not all(
-                os.path.exists(os.path.join(prediction_dir, f"iteration{iteration:02d}", os.path.basename(path)))
+                os.path.exists(object_overlaps_path(
+                    os.path.join(prediction_dir, f"iteration{iteration:02d}", os.path.basename(path))
+                ))
                 for iteration in range(n_iterations)
             )
         ]
@@ -218,14 +205,14 @@ def run_interactive_evaluation_2d(
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(predict_image_paths)} image(s).")
         return
 
-    os.makedirs(results_dir, exist_ok=True)
-    for iteration, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        pred_dir = os.path.join(prediction_dir, f"iteration{iteration:02d}")
-        pred_paths = [os.path.join(pred_dir, os.path.basename(path)) for path in image_paths]
-        results = run_dataset_evaluation(gt_paths, pred_paths, dataset_name, save_path)
-        print(f"Iteration {iteration:02d}: {results}")
+    overlaps = [
+        load_object_overlaps([
+            os.path.join(prediction_dir, f"iteration{iteration:02d}", os.path.basename(path))
+            for iteration in range(n_iterations)
+        ])
+        for path in image_paths
+    ]
+    write_object_scores(overlaps, save_paths, sample_ids=[os.path.basename(path)[:-4] for path in image_paths])
 
     shutil.rmtree(prediction_root, ignore_errors=True)
 
@@ -254,14 +241,7 @@ def run_interactive_evaluation_3d(
         ))
         for iteration in range(n_iterations)
     ]
-    legacy_paths = [
-        os.path.join(results_dir, interactive_result_name(
-            dataset_name, legacy_tag, model_type, prompt, iteration, ndim=3, min_size=min_size,
-            click_protocol=click_protocol,
-        ))
-        for iteration in range(n_iterations)
-    ]
-    if completed_result_paths(save_paths, legacy_paths) is not None:
+    if object_scores_done(save_paths):
         print(f"Results already stored at '{results_dir}'.")
         return
 
@@ -274,12 +254,13 @@ def run_interactive_evaluation_3d(
     )
     selected = interactive_sample_ids_3d(dataset_name, data_root, limit)
     sample_ids = selected if shard is None else selected[shard[0]::shard[1]]
+    # The slivers of cut objects are neither prompted nor scored, like in the automatic evaluation.
     samples = load_data(
-        dataset_name, data_root, 3, min_size=min_size, crop_shape=crop_shape, sample_ids=set(sample_ids)
+        dataset_name, data_root, 3, min_size=min_size, crop_shape=crop_shape, sample_ids=set(sample_ids),
+        drop_slivers=True, max_objects=INTERACTIVE_MAX_OBJECTS_3D,
     )
 
-    all_gt, all_valid_rois, missing = [], [], []
-    pred_paths_per_iter = [[] for _ in range(n_iterations)]
+    scored_ids, paths_per_sample, missing = [], [], []
     samples = tqdm(samples, total=len(sample_ids), desc=f"{tag}-3d")
     for sample_id, (raw, labels, valid_roi) in zip(sample_ids, samples):
         if labels.max() == 0:  # Nothing to prompt, and nothing to score.
@@ -291,7 +272,7 @@ def run_interactive_evaluation_3d(
             sample_prediction_dir, prediction_fname, start_with_box, n_iterations
         )[1]
         if score_only:
-            if not all(os.path.exists(path) for path in prediction_paths):
+            if not all(os.path.exists(object_overlaps_path(path)) for path in prediction_paths):
                 missing.append(sample_id)
                 continue
         else:
@@ -307,11 +288,10 @@ def run_interactive_evaluation_3d(
                 n_iterations=n_iterations,
                 correction_margin=correction_margin,
                 click_protocol=click_protocol,
+                valid_roi=valid_roi,
             )
-        all_gt.append(labels)
-        all_valid_rois.append(valid_roi)
-        for iteration, path in enumerate(prediction_paths):
-            pred_paths_per_iter[iteration].append(path)
+        scored_ids.append(sample_id)
+        paths_per_sample.append(prediction_paths)
 
     if shard is not None:
         print(f"Shard {shard[0]}/{shard[1]} finished predicting {len(sample_ids)} sample(s).")
@@ -321,18 +301,7 @@ def run_interactive_evaluation_3d(
             f"{len(missing)} sample(s) of '{dataset_name}' have no predictions yet: {missing}. Run their shards first."
         )
 
-    os.makedirs(results_dir, exist_ok=True)
-    for iteration, save_path in enumerate(save_paths):
-        if os.path.exists(save_path):
-            continue
-        predictions = []
-        for pred_path, valid_roi in zip(pred_paths_per_iter[iteration], all_valid_rois):
-            prediction = imageio.imread(pred_path)
-            if valid_roi is not None:
-                prediction[~valid_roi] = 0
-            predictions.append(prediction)
-        results = run_dataset_evaluation(all_gt, predictions, dataset_name, save_path)
-        print(f"Iteration {iteration:02d}: {results}")
+    write_object_scores([load_object_overlaps(paths) for paths in paths_per_sample], save_paths, scored_ids)
 
 
 def main():
@@ -340,7 +309,11 @@ def main():
     parser.add_argument("-d", "--dataset_name", required=True, choices=sorted(DATASETS_2D + DATASETS_3D))
     parser.add_argument("-i", "--input_path", type=str, default=DATA_ROOT, help="The root the data lives in.")
     parser.add_argument("-e", "--experiment_folder", type=str, required=True)
-    parser.add_argument("-m", "--model_type", type=str, default="hvit_t", choices=MODEL_TYPES)
+    parser.add_argument(
+        "-m", "--model_type", type=str, default="hvit_t", choices=MODEL_TYPES + REGISTRY_MODELS,
+        help="A backbone, or a registry model, e.g. 'hvit_t_cells'. A registry model is prompted with its SAM2 "
+        "weights from the model registry (unless -c is given).",
+    )
     parser.add_argument("-p", "--prompt_choice", type=str, default="box", choices=("box", "point"))
     parser.add_argument("-iter", "--n_iterations", type=int, default=8, help="Iterative prompting rounds.")
     parser.add_argument("-c", "--checkpoint", type=str, default=None, help="Weights instead of the joint export.")
@@ -386,6 +359,13 @@ def main():
     )
     parser.add_argument("--n_samples", type=int, default=None, help="Score only the first N samples, for a check.")
     args = parser.parse_args()
+    if args.model_type in REGISTRY_MODELS:
+        if args.weights == "pretrained":
+            parser.error("A registry model has finetuned weights. Pass its backbone for '--weights pretrained'.")
+        if args.checkpoint is None:
+            args.checkpoint = registry_weight_paths(args.model_type)[0]
+        # The backbone builds the model and names the results, like for weights that are passed with -c.
+        args.model_type = args.model_type[:6]
     check_experiment_variables(args.experiment_folder)
 
     if (args.shard_index is None) != (args.n_shards is None):
