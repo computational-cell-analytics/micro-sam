@@ -204,7 +204,7 @@ def _record_autoseg_state(embeddings, mode, group):
 
 def decoder_prediction_signature(
     input_, sam_model, decoder, ndim, tile_shape=None, halo=None, z_block=None, z_halo=None, norm_bounds=None,
-    data_signature=None,
+    data_signature=None, mask_signature=None,
 ):
     """Get the signature that identifies the decoder predictions for an input.
 
@@ -220,6 +220,7 @@ def decoder_prediction_signature(
         norm_bounds: The percentile bounds for the normalization of a volume.
         data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
             By default it is computed from the input.
+        mask_signature: The signature of the foreground mask, see `micro_sam.util.get_mask_signature`.
 
     Returns:
         The signature as a dictionary that can be stored in Zarr attributes.
@@ -247,6 +248,7 @@ def decoder_prediction_signature(
             IMAGE_PREPROCESSING if ndim == 2 else VIDEO_PREPROCESSING, model_norm_percentiles(sam_model),
         ),
         "normalization_bounds_digest": _normalization_bounds_digest(norm_bounds) if ndim == 3 else None,
+        "mask_signature": mask_signature,
     }
 
 
@@ -414,6 +416,7 @@ def get_decoder_predictions(
     verbose: bool = False,
     pbar_init: Optional[callable] = None,
     pbar_update: Optional[callable] = None,
+    mask: Optional[np.ndarray] = None,
 ):
     """Get the predictions of the segmentation decoder for an input.
 
@@ -457,6 +460,10 @@ def get_decoder_predictions(
         verbose: Whether to show a progress bar.
         pbar_init: Callback to initialize an external progress bar.
         pbar_update: Callback to update an external progress bar.
+        mask: An optional boolean foreground mask with the spatial shape of the input. The foreground of the
+            predictions is zero outside of the mask. The tiles, slices or Z blocks without mask foreground
+            are not computed, see `micro_sam.v2.batched_inference.encode_and_decode`. Stored predictions
+            are valid only for the same mask.
 
     Returns:
         The predictions with shape (5, [Z,] Y, X): an on-disk array that is not loaded, or a numpy array
@@ -494,6 +501,7 @@ def get_decoder_predictions(
     signature = decoder_prediction_signature(
         input_, sam_model, decoder, ndim, tile_shape=tile_shape, halo=halo, norm_bounds=norm_bounds,
         data_signature=data_signature if save_path is not None else "",
+        mask_signature=util.get_mask_signature(mask) if save_path is not None else None,
     )
     expected = dict(signature)
     uses_z_block = ndim == 3 and not slice_wise
@@ -533,7 +541,7 @@ def get_decoder_predictions(
     inference_kwargs = dict(
         ndim=ndim, norm_bounds=norm_bounds if ndim == 3 else None, batch_size=batch_size, devices=devices,
         num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers, verbose=verbose,
-        pbar_init=pbar_init, pbar_update=pbar_update,
+        pbar_init=pbar_init, pbar_update=pbar_update, mask=mask,
     )
 
     def target(containers):

@@ -22,7 +22,7 @@ from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING,
 from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
 from micro_sam.util import (
     get_device, get_model_cache_directory, _open_embeddings,
-    _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY,
+    _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY, get_mask_signature,
 )
 
 # 'SAM2Transforms' calls 'torch.jit.script', which torch 2.16 removed.
@@ -1086,11 +1086,13 @@ def load_normalization_bounds(
     return bounds if _normalization_bounds_digest(bounds) == attrs.get("normalization_bounds_digest") else None
 
 
-def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, preprocessing, norm_bounds=None):
+def _check_saved_embeddings(
+    input_, predictor, f, save_path, tile_shape, halo, preprocessing, norm_bounds=None, mask_signature=None,
+):
     """Validate saved embeddings against the requested configuration.
 
     Returns True if the saved embeddings are stale and should be recomputed (the model, tiling,
-    preprocessing or normalization bounds changed), False if they can be loaded. Raises if they
+    preprocessing, normalization bounds or mask changed), False if they can be loaded. Raises if they
     belong to different image data (data signature mismatch). Another precision only leads to a
     warning, so embeddings can move between devices. `preprocessing` is the policy expected
     for the current path (2d image or 3d / video, see `micro_sam.v2.normalization`).
@@ -1142,6 +1144,8 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, p
             continue
         # Model, tiling or normalization changed: the saved embeddings are stale and must be recomputed.
         stale = True
+    # Tiled embeddings with a mask leave out the tiles outside of it, so they are only valid for the same mask.
+    stale = stale or f.attrs.get("mask_signature") != mask_signature
 
     if not stale:
         warn_about_precision(save_path, f.attrs.get("precision"), precision_name(_predictor_device(predictor)))
@@ -1205,7 +1209,7 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=
             with _capture_encoder_output(predictor.model) as captured:
                 encode_image(predictor, to_image(input_, norm_percentiles, normalization))
             prediction = target.decode(device, captured["levels"], captured["image"], predictor._orig_hw[0])
-        target.prediction[:] = prediction[0]
+        target.write((), prediction[0])
     features = predictor.get_image_embedding().cpu().numpy()
     high_res_features = predictor._features.get("high_res_feats")
     original_size = predictor._orig_hw
@@ -1272,6 +1276,7 @@ def precompute_image_embeddings(
     z_halo: Optional[int] = None,
     slice_wise: bool = False,
     decode_cached: bool = True,
+    mask: Optional[np.ndarray] = None,
 ):
     """Compute the image embeddings (output of the encoder) for the input.
 
@@ -1322,6 +1327,10 @@ def precompute_image_embeddings(
         decode_cached: Whether the encoder runs again for the decoder prediction if the embeddings are loaded
             from `save_path`. If False, the function then only loads the embeddings and leaves `prediction`
             unchanged. A function that is passed as `prediction` is not called.
+        mask: An optional boolean foreground mask with the spatial shape of the input. Tiled embeddings are not
+            computed for the tiles without mask foreground in the tile or its halo (for a volume: in any slice).
+            The foreground of the decoder prediction is zero outside of the mask.
+            Stored embeddings that were computed with another mask are computed again.
 
     Returns:
         An `ImageEmbeddings` resource. Call `close()` when finished or use it as a context manager.
@@ -1339,6 +1348,8 @@ def precompute_image_embeddings(
             )
     in_plane_tile_shape = tile_shape[-2:] if ndim == 3 and tile_shape is not None else tile_shape
     in_plane_halo = halo[-2:] if ndim == 3 and halo is not None else halo
+    # Only tiled embeddings leave out the parts outside of the mask.
+    mask_signature = None if (mask is None or tile_shape is None) else get_mask_signature(mask)
     preprocessing = IMAGE_PREPROCESSING if ndim == 2 else VIDEO_PREPROCESSING
     if ndim == 2:
         configure_image_predictor(predictor)
@@ -1364,9 +1375,11 @@ def precompute_image_embeddings(
         f = _open_embeddings(save_path, mode="a")
         if _check_saved_embeddings(
             input_, predictor, f, save_path, in_plane_tile_shape, in_plane_halo, preprocessing, norm_bounds,
+            mask_signature,
         ):
             warnings.warn(
-                f"The saved embeddings at '{save_path}' do not match the current model, tiling or normalization. "
+                f"The saved embeddings at '{save_path}' do not match the current model, tiling, normalization "
+                "or mask. "
                 "They will be overwritten and computed again."
             )
             # Close the old handle before truncating the store.
@@ -1383,6 +1396,7 @@ def precompute_image_embeddings(
         f.attrs["normalization"] = preprocessing_tag(preprocessing, model_norm_percentiles(predictor))
         if ndim == 3:
             _write_normalization_bounds(f, norm_bounds)
+        f.attrs["mask_signature"] = mask_signature
 
     from micro_sam.util import handle_pbar
     from micro_sam.v2.batched_inference import _compute_embeddings, _embedding_cache_is_complete, _PredictionTarget
@@ -1401,14 +1415,14 @@ def precompute_image_embeddings(
             prediction = prediction()
         image_size = int(getattr(predictor, "model", predictor).image_size)
         target = _PredictionTarget(
-            decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
+            decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise, mask=mask,
         )
 
     resource = ImageEmbeddings({}, store=f, temporary_path=temporary_path, path=save_path)
     embeddings = _compute_embeddings(
         input_, predictor, ndim, in_plane_tile_shape, in_plane_halo, f, save_path, lazy_loading,
         pbar_init, pbar_update, target=target, norm_bounds=norm_bounds, batch_size=batch_size, devices=devices,
-        num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+        num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers, mask=mask,
     )
 
     pbar_close()

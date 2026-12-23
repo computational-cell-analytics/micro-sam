@@ -44,7 +44,7 @@ def test_cleanup(tmp_path, monkeypatch, retain, layout):
         caches["automatic"].mkdir(exist_ok=True)
         caches["interactive"].mkdir(exist_ok=True)
         if not results.exists():
-            results.write_text("score\n0.75\n")
+            results.write_text("score\n0.75\n", newline="\n")
 
     monkeypatch.setattr(benchmark.datasets.livecell, "get_livecell_data", download)
     monkeypatch.setattr(benchmark, "_extract_slices_from_dataset", extract)

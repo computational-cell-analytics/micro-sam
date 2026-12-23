@@ -1,6 +1,5 @@
 import os
 import warnings
-from glob import glob
 from pathlib import Path
 from functools import partial
 from typing import Dict, List, Optional, Union, Tuple, Literal
@@ -199,7 +198,9 @@ def automatic_instance_segmentation(
             or a container file (e.g. hdf5 or zarr).
         output_path: The output path where the instance segmentations will be saved.
         embedding_path: The path where the embeddings are cached already / will be saved.
-        mask_path: The path to an optional foreground mask. Areas outside of the foreground will not be processed.
+        mask_path: The path to an optional foreground mask, or the mask as an array. It must have the spatial shape
+            of the input, except for singleton axes. The segmentation is zero outside of the mask.
+            Tiled segmentation does not process the tiles that have no mask foreground in the tile or its halo.
         key: The key to the input file. This is needed for container files (eg. hdf5 or zarr)
             or to load several images as 3d volume. Provide a glob patterm, eg. "*.tif", for this case.
         mask_key: The key to the (optional) foreground mask.
@@ -232,11 +233,10 @@ def automatic_instance_segmentation(
 
     ndim = image_data.ndim if ndim is None else ndim
 
-    # Load the mask defining foreground if it was given.
-    if mask_path is None:
-        mask = None
-    else:
-        mask = util.load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    spatial_shape = image_data.shape[:-1] if image_data.ndim == ndim + 1 else image_data.shape
+    mask = util.load_mask(mask_path, spatial_shape, mask_key=mask_key)
+    if mask is not None and generate_kwargs.get("output_mode", "instance_segmentation") != "instance_segmentation":
+        raise ValueError("A mask is only supported for output_mode='instance_segmentation'.")
 
     if ndim == 2:
         if (image_data.ndim != 2) and (image_data.ndim != 3 or image_data.shape[-1] != 3):
@@ -255,7 +255,8 @@ def automatic_instance_segmentation(
             mask=mask,
         )
         initialize_kwargs = dict(image=image_data, image_embeddings=image_embeddings, verbose=verbose)
-        if mask is not None:
+        # Only the tiled segmenters skip the tiles outside of the mask.
+        if mask is not None and tile_shape is not None:
             initialize_kwargs["mask"] = mask
 
         # If we run AIS with tiling then we use the same tile shape for the watershed postprocessing.
@@ -268,12 +269,11 @@ def automatic_instance_segmentation(
 
         segmenter.initialize(**initialize_kwargs)
         instances = segmenter.generate(**generate_kwargs)
+        instances = util.apply_mask(instances, mask)
 
     else:
         if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
             raise ValueError(f"The inputs does not match the shape expectation of 3d inputs: {image_data.shape}")
-        if mask is not None:
-            raise NotImplementedError
 
         instances, image_embeddings = automatic_3d_segmentation(
             volume=image_data,
@@ -285,6 +285,7 @@ def automatic_instance_segmentation(
             verbose=verbose,
             return_embeddings=True,
             batch_size=batch_size,
+            mask=mask,
             **generate_kwargs
         )
 
@@ -329,23 +330,6 @@ def automatic_instance_segmentation(
         return instances, image_embeddings
     else:
         return instances
-
-
-def _get_inputs_from_paths(paths, pattern):
-    "Function to get all filepaths in a directory."
-
-    if isinstance(paths, str):
-        paths = [paths]
-
-    fpaths = []
-    for path in paths:
-        if os.path.isfile(path):  # It is just one filepath.
-            fpaths.append(path)
-        else:  # A directory: match files with the pattern, defaulting to all files if none is given.
-            hits = glob(os.path.join(path, pattern if pattern is not None else "*"))
-            fpaths.extend(p for p in hits if os.path.isfile(p))
-
-    return fpaths
 
 
 def main(argv=None):
@@ -394,6 +378,14 @@ def main(argv=None):
         help="The key for opening data with elf.io.open_file. This is the internal path for a hdf5 or zarr container, "
         "for an image stack it is a wild-card, e.g. '*.png' and for mrc it is 'data'."
     )
+    parser.add_argument(
+        "--mask_path", default=None, type=str, nargs="+",
+        help="The filepath(s) to optional foreground masks, one per input. The segmentation is zero outside of the "
+        "mask. Tiled segmentation does not process the tiles without mask foreground. Folders and '--mask_pattern' "
+        "work as for '--input_path'."
+    )
+    parser.add_argument("--mask_key", default=None, type=str, help="The key for opening the masks.")
+    parser.add_argument("--mask_pattern", type=str, help="Pattern / wildcard for selecting masks in a folder.")
     parser.add_argument(
         "-m", "--model_type", default=util.DEFAULT_SAM1_MODEL, type=str,
         help=f"The segment anything model that will be used, one of {available_models}."
@@ -492,8 +484,11 @@ def main(argv=None):
 
     # Get the filepaths to input images (and other paths to store stuff, eg. segmentations and embeddings)
     # Check whether the inputs are as expected, otherwise assort them.
-    input_paths = _get_inputs_from_paths(args.input_path, args.pattern)
+    input_paths = util._get_inputs_from_paths(args.input_path, args.pattern)
     assert len(input_paths) > 0, "'micro-sam' could not extract any image data internally."
+    if args.mask_path is not None and args.tracking:
+        raise ValueError("Automatic tracking does not support a mask.")
+    mask_paths = util._get_mask_paths(input_paths, args.mask_path, args.mask_pattern)
 
     output_path = args.output_path
     embedding_path = args.embedding_path
@@ -504,7 +499,10 @@ def main(argv=None):
     )
 
     # Run automatic segmentation per image.
-    for input_path in tqdm(input_paths, desc="Run automatic " + ("tracking" if args.tracking else "segmentation")):
+    for input_path, mask_path in tqdm(
+        zip(input_paths, mask_paths), total=len(input_paths),
+        desc="Run automatic " + ("tracking" if args.tracking else "segmentation"),
+    ):
         if has_one_input:  # When we have only one image / volume.
             _embedding_fpath = embedding_path  # Either folder or zarr file, would work for both.
 
@@ -557,5 +555,6 @@ def main(argv=None):
             annotate=args.annotate,
             verbose=args.verbose,
             batch_size=args.batch_size,
+            **({} if mask_path is None else {"mask_path": mask_path, "mask_key": args.mask_key}),
             **generate_kwargs,
         )

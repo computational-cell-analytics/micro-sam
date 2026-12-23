@@ -141,14 +141,18 @@ def test_tiled_amg_measures_the_objects_inside_of_the_image():
 
 def test_ais_get_set_state_roundtrip():
     prediction = np.random.RandomState(0).rand(5, 16, 16).astype("float32")
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[:8] = True
     segmenter = InstanceSegmentationWithDecoder(None)
     segmenter._prediction = prediction
+    segmenter._mask = mask
     segmenter._is_initialized = True
 
     restored = InstanceSegmentationWithDecoder(None)
     restored.set_state(segmenter.get_state())
     assert restored._is_initialized
     assert np.array_equal(restored._prediction, prediction)
+    assert restored._mask is mask
 
 
 def test_decoder_predictions_are_stored_in_the_embedding_zarr(tmp_path):

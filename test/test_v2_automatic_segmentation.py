@@ -879,6 +879,41 @@ def test_inference_tiling_can_be_turned_off():
     assert calls["tile_shape"] is None
 
 
+def test_inference_forwards_the_mask(tmp_path):
+    import imageio.v3 as imageio
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    calls = {}
+    shape = (64, 64)
+    segmenter = get_instance_segmentation_generator(decoder=object(), segmentation_mode="ais")
+    segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(kwargs)
+    segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
+    mask = np.zeros((1, *shape), dtype="uint8")
+    mask[0, :10] = 255
+    mask_path = tmp_path / "mask.tif"
+    imageio.imwrite(mask_path, mask)
+
+    automatic_instance_segmentation(
+        predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+        mask_path=mask_path,
+    )
+    assert calls["mask"].dtype == bool
+    np.testing.assert_array_equal(calls["mask"], mask[0] > 0)
+
+    with pytest.raises(ValueError, match="does not match"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+            mask_path=np.ones((32, 32), dtype=bool),
+        )
+
+
+def test_amg_does_not_run_for_an_empty_mask():
+    segmenter = AutomaticMaskGenerationSegmenter.__new__(AutomaticMaskGenerationSegmenter)
+    segmenter._mask_generator = types.SimpleNamespace(predictor=None)
+    segmenter.initialize(np.zeros((16, 16), dtype="uint8"), mask=np.zeros((16, 16), dtype=bool))
+    np.testing.assert_array_equal(segmenter.generate(), 0)
+
+
 def test_factory_invalid_and_missing_args():
     with pytest.raises(ValueError):
         get_instance_segmentation_generator(decoder=object(), segmentation_mode="bogus")

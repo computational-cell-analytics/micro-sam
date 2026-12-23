@@ -147,6 +147,31 @@ class TestVolumeNormalization(unittest.TestCase):
         np.testing.assert_array_equal(cached, first)
         self.assertFalse(np.array_equal(changed, first))
 
+    def test_tiled_embeddings_skip_the_tiles_outside_of_the_mask(self):
+        from micro_sam.v2.util import precompute_image_embeddings
+
+        predictor = FakeVideoBackbone()
+        predictor.image_size = 8
+        predictor.model_type = predictor.model_name = "hvit_t"
+        predictor.device = "cpu"
+        volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
+        mask = np.zeros(volume.shape, dtype=bool)
+        mask[1, :4, :4] = True
+        kwargs = dict(ndim=3, tile_shape=(2, 8, 8), halo=(0, 0, 0), batch_size=2, verbose=False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kwargs["save_path"] = os.path.join(tmpdir, "embeddings.zarr")
+            with precompute_image_embeddings(predictor, volume, mask=mask, **kwargs) as embeddings:
+                self.assertEqual(sorted(embeddings["features"].keys()), ["0"])
+            calls = predictor.forward_calls
+            precompute_image_embeddings(predictor, volume, mask=mask, **kwargs).close()
+            self.assertEqual(predictor.forward_calls, calls)
+
+            # Embeddings with a mask lack tiles, so they are computed again without the mask.
+            with self.assertWarnsRegex(UserWarning, "do not match"):
+                with precompute_image_embeddings(predictor, volume, **kwargs) as embeddings:
+                    self.assertEqual(sorted(embeddings["features"].keys()), ["0", "1", "2", "3"])
+
 
 class TestSharedPositionalEncoding(unittest.TestCase):
     """The encodings are shape-determined, so only one copy is computed, stored and read back."""
@@ -495,6 +520,22 @@ class TestPredictionTarget(unittest.TestCase):
             depths.clear()
             target.decode_z_block(torch.device("cpu"), [image], image, (4, 4), begin, end, max_slices)
             self.assertLessEqual(max(depths), 5)
+
+    def test_mask_zeroes_the_foreground_and_skips_z_blocks(self):
+        mask = np.zeros((4, 4), dtype=bool)
+        mask[:2] = True
+        target = batched_inference._PredictionTarget(None, np.zeros((5, 4, 4), dtype="float32"), 1024, mask=mask)
+        target.write((slice(None), slice(2, 4)), np.ones((5, 4, 2), dtype="float32"))
+        np.testing.assert_array_equal(target.prediction[0, :, 2:], mask[:, 2:])
+        np.testing.assert_array_equal(target.prediction[1:, :, 2:], 1)
+
+        # Only tile 0 has mask foreground, in the Z context of the Z blocks [0, 2) and [2, 4): the context of
+        # a block reaches one slice beyond it.
+        streams = batched_inference._z_streams(
+            10, 2, 1, [0, 1], 1, in_mask=lambda tile_id, context_begin, context_end: tile_id == 0 and context_begin < 3,
+        )
+        streams = [(s.tile_id, s.begin, s.end, s.context_begin, s.context_end) for s in streams]
+        self.assertEqual(streams, [(0, 0, 4, 0, 5)])
 
     def test_decoder_raises_other_errors(self):
         target = batched_inference._PredictionTarget(None, None, 1024, z_block=4, z_halo=1)

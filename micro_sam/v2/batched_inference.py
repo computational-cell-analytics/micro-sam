@@ -23,7 +23,7 @@ import numpy as np
 
 import torch
 
-from micro_sam.util import _create_dataset_without_data
+from micro_sam.util import _create_dataset_without_data, get_blocks_in_mask
 from .transforms.resize import get_preprocess_shape
 from .util import (
     DECODER_OUTPUT_CHANNELS, Devices, autocast, clamp_z_blocking, recommend_batch_size, to_float32, _free_memory_gib,
@@ -670,6 +670,8 @@ class _PredictionTarget:
         z_halo: The number of context slices on each side of a Z block.
         slice_wise: Whether the decoder processes each slice of a volume on its own, without Z context.
             Only the slices in `prediction` are decoded.
+        mask: An optional boolean foreground mask with the spatial shape of the prediction.
+            The foreground of the prediction is zero outside of the mask.
     """
 
     def __init__(
@@ -680,6 +682,7 @@ class _PredictionTarget:
         z_block: Optional[int] = None,
         z_halo: Optional[int] = None,
         slice_wise: bool = False,
+        mask: Optional[np.ndarray] = None,
     ) -> None:
         if slice_wise and (z_block is not None or z_halo is not None):
             raise ValueError("The slice-wise prediction has no Z block and no Z halo.")
@@ -689,7 +692,19 @@ class _PredictionTarget:
         self.z_block = z_block
         self.z_halo = z_halo
         self.slice_wise = slice_wise
+        self.mask = mask
         self._decoders = {}
+
+    def write(self, index: Tuple[slice, ...], values: np.ndarray, z: Optional[int] = None) -> None:
+        """Write a prediction (5, ...) to the spatial `index` of the prediction, or of slice `z` if it is slice-wise.
+
+        The function sets the foreground in `values` to zero outside of the mask.
+        """
+        container = self.prediction if z is None else self.prediction[z]
+        if self.mask is not None:
+            mask = self.mask if z is None else self.mask[z]
+            values[0][~mask[tuple(index)]] = 0
+        container[(slice(None),) + tuple(index)] = values
 
     @contextlib.contextmanager
     def on_devices(self, devices: Sequence[torch.device]):
@@ -979,20 +994,47 @@ class _Stream:
     context_end: int
 
 
-def _z_streams(n_slices: int, z_block: int, z_halo: int, n_tiles: int, n_devices: int) -> List[_Stream]:
+def _z_streams(
+    n_slices: int,
+    z_block: int,
+    z_halo: int,
+    tile_ids: Sequence[int],
+    n_devices: int,
+    in_mask: Optional[Callable[[int, int, int], bool]] = None,
+) -> List[_Stream]:
     """Split a volume into streams, so that each device has at least one stream if possible.
 
     Each tile has the same Z ranges. A range starts at a multiple of the Z block,
     so the Z blocks do not depend on the number of devices.
+    With `in_mask`, a stream holds only the Z blocks for which `in_mask(tile_id, context_begin, context_end)`
+    is True, so that the encoder and the decoder do not run for the other Z blocks.
     """
     n_blocks = math.ceil(n_slices / z_block)
-    n_ranges = max(1, min(math.ceil(n_devices / n_tiles), n_blocks))
+    n_ranges = max(1, min(math.ceil(n_devices / max(len(tile_ids), 1)), n_blocks))
     bounds = [(index * n_blocks) // n_ranges * z_block for index in range(n_ranges + 1)]
+
+    def stream(tile_id, begin, end):
+        return _Stream(tile_id, begin, end, max(0, begin - z_halo), min(n_slices, end + z_halo))
+
     streams = []
     for begin, end in zip(bounds[:-1], bounds[1:]):
         end = min(end, n_slices)
-        for tile_id in range(n_tiles):
-            streams.append(_Stream(tile_id, begin, end, max(0, begin - z_halo), min(n_slices, end + z_halo)))
+        for tile_id in tile_ids:
+            if in_mask is None:
+                streams.append(stream(tile_id, begin, end))
+                continue
+            # Merge the consecutive Z blocks in the mask into one stream.
+            run_begin = None
+            for block_begin in range(begin, end, z_block):
+                block_end = min(block_begin + z_block, end)
+                if in_mask(tile_id, max(0, block_begin - z_halo), min(n_slices, block_end + z_halo)):
+                    run_begin = block_begin if run_begin is None else run_begin
+                    continue
+                if run_begin is not None:
+                    streams.append(stream(tile_id, run_begin, block_begin))
+                    run_begin = None
+            if run_begin is not None:
+                streams.append(stream(tile_id, run_begin, end))
     return streams
 
 
@@ -1274,6 +1316,7 @@ def _compute_tiled_2d(
     num_prefetch_workers: int = 4,
     num_write_workers: int = 2,
     target: Optional[_PredictionTarget] = None,
+    mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute 2d tile embeddings with batched encoders and queued input / output I/O.
@@ -1296,6 +1339,8 @@ def _compute_tiled_2d(
         num_write_workers: The number of threads used to write embedding tiles.
         target: The target for the prediction of the segmentation decoder. The decoder runs on each tile in
             the same pass as the encoder, and the inner tiles are written to the target.
+        mask: An optional boolean foreground mask. The tiles without mask foreground in the tile or its halo
+            are not computed: they have no embeddings and their prediction is not written.
         normalization: A function that normalizes each tile instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
 
@@ -1322,18 +1367,18 @@ def _compute_tiled_2d(
         _clear_group(high_res_group)
 
     tiling = Blocking([0, 0], list(input_.shape[:2]), list(tile_shape))
-    n_tiles = tiling.number_of_blocks
+    tile_ids = list(range(tiling.number_of_blocks)) if mask is None else get_blocks_in_mask(mask, tiling, halo)
     if store:
         features.attrs["shape"] = list(input_.shape[:2])
         features.attrs["tile_shape"] = list(tile_shape)
         features.attrs["halo"] = list(halo)
         features.attrs["complete"] = False
 
-    pbar_init(n_tiles, "Compute Image Embeddings 2D tiled" if store else "Predict tiles")
+    pbar_init(len(tile_ids), "Compute Image Embeddings 2D tiled" if store else "Predict tiles")
     # The decoder runs in the same pass, so the encoder leaves its memory free.
     reserved_gib = 0.0 if target is None else _decoder_reservation_gib(MAX_DECODER_IMAGES)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
-        predictor, n_tiles, batch_size, devices, reserved_gib=reserved_gib,
+        predictor, len(tile_ids), batch_size, devices, reserved_gib=reserved_gib,
     )
     if target is not None:
         num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
@@ -1391,14 +1436,14 @@ def _compute_tiled_2d(
             write_embeddings(tile_id, result)
         if target is not None:
             _, _, inner, local = padded_tile(tiling, tile_shape, halo, tile_id)
-            target.prediction[(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
+            target.write(inner, result["prediction"][(slice(None),) + local])
 
     try:
         with contextlib.ExitStack() as stack:
             if target is not None:
                 stack.enter_context(target.on_devices([device for _, device in model_devices]))
             _run_batched_pipeline(
-                jobs=range(n_tiles),
+                jobs=tile_ids,
                 model_devices=model_devices,
                 batch_sizes=batch_sizes,
                 load_fn=load_tile,
@@ -1508,12 +1553,17 @@ def _load_feature_levels(group, lazy_loading: bool) -> List:
 
 
 def _prepare_volume_decoding(
-    predictor, target: Optional[_PredictionTarget], n_slices: int, n_tiles: int, devices: Devices,
+    predictor,
+    target: Optional[_PredictionTarget],
+    n_slices: int,
+    tile_ids: Sequence[int],
+    devices: Devices,
+    in_mask: Optional[Callable[[int, int, int], bool]] = None,
 ) -> Tuple[Devices, Optional[List[_Stream]], float]:
     """Prepare the decoding for a volume: the devices, the streams and the memory of the decoder.
 
     For a target with Z blocks, the function sets the Z blocking of the target and splits the volume
-    into streams. Without a target and for a slice-wise target there are no streams.
+    into streams, see `_z_streams` for `in_mask`. Without a target and for a slice-wise target there are no streams.
 
     Returns:
         The devices for the inference.
@@ -1529,7 +1579,7 @@ def _prepare_volume_decoding(
     target.z_block, target.z_halo = resolve_z_blocking(
         model, n_slices, target.z_block, target.z_halo, resolved_devices,
     )
-    streams = _z_streams(n_slices, target.z_block, target.z_halo, n_tiles, len(resolved_devices))
+    streams = _z_streams(n_slices, target.z_block, target.z_halo, tile_ids, len(resolved_devices), in_mask)
     reserved_gib = _decoder_reservation_gib(min(n_slices, target.z_block + 2 * target.z_halo))
     return resolved_devices, streams, reserved_gib
 
@@ -1626,6 +1676,7 @@ def _compute_3d(
     num_write_workers: int = 2,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     target: Optional[_PredictionTarget] = None,
+    mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute volume embeddings by batching slices and overlapping preprocessing and zarr writes.
@@ -1651,6 +1702,9 @@ def _compute_3d(
             caller's own tiling/blocking of it, e.g. `TiledAutomaticPromptGenerator`'s per-block calls.
         target: The target for the prediction of the segmentation decoder. The decoder runs on Z blocks in
             the same pass as the encoder, see `_run_stream_pipeline`.
+        mask: An optional boolean foreground mask. Without stored embeddings, the slices or the Z blocks
+            without mask foreground in their Z context are not computed. The embeddings need every slice,
+            so with stored embeddings the mask has no effect here.
         normalization: A function that normalizes each slice instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
 
@@ -1679,14 +1733,27 @@ def _compute_3d(
     n_slices = int(input_.shape[0])
     image_size = int(predictor.image_size)
     slice_wise = target is not None and target.slice_wise
-    jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
-    pbar_init(len(jobs), "Compute Image Embeddings 3D" if store else "Predict volume")
+    # The stored embeddings need every slice, so then the mask has no effect here.
+    skip_slices = mask is not None and not store
+    in_mask = None
+    if skip_slices:
+        def z_range_in_mask(tile_id, z_begin, z_end):
+            return bool(mask[z_begin:z_end].any())
+        in_mask = z_range_in_mask
 
-    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, 1, devices)
+    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, [0], devices, in_mask)
+    # The streams already hold only the Z blocks in the mask. The pipeline uses the jobs only without streams.
+    jobs = []
+    if streams is None:
+        jobs = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
+        if skip_slices:
+            jobs = [z for z in jobs if mask[z].any()]
+    n_jobs = len(jobs) if streams is None else sum(stream.end - stream.begin for stream in streams)
+    pbar_init(n_jobs, "Compute Image Embeddings 3D" if store else "Predict volume")
     if target is not None:
         num_write_workers = target.limit_write_workers(num_write_workers)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
-        predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
+        predictor, n_jobs, batch_size, devices, reserved_gib=reserved_gib,
     )
 
     # Computed once over the whole volume, so every slice normalizes against the same statistics
@@ -1743,10 +1810,10 @@ def _compute_3d(
             dataset[z] = value
 
     def write_prediction(stream, z_begin, z_end, prediction):
-        target.prediction[:, z_begin:z_end] = prediction
+        target.write((slice(z_begin, z_end),), prediction)
 
     def write_slice_prediction(z, result):
-        target.prediction[z][:] = result["prediction"]
+        target.write((), result["prediction"], z=z)
 
     try:
         _run_volume_pipeline(
@@ -1803,6 +1870,7 @@ def _compute_tiled_3d(
     num_write_workers: int = 2,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     target: Optional[_PredictionTarget] = None,
+    mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> Optional[Dict]:
     """Compute tile / slice embeddings as one pipelined job stream across all available GPUs.
@@ -1832,6 +1900,9 @@ def _compute_tiled_3d(
         target: The target for the prediction of the segmentation decoder. The decoder runs on the Z blocks of
             each tile in the same pass as the encoder, see `_run_stream_pipeline`. The slices of a tile are
             then encoded in Z order and not as separate jobs.
+        mask: An optional boolean foreground mask. The tiles without mask foreground in any slice of the tile
+            or its halo are not computed. Without stored embeddings, the slices or the Z blocks of a tile without
+            mask foreground in their Z context are also not computed.
         normalization: A function that normalizes each slice of each tile instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
 
@@ -1864,22 +1935,27 @@ def _compute_tiled_3d(
         _clear_group(fpn_group)
 
     tiling = Blocking([0, 0], list(input_.shape[1:3]), list(tile_shape))
-    n_tiles = tiling.number_of_blocks
     n_slices = int(input_.shape[0])
     image_size = int(predictor.image_size)
     slice_wise = target is not None and target.slice_wise
     slices = target.slices(n_slices, with_embeddings=store) if slice_wise else range(n_slices)
-    jobs = [(tile_id, z) for tile_id in range(n_tiles) for z in slices]
+    # The encoder gets each tile in its full size, see `padded_tile`.
+    tiles = {tile_id: padded_tile(tiling, tile_shape, halo, tile_id) for tile_id in range(tiling.number_of_blocks)}
+
+    tile_ids = list(tiles) if mask is None else get_blocks_in_mask(mask, tiling, halo, prefix=(slice(None),))
+    # The stored embeddings of a tile hold every slice, so then the mask selects only the tiles.
+    skip_slices = mask is not None and not store
+    in_mask = None
+    if skip_slices:
+        def z_range_in_mask(tile_id, z_begin, z_end):
+            return bool(mask[(slice(z_begin, z_end),) + tiles[tile_id][0]].any())
+        in_mask = z_range_in_mask
 
     if store:
         features.attrs["shape"] = list(input_.shape[:3])
         features.attrs["tile_shape"] = list(tile_shape)
         features.attrs["halo"] = list(halo)
         features.attrs["complete"] = False
-    pbar_init(len(jobs), "Compute Image Embeddings 3D tiled" if store else "Predict volume tiles")
-
-    # The encoder gets each tile in its full size, see `padded_tile`.
-    tiles = {tile_id: padded_tile(tiling, tile_shape, halo, tile_id) for tile_id in range(n_tiles)}
 
     # Computed once over the whole volume, so every tile normalizes against the same statistics
     # instead of each one estimating its own percentiles from its own, smaller crop.
@@ -1887,11 +1963,20 @@ def _compute_tiled_3d(
         from micro_sam.v2.util import model_norm_percentiles
         norm_bounds = _volume_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
-    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, n_tiles, devices)
+    devices, streams, reserved_gib = _prepare_volume_decoding(predictor, target, n_slices, tile_ids, devices, in_mask)
+    # The streams already hold only the Z blocks in the mask. The pipeline uses the jobs only without streams.
+    jobs = []
+    if streams is None:
+        jobs = [
+            (tile_id, z) for tile_id in tile_ids for z in slices
+            if not skip_slices or mask[(z,) + tiles[tile_id][0]].any()
+        ]
+    n_jobs = len(jobs) if streams is None else sum(stream.end - stream.begin for stream in streams)
+    pbar_init(n_jobs, "Compute Image Embeddings 3D tiled" if store else "Predict volume tiles")
     if target is not None:
         num_write_workers = target.limit_write_workers(num_write_workers, tile_shape)
     model, model_devices, batch_sizes = _prepare_encoder_pipeline(
-        predictor, len(jobs), batch_size, devices, reserved_gib=reserved_gib,
+        predictor, n_jobs, batch_size, devices, reserved_gib=reserved_gib,
     )
     tile_datasets = {}
 
@@ -1932,12 +2017,12 @@ def _compute_tiled_3d(
 
     def write_prediction(stream, z_begin, z_end, prediction):
         _, _, inner, local = tiles[stream.tile_id]
-        target.prediction[(slice(None), slice(z_begin, z_end)) + inner] = prediction[(slice(None), slice(None)) + local]
+        target.write((slice(z_begin, z_end),) + inner, prediction[(slice(None), slice(None)) + local])
 
     def write_tile_slice_prediction(job, result):
         tile_id, z = job
         _, _, inner, local = tiles[tile_id]
-        target.prediction[z][(slice(None),) + inner] = result["prediction"][(slice(None),) + local]
+        target.write(inner, result["prediction"][(slice(None),) + local], z=z)
 
     try:
         _run_volume_pipeline(
@@ -1974,6 +2059,7 @@ def _compute_embeddings(
     pbar_update: Callable,
     target: Optional[_PredictionTarget] = None,
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     **inference_kwargs,
 ) -> Optional[Dict]:
@@ -1993,6 +2079,9 @@ def _compute_embeddings(
         pbar_update: Callback to update an external progress bar.
         target: The target for the prediction of the segmentation decoder, see `_PredictionTarget`.
         norm_bounds: The percentile bounds for the normalization of a volume.
+        mask: An optional boolean foreground mask. The tiles, slices or Z blocks without mask foreground are not
+            computed, see `_compute_tiled_2d`, `_compute_3d` and `_compute_tiled_3d`. An image without tiling and
+            without stored embeddings is not computed if the mask is empty.
         normalization: A function that normalizes each image, tile or slice instead of the percentile
             normalization, see `micro_sam.v2.normalization.apply_normalization`. Embeddings cannot be stored
             with it, because their preprocessing tag would not describe them.
@@ -2013,28 +2102,30 @@ def _compute_embeddings(
         # for the prediction only. Then the embeddings are loaded.
         _compute_embeddings(
             input_, predictor, ndim, tile_shape, halo, None, None, False, pbar_init, pbar_update,
-            target=target, norm_bounds=norm_bounds, **inference_kwargs,
+            target=target, norm_bounds=norm_bounds, mask=mask, **inference_kwargs,
         )
         target = None
 
     if ndim == 2 and not tiled:
+        if root is None and mask is not None and not mask.any():
+            return None
         return _compute_2d(
             input_, predictor, root, save_path, pbar_init, pbar_update, target=target, normalization=normalization,
         )
     if ndim == 2:
         return _compute_tiled_2d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, target=target,
-            normalization=normalization, **inference_kwargs,
+            mask=mask, normalization=normalization, **inference_kwargs,
         )
     if ndim == 3 and not tiled:
         return _compute_3d(
             input_, predictor, root, save_path, lazy_loading, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, normalization=normalization, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, **inference_kwargs,
         )
     if ndim == 3:
         return _compute_tiled_3d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, normalization=normalization, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, **inference_kwargs,
         )
     raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
 
@@ -2058,6 +2149,7 @@ def encode_and_decode(
     pbar_init: Optional[Callable] = None,
     pbar_update: Optional[Callable] = None,
     slice_wise: bool = False,
+    mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ):
     """Run the SAM2 image encoder and the segmentation decoder in one pass, without storing embeddings.
@@ -2077,6 +2169,7 @@ def encode_and_decode(
             a zarr array or a z5py dataset. By default the function allocates a numpy array.
             With `slice_wise`, a mapping from the slice index to the container (5, Y, X) of this slice.
             Only these slices are processed. By default the function allocates a numpy array for each slice.
+            With `mask`, a given container must be zero for the parts that are not computed.
         norm_bounds: The (lower, upper) percentile bounds for the normalization of a volume.
             By default the function computes them from the volume, see `_volume_normalization_bounds`.
         batch_size: The number of tiles or slices per encoder call. By default it is looked up from the
@@ -2090,6 +2183,9 @@ def encode_and_decode(
         slice_wise: Whether the decoder processes each slice of a volume on its own, as an image with the
             preprocessing of the volume. This is the prediction for a time series and for single slices.
             It requires `ndim == 3` and has no Z block.
+        mask: An optional boolean foreground mask with the spatial shape of the input. The foreground of the
+            prediction is zero outside of the mask. The tiles, slices or Z blocks without mask foreground
+            are not computed and their prediction is zero.
         normalization: A function that normalizes the input instead of the percentile normalization. It is
             called for each image, for each tile of a tiled image and for each slice of a volume or of its tiles,
             with the data as it is read from the input, (Y, X) or (Y, X, C). It returns the data with the same
@@ -2115,7 +2211,7 @@ def encode_and_decode(
         prediction = np.zeros((DECODER_OUTPUT_CHANNELS, *input_.shape[:ndim]), dtype="float32")
     image_size = int(getattr(predictor, "model", predictor).image_size)
     target = _PredictionTarget(
-        decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
+        decoder, prediction, image_size, z_block=z_block, z_halo=z_halo, slice_wise=slice_wise, mask=mask,
     )
 
     _, pbar_init, pbar_update, pbar_close = handle_pbar(verbose, pbar_init, pbar_update)
@@ -2123,7 +2219,7 @@ def encode_and_decode(
         _compute_embeddings(
             input_, predictor, ndim, tile_shape, halo, None, None, False, pbar_init, pbar_update, target=target,
             norm_bounds=norm_bounds, normalization=normalization, batch_size=batch_size, devices=devices,
-            num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
+            num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers, mask=mask,
         )
     finally:
         pbar_close()

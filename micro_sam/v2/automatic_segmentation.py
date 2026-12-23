@@ -167,7 +167,7 @@ def _check_generate_kwargs(segmenter, mode, ndim, generate_kwargs):
         names = set(parameters)
         if not is_decoder_based and ndim == 3:
             names |= set(inspect.signature(amg_3d_segmentation).parameters)
-        names -= {"self", "volume", "segmenter", "kwargs"}
+        names -= {"self", "volume", "segmenter", "kwargs", "mask"}
 
     unknown = sorted(set(generate_kwargs) - names)
     if unknown:
@@ -267,6 +267,8 @@ def automatic_instance_segmentation(
     output=None,
     postprocessing_block_shape: Optional[tuple] = None,
     postprocessing_halo: Optional[tuple] = None,
+    mask_path: Optional[Union[str, os.PathLike, np.ndarray]] = None,
+    mask_key: Optional[str] = None,
     **generate_kwargs,
 ) -> np.ndarray:
     """Run automatic instance segmentation for a single input and save the result.
@@ -318,11 +320,18 @@ def automatic_instance_segmentation(
             You cannot use this path with 'amg', because 'amg' has no decoder.
         output: The optional container for the segmentation with shape ([Z,] Y, X) in uint32, for example a
             zarr array for a segmentation that does not fit in memory. Only AIS supports it.
+            With `mask_path`, it must be zero outside of the mask.
         postprocessing_block_shape: The block shape for the block-wise post-processing of AIS. By default
             `micro_sam.v2.postprocessing.default_block_shape` selects it; a small input is post-processed
             in memory. Its in-plane entries must be multiples of 8.
         postprocessing_halo: The overlap of the post-processing blocks for the mode 'sparse'.
             By default it is derived from the post-processing parameters.
+        mask_path: An optional foreground mask, either a filepath (with `mask_key` for a container) or an array.
+            Non-zero values are foreground. The mask must have the spatial shape of the input, except for
+            singleton axes. The segmentation is zero outside of the mask. The model does not run for the tiles,
+            slices or Z blocks without mask foreground in the unit or its halo. APG on a volume computes all
+            slices of the tiles in the mask, because it needs their embeddings.
+        mask_key: The key for opening `mask_path` with `elf.io.open_file`.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 
     Returns:
@@ -331,7 +340,7 @@ def automatic_instance_segmentation(
     import shutil
     import warnings
 
-    from ..util import load_image_data, make_temp_embedding_path, prepare_annotation_image
+    from ..util import load_image_data, load_mask, make_temp_embedding_path, prepare_annotation_image
     from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
     raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
@@ -342,6 +351,7 @@ def automatic_instance_segmentation(
     # it a trailing axis of size 2, 3 or 4 is taken as channels and anything else as a volume.
     raw, ndim, is_rgb = prepare_annotation_image(raw, ndim=ndim)
     spatial_shape = raw.shape[:-1] if is_rgb else raw.shape
+    mask = load_mask(mask_path, spatial_shape, mask_key=mask_key)
 
     # Decoder-based segmenters encode the input themselves. AMG computes its own embeddings.
     # Both tiling variants of an engine share this, so it is safe to read before the swap below.
@@ -405,7 +415,7 @@ def automatic_instance_segmentation(
                 # Without a device selection, the segmenter uses its device intent.
                 devices=devices if devices is not None else device,
                 num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
-                verbose=verbose, save_path=store,
+                verbose=verbose, save_path=store, mask=mask,
             )
             if takes_mode:
                 segmentation = postprocess_prediction(
@@ -424,12 +434,12 @@ def automatic_instance_segmentation(
     elif ndim == 3:
         # Grid-based AMG on a volume: segment slice-by-slice and stitch across z.
         segmentation = amg_3d_segmentation(
-            raw, segmenter, tile_shape=tile_shape, halo=halo, verbose=verbose, **generate_kwargs,
+            raw, segmenter, tile_shape=tile_shape, halo=halo, verbose=verbose, mask=mask, **generate_kwargs,
         )
     else:
         # Grid-based AMG on a single 2d image. The segmenter computes its own embeddings.
         init_kwargs = {"tile_shape": tile_shape, "halo": halo} if tile_shape is not None else {}
-        segmenter.initialize(raw, verbose=verbose, **init_kwargs)
+        segmenter.initialize(raw, verbose=verbose, mask=mask, **init_kwargs)
         segmentation = segmenter.generate(**generate_kwargs)
 
     if output_path is not None:
