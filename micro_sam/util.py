@@ -105,6 +105,12 @@ class AutoSegBase(ABC):
         """Clear the cached state."""
 
 
+# The tag pins the files on HuggingFace, so that they always match the registered hashes.
+MICRO_SAM_URL = "https://huggingface.co/computational-cell-analytics/micro-sam/resolve/2026.12.1"
+PATHO_SAM_URL = "https://huggingface.co/computational-cell-analytics/patho-sam/resolve/2026.12"
+MEDICO_SAM_URL = "https://huggingface.co/computational-cell-analytics/medico-sam/resolve/2026.12"
+
+
 def get_cache_directory() -> Path:
     """Get the micro-sam cache directory location.
 
