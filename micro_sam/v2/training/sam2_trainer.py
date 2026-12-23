@@ -129,17 +129,22 @@ class CheckpointAdapter:
         finally:
             self.model = original_model
 
+    def _read_checkpoint(self, checkpoint):
+        """Read a checkpoint: the path of a file, the name of a checkpoint of this training, or a loaded checkpoint."""
+        if isinstance(checkpoint, dict):
+            return checkpoint
+        path = os.fspath(checkpoint)
+        if not os.path.isfile(path):
+            path = os.path.join(self.checkpoint_folder, f"{checkpoint}.pt")
+        # The base trainer only warns here, so the training would start again and overwrite the checkpoints.
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Cannot resume the training: the checkpoint '{checkpoint}' does not exist.")
+        # The training set-up of the checkpoint is not used, so it is not rebuilt.
+        return load_training_checkpoint(path)
+
     def load_checkpoint(self, checkpoint="best"):
         """Load a checkpoint: the path of a file, the name of a checkpoint of this training, or a loaded checkpoint."""
-        if not isinstance(checkpoint, dict):
-            path = os.fspath(checkpoint)
-            if not os.path.isfile(path):
-                path = os.path.join(self.checkpoint_folder, f"{checkpoint}.pt")
-            # The base trainer only warns here, so the training would start again and overwrite the checkpoints.
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"Cannot resume the training: the checkpoint '{checkpoint}' does not exist.")
-            # The training set-up of the checkpoint is not used, so it is not rebuilt.
-            checkpoint = load_training_checkpoint(path)
+        checkpoint = self._read_checkpoint(checkpoint)
 
         original_model = self.model
         if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
@@ -446,7 +451,7 @@ class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
     Adds three behaviours on top of DefaultTrainer:
     - :class:`CheckpointAdapter` saves and loads checkpoints unwrapped, so they
       transfer between DDP and non-DDP models.
-    - :meth:`_validate_impl` all_reduces the validation loss across ranks
+    - :meth:`_validate_impl` all_reduces the validation metric and loss across ranks
       so every rank makes the same early-stopping decision, and passes
       the last batch to the logger for image visualization.
     - :meth:`save_checkpoint` also stores the decoder on its own, in the format of the inference.
@@ -458,9 +463,21 @@ class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
         extra_save_dict = {**model.decoder_checkpoint(), **extra_save_dict}
         super().save_checkpoint(name, current_metric, best_metric, **extra_save_dict)
 
+    def load_checkpoint(self, checkpoint="best"):
+        checkpoint = self._read_checkpoint(checkpoint)
+        # The weights of the other task load without an error if the numbers of output channels are the same.
+        task = _unwrap_ddp(self.model).decoder_checkpoint()["decoder_task"]
+        checkpoint_task = checkpoint.get("decoder_task", "instance")
+        if checkpoint_task != task:
+            raise ValueError(
+                f"Cannot resume the training of a model for {task} segmentation: "
+                f"the checkpoint holds a model for {checkpoint_task} segmentation."
+            )
+        return super().load_checkpoint(checkpoint)
+
     def _validate_impl(self, forward_context):
         self.model.eval()
-        metric_val = 0.0
+        metric_val = loss_val = 0.0
         n_iter = 0
         last_x = last_y = last_pred = None
 
@@ -471,20 +488,27 @@ class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
                     x, y = x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
                     with forward_context():
                         pred, loss = self._forward_and_loss(x, y)
-                    metric_val += loss.item()
+                        # The automatic training uses its loss as the metric.
+                        metric = loss if self.metric is self.loss else self.metric(pred, y)
+                    metric_val += metric.item()
+                    loss_val += loss.item()
                     n_iter += 1
                     last_x, last_y, last_pred = x, y, pred
 
-        metric_val /= max(n_iter, 1)
+        if n_iter == 0:
+            raise RuntimeError("The validation loader has no batch, so there is no validation metric.")
+        metric_val /= n_iter
+        loss_val /= n_iter
 
         if dist.is_available() and dist.is_initialized():
-            val_tensor = torch.tensor(metric_val, device=self.device)
-            dist.all_reduce(val_tensor, op=dist.ReduceOp.AVG)
-            metric_val = val_tensor.item()
+            stats = torch.tensor([metric_val, loss_val], device=self.device)
+            dist.all_reduce(stats, op=dist.ReduceOp.AVG)
+            metric_val, loss_val = stats[0].item(), stats[1].item()
 
         if self.logger is not None:
-            self.logger.log_validation(self._iteration, metric_val, last_x, last_y, last_pred)
+            self.logger.log_validation(self._iteration, metric_val, loss_val, last_x, last_y, last_pred)
 
+        # The metric selects the checkpoints and drives the scheduler and the early stopping.
         return metric_val
 
 
@@ -529,9 +553,10 @@ class SegmentationLogger(TorchEmLogger):
             gradients = pred.grad if log_gradients else None
             self._log_images(step, x, y, pred, "train", gradients=gradients)
 
-    def log_validation(self, step, metric, x, y, pred):
+    def log_validation(self, step, metric, loss, x, y, pred):
         if self.tb is None:
             return
-        self.tb.add_scalar("validation/loss", metric, step)
+        self.tb.add_scalar("validation/loss", loss, step)
+        self.tb.add_scalar("validation/metric", metric, step)
         if x is not None:
             self._log_images(step, x, y, pred, "validation")

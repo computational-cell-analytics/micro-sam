@@ -783,6 +783,10 @@ def _read_sam2_checkpoint(checkpoint_path):
                 break
     model_state = strip_wrapper_prefixes(model_state)
 
+    # TODO: The checkpoints of a SSF finetuning cannot be loaded. `SSFSurgery` wraps the patch embedding, so
+    # the weight has the name '...patch_embed.proj.layer.weight'. This function and `detect_sam2_backbone`
+    # (also for `micro_sam.v2.semantic_segmentation.get_semantic_model`) expect '...patch_embed.proj.weight'.
+    # Support both names and add a checkpoint round-trip test for SSF before SSF is used.
     encoder_only = "image_encoder.trunk.patch_embed.proj.weight" not in model_state
     if encoder_only:
         # The Hiera-U model holds the SAM2 image encoder under 'encoder.inner'.

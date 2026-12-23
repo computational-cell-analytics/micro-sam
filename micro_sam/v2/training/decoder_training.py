@@ -41,6 +41,8 @@ class FrozenEncoderHieraU(HieraUSAM2):
         perform_range_checks: bool = True,
     ):
         sam2 = get_sam2_model(model_type=model_type, device="cpu", checkpoint_path=checkpoint_path, input_type="images")
+        # The backbone of a checkpoint replaces the backbone of the given name.
+        model_type = sam2.model_type
         super().__init__(
             encoder=sam2.image_encoder,
             model_type=model_type,
