@@ -26,6 +26,14 @@ from bioimage_cpp.segmentation import label
 from .util import get_cache_directory
 
 
+def _retrieve(url, known_hash, fname, path, **kwargs):
+    # 'pooch.retrieve' does not support retries.
+    registry = pooch.create(
+        path=path, base_url="", registry={fname: known_hash}, urls={fname: url}, retry_if_failed=3,
+    )
+    return registry.fetch(fname, **kwargs)
+
+
 def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> str:
     """Download the sample images for the image series annotator.
 
@@ -41,7 +49,7 @@ def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> 
     fname = "image-series.zip"
     unpack_filenames = [os.path.join("series", f"im{i}.tif") for i in range(3)]
     unpack = pooch.Unzip(members=unpack_filenames)
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/6sswQrAHB7NBpXD/download",
         known_hash="92346ca9770bcaf55248efee590718d54c7135b6ebca15d669f3b77b6afc8706",
         fname=fname,
@@ -90,7 +98,7 @@ def fetch_wholeslide_example_data(save_directory: Union[str, os.PathLike]) -> st
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "whole-slide-example-image.tif"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/LkDPcTdg3qR7ffW/download",
         known_hash="3ddb9c9dcc844429932ab951eb0743d5a1af83ee9b0ab54f06ceb2090a606d36",
         fname=fname,
@@ -129,7 +137,7 @@ def fetch_livecell_example_data(save_directory: Union[str, os.PathLike]) -> str:
     save_directory = Path(save_directory)
     os.makedirs(save_directory, exist_ok=True)
     fname = "livecell-2d-image.png"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/iD58LrQmTZ5GSGa/download",
         known_hash="4f190983ea672fc333ac26d735d9625d5abb6e4a02bd4d32523127977a31e8fe",
         fname=fname,
@@ -168,7 +176,7 @@ def fetch_hela_2d_example_data(save_directory: Union[str, os.PathLike]) -> Union
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "hela-2d-image.png"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/r4sgLKnTE7ssFL9/download",
         known_hash="908fa00e4b273610aa4e0a9c0f22dfa64a524970852f387908f3fa65238259c7",
         fname=fname,
@@ -208,7 +216,7 @@ def fetch_3d_example_data(save_directory: Union[str, os.PathLike]) -> str:
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "lucchi-test-volume.tif"
-    pooch.retrieve(
+    _retrieve(
         url="https://documents.epfl.ch/groups/c/cv/cvlab-unit/www/data/%20ElectronMicroscopy_Hippocampus/testing.tif",
         known_hash="2450a904a804164f241144b7d7170eeb7e5299b0b56de1e24d5359a27d2aa35b",
         fname=fname,
@@ -252,7 +260,7 @@ def fetch_tracking_example_data(save_directory: Union[str, os.PathLike]) -> str:
     unpack_filenames = [os.path.join("DIC-C2DH-HeLa", "01", f"t{str(i).zfill(3)}.tif") for i in range(84)]
     unpack = pooch.Unzip(members=unpack_filenames)
     fname = "DIC-C2DH-HeLa.zip"
-    pooch.retrieve(
+    _retrieve(
         url="http://data.celltrackingchallenge.net/training-datasets/DIC-C2DH-HeLa.zip",  # 37 MB
         known_hash="832fed2d05bb7488cf9c51a2994b75f8f3f53b3c3098856211f2d39023c34e1a",
         fname=fname,
@@ -299,7 +307,7 @@ def fetch_tracking_segmentation_data(save_directory: Union[str, os.PathLike]) ->
     unpack_filenames = [os.path.join("masks", f"mask_{str(i).zfill(4)}.tif") for i in range(84)]
     unpack = pooch.Unzip(members=unpack_filenames)
     fname = "hela-ctc-01-gt.zip"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/pr9FW2dyMiDtxXH/download",
         known_hash="c0644d8ebe1390fb60125560ba15aa2342caf44f50ff0667a0318ea0ac6c958b",
         fname=fname,
@@ -364,7 +372,7 @@ def fetch_nucleus_3d_example_data(save_directory: Union[str, os.PathLike]) -> st
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "3d-nucleus-data.tif"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/23H45EkG4EwxjgL/download",
         known_hash="4946896f747dc1c3fc82fb2e1320226d92f99d22be88ea5f9c37e3ba4e281205",
         fname=fname,
@@ -390,7 +398,7 @@ def fetch_wholeslide_histopathology_example_data(save_directory: Union[str, os.P
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "whole-slide-histopathology-example-image.svs"
-    pooch.retrieve(
+    _retrieve(
         url="https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/CMU-1.svs",
         known_hash="00a3d54482cd707abf254fe69dccc8d06b8ff757a1663f1290c23418c480eb30",
         fname=fname,
@@ -417,7 +425,7 @@ def fetch_histopathology_example_data(save_directory: Union[str, os.PathLike]) -
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
     fname = "histopathology-example-image.tif"
-    pooch.retrieve(
+    _retrieve(
         url="https://uni-goettingen.files.academiccloud.de/s/scoqe8Jjjjo3niX/download",
         known_hash="edcc96e697bf3eb11cc907b440bd3cbe2d6dc889fbf009ca4c1c584d566041bd",
         fname=fname,
