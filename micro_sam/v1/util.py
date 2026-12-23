@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, Callable  # noqa
 
 import pooch
+import requests
 import numpy as np
 
 import torch
@@ -19,6 +20,7 @@ from . import models as custom_models  # noqa
 from ..util import (  # noqa
     ImageEmbeddings, SamPredictor, sam_model_registry, VIT_T_SUPPORT,
     DEFAULT_SAM1_MODEL, SAM1_MODEL_TYPES,
+    MICRO_SAM_URL, PATHO_SAM_URL, MEDICO_SAM_URL,
     get_device, _available_devices, _to_image, _load_checkpoint, _compute_hash,
     _CustomUnpickler, get_cache_directory, get_model_cache_directory,
     _create_dataset_with_data, _create_dataset_without_data, _open_embeddings,
@@ -95,10 +97,10 @@ def models():
         "vit_l_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l.pt?version=v2",
         "vit_b_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b.pt?version=v2",
         "vit_t_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t.pt?version=v2",
-        "vit_b_histopathology": "https://uni-goettingen.files.academiccloud.de/s/WJDBt9dHEPQKPPB/download",
-        "vit_l_histopathology": "https://uni-goettingen.files.academiccloud.de/s/b63aeFDF8FR2JHJ/download",
-        "vit_h_histopathology": "https://uni-goettingen.files.academiccloud.de/s/NdzkTLTBAWYeZZ7/download",
-        "vit_b_medical_imaging": "https://uni-goettingen.files.academiccloud.de/s/EbTpdEXXmGErYAF/download",
+        "vit_b_histopathology": f"{PATHO_SAM_URL}/vit_b_histopathology.pt",
+        "vit_l_histopathology": f"{PATHO_SAM_URL}/vit_l_histopathology.pt",
+        "vit_h_histopathology": f"{PATHO_SAM_URL}/vit_h_histopathology.pt",
+        "vit_b_medical_imaging": f"{MEDICO_SAM_URL}/vit_b_medical_imaging.pt",
     }
 
     decoder_urls = {
@@ -108,10 +110,10 @@ def models():
         "vit_l_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l_decoder.pt?version=v2",  # noqa
         "vit_b_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b_decoder.pt?version=v2",  # noqa
         "vit_t_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t_decoder.pt?version=v2",  # noqa
-        "vit_b_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/dLoKGEK3HeaHdts/download",
-        "vit_l_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/qqSERHc8yy4kEDk/download",
-        "vit_h_histopathology_decoder": "https://uni-goettingen.files.academiccloud.de/s/eb9Z75zxpAebLCZ/download",
-        "vit_b_medical_imaging_decoder": "https://uni-goettingen.files.academiccloud.de/s/EXkRz7AjWEXpRMq/download",
+        "vit_b_histopathology_decoder": f"{PATHO_SAM_URL}/vit_b_histopathology_decoder.pt",
+        "vit_l_histopathology_decoder": f"{PATHO_SAM_URL}/vit_l_histopathology_decoder.pt",
+        "vit_h_histopathology_decoder": f"{PATHO_SAM_URL}/vit_h_histopathology_decoder.pt",
+        "vit_b_medical_imaging_decoder": f"{MEDICO_SAM_URL}/vit_b_medical_imaging_decoder.pt",
     }
     urls = {**encoder_urls, **decoder_urls}
 
@@ -126,6 +128,35 @@ def models():
     return models
 
 
+def fetch_model_file(registry, name, progressbar=False):
+    """Download a model file, or get it from the cache.
+
+    If the download from Hypha fails, the function downloads the same file from HuggingFace.
+
+    Args:
+        registry: The model registry, see `models`.
+        name: The name of the file in the registry.
+        progressbar: Whether to show a progress bar, or the progress bar object.
+
+    Returns:
+        The path to the file.
+    """
+    if not registry.urls[name].startswith("https://hypha.aicell.io/"):
+        return registry.fetch(name, progressbar=progressbar)
+
+    retries = registry.retry_if_failed
+    registry.retry_if_failed = 2
+    try:
+        return registry.fetch(name, progressbar=progressbar)
+    except (ValueError, requests.exceptions.RequestException) as e:
+        warnings.warn(f"The download of '{name}' from Hypha failed: {e}. HuggingFace is used instead.")
+    finally:
+        registry.retry_if_failed = retries
+
+    registry.urls[name] = f"{MICRO_SAM_URL}/micro_sam/{name}.pt"
+    return registry.fetch(name, progressbar=progressbar)
+
+
 def _download_sam_model(model_type, progress_bar_factory=None):
     model_registry = models()
 
@@ -135,7 +166,7 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     if not os.path.exists(get_model_cache_directory() / model_type) and progress_bar_factory is not None:
         progress_bar = progress_bar_factory(model_type)
 
-    checkpoint_path = model_registry.fetch(model_type, progressbar=progress_bar)
+    checkpoint_path = fetch_model_file(model_registry, model_type, progressbar=progress_bar)
     if not isinstance(progress_bar, bool):  # Close the progress bar when the task finishes.
         progress_bar.close()
 
@@ -144,8 +175,8 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     # If we have a custom model then we can also have a decoder checkpoint.
     # Download it here, so that we can add it to the state.
     decoder_name = f"{model_type}_decoder"
-    decoder_path = model_registry.fetch(
-        decoder_name, progressbar=True
+    decoder_path = fetch_model_file(
+        model_registry, decoder_name, progressbar=True
     ) if decoder_name in model_registry.registry else None
 
     return checkpoint_path, model_hash, decoder_path
