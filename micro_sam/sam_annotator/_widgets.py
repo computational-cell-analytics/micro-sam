@@ -4962,7 +4962,7 @@ class AutoSegmentWidget(_WidgetBase):
 
     def _add_density_threshold(self, settings):
         self.density_threshold_param, layout = self._add_float_param(
-            "density_threshold", self.density_threshold, min_val=0.0, max_val=100.0, step=1.0,
+            "density_threshold", self.density_threshold, min_val=0.0, max_val=500.0, step=1.0,
             tooltip=get_tooltip("autosegment", "density_threshold"),
         )
         settings.layout().addLayout(layout)
