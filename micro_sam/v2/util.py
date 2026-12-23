@@ -225,7 +225,7 @@ class ImageEmbeddings(dict):
 sys.path.append(str(Path(sam2.__file__).parents[0]))
 
 
-DEFAULT_BASE_MODEL = "hvit_t"
+DEFAULT_BASE_MODEL = "hvit_l"
 
 # Only SAM2.1 is supported.
 CFG_PATHS = {
@@ -553,7 +553,7 @@ FINETUNED_MODELS = [
 
 # The default model for the annotation tools (GUI + CLI + Python API). This is the single source of
 # truth for the default. The GUI derives its synthetic 'vit_<size><suffix>' selector string from it.
-DEFAULT_MODEL = "hvit_t_cells"
+DEFAULT_MODEL = "hvit_l_cells"
 
 # The Hiera-U decoder prediction for automatic segmentation: foreground probability, the three directed
 # distances and the object boundary, in this order. Inference supports only this layout.
