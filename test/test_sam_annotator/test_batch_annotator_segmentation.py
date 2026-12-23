@@ -12,7 +12,7 @@ from qtpy import QtWidgets
 from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam._test_util import check_layer_initialization
-from micro_sam.sam_annotator._batch import _maximize_dock_vertically
+from micro_sam.sam_annotator._batch import _maximize_dock_vertically, _precompute_embeddings
 from micro_sam.sam_annotator import batch_annotator, image_folder_annotator
 
 
@@ -50,6 +50,35 @@ def test_maximize_dock_uses_public_qt_parent(qtbot):
     size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
     assert annotator.sizePolicy().verticalPolicy() == size_policy.Expanding
     assert main_window.resize_calls == [([dock], [main_window.height()], Qt.Vertical)]
+
+
+def test_precompute_embeddings_default_follows_embedding_paths():
+    """Without a setting, the batch computes all embeddings at the start only if it can save them."""
+
+    class Task:
+        def __init__(self):
+            self.prepared = []
+
+        def prepare(self, image, embedding_path):
+            self.prepared.append((image, embedding_path))
+
+    def load(index):
+        return f"image-{index}"
+
+    task = Task()
+    _precompute_embeddings(task, [None, None, None], [0, 1, 2], load, precompute_all=None)
+    assert task.prepared == []
+
+    # The item 0 has a result already, so it is not in the indices. The item 2 has no embedding path.
+    _precompute_embeddings(task, ["0.zarr", "1.zarr", None, "3.zarr"], [1, 2, 3], load, precompute_all=None)
+    assert task.prepared == [("image-1", "1.zarr"), ("image-3", "3.zarr")]
+
+    task = Task()
+    _precompute_embeddings(task, ["0.zarr"], [0], load, precompute_all=False)
+    assert task.prepared == []
+
+    with pytest.raises(ValueError, match="embedding path"):
+        _precompute_embeddings(task, [None], [0], load, precompute_all=True)
 
 
 @pytest.mark.gui
@@ -142,7 +171,7 @@ def test_batch_lazy_embeddings(make_napari_viewer_proxy, wait_for_job):
         viewer = make_napari_viewer_proxy()
         viewer = batch_annotator(
             image_paths, output_folder, model_type=model_type,
-            embedding_path=embedding_folder, viewer=viewer, return_viewer=True,
+            embedding_path=embedding_folder, viewer=viewer, return_viewer=True, precompute_all=False,
         )
 
         def _zarr(index):

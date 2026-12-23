@@ -366,8 +366,8 @@ def annotator(
         viewer: The viewer to which the Segment Anything functionality should be added.
             This enables using a pre-initialized viewer.
         precompute_autoseg_state: Whether to precompute the automatic segmentation state (the decoder
-            predictions). Requires an embedding path and a model with a decoder; it is ignored for a
-            model without one. This will take more time when precomputing embeddings, but will then
+            predictions). It is ignored for a model without a decoder. Without an embedding path, the
+            state is kept in a temporary file. This will take more time when precomputing embeddings, but will then
             make automatic segmentation much faster. By default, set to 'False'.
         checkpoint_path: Path to a custom checkpoint from which to load the SAM model.
         decoder_path: Path to a custom decoder checkpoint from which to load the `micro-sam` decoder.

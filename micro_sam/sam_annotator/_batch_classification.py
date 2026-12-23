@@ -36,6 +36,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
     rf_attr = None  # "object_rf" | "pixel_rf"
     supports_previous = True
 
+    # The state can hold the model of an earlier session, so the task loads its own model first.
+    _model_loaded = False
+
     def __init__(
         self, *, ndim, model_type, embedding_paths=None, tile_shape=None, halo=None,
         checkpoint_path=None, device=None, batch_size=1,
@@ -102,10 +105,10 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         self.embedding_paths = [None] * len(images) if self.embedding_paths is None else list(self.embedding_paths)
         return self.embedding_paths
 
-    def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Reuse the already-loaded model on subsequent items so it is not re-downloaded/rebuilt.
-        kwargs = {"predictor": state.predictor} if (reuse and state.predictor is not None) else {}
+        kwargs = {"predictor": state.predictor} if (self._model_loaded and state.predictor is not None) else {}
         # The image is prepared by 'load_batch_image', so a channel axis is always the last one.
         state.image_shape = image.shape[:self.ndim]
         state.ndim = self.ndim
@@ -117,10 +120,8 @@ class ClassificationBatchTask(BatchAnnotatorTask):
             checkpoint_path=self.checkpoint_path, device=self.device, batch_size=self.batch_size,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
+        self._model_loaded = True
         return tile_shape, halo
-
-    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
-        return self._init_predictor(image, embedding_path, True, pbar_init, pbar_update)
 
     def _load_annotations(self, entry, index):
         annotations = self.annotations.get(index)
@@ -200,7 +201,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def start(self, viewer, entry, image, embedding_path, index):
         AnnotatorState().batch_item = self._item_key(entry, index)
-        tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
+        tile_shape, halo = self.prepare(image, embedding_path)
         self._add_image_layer(viewer, image)
         self._set_image_scale(entry)
         self._set_layers(viewer, index)

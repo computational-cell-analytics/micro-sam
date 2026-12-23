@@ -20,14 +20,14 @@ from napari.utils.notifications import show_info
 from magicgui.widgets import Container, PushButton, Label
 
 from qtpy import QtWidgets
-from qtpy.QtCore import QEvent, QObject, Qt, QTimer
+from qtpy.QtCore import QEvent, QEventLoop, QObject, Qt, QTimer
 
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from .util import _add_image_layer
 from ._titles import get_dock_title
-from ..util import prepare_annotation_image, read_cached_tiling
+from ..util import _progress_bar, prepare_annotation_image, read_cached_tiling
 
 
 @dataclass(frozen=True)
@@ -278,6 +278,40 @@ class BatchAnnotatorTask:
         return []
 
 
+def _precompute_embeddings(task, embedding_paths, indices, load_pixels, precompute_all):
+    """Compute the embeddings of several items before the annotation starts.
+
+    The function skips an item without an embedding path, because the tool cannot keep its embeddings.
+
+    Args:
+        task: The task adapter. Its `prepare` computes the embeddings of one item.
+        embedding_paths: The embedding path of each item of the batch, or None.
+        indices: The indices of the items.
+        load_pixels: The function that loads the image of an item from its index.
+        precompute_all: Whether to compute the embeddings. None computes them if there is an embedding path.
+    """
+    has_path = [isinstance(path, (str, os.PathLike)) for path in embedding_paths]
+    if precompute_all is None:
+        precompute_all = any(has_path)
+    elif precompute_all and not any(has_path):
+        raise ValueError("'precompute_all' needs an embedding path, where the tool saves the embeddings.")
+    if not precompute_all:
+        return
+
+    indices = [index for index in indices if has_path[index]]
+    message = f"Computing the embeddings of {len(indices)} images. This can take a while."
+    print(message)
+    # The computation blocks the main thread. Show the progress, but do not react to the user.
+    app = QtWidgets.QApplication.instance()
+    repaint = getattr(QEventLoop, "ProcessEventsFlag", QEventLoop).ExcludeUserInputEvents
+    if app is not None:
+        show_info(message)
+    for index in _progress_bar(indices, desc="Precompute embeddings"):
+        if app is not None:
+            app.processEvents(repaint)
+        task.prepare(load_pixels(index), embedding_paths[index])
+
+
 def run_batch(
     images,
     output_folder,
@@ -287,6 +321,7 @@ def run_batch(
     viewer=None,
     return_viewer: bool = False,
     skip_done: bool = True,
+    precompute_all=None,
 ):
     """Drive a batch annotation session for any task.
 
@@ -298,6 +333,9 @@ def run_batch(
         viewer: An optional pre-initialized napari viewer.
         return_viewer: Whether to return the viewer instead of starting the napari event loop.
         skip_done: Whether to skip items whose result already exists in `output_folder`.
+        precompute_all: Whether to compute the embeddings of all items before the annotation starts.
+            Otherwise the tool computes the embeddings of an item when it loads the item. This needs
+            embedding paths. By default the embeddings are computed at the start if there are embedding paths.
 
     Returns:
         The napari viewer, only if `return_viewer=True`.
@@ -344,6 +382,9 @@ def run_batch(
             return
         if current_index != 0:
             print("The first image to annotate is image number", current_index)
+
+    pending = [index for index in range(current_index, n_images) if not (skip_done and _is_done(index))]
+    _precompute_embeddings(task, embedding_paths, pending, _load_pixels, precompute_all)
 
     if viewer is None:
         viewer = napari.Viewer()

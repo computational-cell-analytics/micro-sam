@@ -561,6 +561,9 @@ class TrackingBatchTask(BatchAnnotatorTask):
     ndim = 3
     supports_previous = True
 
+    # The state can hold the model of an earlier session, so the task loads its own model first.
+    _model_loaded = False
+
     def __init__(
         self, *, model_type, embedding_path=None, tile_shape=None, halo=None,
         checkpoint_path=None, decoder_path=None, device=None,
@@ -620,11 +623,11 @@ class TrackingBatchTask(BatchAnnotatorTask):
             return [os.path.join(self.embedding_path, f"tracking_{i:05}.zarr") for i in range(len(images))]
         return [os.path.join(self.embedding_path, get_entry_name(entry) + ".zarr") for entry in images]
 
-    def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Reuse the loaded model and decoder on subsequent videos (only the embeddings and the
         # interactive segmenter are rebuilt per video).
-        if reuse and state.predictor is not None:
+        if self._model_loaded and state.predictor is not None:
             kwargs = dict(predictor=state.predictor, decoder=state.decoder, prefer_decoder=False)
         else:
             kwargs = dict(prefer_decoder=True)
@@ -639,13 +642,11 @@ class TrackingBatchTask(BatchAnnotatorTask):
             precompute_autoseg_state=self.precompute_autoseg_state, slice_wise_autoseg=True,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
+        self._model_loaded = True
         return tile_shape, halo
 
-    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
-        return self._init_predictor(image, embedding_path, True, pbar_init, pbar_update)
-
     def start(self, viewer, entry, image, embedding_path, index):
-        tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
+        tile_shape, halo = self.prepare(image, embedding_path)
         self._add_image_layer(viewer, image)
         self._set_image_scale(entry)
 
@@ -705,6 +706,7 @@ def batch_tracking_annotator(
     return_viewer: bool = False,
     skip_done: bool = True,
     batch_size: Optional[int] = 1,
+    precompute_all: Optional[bool] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Run the tracking annotation tool for a batch of timeseries (each item is one TYX video).
 
@@ -730,6 +732,9 @@ def batch_tracking_annotator(
         batch_size: The number of tiles / slices per model call when computing the embeddings.
             Only has an effect on a GPU. Pass None to select it per device from the free VRAM
             (SAM2 only). By default a single tile / slice is used.
+        precompute_all: Whether to compute the embeddings of all videos before the annotation starts.
+            Otherwise the tool computes the embeddings of a video when it loads the video. This needs
+            an embedding path. By default the embeddings are computed at the start if there is an embedding path.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -742,5 +747,5 @@ def batch_tracking_annotator(
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, precompute_all=precompute_all,
     )
