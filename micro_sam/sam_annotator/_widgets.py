@@ -2269,7 +2269,7 @@ class EmbeddingWidget(_WidgetBase):
         # Section 1: the image and model rows.
         section1_layout = QtWidgets.QVBoxLayout()
         section1_layout.addLayout(self._create_image_section())
-        # Default to the single-source 'DEFAULT_MODEL' (the 'Microscopy' / 'hvit_t_cells' model);
+        # Default to the single-source 'DEFAULT_MODEL' (the 'Microscopy' / 'hvit_l_cells' model);
         # '_create_model_section' derives the synthetic selector string from it when no value is given.
         section1_layout.addLayout(
             self._create_model_section()

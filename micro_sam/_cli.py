@@ -91,7 +91,7 @@ def _model_options(f):
         ),
         click.option(
             "-m", "--model_type", default=None,
-            help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_t_cells' is used."
+            help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_l_cells' is used."
         ),
         click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from."),
         click.option(
@@ -321,7 +321,7 @@ def annotator_object_classification(
 )
 @click.option(
     "-m", "--model_type", default=None,
-    help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_t_cells' is used."
+    help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_l_cells' is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from.")
 @click.option(
@@ -564,7 +564,7 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 @click.option("--mask_pattern", default=None, help="Glob pattern to select the masks in a folder, e.g. '*.tif'.")
 @click.option(
     "-m", "--model_type", default=None,
-    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
+    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint", "checkpoint_path", default=None,
@@ -741,7 +741,7 @@ def inference_segmentation(
 )
 @click.option(
     "-m", "--model_type", default=None,
-    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
+    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint", "checkpoint_path", default=None,
@@ -967,7 +967,7 @@ def inference_object_classification(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to use: SAM1 ('vit_*'), SAM2 ('hvit_*') or a VFM (DINO / UNI) encoder. "
-    "By default the model of the annotators, 'hvit_t_cells', is used."
+    "By default the model of the annotators, 'hvit_l_cells', is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the SAM2 model from.")
 @click.option(
@@ -1105,7 +1105,7 @@ def _resolve_training_data(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to start from: a micro-sam2 model, e.g. 'hvit_t_cells', or a SAM2 model, e.g. 'hvit_t'. "
-    "By default 'hvit_t_cells'."
+    "By default 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint_path", default=None,
