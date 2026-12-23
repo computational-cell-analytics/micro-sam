@@ -21,6 +21,7 @@ from micro_sam.v2.models._video_predictor import _build_sam2_video_predictor
 from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
 from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms
 from micro_sam.util import (
+    MICRO_SAM_URL,
     get_device, get_model_cache_directory, _open_embeddings,
     _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY, get_mask_signature,
 )
@@ -560,17 +561,17 @@ DECODER_OUTPUT_CHANNELS = 5
 
 # The cells predictors use the v6 weights.
 FINETUNED_URLS = {
-    "hvit_t_cells": "https://owncloud.gwdg.de/index.php/s/XZuc5IqxQ1AlWaN/download",
-    "hvit_t_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/f6xpF3BiKWM283j/download",
-    "hvit_s_cells": "https://owncloud.gwdg.de/index.php/s/oFWEPBQQqOwxq07/download",
-    "hvit_s_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/7f4mAfpx3x3YgeG/download",
-    "hvit_b_cells": "https://owncloud.gwdg.de/index.php/s/IgyXnqw3YuGXP3L/download",
-    "hvit_l_cells": "https://owncloud.gwdg.de/index.php/s/MBLqZEMuaC94toI/download",
-    "hvit_l_cells_decoder": "https://uni-goettingen.files.academiccloud.de/s/9Q2pyKzeLLH9P8K/download",
-    "hvit_s_em_mito": "https://owncloud.gwdg.de/index.php/s/I4WsyC5AGhzkO3F/download",
-    "hvit_s_em_mito_decoder": "https://uni-goettingen.files.academiccloud.de/s/2BSzYGBM9cxNBjW/download",
-    "hvit_s_em_nuclei": "https://owncloud.gwdg.de/index.php/s/0fxQ0upPSOWA0CB/download",
-    "hvit_s_em_nuclei_decoder": "https://uni-goettingen.files.academiccloud.de/s/fqJAFLcWCwCoLNy/download",
+    "hvit_t_cells": f"{MICRO_SAM_URL}/micro_sam2/hvit_t_cells.pt",
+    "hvit_t_cells_decoder": f"{MICRO_SAM_URL}/micro_sam2/hvit_t_cells_decoder.pt",
+    "hvit_s_cells": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_cells.pt",
+    "hvit_s_cells_decoder": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_cells_decoder.pt",
+    "hvit_b_cells": f"{MICRO_SAM_URL}/micro_sam2/hvit_b_cells.pt",
+    "hvit_l_cells": f"{MICRO_SAM_URL}/micro_sam2/hvit_l_cells.pt",
+    "hvit_l_cells_decoder": f"{MICRO_SAM_URL}/micro_sam2/hvit_l_cells_decoder.pt",
+    "hvit_s_em_mito": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_em_mito.pt",
+    "hvit_s_em_mito_decoder": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_em_mito_decoder.pt",
+    "hvit_s_em_nuclei": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_em_nuclei.pt",
+    "hvit_s_em_nuclei_decoder": f"{MICRO_SAM_URL}/micro_sam2/hvit_s_em_nuclei_decoder.pt",
 }
 
 FINETUNED_HASHES = {
