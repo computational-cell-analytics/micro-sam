@@ -4995,7 +4995,8 @@ class AutoSegmentWidget(_WidgetBase):
 
         self.sigma = sigma
         self.sigma_param, layout = self._add_float_param(
-            "sigma", self.sigma, min_val=0.0, max_val=10.0, step=0.1, tooltip=get_tooltip("autosegment", "sigma"),
+            "sigma", self.sigma, min_val=0.0, max_val=10.0, step=0.1, decimals=4,
+            tooltip=get_tooltip("autosegment", "sigma"),
         )
         settings.layout().addLayout(layout)
 
