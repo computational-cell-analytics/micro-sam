@@ -591,8 +591,10 @@ EMBEDDING_ZARR_FORMAT = 3
 # Compression codec for on-disk embeddings. blosc (byte-shuffle + lz4) is the fastest to read and write
 # and the smallest for float32 features. It is also z5py's default, so this just pins it explicitly.
 EMBEDDING_COMPRESSION = "blosc"
-# Upper bound on how much of the input is materialized at once when hashing it for the data signature.
+# The size of the blocks that are read from the input to hash it for the data signature.
 DATA_SIGNATURE_BLOCK_SIZE = 64 * 1024**2
+# A chunked input is read in blocks of full chunks, which can be larger. This is the upper bound for them.
+DATA_SIGNATURE_MAX_BLOCK_SIZE = 1024**3
 
 
 def _open_embeddings(save_path, mode="a"):
@@ -670,10 +672,12 @@ def _compute_data_signature(input_, update_progress=None):
     # A chunked input decodes each chunk that a block touches. Blocks of full chunks decode each chunk once.
     chunks = getattr(input_, "chunks", None)
     if chunks and isinstance(chunks[0], Integral) and chunks[0] > 0:
-        block = max(block - block % chunks[0], chunks[0])
+        aligned_block = max(block - block % chunks[0], chunks[0])
+        if aligned_block * bytes_per_slice <= DATA_SIGNATURE_MAX_BLOCK_SIZE:
+            block = aligned_block
     for start in range(0, shape[0], block):
-        data = np.asarray(input_[start:start + block])
-        signature.update(data.tobytes())
+        data = np.ascontiguousarray(input_[start:start + block])
+        signature.update(data)
         if update_progress is not None:
             update_progress(len(data))
     return signature.hexdigest()
@@ -874,7 +878,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             return image, 2, False
         if image.ndim == 3:
             channel_axis = int(np.argmin(image.shape))
-            image = np.moveaxis(image, channel_axis, -1)
+            if channel_axis != image.ndim - 1:
+                image = np.moveaxis(image, channel_axis, -1)
             return _channels_to_rgb(image), 2, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 2D image.")
 
@@ -890,7 +895,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             # Channels-last (Z, H, W, C), channels-second (Z, C, H, W) or channels-first (C, Z, H, W).
             channel_axis = next((axis for axis in (3, 1, 0) if image.shape[axis] in (2, 3, 4)), None)
             if channel_axis is not None:
-                image = np.moveaxis(image, channel_axis, -1)
+                if channel_axis != image.ndim - 1:
+                    image = np.moveaxis(image, channel_axis, -1)
                 return _channels_to_rgb(image), 3, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 3D volume.")
 

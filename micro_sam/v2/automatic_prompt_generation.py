@@ -2737,6 +2737,12 @@ class TiledAutomaticPromptGenerator:
             blocking = Blocking([0] * self._ndim, list(shape), list(self._tile_shape))
             blocks_in_mask = set(get_blocks_in_mask(self._mask, blocking, self._halo))
 
+        # The stitching reads each block of its input. A 2D block is segmented from its embeddings and
+        # its prediction, see `_block_state`, so a placeholder avoids a second read of the image.
+        stitching_input = self._image
+        if self._ndim == 2:
+            stitching_input = np.broadcast_to(np.zeros((), dtype="uint8"), shape)
+
         def stitch(update):
             def segment_with_progress(block, block_id):
                 if blocks_in_mask is None or block_id in blocks_in_mask:
@@ -2749,9 +2755,9 @@ class TiledAutomaticPromptGenerator:
                 return result
 
             return bp.segmentation.stitch_segmentation(
-                input=self._image,
+                input=stitching_input,
                 segmentation_function=segment_with_progress,
-                shape=self._image.shape[:self._ndim],
+                shape=shape,
                 tile_shape=self._tile_shape,
                 tile_overlap=self._halo,
                 beta=self._beta,

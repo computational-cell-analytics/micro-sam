@@ -36,7 +36,8 @@ dependencies:
     - sam-2 >=1.0.0.20241215
     - segment-anything >=1.0.1
     - tensordict
-    - tifffile
+    # The lazy loading of whole slide images needs the zarr 3 store of tifffile, which needs zarr >= 3.2.
+    - tifffile >=2026.5.2
     - torchvision
     - torch_em >=0.11.2
     - tqdm
@@ -46,7 +47,7 @@ dependencies:
     - trackastra >=0.5.3
     - xarray
     - z5py >=3
-    - zarr >=3
+    - zarr >=3.2
     - pip:
         - git+https://github.com/ChaoningZhang/MobileSAM.git
         - git+https://github.com/wimmerth/anyup

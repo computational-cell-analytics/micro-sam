@@ -71,6 +71,13 @@ def test_the_blocks_of_a_chunked_volume_hold_full_chunks(monkeypatch):
     _compute_data_signature(volume)
     assert volume.reads == [slice(0, 8), slice(8, 16)]
 
+    # Unless the chunk is larger than the maximal block size.
+    monkeypatch.setattr(util, "DATA_SIGNATURE_MAX_BLOCK_SIZE", 6 * array[0].nbytes)
+    volume = LazyArray(array)
+    volume.chunks = (8, 8, 8)
+    _compute_data_signature(volume)
+    assert volume.reads == [slice(0, 5), slice(5, 10)]
+
 
 def test_a_small_volume_is_read_in_one_block():
     volume = LazyArray(np.random.rand(4, 8, 8).astype("float32"))

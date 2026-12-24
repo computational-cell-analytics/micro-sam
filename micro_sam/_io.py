@@ -591,7 +591,10 @@ class _ByteRangeStore(WrapperStore):
             return buffer[byte_range.start:byte_range.end]
         if isinstance(byte_range, OffsetByteRequest):
             return buffer[byte_range.offset:]
-        return buffer[len(buffer) - byte_range.suffix:]
+        return buffer[max(len(buffer) - byte_range.suffix, 0):]
+
+    async def get_partial_values(self, prototype, key_ranges):
+        return [await self.get(key, prototype, byte_range) for key, byte_range in key_ranges]
 
 
 def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool = False):

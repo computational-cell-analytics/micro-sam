@@ -26,7 +26,7 @@ The commands read these input data:
 - Folders with image or container files. Use `--pattern` to select the files, for example `--pattern '*.ome.zarr'`. Without a pattern, the commands use all image files in the folder, but no container files.
 - Remote OME-Zarr files, given as a URL that starts with `s3://`, `http://` or `https://`.
 - Whole slide images: svs, ndpi or scn. Only RGB slides are supported. The commands use the full resolution. Use `-k` / `--key` to select a lower level of the image pyramid, for example `-k 1`. Level `0` is the full resolution.
-    - `micro_sam inference segmentation` reads a slide tile by tile, so the image does not have to fit into memory. The segmentation is still held in memory, with 4 bytes per pixel.
+    - `micro_sam inference segmentation` reads a slide tile by tile, so the image does not have to fit into memory. The segmentation is still held in memory. It needs at least 4 bytes per pixel. `--view` loads the selected level into memory.
     - All other commands, for example the annotation tools and `micro_sam precompute-embeddings`, load the selected level into memory. Select a lower level for a slide that is too large.
 
 The key is optional for zarr, OME-Zarr and n5 files:

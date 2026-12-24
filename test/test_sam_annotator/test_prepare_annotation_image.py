@@ -158,8 +158,10 @@ def test_invalid_ndim_override(bad):
     [
         ((64, 64), None, 2, False),
         ((64, 64, 3), None, 2, True),
+        ((64, 64, 3), 2, 2, True),
         ((4, 64, 64), None, 3, False),
         ((4, 64, 64), 3, 3, False),
+        ((4, 64, 64, 3), 3, 3, True),
     ],
 )
 def test_lazy_array_stays_lazy(shape, ndim, exp_ndim, exp_rgb):
