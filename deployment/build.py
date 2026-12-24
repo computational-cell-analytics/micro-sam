@@ -88,7 +88,7 @@ def create_square_logo(output_path):
 def create_payload(folder):
     """Collect all files that the installers contain."""
     wheel = build_wheel(folder)
-    for name in ("pixi.toml", "pixi.lock", "usam2_launcher.py"):
+    for name in ("pixi.toml", "pixi.lock", "usam2_launcher.py", "usam2_splash.py", "hippo.json"):
         shutil.copy(os.path.join(INSTALLER_ROOT, name), folder)
     for name in ("logo.ico", "logo.png"):
         shutil.copy(os.path.join(LOGO_ROOT, name), folder)

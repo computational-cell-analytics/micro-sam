@@ -444,7 +444,7 @@ class Installer
         foreach (string file in Directory.GetFiles(root, "micro_sam-*.whl")) File.Delete(file);
         string[] files = {
             "install.log", "logo.ico", "logo.png", "packages.txt", "pixi.lock", "pixi.toml", "settings.txt",
-            "uninstall.exe", "uSAM2.log", "usam2_launcher.py"
+            "uninstall.exe", "uSAM2.log", "usam2_launcher.py", "usam2_splash.py", "hippo.json"
         };
         foreach (string file in files) File.Delete(Path.Combine(root, file));
         if (!Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);

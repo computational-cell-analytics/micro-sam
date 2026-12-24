@@ -2,11 +2,15 @@
 import os
 import sys
 import argparse
+import subprocess
+import threading
 import traceback
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(ROOT, "uSAM2.log")
 LOGO_PATH = os.path.join(ROOT, "logo.png")
+# The number of modules that are loaded once the annotator is imported. The splash screen shows the progress with it.
+NUM_MODULES = 5900
 
 
 def prepare_environment():
@@ -31,13 +35,51 @@ def redirect_output():
     sys.stdout = sys.stderr = log
 
 
-def create_app():
-    """Create the Qt application and show the splash screen.
+class Splash:
+    """The splash screen, which runs in its own process and shows the progress of the start."""
+    def __init__(self):
+        self.step, self.progress = "Starting", 0
+        self.closed = threading.Event()
+        self.lock = threading.Lock()
+        self.process = subprocess.Popen(
+            [sys.executable, "-I", "-X", "utf8", os.path.join(ROOT, "usam2_splash.py")],
+            stdin=subprocess.PIPE, stdout=sys.stdout, stderr=sys.stderr, text=True, encoding="utf-8"
+        )
+        threading.Thread(target=self.watch_imports, daemon=True).start()
 
-    Returns:
-        The application and the splash screen.
-    """
-    from qtpy import QtCore, QtGui, QtWidgets
+    def send(self):
+        """Send the current state. The start goes on without the splash screen if it was closed or failed."""
+        progress = max(self.progress, 0.8 * min(len(sys.modules) / NUM_MODULES, 1))
+        with self.lock:
+            try:
+                self.process.stdin.write(f"{progress:.3f} {self.step}\n")
+                self.process.stdin.flush()
+            except (OSError, ValueError):
+                self.closed.set()
+
+    def watch_imports(self):
+        """Update the progress while python loads the packages."""
+        while not self.closed.wait(0.1):
+            self.send()
+
+    def show_step(self, step, progress=0):
+        """Show the next step."""
+        self.step, self.progress = step, progress
+        self.send()
+
+    def close(self):
+        """Close the splash screen."""
+        self.closed.set()
+        with self.lock:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+
+
+def create_app():
+    """Create the Qt application."""
+    from qtpy import QtGui, QtWidgets
 
     if sys.platform == "win32":
         import ctypes
@@ -47,41 +89,39 @@ def create_app():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["μSAM2"])
     app.setApplicationName("μSAM2")
     app.setWindowIcon(QtGui.QIcon(LOGO_PATH))
-
-    canvas = QtGui.QPixmap(420, 330)
-    canvas.fill(QtGui.QColor("white"))
-    logo = QtGui.QPixmap(LOGO_PATH).scaled(
-        360, 240, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
-    )
-    painter = QtGui.QPainter(canvas)
-    painter.drawPixmap((canvas.width() - logo.width()) // 2, 25, logo)
-    painter.end()
-
-    splash = QtWidgets.QSplashScreen(canvas)
-    splash.show()
-    alignment = int(QtCore.Qt.AlignHCenter | QtCore.Qt.AlignBottom)
-    splash.showMessage("Starting ...\n", alignment, QtGui.QColor("black"))
-    app.processEvents()
-    return app, splash
+    return app
 
 
-def create_viewer(show=True):
+def create_viewer(show=True, splash=None):
     """Open napari with the segmentation annotator.
 
     Args:
         show: Whether to show the window.
+        splash: The splash screen, which shows the current step.
 
     Returns:
         The napari viewer.
     """
+    def show_step(*args):
+        if splash is not None:
+            splash.show_step(*args)
+
+    show_step("Loading PyTorch")
+    import torch  # noqa
+
+    show_step("Loading μSAM2")
     import napari
-    from qtpy import QtGui
+    from qtpy import QtGui, QtWidgets
 
     from micro_sam.sam_annotator import Annotator
     from micro_sam.sam_annotator._titles import get_dock_title
 
+    show_step("Opening napari", 0.88)
     viewer = napari.Viewer(title="μSAM2", show=show)
     viewer.window._qt_window.setWindowIcon(QtGui.QIcon(LOGO_PATH))
+    # A maximized window shrinks if the annotator is added before the window is open.
+    QtWidgets.QApplication.processEvents()
+    show_step("Opening the annotator", 0.97)
     viewer.window.add_dock_widget(Annotator(viewer), name=get_dock_title("segmentation"))
     return viewer
 
@@ -121,14 +161,18 @@ def main():
         check_installation()
 
     redirect_output()
+    splash = Splash()
     try:
-        app, splash = create_app()
-        viewer = create_viewer()
-        splash.finish(viewer.window._qt_window)
+        app = create_app()  # noqa
+        viewer = create_viewer(splash=splash)  # noqa
 
         import napari
+        from qtpy import QtCore
+        # Close the splash screen once the window is drawn.
+        QtCore.QTimer.singleShot(0, splash.close)
         napari.run()
     except Exception:
+        splash.close()
         traceback.print_exc()
         show_error()
         sys.exit(1)

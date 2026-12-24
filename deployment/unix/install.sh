@@ -150,7 +150,7 @@ uninstall() {
     # Only delete what the installer created, in case the folder contains other files.
     rm -rf "$root/.pixi" "$root/cache" "$root/tools"
     rm -f "$root"/micro_sam-*.whl "$root"/{install.log,logo.ico,logo.png,logo_square.png,pixi.lock,pixi.toml}
-    rm -f "$root"/{packages.txt,settings.txt,uSAM2.log,usam2_launcher.py}
+    rm -f "$root"/{packages.txt,settings.txt,uSAM2.log,usam2_launcher.py,usam2_splash.py,hippo.json}
     rmdir "$root" 2> /dev/null
     if [ "$(uname -s)" = "Darwin" ]; then
         rm -rf "$HOME/Applications/μSAM2.app"
