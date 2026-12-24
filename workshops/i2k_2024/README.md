@@ -1,5 +1,7 @@
 # I2K Workshop: Segment Anything for Microscopy 
 
+> **Note:** This workshop is over and its material is outdated. We do not maintain it anymore, so the links and scripts can stop working.
+
 This document walks you through the preparation for the I2K workshops on "Segment Anything for Microscopy". We will give two workshops:
 1. In person at I2K 2024 (Milan, Italy)
 2. Online at Virtual I2K 2024

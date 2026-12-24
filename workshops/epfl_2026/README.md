@@ -1,5 +1,7 @@
 # EPFL 2026 Workshop: Segment Anything for Microscopy
 
+> **Note:** This workshop is over and its material is outdated. We do not maintain it anymore, so the links and scripts can stop working.
+
 This document walks you through the preparation and applications for a workshop on "Segment Anything for Microscopy" (`micro_sam`) given at EPFL on the 31st of March 2026.
 
 
