@@ -1,29 +1,17 @@
-## 📝 Description
+## Description
 
-Please include a summary of the changes this PR introduces. Please also include relevant motivation and context. And list any (new) dependencies that are required for this change.
+<!-- Describe what this pull request changes, and why. If it adds new dependencies, list them. -->
 
-## 🚦 Status
+## Related issues
 
-<!--Select one by add `x` inside the `[ ]` checkbox: `[x]`. Please add any additional notes, if necessary-->
+<!-- If there are related issues, list their numbers. -->
 
-- [ ] 👀 Ready for review – Please take a look (the GTG stage).
-- [ ] ✅ Ready to merge – Fully complete and approved.
-- [ ] 📣 Attention Needed – Requires input / decision from the developers.
-- [ ] 🚧 WIP (Work in Progress) – Not ready for review.
-- [ ] 🧪 Experimental / Testing: For testing or preview purposes only.
+## Checklist
 
-## 🔍 Related Issues
+<!-- If an item is done, write an `x` between the brackets: [x]. If the work is not finished, open a draft pull request. -->
 
-- Closes #123
-- Resolves #456
-- Fixes #789
-
-## ✅ Checklist
-
-<!--Select one by add `x` inside the `[ ]` checkbox: `[x]`. Please add any additional notes, if necessary-->
-
-- [ ] Discussed with developers about the issue / details mentioned in this PR.
-- [ ] Code compiles correctly.
-- [ ] Tests added / updated for new developments.
-- [ ] Documentation updated (if needed).
-- [ ] PR title gives a TL&DR for the changes made.
+- [ ] I discussed the idea with the developers in an issue. For small fixes, you can skip this.
+- [ ] The pull request targets the `dev` branch.
+- [ ] I added or updated the tests, and the relevant tests pass.
+- [ ] I ran `flake8 --max-line-length=120` on the code that I changed.
+- [ ] If the change affects the documentation, I updated it.
