@@ -11,7 +11,7 @@ CLI / front-end entry points and delegates all inference to the backend engines 
 
 import os
 import inspect
-from typing import Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 
@@ -127,7 +127,7 @@ def _generate_parameters(segmenter, engine, model_type, mode, ndim, generate_kwa
 
 def _provenance_step(
     predictor, segmenter, input_path, key, output_path, ndim, tile_shape, halo, mode, norm_bounds,
-    generate_kwargs, started, mask_path=None, mask_key=None,
+    generate_kwargs, started, mask_path=None, mask_key=None, selection=None,
 ):
     """Get the provenance step for a result of `automatic_instance_segmentation`."""
     from .._provenance import image_reference, make_step
@@ -173,7 +173,7 @@ def _provenance_step(
         entry_point="micro_sam.v2.automatic_segmentation.automatic_instance_segmentation",
         parameters=parameters,
         inputs=[
-            image_reference(input_path, key, output_path),
+            image_reference(input_path, key, output_path, selection=selection),
             image_reference(mask_path, mask_key, output_path, name="mask", type=None),
             model_reference, decoder_reference,
         ],
@@ -352,6 +352,7 @@ def automatic_instance_segmentation(
     mask_key: Optional[str] = None,
     label_name: Optional[str] = None,
     overwrite: bool = False,
+    selection: Optional[Dict[str, Any]] = None,
     **generate_kwargs,
 ) -> np.ndarray:
     """Run automatic instance segmentation for a single input and save the result.
@@ -372,10 +373,13 @@ def automatic_instance_segmentation(
             which can be the input itself, or at the root of a new file. Any other path saves it as an image file,
             by default a tif. If the result exists already, the function loads and returns it
             instead of a new computation, unless `overwrite` is True.
+            With a `selection`, the result is stored in the selected part of the label image of the input.
+            A new file stores only the result of the selected part.
         model_type: Retained for API compatibility; the loaded predictor determines the embedding model.
         checkpoint: Retained for API compatibility; the loaded predictor already contains its weights.
-        key: The key for opening `input_path` with `elf.io.open_file` (container files or image stacks).
-        ndim: The number of spatial dimensions (2 or 3). By default inferred from the data: a
+        key: The key of the image data, see `micro_sam.util.load_image_data`.
+        ndim: The number of spatial dimensions (2 or 3). By default an ome-zarr image gives it with its axes.
+            For any other input it is inferred from the data: a
             trailing axis of size 2, 3 or 4 is read as channels, anything else as a volume. Pass 2
             to read a 3d array as a multi-channel image (channels-first or channels-last).
         tile_shape: Shape of the tiles for tiled prediction, (y, x). The in-plane entries must be
@@ -424,6 +428,13 @@ def automatic_instance_segmentation(
         label_name: The name of the label image for an ome-zarr output. By default '<name>_segmentation',
             with the name of the input image for an ome-zarr input, otherwise the normalized name of the input file.
         overwrite: Whether to replace a result that exists already at `output_path`.
+        selection: The part of an ome-zarr input to segment, see `micro_sam._selection`. It maps the name of
+            an axis to an index, a slice or, for the channel axis, a list of indices, for example
+            `{"t": 0, "c": 1, "z": slice(20, 80)}`. The entry 's' is the index of the scale level.
+            The indices are pixel coordinates at this scale level. The selection must give one time point.
+            A label image in the input file can store the results of several selections. A result exists
+            already if the label image holds the selected part. The label ids stay unique in the label image:
+            the result of a part gets the ids after the stored maximum id.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 
     Returns:
@@ -434,33 +445,34 @@ def automatic_instance_segmentation(
 
     from .._io import (
         check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output,
-        skip_existing_output, write_segmentation,
+        resolve_selection, skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
-    from ..util import load_image_data, load_mask, make_temp_embedding_path, prepare_annotation_image
+    from ..util import load_input, load_mask, make_temp_embedding_path
     from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
     check_output(input_path, output_path)
+    selection = resolve_selection(input_path, key, selection)
     if output_path is not None:
         output_path = get_output_path(output_path)
         label_name = get_label_name(input_path, key=key, label_name=label_name)
-        if skip_existing_output(output_path, label_name, overwrite):
-            stored = load_output(output_path, label_name, input_path, key)
+        if skip_existing_output(output_path, label_name, overwrite, selection):
+            stored = load_output(output_path, label_name, selection)
             if output is None:
                 return stored
             output[:] = stored
             return output
     started = timestamp()
 
-    raw = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
     # Normalize the input the same way the annotation tools do: squeeze singleton axes and move a
     # channel axis to the trailing RGB position, so a channels-first (C, Y, X) array is read as an
     # image rather than a volume. The spatial shape below is then the real (y, x) / (z, y, x), which
-    # is what the tiling decision and the segmenters need. 'ndim' disambiguates a 3d array; without
-    # it a trailing axis of size 2, 3 or 4 is taken as channels and anything else as a volume.
-    raw, ndim, is_rgb = prepare_annotation_image(raw, ndim=ndim)
+    # is what the tiling decision and the segmenters need. An ome-zarr image gives its axes. For any other
+    # input, 'ndim' disambiguates a 3d array; without it a trailing axis of size 2, 3 or 4 is taken as
+    # channels and anything else as a volume.
+    raw, ndim, is_rgb, selection = load_input(input_path, key, selection, ndim)
     spatial_shape = raw.shape[:-1] if is_rgb else raw.shape
-    mask = load_mask(mask_path, spatial_shape, mask_key=mask_key)
+    mask = load_mask(mask_path, spatial_shape, mask_key=mask_key, selection=selection)
 
     # Decoder-based segmenters encode the input themselves. AMG computes its own embeddings.
     # Both tiling variants of an engine share this, so it is safe to read before the swap below.
@@ -556,12 +568,17 @@ def automatic_instance_segmentation(
         if is_ome_zarr_path(output_path):
             provenance = [_provenance_step(
                 predictor, segmenter, input_path, key, output_path, ndim, tile_shape, halo, mode, norm_bounds,
-                generate_kwargs, started, mask_path=mask_path, mask_key=mask_key,
+                generate_kwargs, started, mask_path=mask_path, mask_key=mask_key, selection=selection,
             )]
-        write_segmentation(
+        id_offset = write_segmentation(
             output_path, np.asarray(segmentation[:]), label_name=label_name, overwrite=overwrite,
-            provenance=provenance,
+            provenance=provenance, selection=selection, unique_ids=True,
         )
+        if id_offset:
+            # Return the segmentation with the label ids that are stored.
+            stored = np.asarray(segmentation[:])
+            stored[stored != 0] += np.asarray(id_offset, dtype=stored.dtype)
+            segmentation[:] = stored
         if verbose:
             print(f"The automatic segmentation results are stored in {describe_output(output_path, label_name)}.")
 
@@ -581,6 +598,7 @@ def automatic_tracking(
     gap_closing: Optional[int] = None,
     min_time_extent: Optional[int] = None,
     verbose: bool = True,
+    selection: Optional[Dict[str, Any]] = None,
     **generate_kwargs,
 ):
     """Run automatic tracking for a timeseries.
@@ -600,7 +618,7 @@ def automatic_tracking(
             A filepath can be the URL of a remote ome-zarr file ('s3', 'http' or 'https').
             A remote input needs an `output_path`.
         output_path: Optional folder to save the tracking result in CTC format.
-        key: The key for opening `input_path` with `elf.io.open_file` (container files or image stacks).
+        key: The key of the image data, see `micro_sam.util.load_image_data`.
         tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x), in multiples of 8. By default frames
             exceeding the in-plane size threshold are tiled with the default tile shape.
         halo: Overlap of the tiles for tiled per-frame prediction. By default the default overlap
@@ -610,6 +628,9 @@ def automatic_tracking(
         gap_closing: If given, close gaps in the tracks over this many frames.
         min_time_extent: If given, require tracks to span at least this many frames.
         verbose: Whether to print progress.
+        selection: The part of an ome-zarr input to track, see `micro_sam._selection`. It maps the name of
+            an axis to an index or a slice, for example `{"t": slice(0, 50), "c": 1, "z": 4}`.
+            The entry 's' is the index of the scale level. The selected data must be a (T, Y, X) timeseries.
         generate_kwargs: Additional post-processing parameters forwarded to the segmenter's `generate`.
 
     Returns:
@@ -622,15 +643,13 @@ def automatic_tracking(
 
     from .._io import check_output
     from ..precompute_state import get_decoder_predictions
-    from ..util import load_image_data, make_temp_embedding_path
+    from ..util import load_timeseries, make_temp_embedding_path
     from ..v1.multi_dimensional_segmentation import _require_trackastra, track_across_frames
     from .instance_segmentation import retile_instance_segmentation_generator
 
     check_output(input_path, output_path)
     _require_trackastra()
-    timeseries = input_path if isinstance(input_path, np.ndarray) else load_image_data(input_path, key=key)
-    if timeseries.ndim != 3:
-        raise ValueError(f"Automatic tracking expects a (T, Y, X) timeseries, got shape {timeseries.shape}.")
+    timeseries = load_timeseries(input_path, key, selection)
 
     # Every frame has the same shape, so resolve the tiling and swap the segmenter once here rather
     # than per frame, then pass the resolved settings down.

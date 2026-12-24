@@ -52,6 +52,13 @@ def test_image_reference(tmp_path):
     reference = image_reference(image, None, image, name="segmentation", type=None, is_segmentation=True)
     assert reference == expected
 
+    # A selection of the user is recorded with the normalized index of each axis.
+    from micro_sam._io import resolve_selection
+
+    reference = image_reference(image, None, image, selection=resolve_selection(image, None, {"y": slice(1, 3)}))
+    assert reference["micro_sam:selection"] == {"s": 0, "y": "1:3", "x": "0:4"}
+    assert "micro_sam:selection" not in image_reference(image, None, image, selection=resolve_selection(image))
+
     # A remote input is recorded by its URL.
     url = "https://a.org/data/image.ome.zarr"
     assert image_reference(url, "s0", output) == {"uri": url, "name": "image", "micro_sam:key": "s0", "type": IMAGE}

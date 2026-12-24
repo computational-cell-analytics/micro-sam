@@ -40,13 +40,22 @@ Examples:
 
 KEY_HELP = (
     "The key of the image data in container files, e.g. the internal path for hdf5 / zarr / n5. "
+    "For an ome-zarr file, it is the path or the name of an image, or the full path of an array. "
+    "A file with several images needs a key. "
     "Without a key, an ome-zarr file loads the highest resolution of its image, "
     "and a zarr / n5 file loads its single array."
 )
 SEGMENTATION_KEY_HELP = (
-    "The key of the segmentation in container files. Without a key, an ome-zarr file loads the highest "
+    "The key of the segmentation in container files. For an ome-zarr file, it is the path of a label image "
+    "or the full path of an array. Without a key, an ome-zarr file loads the highest "
     "resolution of its single label image, or of its image if it has no 'labels' group, "
     "and a zarr / n5 file loads its single array."
+)
+SELECT_HELP = (
+    "Select a part of an ome-zarr input by axis name, as '<axis>=<value>'. Pass the option once per axis. "
+    "The value is one index ('t=0'), a half-open range ('z=20:80') or, for the channel axis, a list ('c=0,2'). "
+    "'s=<index>' selects the scale level, by default the highest resolution. "
+    "The indices are pixel coordinates at this scale level."
 )
 INPUTS_HELP = (
     "image files, container files (e.g. hdf5, zarr, ome-zarr, n5), folders, together with '--pattern', "
@@ -556,12 +565,33 @@ def _resolve_output_paths(input_paths, output_path):
     return [os.path.join(output_folder, f"{get_input_name(p)}.tif") for p in input_paths]
 
 
-def _get_input_ndim(path, key, ndim):
-    """Get the spatial dimensionality of an input from its shape. This does not load the data.
+def _select_option(f):
+    return click.option("--select", "select", multiple=True, metavar="AXIS=VALUE", help=SELECT_HELP)(f)
 
-    The image rule of the segmentation gives the dimensionality, so that a trailing RGB axis does not become the z axis.
+
+def _parse_select(select):
+    """Parse the values of '--select'. The result is None without a selection."""
+    from ._selection import parse_selection
+
+    try:
+        return parse_selection(select) or None
+    except ValueError as e:
+        raise click.UsageError(str(e))
+
+
+def _get_input_ndim(path, key, ndim, selection=None):
+    """Get the spatial dimensionality of an input. This does not load the data.
+
+    An ome-zarr image gives it with its axes. For any other input the image rule of the segmentation gives it
+    from the shape, so that a trailing RGB axis does not become the z axis.
     """
     import warnings
+
+    from ._io import resolve_selection
+
+    selection = resolve_selection(path, key, selection)
+    if ndim is None and selection is not None:
+        return selection.ndim
 
     import numpy as np
 
@@ -574,7 +604,7 @@ def _get_input_ndim(path, key, ndim):
         return prepare_annotation_image(image, ndim=ndim)[1]
 
 
-def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
+def _view_result(image_path, key, segmentation, decoder_prediction_path=None, selection=None):
     """Open a napari viewer that shows an image and a segmentation, so that you can inspect the result.
 
     If you pass a 'decoder_prediction_path', the viewer also shows the stored decoder predictions.
@@ -583,7 +613,8 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
     import napari
     from .util import load_image_data
 
-    image = load_image_data(image_path, key=key)
+    is_explicit = selection is not None and selection.is_explicit
+    image = load_image_data(image_path, key=key, selection=selection if is_explicit else None)
     viewer = napari.Viewer()
     viewer.add_image(image, name="image")
     if decoder_prediction_path is not None:
@@ -614,11 +645,14 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
     "--pattern", default=None, help=f"{PATTERN_HELP} Quote it so the shell does not expand it first."
 )
 @click.option("-k", "--key", default=None, help=KEY_HELP)
+@_select_option
 @click.option(
     "--mask", "mask_path", multiple=True,
     help="Optional foreground mask(s), one per input, as files or a folder together with '--mask_pattern'. "
     "The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground. "
-    "The masks are paired with the inputs in order. The files of a folder are sorted by name."
+    "The masks are paired with the inputs in order. The files of a folder are sorted by name. "
+    "With '--select', an ome-zarr mask is loaded with the same selection. Any other mask must have the shape "
+    "of the selected data."
 )
 @click.option("--mask_key", default=None, help="The key for opening the masks with elf.io.open_file.")
 @click.option("--mask_pattern", default=None, help="Glob pattern to select the masks in a folder, e.g. '*.tif'.")
@@ -679,9 +713,9 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_segmentation(
-    ctx, input_path, output_path, label_name, overwrite, decoder_prediction_path, pattern, key, mask_path, mask_key,
-    mask_pattern, model_type, checkpoint_path, tile_shape, halo, ndim, engine, mode, device, batch_size, devices,
-    view, view_decoder_predictions, verbose,
+    ctx, input_path, output_path, label_name, overwrite, decoder_prediction_path, pattern, key, select, mask_path,
+    mask_key, mask_pattern, model_type, checkpoint_path, tile_shape, halo, ndim, engine, mode, device, batch_size,
+    devices, view, view_decoder_predictions, verbose,
 ):
     """Run automatic instance segmentation.
 
@@ -717,6 +751,7 @@ def inference_segmentation(
     batch_size = _parse_batch_size(batch_size)
     devices = _parse_devices(devices)
     generate_kwargs = _parse_extra(ctx.args)
+    selection = _parse_select(select)
 
     input_paths = get_input_paths(list(input_path), pattern)
     if len(input_paths) == 0:
@@ -732,16 +767,20 @@ def inference_segmentation(
 
     has_one_input = len(input_paths) == 1
     # Check the existing results before the model is loaded.
-    outputs, stored = _outputs_to_compute(input_paths, output_path, key, label_name, overwrite)
+    outputs, stored, selections = _outputs_to_compute(
+        input_paths, output_path, key, label_name, overwrite, selection=selection
+    )
     if view:
         for i, output_fpath, name in stored:
-            _view_result(input_paths[i], key, load_output(output_fpath, name, input_paths[i], key))
+            _view_result(
+                input_paths[i], key, load_output(output_fpath, name, selections[i]), selection=selections[i]
+            )
 
     predictor, segmenter, segmenter_ndim = None, None, None
     for i, output_fpath, name in tqdm(outputs, desc="Run automatic segmentation"):
         path = input_paths[i]
         # Only APG builds a different segmenter per dimensionality.
-        input_ndim = _get_input_ndim(path, key, ndim) if engine == "apg" else 2
+        input_ndim = _get_input_ndim(path, key, ndim, selections[i]) if engine == "apg" else 2
         if segmenter is None or input_ndim != segmenter_ndim:
             # The tiling is only an initial guess: 'automatic_instance_segmentation' swaps in the tiling variant
             # that matches the image, rebuilding it from the already loaded model and decoder.
@@ -783,10 +822,14 @@ def inference_segmentation(
             decoder_prediction_path=prediction_fpath,
             mask_path=mask_paths[i],
             mask_key=mask_key,
+            selection=selections[i],
             **generate_kwargs,
         )
         if view:
-            _view_result(path, key, segmentation, prediction_fpath if view_decoder_predictions else None)
+            _view_result(
+                path, key, segmentation, prediction_fpath if view_decoder_predictions else None,
+                selection=selections[i],
+            )
         if temporary_path is not None:
             shutil.rmtree(temporary_path, ignore_errors=True)
 
@@ -803,6 +846,11 @@ def inference_segmentation(
 @click.option(
     "-k", "--key", default=None,
     help=f"{KEY_HELP} For a folder, a wildcard like '*.tif' loads its frames as a stack."
+)
+@click.option(
+    "--select", "select", multiple=True, metavar="AXIS=VALUE",
+    help=f"{SELECT_HELP} The selected data must be a 2d timeseries: select a range of time points, for example "
+    "'t=0:50', and one channel and one plane of an image with several of them."
 )
 @click.option(
     "-m", "--model_type", default=None,
@@ -834,7 +882,7 @@ def inference_segmentation(
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_tracking(
-    ctx, input_path, output_path, key, model_type, checkpoint_path, tile_shape, halo, mode, device, verbose,
+    ctx, input_path, output_path, key, select, model_type, checkpoint_path, tile_shape, halo, mode, device, verbose,
 ):
     """Run automatic tracking for a timeseries.
 
@@ -852,6 +900,14 @@ def inference_tracking(
     tile_shape = _parse_shape(tile_shape)
     halo = _parse_shape(halo)
     generate_kwargs = _parse_extra(ctx.args)
+    selection = _parse_select(select)
+    if selection is not None:
+        # Check the selection before the model is loaded.
+        from ._io import resolve_selection
+        try:
+            selection = resolve_selection(input_path, key, selection)
+        except ValueError as e:
+            raise click.UsageError(str(e))
 
     try:
         predictor, segmenter = get_predictor_and_segmenter(
@@ -871,6 +927,7 @@ def inference_tracking(
         mode=mode,
         device=device,
         verbose=verbose,
+        selection=selection,
         **generate_kwargs,
     )
 
@@ -929,6 +986,7 @@ def _classifier_common_options(f):
         ),
         click.option("--pattern", default=None, help=PATTERN_HELP),
         click.option("-k", "--key", default=None, help=KEY_HELP),
+        _select_option,
         click.option(
             "-m", "--model_type", default=None,
             help="The model to compute embeddings with. By default the model the classifier was trained with is used."
@@ -950,15 +1008,31 @@ def _classifier_common_options(f):
     return f
 
 
-def _outputs_to_compute(input_paths, output_path, key, label_name, overwrite, suffix="segmentation"):
-    """Get (input index, output path, label name) for the results to compute, and for the stored results."""
-    from ._io import get_label_name, skip_existing_output
+def _outputs_to_compute(
+    input_paths, output_path, key, label_name, overwrite, suffix="segmentation", selection=None,
+):
+    """Get (input index, output path, label name) for the results to compute, and for the stored results.
 
-    outputs, stored = [], []
+    The third result is the resolved selection of each input, see `micro_sam._io.resolve_selection`.
+    It is None for an input that is not an ome-zarr image. It is also None if it is not needed here,
+    so that an input is not opened without a reason: without a selection and without an ome-zarr output.
+    """
+    from ._io import check_output, get_label_name, is_ome_zarr_path, resolve_selection, skip_existing_output
+
+    outputs, stored, selections = [], [], []
     for i, (path, output_fpath) in enumerate(zip(input_paths, _resolve_output_paths(input_paths, output_path))):
-        name = get_label_name(path, key=key, label_name=label_name, suffix=suffix)
-        (stored if skip_existing_output(output_fpath, name, overwrite) else outputs).append((i, output_fpath, name))
-    return outputs, stored
+        try:
+            check_output(path, output_fpath)
+            resolved = None
+            if selection is not None or is_ome_zarr_path(output_fpath):
+                resolved = resolve_selection(path, key, selection)
+            name = get_label_name(path, key=key, label_name=label_name, suffix=suffix)
+            is_stored = skip_existing_output(output_fpath, name, overwrite, resolved)
+        except ValueError as e:
+            raise click.UsageError(str(e))
+        selections.append(resolved)
+        (stored if is_stored else outputs).append((i, output_fpath, name))
+    return outputs, stored, selections
 
 
 def _classifier_provenance(
@@ -982,7 +1056,7 @@ def _classifier_provenance(
 @inference_group.command("pixel-classification")
 @_classifier_common_options
 def inference_pixel_classification(
-    input_path, output_path, label_name, overwrite, rf_path, pattern, key, model_type, checkpoint_path,
+    input_path, output_path, label_name, overwrite, rf_path, pattern, key, select, model_type, checkpoint_path,
     tile_shape, halo, ndim, device,
 ):
     """Apply a trained pixel classifier."""
@@ -993,12 +1067,14 @@ def inference_pixel_classification(
     input_paths = get_input_paths(list(input_path), pattern)
     if len(input_paths) == 0:
         raise click.UsageError("'micro_sam' could not find any image data (quote '--pattern' for folders).")
-    outputs, _ = _outputs_to_compute(
-        input_paths, output_path, key, label_name, overwrite, suffix="pixel_classification"
+    selection = _parse_select(select)
+    outputs, _, selections = _outputs_to_compute(
+        input_paths, output_path, key, label_name, overwrite, suffix="pixel_classification", selection=selection,
     )
     if not outputs:
         return
     input_paths = [input_paths[i] for i, _, _ in outputs]
+    selections = [selections[i] for i, _, _ in outputs]
 
     tile_shape, halo = _parse_shape(tile_shape), _parse_shape(halo)
     predictor, upsampler, classical_features, model_type, tile_shape, halo = _classifier_predictor(
@@ -1009,15 +1085,20 @@ def inference_pixel_classification(
     predictions = run_prediction_with_pixel_classifier(
         images=input_paths, predictor=predictor, rf_path=rf_path, image_key=key, ndim=ndim, tile_shape=tile_shape,
         halo=halo, upsampler=upsampler, model_type=model_type, classical_features=classical_features,
+        selection=selection,
     )
-    for prediction, input_fpath, (_, output_fpath, name) in zip(predictions, input_paths, outputs):
+    for prediction, input_fpath, resolved, (_, output_fpath, name) in zip(
+        predictions, input_paths, selections, outputs
+    ):
         steps = _classifier_provenance(
             output_fpath, started, "Pixel classification", "Segmentation",
             "micro_sam inference pixel-classification", (IMAGE_ANALYSIS, IMAGE_SEGMENTATION), rf_path, predictor,
-            [image_reference(input_fpath, key, output_fpath)],
+            [image_reference(input_fpath, key, output_fpath, selection=resolved)],
             model_type=model_type, tile_shape=tile_shape, halo=halo, ndim=ndim, classical_features=classical_features,
         )
-        write_segmentation(output_fpath, prediction, label_name=name, overwrite=overwrite, provenance=steps)
+        write_segmentation(
+            output_fpath, prediction, label_name=name, overwrite=overwrite, provenance=steps, selection=resolved,
+        )
 
 
 @inference_group.command("object-classification")
@@ -1032,7 +1113,7 @@ def inference_pixel_classification(
 )
 @_classifier_common_options
 def inference_object_classification(
-    input_path, output_path, label_name, overwrite, rf_path, pattern, key, model_type, checkpoint_path,
+    input_path, output_path, label_name, overwrite, rf_path, pattern, key, select, model_type, checkpoint_path,
     tile_shape, halo, ndim, device, segmentation_path, segmentation_key, segmentation_pattern,
 ):
     """Apply a trained object classifier."""
@@ -1048,12 +1129,14 @@ def inference_object_classification(
         raise click.UsageError(
             f"The number of images ({len(input_paths)}) and segmentations ({len(segmentation_paths)}) must match."
         )
-    outputs, _ = _outputs_to_compute(
-        input_paths, output_path, key, label_name, overwrite, suffix="object_classification"
+    selection = _parse_select(select)
+    outputs, _, selections = _outputs_to_compute(
+        input_paths, output_path, key, label_name, overwrite, suffix="object_classification", selection=selection,
     )
     if not outputs:
         return
     input_paths = [input_paths[i] for i, _, _ in outputs]
+    selections = [selections[i] for i, _, _ in outputs]
     segmentation_paths = [segmentation_paths[i] for i, _, _ in outputs]
 
     tile_shape, halo = _parse_shape(tile_shape), _parse_shape(halo)
@@ -1065,13 +1148,13 @@ def inference_object_classification(
     predictions = run_prediction_with_object_classifier(
         images=input_paths, segmentations=segmentation_paths, predictor=predictor, rf_path=rf_path,
         image_key=key, segmentation_key=segmentation_key, ndim=ndim, tile_shape=tile_shape, halo=halo,
-        upsampler=upsampler, model_type=model_type, classical_features=classical_features,
+        upsampler=upsampler, model_type=model_type, classical_features=classical_features, selection=selection,
     )
-    for prediction, input_fpath, segmentation_fpath, (_, output_fpath, name) in zip(
-        predictions, input_paths, segmentation_paths, outputs
+    for prediction, input_fpath, segmentation_fpath, resolved, (_, output_fpath, name) in zip(
+        predictions, input_paths, segmentation_paths, selections, outputs
     ):
         data_inputs = [
-            image_reference(input_fpath, key, output_fpath),
+            image_reference(input_fpath, key, output_fpath, selection=resolved),
             image_reference(
                 segmentation_fpath, segmentation_key, output_fpath, name="segmentation", type=SEGMENTATION_MAP,
                 is_segmentation=True,
@@ -1082,7 +1165,9 @@ def inference_object_classification(
             "micro_sam inference object-classification", (IMAGE_ANALYSIS,), rf_path, predictor, data_inputs,
             model_type=model_type, tile_shape=tile_shape, halo=halo, ndim=ndim, classical_features=classical_features,
         )
-        write_segmentation(output_fpath, prediction, label_name=name, overwrite=overwrite, provenance=steps)
+        write_segmentation(
+            output_fpath, prediction, label_name=name, overwrite=overwrite, provenance=steps, selection=resolved,
+        )
 
 
 @cli.command("precompute-embeddings")
@@ -1090,6 +1175,7 @@ def inference_object_classification(
 @click.option("-e", "--embedding_path", required=True, help="The path where the embeddings will be saved.")
 @click.option("--pattern", default=None, help="Glob pattern to select files in a folder, e.g. '*.tif'.")
 @click.option("-k", "--key", default=None, help=KEY_HELP)
+@_select_option
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to use: SAM1 ('vit_*'), SAM2 ('hvit_*') or a VFM (DINO / UNI) encoder. "
@@ -1145,7 +1231,7 @@ def inference_object_classification(
     help="Whether to precompute one decoder prediction per slice for a 3D input. Use it for a time series."
 )
 def precompute_embeddings(
-    input_path, embedding_path, pattern, key, model_type, checkpoint_path, ndim,
+    input_path, embedding_path, pattern, key, select, model_type, checkpoint_path, ndim,
     precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo, z_block, z_halo, slice_wise,
 ):
     """Precompute image embeddings (and optionally the automatic-segmentation state)."""
@@ -1158,7 +1244,7 @@ def precompute_embeddings(
         prefer_decoder=prefer_decoder,
         batch_size=_parse_batch_size(batch_size), devices=_parse_devices(devices),
         tile_shape=_parse_shape(tile_shape), halo=_parse_shape(halo),
-        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
+        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise, selection=_parse_select(select),
     )
 
 

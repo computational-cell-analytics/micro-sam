@@ -1,5 +1,5 @@
 import os
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -337,6 +337,7 @@ def run_prediction_with_object_classifier(
     upsampler=None,
     model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
+    selection: Optional[Dict[str, Any]] = None,
 ) -> List[np.ndarray]:
     """Run prediction with a pretrained object classifier on a series of images.
 
@@ -360,6 +361,10 @@ def run_prediction_with_object_classifier(
             By default, the function uses the SAM2 model `DEFAULT_MODEL`.
         classical_features: The classical object features to append to the embedding features.
             Use the same features that the classifier was trained with.
+        selection: The part of each ome-zarr image to use, see `micro_sam.util.load_image_data`.
+            It must give one time point.
+            A segmentation in an ome-zarr file is loaded with the same selection. Any other segmentation
+            must have the shape of the selected image.
 
     Returns:
         The predictions.
@@ -372,12 +377,10 @@ def run_prediction_with_object_classifier(
     for image, segmentation in tqdm(
         zip(images, segmentations), total=len(images), desc="Run prediction with object classifier"
     ):
-        if isinstance(image, (str, os.PathLike)):
-            image = util.load_image_data(image, key=image_key)
-        if isinstance(segmentation, (str, os.PathLike)):
-            segmentation = util.load_image_data(segmentation, key=segmentation_key, is_segmentation=True)
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
-        image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
+        image, this_ndim, _, resolved = util.load_input(image, image_key, selection, ndim)
+        if isinstance(segmentation, (str, os.PathLike)):
+            segmentation = util.load_aligned_data(segmentation, segmentation_key, resolved, is_segmentation=True)
         segmentation = util.match_image_shape(segmentation, image.shape[:this_ndim])
         embeddings = util.compute_embeddings_with_default_tiling(
             predictor, image, this_ndim, model_type, tile_shape=tile_shape, halo=halo

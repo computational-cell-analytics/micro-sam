@@ -6,6 +6,16 @@ A folder container is a directory that holds zarr or n5 data. Without a key, the
 - zarr and n5: the single array in the container.
 In all other cases, the caller must give a key.
 
+A key of an ome-zarr file is one of:
+- The path of an image, for example '1' for a series or 'labels/cells' for a label image.
+- The name of an image in its ome-zarr metadata, if no path matches. The name must be unique in the file.
+- The full path of an array, for example 's2' or 'labels/cells/s2'.
+A file with several images needs a key. An image is loaded at its highest resolution, or at the scale level
+that the entry 's' of a selection gives. 's' is not valid together with the full path of an array.
+
+A selection loads a part of an ome-zarr image, see `micro_sam._selection`.
+The result of a part is stored at the place of this part, see `write_segmentation`.
+
 An output path that ends with '.ome.zarr' stores a result as an ome-zarr label image:
 - In an existing ome-zarr image, as 'labels/<name>', with the same scale levels as the image.
 - In a new file, as the root image, with a single scale level.
@@ -25,6 +35,7 @@ import re
 import json
 import shutil
 from glob import glob
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
@@ -37,6 +48,7 @@ import imageio.v3 as imageio
 from elf.io import open_file
 
 from ._provenance import write_provenance
+from ._selection import SCALE_AXIS, ResolvedSelection, Selection, normalize_index
 
 CONTAINER_EXTENSIONS = (".ome.zarr", ".zarr", ".zr", ".n5")
 ZARR_METADATA_FILES = ("zarr.json", ".zgroup", ".zarray")
@@ -44,6 +56,10 @@ MAX_LISTED_KEYS = 10
 DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
 REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
+# The parts of a label image that are stored, see `write_segmentation`. A label image without this attribute
+# is stored in full.
+REGIONS_KEY = "micro_sam:regions"
+MAX_ID_KEY = "micro_sam:max_id"
 
 PathLike = Union[str, os.PathLike]
 
@@ -188,13 +204,78 @@ def _format_keys(keys: Sequence[str]) -> str:
     return listed + (", ..." if len(keys) > MAX_LISTED_KEYS else "")
 
 
-def _resolve_group(path, group, prefix: str, resolve_labels: bool) -> str:
+def _list_images(group, prefix: str = "") -> List[Tuple[str, cs.Multiscale]]:
+    """Find the images in an ome-zarr group and in the groups of its plate, well or series layout.
+
+    Returns:
+        The key of the group and the multiscale metadata of each image. Label images are not included.
+    """
+    ome = cs.OmeZarrGroup.from_group(group)
+    images = [(prefix, multiscale) for multiscale in ome.multiscales]
+    if ome.kind in (cs.GroupKind.BF2RAW, cs.GroupKind.BF2RAW_OME):
+        # The metadata of this layout does not list the series. Each series is a group next to the group 'OME'.
+        names = [name for name in sorted(group.keys()) if name != "OME"]
+    else:
+        names = [child.path for child in ome.children if child.child_type != "label_multiscale"]
+    for name in names:
+        if name in group and not _is_array(group[name]):
+            images.extend(_list_images(group[name], _join(prefix, name)))
+    return images
+
+
+def _describe_images(images: List[Tuple[str, cs.Multiscale]]) -> str:
+    keys = [key or "<root>" for key, _ in images]
+    return _format_keys([
+        f"{key} (name: {multiscale.ome.name})" if multiscale.ome.name else key
+        for key, (_, multiscale) in zip(keys, images)
+    ])
+
+
+def _find_image_by_name(path, root, name: str) -> str:
+    """Find the key of the image group with the given name in its ome-zarr metadata."""
+    images = [] if _is_array(root) else _list_images(root)
+    keys = [key for key, multiscale in images if multiscale.ome.name == name]
+    if len(keys) == 1:
+        return keys[0]
+    if keys:
+        raise KeyError(
+            f"The key '{name}' is the name of {len(keys)} images in '{path}' ({_format_keys(keys)}). "
+            "Pass the path of the image."
+        )
+    message = f"The key '{name}' does not exist in '{path}'."
+    if any(key or multiscale.ome.name for key, multiscale in images):
+        message += (
+            " It is not a path and not the name of an image. "
+            f"The file has these images: {_describe_images(images)}."
+        )
+    raise KeyError(message)
+
+
+def _select_scale(location: str, multiscale: cs.Multiscale, scale: Optional[int]) -> str:
+    # The ome-zarr specification orders the scale levels from the highest to the lowest resolution.
+    keys = list(multiscale)
+    if scale is None:
+        return keys[0]
+    if not 0 <= scale < len(keys):
+        raise ValueError(
+            f"The scale level s={scale} does not exist: {location} has {len(keys)} scale level(s), "
+            f"so 's' must be in the range 0 to {len(keys) - 1}."
+        )
+    return keys[scale]
+
+
+def _resolve_group(path, group, prefix: str, resolve_labels: bool, scale: Optional[int] = None) -> str:
     location = f"'{path}'" if not prefix else f"'{prefix}' in '{path}'"
     ome = cs.OmeZarrGroup.from_group(group)
 
     if ome.kind is None:  # A zarr or n5 group without ome-zarr metadata.
         if is_remote(path):
             raise ValueError(f"{location} has no ome-zarr metadata. Remote data must be an ome-zarr file.")
+        if scale is not None:
+            raise ValueError(
+                f"{location} has no ome-zarr metadata, so it has no scale levels. "
+                f"Remove '{SCALE_AXIS}' from the selection."
+            )
         keys = _list_arrays(group, prefix)
         if len(keys) != 1:
             found = f"{len(keys)} arrays ({_format_keys(keys)})" if keys else "no arrays"
@@ -212,15 +293,14 @@ def _resolve_group(path, group, prefix: str, resolve_labels: bool) -> str:
                 f"{location} contains {len(names)} label images ({_format_keys(names)}). "
                 "Pass the key of the label image you want to load, e.g. 'labels/<name>'."
             )
-        return _resolve_group(path, group[names[0]], _join(prefix, names[0]), resolve_labels=False)
+        return _resolve_group(path, group[names[0]], _join(prefix, names[0]), resolve_labels=False, scale=scale)
 
     if ome.kind is cs.GroupKind.MULTISCALE:
         multiscale = ome.multiscales[0]
         # Without a 'labels' group, the image itself is the segmentation.
         if resolve_labels and multiscale.ome.image_label is None and "labels" in group:
-            return _resolve_group(path, group["labels"], _join(prefix, "labels"), resolve_labels=False)
-        # The ome-zarr specification orders the scale levels from the highest to the lowest resolution.
-        return _join(prefix, next(iter(multiscale)))
+            return _resolve_group(path, group["labels"], _join(prefix, "labels"), resolve_labels=False, scale=scale)
+        return _join(prefix, _select_scale(location, multiscale, scale))
 
     if len(ome.multiscales) > 1:
         names = [ms.ome.name or str(i) for i, ms in enumerate(ome.multiscales)]
@@ -229,6 +309,12 @@ def _resolve_group(path, group, prefix: str, resolve_labels: bool) -> str:
             "Pass the key of the scale you want to load."
         )
 
+    images = _list_images(group, prefix)
+    if images:
+        raise ValueError(
+            f"{location} is an ome-zarr file without an image at this location. It contains {len(images)} "
+            f"image(s): {_describe_images(images)}. Pass the path or the name of the image as key."
+        )
     children = sorted(group.keys())
     raise ValueError(
         f"{location} is an ome-zarr file without an image at this location "
@@ -248,26 +334,43 @@ def _check_remote_array(path, root, key: str) -> None:
         )
 
 
-def _resolve_key(path, root, key: Optional[str], is_segmentation: bool) -> Optional[str]:
+def _resolve_key(
+    path, root, key: Optional[str], is_segmentation: bool, scale: Optional[int] = None
+) -> Optional[str]:
     key = key.strip("/") if key else None
     if is_remote(path) and _is_array(root):
         raise ValueError(
             f"'{path}' is a zarr array. Remote data must be an ome-zarr file: "
             "pass the URL of the ome-zarr file, and select the array with the key."
         )
+    if _is_array(root):
+        if scale is not None:
+            raise ValueError(
+                f"'{path}' is an array, so it has no scale levels. Remove '{SCALE_AXIS}' from the selection."
+            )
+        if key is not None:
+            raise KeyError(f"The key '{key}' does not exist in '{path}'.")
+        return None
     if key is None:
-        return None if _is_array(root) else _resolve_group(path, root, "", resolve_labels=is_segmentation)
+        return _resolve_group(path, root, "", resolve_labels=is_segmentation, scale=scale)
     if key not in root:
-        raise KeyError(f"The key '{key}' does not exist in '{path}'.")
-    node = root[key]
+        key = _find_image_by_name(path, root, key)
+    node = root[key] if key else root
     if not _is_array(node):
-        return _resolve_group(path, node, key, resolve_labels=False)
+        return _resolve_group(path, node, key, resolve_labels=False, scale=scale)
+    if scale is not None:
+        raise ValueError(
+            f"The key '{key}' is the full path of an array in '{path}', so '{SCALE_AXIS}' cannot select the "
+            f"scale level. Pass the key of the image, or remove '{SCALE_AXIS}' from the selection."
+        )
     if is_remote(path):
         _check_remote_array(path, root, key)
     return key
 
 
-def resolve_container_key(path: PathLike, key: Optional[str] = None, is_segmentation: bool = False) -> Optional[str]:
+def resolve_container_key(
+    path: PathLike, key: Optional[str] = None, is_segmentation: bool = False, scale: Optional[int] = None,
+) -> Optional[str]:
     """Resolve the key of the array to load from a folder container or a remote ome-zarr file.
 
     Args:
@@ -275,14 +378,17 @@ def resolve_container_key(path: PathLike, key: Optional[str] = None, is_segmenta
             the array must be a scale level of an ome-zarr image.
         key: The internal key. If it points to an array, it is used as given. If it points to an ome-zarr image
             or label group, the highest resolution is selected. If it points to another group, the group must
-            contain a single array. If None, the rules of this module select the array.
+            contain a single array. If it is not a path in an ome-zarr file, it is the name of an image
+            in the ome-zarr metadata. If None, the rules of this module select the array.
         is_segmentation: Whether to load a segmentation. Without a key, this selects the single label image of an
             ome-zarr file instead of the image, if the file has a 'labels' group.
+        scale: The index of the scale level of an ome-zarr image. By default the highest resolution.
+            It is not valid if the key points to an array.
 
     Returns:
         The key of the array, or None if the path points to an array.
     """
-    return _resolve_key(path, open_container(path), key, is_segmentation)
+    return _resolve_key(path, open_container(path), key, is_segmentation, scale=scale)
 
 
 def load_container_data(
@@ -303,6 +409,125 @@ def load_container_data(
     key = _resolve_key(path, root, key, is_segmentation)
     data = root if key is None else root[key]
     return data if lazy_loading else data[:]
+
+
+def _find_multiscale(root, array_key: Optional[str]) -> Optional[Tuple[str, cs.Multiscale, str]]:
+    """Find the ome-zarr image that has the array as a scale level.
+
+    Returns:
+        The key of the image group, its multiscale metadata and the name of the scale level.
+        None if the array is not a scale level of an ome-zarr image.
+    """
+    if array_key is None:
+        return None
+    group_key, _, name = array_key.rpartition("/")
+    for multiscale in cs.OmeZarrGroup.from_group(root[group_key] if group_key else root).multiscales:
+        if name in multiscale:
+            return group_key, multiscale, name
+    return None
+
+
+def resolve_selection(
+    path: Any, key: Optional[str] = None, selection: Optional[Union[Selection, ResolvedSelection]] = None,
+    is_segmentation: bool = False, strict: bool = True,
+) -> Optional[ResolvedSelection]:
+    """Resolve a selection against the scale level of an ome-zarr image.
+
+    Args:
+        path: The input: a path, the URL of a remote ome-zarr file, or an array.
+        key: The internal key, see `resolve_container_key`.
+        selection: The selection, see `micro_sam._selection`. Without a selection, the full array
+            of the key is selected. A resolved selection is returned as it is.
+        is_segmentation: Whether to load a segmentation, see `resolve_container_key`.
+        strict: Whether a selection for an input that is not an ome-zarr image is an error.
+            If False, this input has no resolved selection.
+
+    Returns:
+        The resolved selection, or None if the input is not an ome-zarr image.
+
+    Raises:
+        ValueError: If the selection is not valid for the input.
+    """
+    def no_axes():
+        if selection and strict:
+            name = f"'{path}'" if isinstance(path, (str, os.PathLike)) else "an array"
+            raise ValueError(
+                f"A selection needs the axis names of an ome-zarr image, but the input is {name}. "
+                "Use an ome-zarr file, or crop the data before you pass it."
+            )
+        return None
+
+    if isinstance(selection, ResolvedSelection):
+        return selection
+    if not isinstance(path, (str, os.PathLike)) or not is_container(path):
+        return no_axes()
+    entries = dict(selection or {})
+    scale_index = entries.pop(SCALE_AXIS, None)
+    if scale_index is not None and (isinstance(scale_index, bool) or not isinstance(scale_index, Integral)):
+        raise ValueError(
+            f"Invalid selection {scale_index!r} for '{SCALE_AXIS}': the scale level is one integer index."
+        )
+
+    root = open_container(path)
+    # The scale is only resolved for an ome-zarr image, so that any other input is found first.
+    found = _find_multiscale(root, _resolve_key(path, root, key, is_segmentation))
+    if found is None:
+        return no_axes()
+    if scale_index is not None:
+        scale_index = int(scale_index)
+        found = _find_multiscale(root, _resolve_key(path, root, key, is_segmentation, scale=scale_index))
+    group_key, multiscale, scale_key = found
+    array_key = _join(group_key, scale_key)
+
+    axes = tuple(multiscale.axes)
+    if SCALE_AXIS in axes and scale_index is not None:
+        raise ValueError(
+            f"The image in '{path}' has an axis with the name '{SCALE_AXIS}'. "
+            f"The scale level of this image cannot be selected with '{SCALE_AXIS}': pass the full path of the array."
+        )
+    unknown = [axis for axis in entries if axis not in axes]
+    if unknown:
+        raise ValueError(
+            f"The selection has the axes {unknown}, but the image in '{path}' has the axes {list(axes)}."
+        )
+
+    scale = multiscale[scale_key]
+    axis_types = tuple(scale.ome_zarr_axes[axis].type for axis in axes)
+    shape = tuple(root[array_key].shape)
+    index = tuple(
+        normalize_index(axis, entries.get(axis, slice(None)), size, axis_type == "channel")
+        for axis, size, axis_type in zip(axes, shape, axis_types)
+    )
+    is_array_key = key is not None and key.strip("/") == array_key
+    return ResolvedSelection(
+        path=path, group_key=group_key, scale_key=scale_key,
+        scale_index=None if is_array_key else list(multiscale).index(scale_key),
+        axes=axes, axis_types=axis_types, shape=shape, index=index, is_explicit=bool(selection), scale=scale,
+    )
+
+
+def load_selection(selection: ResolvedSelection) -> np.ndarray:
+    """Load the data of a resolved selection into memory.
+
+    Args:
+        selection: The resolved selection, see `resolve_selection`.
+
+    Returns:
+        The data with the axes `selection.kept_axes`. A channel axis is moved to the last position.
+    """
+    array = open_container(selection.path)[selection.array_key]
+    # A list of channels is read as the range that contains them.
+    data = array[tuple(
+        slice(min(index), max(index) + 1) if isinstance(index, tuple) else index for index in selection.index
+    )]
+    kept = [position for position, index in enumerate(selection.index) if not isinstance(index, int)]
+    for axis, position in enumerate(kept):
+        index = selection.index[position]
+        if isinstance(index, tuple):
+            data = np.take(data, [channel - min(index) for channel in index], axis=axis)
+        if selection.axis_types[position] == "channel":
+            data = np.moveaxis(data, axis, -1)
+    return data
 
 
 def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...]:
@@ -530,37 +755,103 @@ def _get_ome_zarr_target(
     )
 
 
-def output_exists(output_path: PathLike, label_name: str) -> bool:
+def _is_source(selection: Optional[ResolvedSelection], output_path: PathLike) -> bool:
+    """Whether the output file is the file of the selection, with the image of the selection at its root."""
+    return selection is not None and selection.group_key == "" and is_same_path(selection.path, output_path)
+
+
+def _region_record(selection: ResolvedSelection, axes: Sequence[str]) -> Dict[str, Any]:
+    region = {axis: list(bounds) for axis, bounds in selection.region(axes).items()}
+    return {"scale": selection.scale_key, "region": region}
+
+
+def _contains(record: Dict[str, Any], request: Dict[str, Any]) -> bool:
+    region = record["region"]
+    return record["scale"] == request["scale"] and all(
+        axis in region and region[axis][0] <= start and stop <= region[axis][1]
+        for axis, (start, stop) in request["region"].items()
+    )
+
+
+def _stored_label_axes(group, selection: ResolvedSelection) -> Tuple[str, ...]:
+    """Get the axes of a stored label image. Check that it can store a part of the image of the selection."""
+    axes = tuple(cs.OmeZarrGroup.from_group(group).multiscales[0].axes)
+    missing = [axis for axis in selection.label_axes if axis not in axes and selection.size(axis) > 1]
+    if missing or not set(axes) <= set(selection.label_axes):
+        raise ValueError(
+            f"The stored label image has the axes {list(axes)}. It cannot store a result for the image "
+            f"with the axes {list(selection.axes)}. Use another label name, or replace the label image."
+        )
+    return axes
+
+
+def _region_is_stored(output_path: str, key: Optional[str], selection: Optional[ResolvedSelection]) -> bool:
+    """Check if a stored label image holds the result for a selection.
+
+    A label image in the image of the selection holds the result if it is stored in full, or if one of its
+    stored parts contains the selection at the same scale level.
+    A root label image holds one result: it must be the result for the same selection.
+    """
+    if selection is None:
+        return True
+    container = open_container(output_path)
+    group = container[key] if key else container
+    regions = group.attrs.get(REGIONS_KEY)
+
+    if key is not None:
+        if regions is None or not _is_source(selection, output_path):
+            return True
+        request = _region_record(selection, _stored_label_axes(group, selection))
+        return any(_contains(record, request) for record in regions)
+
+    request = [_region_record(selection, selection.label_axes)] if selection.is_explicit else None
+    if regions != request:
+        raise ValueError(
+            f"'{output_path}' holds the result for another selection of the input. "
+            "Use another output path, or replace the result with 'overwrite=True' (python) or '--overwrite' (CLI)."
+        )
+    return True
+
+
+def output_exists(output_path: PathLike, label_name: str, selection: Optional[ResolvedSelection] = None) -> bool:
     """Check if a result is already stored.
 
     Args:
         output_path: The output path.
         label_name: The name of the label image for an ome-zarr output.
+        selection: The resolved selection of the input, see `resolve_selection`. A label image in the input
+            file can store the results of several selections: the result is stored if the label image is
+            stored in full, or if one of its stored parts contains the selection at the same scale level.
 
     Returns:
         Whether the output file exists, or the label image is stored with its metadata in the ome-zarr output.
 
     Raises:
-        ValueError: If the ome-zarr output exists, but cannot store the label image, or if the output is remote.
+        ValueError: If the ome-zarr output exists, but cannot store the label image, if a new ome-zarr output
+            holds the result for another selection, or if the output is remote.
     """
     check_output(None, output_path)
     if not is_ome_zarr_path(output_path):
         return os.path.exists(output_path)
-    return _get_ome_zarr_target(str(output_path), label_name)[2]
+    key, _, exists = _get_ome_zarr_target(str(output_path), label_name)
+    return exists and _region_is_stored(str(output_path), key, selection)
 
 
-def skip_existing_output(output_path: PathLike, label_name: str, overwrite: bool) -> bool:
+def skip_existing_output(
+    output_path: PathLike, label_name: str, overwrite: bool, selection: Optional[ResolvedSelection] = None,
+) -> bool:
     """Check if a result is already stored and must not be replaced. Print an info in this case.
 
     Args:
         output_path: The output path.
         label_name: The name of the label image for an ome-zarr output.
         overwrite: Whether to replace a stored result.
+        selection: The resolved selection of the input, see `output_exists`.
 
     Returns:
         Whether to skip the computation of this result.
     """
-    if overwrite or not output_exists(output_path, label_name):
+    if overwrite or not output_exists(output_path, label_name, selection):
         return False
     print(
         f"The result is already stored in {describe_output(output_path, label_name)}. Skipping it. "
@@ -570,20 +861,18 @@ def skip_existing_output(output_path: PathLike, label_name: str, overwrite: bool
 
 
 def load_output(
-    output_path: PathLike, label_name: str,
-    input_path: Optional[Union[PathLike, np.ndarray]] = None, key: Optional[str] = None,
+    output_path: PathLike, label_name: str, selection: Optional[ResolvedSelection] = None,
 ) -> np.ndarray:
     """Load a stored result.
 
     A label image in an ome-zarr image has the scale levels of the image. If the input is this image,
-    the scale level of the input is loaded, so that the result has the shape of the input.
-    In all other cases the highest resolution is loaded.
+    the selected part is loaded at the scale level of the input, so that the result has the shape of the input.
+    In all other cases the highest resolution is loaded in full.
 
     Args:
         output_path: The output path.
         label_name: The name of the label image for an ome-zarr output.
-        input_path: The input path or array of the result.
-        key: The key of the input data, see `resolve_container_key`.
+        selection: The resolved selection of the input, see `resolve_selection`.
 
     Returns:
         The result.
@@ -591,12 +880,12 @@ def load_output(
     if not is_ome_zarr_path(output_path):
         return imageio.imread(output_path)
     label_key, _, _ = _get_ome_zarr_target(str(output_path), label_name)
-    is_same_file = isinstance(input_path, (str, os.PathLike)) and is_same_path(input_path, output_path)
-    if label_key is not None and is_same_file:
+    if label_key is not None and _is_source(selection, output_path):
         root = open_container(output_path)
-        scale_key = f"{label_key}/{_resolve_key(input_path, root, key, is_segmentation=False).rpartition('/')[2]}"
+        scale_key = f"{label_key}/{selection.scale_key}"
         if scale_key in root and _is_array(root[scale_key]):
-            return root[scale_key][:]
+            axes = _stored_label_axes(root[label_key], selection)
+            return root[scale_key][tuple(selection.index[selection.axes.index(axis)] for axis in axes)]
     return load_container_data(output_path, key=label_key)
 
 
@@ -618,19 +907,88 @@ def _spatial_axes(multiscale: cs.Multiscale, ndim: int) -> List[str]:
     return axes
 
 
-def _resize_nearest(segmentation: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
-    """Resize a segmentation with nearest neighbor sampling, which keeps the label ids.
+def _new_label_axes(selection: ResolvedSelection, ndim: int) -> Tuple[str, ...]:
+    """The axes of a new label image in the image of a selection, for a segmentation with `ndim` dimensions.
 
-    The index `i` of the result takes the index `i * size // new_size` of the segmentation, for each axis.
-    Downsampling takes the first pixel of each block. Upsampling repeats each pixel.
+    The label image has no channel axis and no singleton axes of the image. It keeps the singleton axes
+    if the segmentation has them. An axis that the selection reduces to one index is not a singleton axis:
+    the label image keeps it, so that it can store the results for the other indices.
     """
-    index = np.ix_(*(np.arange(new) * size // new for size, new in zip(segmentation.shape, shape)))
-    return segmentation[index]
+    axes = selection.label_axes
+    return axes if len(axes) == ndim else tuple(axis for axis in axes if selection.size(axis) > 1)
+
+
+def _cropped_axes(selection: ResolvedSelection, ndim: int) -> List[str]:
+    """The axes of a segmentation with `ndim` dimensions for the data of a selection."""
+    axes = [axis for axis in selection.label_axes if axis in selection.kept_axes]
+    if len(axes) > ndim:
+        region = selection.region(axes)
+        axes = [axis for axis in axes if region[axis][1] - region[axis][0] > 1]
+    if len(axes) != ndim:
+        raise ValueError(
+            f"The segmentation has {ndim} dimensions, but the selection of the input has the axes {axes}."
+        )
+    return axes
+
+
+def _match_region_shape(segmentation: np.ndarray, shape: Tuple[int, ...], path: str) -> np.ndarray:
+    """Bring a segmentation to the shape of its region. Only singleton axes can differ."""
+    if tuple(size for size in segmentation.shape if size != 1) != tuple(size for size in shape if size != 1):
+        raise ValueError(
+            f"The segmentation has the shape {segmentation.shape}, but the selection of the input "
+            f"has the shape {shape} in '{path}'."
+        )
+    return segmentation.reshape(shape)
+
+
+def _resize_region(
+    data: np.ndarray, bounds: Sequence[Tuple[int, int]], shape: Tuple[int, ...], new_shape: Tuple[int, ...],
+) -> Tuple[List[int], Optional[np.ndarray]]:
+    """Resize a region of a segmentation with nearest neighbor sampling, which keeps the label ids.
+
+    The index `i` of the resized array takes the index `i * size // new_size` of the array, for each axis.
+    Downsampling takes the first pixel of each block. Upsampling repeats each pixel.
+    The resized region holds the indices that take their value from the region. It can be empty.
+
+    Args:
+        data: The data of the region.
+        bounds: The range (start, stop) of the region for each axis of the array.
+        shape: The full shape of the array.
+        new_shape: The full shape of the resized array.
+
+    Returns:
+        The start of the resized region for each axis, and its data or None if it is empty.
+    """
+    starts, indices = [], []
+    for (start, stop), size, new_size in zip(bounds, shape, new_shape):
+        # The smallest 'i' with 'i * size // new_size >= bound' is 'ceil(bound * new_size / size)'.
+        new_start, new_stop = (-(-bound * new_size // size) for bound in (start, stop))
+        starts.append(new_start)
+        indices.append(np.arange(new_start, new_stop) * size // new_size - start)
+    if any(len(index) == 0 for index in indices):
+        return starts, None
+    return starts, data[np.ix_(*indices)]
 
 
 def _write_root_label_image(
-    path: str, root: Optional[cs.OmeZarrGroup], segmentation: np.ndarray, label_name: str, n_threads: int
+    path: str, root: Optional[cs.OmeZarrGroup], segmentation: np.ndarray, label_name: str, n_threads: int,
+    selection: Optional[ResolvedSelection],
 ) -> z5py.Group:
+    if selection is None or not selection.is_explicit:
+        axes = "zyx"[-segmentation.ndim:]
+        scale = cs.Scale(dict(zip(axes, segmentation.shape)))
+    else:
+        # The label image keeps the pixel size of the input. Its translation is the start of the selection.
+        axes = _cropped_axes(selection, segmentation.ndim)
+        region = selection.region(axes)
+        _match_region_shape(segmentation, tuple(stop - start for start, stop in region.values()), path)
+        source = selection.scale.with_axes(axes)
+        translation = {axis: source.translation[axis] + region[axis][0] * source.pixel_size[axis] for axis in axes}
+        scale = cs.Scale(
+            dict(zip(axes, segmentation.shape)), pixel_size=source.pixel_size, unit=source.unit,
+            translation=translation, ome_zarr_axes=source.ome_zarr_axes,
+        )
+
     # A new file uses ome-zarr 0.5 (zarr v3). An existing label image keeps its version.
     if root is None:
         # The path can hold the incomplete result of a write that failed.
@@ -642,9 +1000,9 @@ def _write_root_label_image(
         cs.OmeZarrGroup().update_attrs(f, version=version)
         for key in root.multiscales[0]:
             del f[key]
+        if REGIONS_KEY in f.attrs:
+            del f.attrs[REGIONS_KEY]
 
-    axes = "zyx"[-segmentation.ndim:]
-    scale = cs.Scale(dict(zip(axes, segmentation.shape)))
     multiscale = cs.Multiscale.from_single(scale, scale_key=ROOT_SCALE_KEY)
     multiscale.ome.name = label_name
     multiscale.ome.image_label = cs.ome_zarr.ImageLabel()
@@ -653,51 +1011,122 @@ def _write_root_label_image(
         ROOT_SCALE_KEY, data=segmentation, chunks=_default_chunks(segmentation.shape), n_threads=n_threads
     )
     cs.OmeZarrGroup.from_single(multiscale).update_attrs(f, version=version)
+    if selection is not None and selection.is_explicit:
+        f.attrs[REGIONS_KEY] = [_region_record(selection, selection.label_axes)]
     return f
 
 
-def _write_labels_image(
-    path: str, image: cs.OmeZarrGroup, segmentation: np.ndarray, label_name: str, n_threads: int
-) -> z5py.Group:
-    multiscale = image.multiscales[0]
-    axes = _spatial_axes(multiscale, segmentation.ndim)
-    shapes = {key: tuple(scale.shape[axis] for axis in axes) for key, scale in multiscale.items()}
-    if segmentation.shape not in shapes.values():
+def _add_id_offset(segmentation: np.ndarray, offset: int, dtype: np.dtype, path: str) -> np.ndarray:
+    max_id = int(segmentation.max()) + offset
+    if max_id > np.iinfo(dtype).max:
         raise ValueError(
-            f"The segmentation has the shape {segmentation.shape}, but the scale levels of the image in '{path}' "
-            f"have the shapes {list(shapes.values())} for the axes {axes}."
+            f"Cannot store the segmentation in '{path}': the label id {max_id} does not fit "
+            f"in the data type '{dtype}' of the label image."
         )
+    segmentation = segmentation.astype(dtype)
+    if offset:
+        segmentation[segmentation != 0] += np.asarray(offset, dtype=dtype)
+    return segmentation
 
-    # The spec requires the same scale levels for a label image as for its image.
-    label_multiscale = cs.Multiscale({key: scale.with_axes(axes) for key, scale in multiscale.items()})
-    label_multiscale.ome.name = label_name
-    label_multiscale.ome.image_label = cs.ome_zarr.ImageLabel(source="../../")
 
+def _write_labels_image(
+    path: str, image: cs.OmeZarrGroup, segmentation: np.ndarray, label_name: str, n_threads: int,
+    selection: Optional[ResolvedSelection], unique_ids: bool, is_stored: bool,
+) -> Tuple[z5py.Group, bool, int]:
+    """Write a segmentation to the label image 'labels/<label_name>' of an ome-zarr image.
+
+    Returns:
+        The group of the label image.
+        Whether the segmentation was added to a stored label image. Otherwise the label image is new.
+        The offset that was added to the label ids.
+    """
+    multiscale = image.multiscales[0]
     f = z5py.File(path, mode="a")
     labels = f.require_group("labels")
-    # This also removes the incomplete result of a write that failed.
-    if label_name in labels:
-        del labels[label_name]
-    group = labels.create_group(label_name)
+    group = labels[label_name] if is_stored else None
+
+    if _is_source(selection, path):
+        scale_key = selection.scale_key
+        full_axes = _new_label_axes(selection, segmentation.ndim)
+        if group is not None and not selection.is_full(full_axes):
+            axes = _stored_label_axes(group, selection)
+        else:
+            axes = full_axes
+        bounds = list(selection.region(axes).values())
+        segmentation = _match_region_shape(segmentation, tuple(stop - start for start, stop in bounds), path)
+        shapes = {key: tuple(scale.shape[axis] for axis in axes) for key, scale in multiscale.items()}
+    else:
+        # The input is not this image: the segmentation must have the shape of one of the scale levels.
+        axes = _spatial_axes(multiscale, segmentation.ndim)
+        shapes = {key: tuple(scale.shape[axis] for axis in axes) for key, scale in multiscale.items()}
+        if segmentation.shape not in shapes.values():
+            raise ValueError(
+                f"The segmentation has the shape {segmentation.shape}, but the scale levels of the image in "
+                f"'{path}' have the shapes {list(shapes.values())} for the axes {axes}."
+            )
+        scale_key = next(key for key, shape in shapes.items() if shape == segmentation.shape)
+        bounds = [(0, size) for size in segmentation.shape]
+    is_full = segmentation.shape == shapes[scale_key]
+
+    add_to_stored = group is not None and not is_full
+    if add_to_stored:
+        regions = group.attrs[REGIONS_KEY] if REGIONS_KEY in group.attrs else None
+        if MAX_ID_KEY in group.attrs:
+            stored_max_id = group.attrs[MAX_ID_KEY]
+        else:
+            stored_max_id = int(group[next(iter(multiscale))][:].max())
+        offset = stored_max_id if unique_ids else 0
+        segmentation = _add_id_offset(segmentation, offset, group[scale_key].dtype, path)
+    else:
+        # A full segmentation replaces the label image. This also removes the incomplete result of a write
+        # that failed.
+        if label_name in labels:
+            del labels[label_name]
+        group = labels.create_group(label_name)
+        regions, stored_max_id, offset = (None if is_full else []), 0, 0
 
     axis_indices = [multiscale.axes.index(axis) for axis in axes]
     for key, shape in shapes.items():
-        image_chunks, image_shards = f[key].chunks, f[key].shards
-        # z5py limits the chunks to the shape. The shards keep the number of chunks per shard of the image.
-        chunks = tuple(min(image_chunks[index], size) for index, size in zip(axis_indices, shape))
-        shards = None if image_shards is None else tuple(
-            chunk * (image_shards[index] // image_chunks[index]) for index, chunk in zip(axis_indices, chunks)
-        )
-        data = segmentation if shape == segmentation.shape else _resize_nearest(segmentation, shape)
-        group.create_dataset(key, data=data, chunks=chunks, shards=shards, n_threads=n_threads)
-    cs.OmeZarrGroup.from_single(label_multiscale).update_attrs(group, version=image.version)
+        starts, data = _resize_region(segmentation, bounds, shapes[scale_key], shape)
+        if add_to_stored:
+            dataset = group[key]
+        else:
+            image_chunks, image_shards = f[key].chunks, f[key].shards
+            # z5py limits the chunks to the shape. The shards keep the number of chunks per shard of the image.
+            chunks = tuple(min(image_chunks[index], size) for index, size in zip(axis_indices, shape))
+            shards = None if image_shards is None else tuple(
+                chunk * (image_shards[index] // image_chunks[index]) for index, chunk in zip(axis_indices, chunks)
+            )
+            if is_full:
+                group.create_dataset(key, data=data, chunks=chunks, shards=shards, n_threads=n_threads)
+                continue
+            dataset = group.create_dataset(
+                key, shape=shape, dtype=segmentation.dtype, chunks=chunks, shards=shards, n_threads=n_threads
+            )
+        if data is not None:
+            dataset.n_threads = n_threads
+            dataset[tuple(slice(start, start + size) for start, size in zip(starts, data.shape))] = data
 
-    # Add the label image to the list after its data is written.
-    children = cs.OmeZarrGroup.from_group(labels).children
-    if label_name not in [child.path for child in children]:
-        children += (cs.ChildRef("label_multiscale", label_name),)
-    cs.OmeZarrGroup(children=children).update_attrs(labels, version=image.version)
-    return group
+    # The metadata is written after the data, so that a write that fails leaves no stored result.
+    if not add_to_stored:
+        # The spec requires the same scale levels for a label image as for its image.
+        label_multiscale = cs.Multiscale({key: scale.with_axes(axes) for key, scale in multiscale.items()})
+        label_multiscale.ome.name = label_name
+        label_multiscale.ome.image_label = cs.ome_zarr.ImageLabel(source="../../")
+        cs.OmeZarrGroup.from_single(label_multiscale).update_attrs(group, version=image.version)
+
+        children = cs.OmeZarrGroup.from_group(labels).children
+        if label_name not in [child.path for child in children]:
+            children += (cs.ChildRef("label_multiscale", label_name),)
+        cs.OmeZarrGroup(children=children).update_attrs(labels, version=image.version)
+
+    if not is_full:
+        # A label image without the regions is stored in full. It stays so if a part of it is replaced.
+        if regions is not None:
+            record = {"scale": scale_key, "region": {axis: list(bound) for axis, bound in zip(axes, bounds)}}
+            group.attrs[REGIONS_KEY] = regions + [record] if record not in regions else regions
+        group.attrs[MAX_ID_KEY] = max(stored_max_id, int(segmentation.max()))
+    return group, add_to_stored, offset
 
 
 def write_segmentation(
@@ -707,7 +1136,9 @@ def write_segmentation(
     overwrite: bool = False,
     num_workers: Optional[int] = None,
     provenance: Optional[List[Dict[str, Any]]] = None,
-) -> None:
+    selection: Optional[ResolvedSelection] = None,
+    unique_ids: bool = False,
+) -> int:
     """Store a segmentation as an image file or as a label image in an ome-zarr file.
 
     An output path that ends with '.ome.zarr' stores the segmentation as an ome-zarr label image:
@@ -717,16 +1148,34 @@ def write_segmentation(
     - In a new file, as the root image, with a single scale level and ome-zarr version 0.5.
     Any other output path stores the segmentation with imageio, a tif with zlib compression.
 
+    A selection of the input gives the place of the segmentation:
+    - In the image of the selection, the segmentation is stored in the selected part of the label image,
+      at all scale levels. The label image records its stored parts. The rest of the label image is kept,
+      so that it can store the results of several selections, for example one per time point.
+    - In a new ome-zarr file, the segmentation is stored as it is. The label image gets the pixel size
+      of the input and the translation of the selected part.
+    - An image file stores the segmentation as it is.
+
     Args:
         output_path: The output path. It must be local.
-        segmentation: The segmentation. An ome-zarr output supports 2d and 3d segmentations without a time axis.
+        segmentation: The segmentation. An ome-zarr output supports 2d and 3d segmentations.
+            A segmentation with a time axis is not supported. With a selection, the label image
+            in the image of the selection has a time axis if the image has one.
         label_name: The name of the label image for an ome-zarr output, see `get_label_name`.
         overwrite: Whether to replace a stored result. The incomplete result of a write that failed
-            is always replaced.
+            is always replaced. The result of a selection replaces only the selected part of a label image
+            in the image of the selection.
         num_workers: The number of threads to write the chunks of an ome-zarr label image.
             By default the number of CPUs.
         provenance: The steps that produced the segmentation, see `micro_sam._provenance.make_step`.
             They are stored in the attributes of an ome-zarr label image. Other outputs do not store them.
+            The steps of a part are added to the steps of the label image.
+        selection: The resolved selection of the input, see `resolve_selection`.
+        unique_ids: Whether to keep the label ids unique if the segmentation is added to a stored label image.
+            The maximum id of the label image is then added to the ids of the segmentation.
+
+    Returns:
+        The offset that was added to the label ids of the segmentation. It is 0 without `unique_ids`.
     """
     check_output(None, output_path)
     output_path = str(output_path)
@@ -738,7 +1187,9 @@ def write_segmentation(
                 f"Cannot store a segmentation with {segmentation.ndim} dimensions in '{output_path}': an ome-zarr "
                 "output supports only 2d and 3d segmentations. A time axis is not supported."
             )
-        key, root, exists = _get_ome_zarr_target(output_path, label_name)
+        key, root, is_stored = _get_ome_zarr_target(output_path, label_name)
+        # The result of another selection can be added to a stored label image.
+        exists = is_stored and not overwrite and _region_is_stored(output_path, key, selection)
     else:
         exists = os.path.exists(output_path)
     if exists and not overwrite:
@@ -750,12 +1201,16 @@ def write_segmentation(
 
     if not is_ome_zarr:
         imageio.imwrite(output_path, segmentation, compression="zlib")
-        return
+        return 0
 
     n_threads = num_workers or os.cpu_count() or 1
     if key is None:
-        group = _write_root_label_image(output_path, root, segmentation, label_name, n_threads)
-    else:
-        group = _write_labels_image(output_path, root, segmentation, label_name, n_threads)
-    # This also removes the steps of a result that is replaced.
-    write_provenance(group, provenance)
+        group = _write_root_label_image(output_path, root, segmentation, label_name, n_threads, selection)
+        write_provenance(group, provenance)
+        return 0
+    group, added, offset = _write_labels_image(
+        output_path, root, segmentation, label_name, n_threads, selection, unique_ids, is_stored
+    )
+    # The steps of a label image that is replaced are removed.
+    write_provenance(group, provenance, append=added)
+    return offset

@@ -252,6 +252,45 @@ def _fail_to_load_model(*args, **kwargs):
     raise AssertionError("The model must not be loaded if all results exist.")
 
 
+def test_inference_segmentation_forwards_the_selection(monkeypatch, tmp_path, container_folder):
+    from click.testing import CliRunner
+
+    from micro_sam._cli import cli
+    from micro_sam._selection import parse_selection
+    import micro_sam.v2.automatic_segmentation as automatic_segmentation
+
+    assert parse_selection(["s=1", "t=0", "c=0,2", "z=20:80", "y=:64", "x=-8:"]) == {
+        "s": 1, "t": 0, "c": [0, 2], "z": slice(20, 80), "y": slice(None, 64), "x": slice(-8, None),
+    }
+    for invalid in (["z"], ["z=a"], ["z=0:8:2"], ["z=0", "z=1"]):
+        with pytest.raises(ValueError):
+            parse_selection(invalid)
+
+    calls = []
+    monkeypatch.setattr(automatic_segmentation, "get_predictor_and_segmenter", lambda **kwargs: (None, None))
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation", lambda **kwargs: calls.append(kwargs)
+    )
+
+    path = str(container_folder / "a.ome.zarr")
+    command = ["inference", "segmentation", "-i", path, "-o", path, "--label_name", "result"]
+    result = CliRunner().invoke(cli, [*command, "--select", "y=4:20", "--select", "x=:16"])
+    assert result.exit_code == 0, result.output
+    selection = calls[0]["selection"]
+    assert selection.region(("y", "x")) == {"y": (4, 20), "x": (0, 16)}
+
+    # An invalid selection is found before the model is loaded.
+    monkeypatch.setattr(automatic_segmentation, "get_predictor_and_segmenter", _fail_to_load_model)
+    for select, message in (("y=4:99", "out of bounds"), ("q=0", "has the axes"), ("y", "expected '<axis>=<value>'")):
+        result = CliRunner().invoke(cli, [*command, "--select", select])
+        assert result.exit_code != 0 and message in result.output, result.output
+    result = CliRunner().invoke(cli, [
+        "inference", "segmentation", "-i", str(container_folder / "c.tif"), "-o", str(tmp_path / "out.tif"),
+        "--select", "y=4:20",
+    ])
+    assert result.exit_code != 0 and "needs the axis names" in result.output, result.output
+
+
 def test_inference_segmentation_skips_existing_outputs_before_loading_the_model(monkeypatch, tmp_path):
     from click.testing import CliRunner
 
@@ -276,7 +315,7 @@ def test_inference_segmentation_views_a_stored_result(monkeypatch, tmp_path):
 
     viewed = []
     monkeypatch.setattr(automatic_segmentation, "get_predictor_and_segmenter", _fail_to_load_model)
-    monkeypatch.setattr(micro_sam_cli, "_view_result", lambda *args: viewed.append(args))
+    monkeypatch.setattr(micro_sam_cli, "_view_result", lambda *args, **kwargs: viewed.append(args))
     image_path, output_path = str(tmp_path / "image.tif"), str(tmp_path / "seg.tif")
     stored = binary_blobs(32, rng=1).astype("uint8")
     imageio.imwrite(image_path, binary_blobs(32, rng=0).astype("uint8"))

@@ -31,10 +31,33 @@ The key is optional for zarr, OME-Zarr and n5 files:
 - For a zarr or n5 file, the commands use the single array in the file.
 - If a file has more than one image or array, the command shows an error that lists them. Then give the key, for example `-k labels/nuclei`.
 
+A key of an OME-Zarr file is one of:
+- The path of an image, for example `-k 1` for a series, or `-k labels/nuclei` for a label image.
+- The name of an image in the OME-Zarr metadata. The commands use the name if no path matches. The name must be unique in the file.
+- The full path of an array, for example `-k 1/s2`.
+
+The commands `micro_sam inference` and `micro_sam precompute-embeddings` can use a part of an OME-Zarr image. Use `--select <axis>=<value>` to select it. Give the option once per axis:
+- One index, for example `--select t=0`. The axis is removed.
+- A range, for example `--select z=20:80`. The range does not include the stop. You can omit the start or the stop: `--select y=:2048`.
+- A list of channels, for example `--select c=0,2`. A list is only valid for the channel axis.
+- The scale level, for example `--select s=2`. It is the index of the scale level in the OME-Zarr metadata. The default is `s=0`, the highest resolution. Do not use it together with the full path of an array as key.
+
+These rules apply to a selection:
+- The axis names are the names in the OME-Zarr metadata, usually `t`, `c`, `z`, `y` and `x`. An axis without a selection is used in full.
+- The indices are pixel coordinates at the selected scale level. A negative index counts from the end of the axis.
+- The segmentation and classification commands need one time point: use `--select t=<index>` for an image with a time axis. `micro_sam inference tracking` takes a range of time points, for example `--select t=0:50`, and needs one channel and one plane.
+- A mask or segmentation input in an OME-Zarr file is loaded with the same selection, without the channel axis. Any other mask or segmentation input must have the shape of the selected data.
+- The input must be an OME-Zarr image. For other data, crop the data before you give it to the command.
+
+For example, this command segments a part of one time point and channel at the second scale level:
+```bash
+micro_sam inference segmentation -i image.ome.zarr -o image.ome.zarr --select s=1 --select t=0 --select c=1 --select z=20:80
+```
+
 These rules apply to a remote OME-Zarr file:
 - The data must be OME-Zarr. The commands do not read a remote zarr file without OME-Zarr metadata.
 - The access is anonymous. The commands do not support credentials yet.
-- The commands load the full array. Use `-k` / `--key` to select a lower resolution of a large image, for example `-k s5`.
+- The commands load the full array of the highest resolution. Use `--select` to load a lower resolution or a part of a large image, for example `--select s=5`.
 - Remote data is read-only. Give a local path with `-o` / `--output`. The python functions `automatic_instance_segmentation` and `automatic_tracking` need an `output_path` for a remote input.
 - An `s3://` URL uses the AWS endpoint. For another S3 server, use its `https://` URL, or set the environment variable `FSSPEC_S3_ENDPOINT_URL`.
 - Install the optional packages `fsspec` and `aiohttp` for an `http(s)://` URL, and `fsspec` and `s3fs` for an `s3://` URL.
@@ -49,6 +72,13 @@ The commands `micro_sam inference segmentation`, `pixel-classification` and `obj
 - A folder with a tif file for each input, if there are multiple inputs.
 
 If a result exists already (the tif file, or the label image in the OME-Zarr file), the command skips this input and shows an info. Use `--overwrite` to replace the result. The command always replaces the incomplete label image of a write that failed.
+
+With `--select`, the commands write the result of the selected part:
+- If the output is the input OME-Zarr image, the command writes the result to the selected part of the label image `labels/<name>`, at all scale levels. The rest of the label image stays as it is. You can thus run the command once per time point or region and collect the results in one label image. The label image has the time axis of the image.
+- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that overlaps a stored part only partly is computed, and replaces the overlap.
+- `micro_sam inference segmentation` keeps the label ids unique in the label image: the ids of a new part start after the highest stored id.
+- A result for the full image replaces the label image and its stored parts.
+- A new OME-Zarr file or a tif file stores only the result of the selected part. The label image in a new OME-Zarr file has the pixel size of the input and the translation of the selected part. Such a file holds the result of one selection: use another output path for another selection.
 
 An OME-Zarr label image also stores how the command made it. The commands write this metadata to the attributes of the label image, according to the [provenance zarr convention](https://github.com/BioImageTools/zarr-convention-provenance/blob/v0.2.0/README.md):
 - `provenance:steps` holds one step for the command. The python function `automatic_instance_segmentation` writes the same step.

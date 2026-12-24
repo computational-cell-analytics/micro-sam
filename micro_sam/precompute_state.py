@@ -9,7 +9,7 @@ import warnings
 from contextlib import contextmanager
 from numbers import Integral
 from pathlib import Path
-from typing import Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
 import numpy as np
@@ -669,6 +669,7 @@ def precompute_state(
     z_block: Optional[int] = None,
     z_halo: Optional[int] = None,
     slice_wise: bool = False,
+    selection: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Precompute and cache the image embeddings (and, optionally, the automatic-segmentation state).
 
@@ -716,6 +717,8 @@ def precompute_state(
         z_halo: The number of context slices on each side of a Z block.
         slice_wise: Whether the decoder-based state of a 3D input holds one prediction per slice.
             Use it for a time series. The tracking tool reads these predictions.
+        selection: The part of each ome-zarr input to use, see `micro_sam.util.load_image_data`.
+            The embeddings then match only this part of the image.
     """
     from .v2.util import DEFAULT_MODEL, resolve_default_tiling
 
@@ -759,9 +762,8 @@ def precompute_state(
     for input_file, out_path in util._progress_bar(
         zip(input_files, output_paths), total=len(input_files), desc="Precompute embeddings", disable=single
     ):
-        image_data = input_file if isinstance(input_file, np.ndarray) else util.load_image_data(input_file, key)
         # Use the image rule of the annotators, so that a trailing RGB axis does not become the z axis.
-        image_data, file_ndim, _ = util.prepare_annotation_image(image_data, ndim=ndim)
+        image_data, file_ndim, _, _ = util.load_input(input_file, key, selection, ndim, allow_time=True)
 
         # Build the predictor for the data dimensionality (for SAM2 a 2d image vs. 3d video predictor).
         # We reuse the annotator's model loader so the embeddings match what the GUI / CLI expect.

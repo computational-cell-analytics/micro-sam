@@ -13,10 +13,10 @@ import imageio.v3 as imageio
 from micro_sam._io import (
     _storage_options, check_output, check_unique_input_names, get_image_shape, get_input_name, get_input_paths,
     get_label_name, get_output_path, is_container, is_remote, is_same_path, load_output, output_exists,
-    resolve_container_key, skip_existing_output, write_segmentation,
+    resolve_container_key, resolve_selection, skip_existing_output, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
-from micro_sam.util import load_image_data
+from micro_sam.util import load_image_data, load_input, load_timeseries
 
 SHAPE = (32, 32)
 
@@ -151,9 +151,75 @@ def test_ome_zarr_collection(tmp_path, raw):
     for series in ("0", "1"):
         write_ome_zarr(os.path.join(path, series), raw)
 
-    with pytest.raises(ValueError, match="without an image"):
+    with pytest.raises(ValueError, match="without an image.*2 image"):
         load_image_data(path)
     np.testing.assert_array_equal(load_image_data(path, key="1"), raw)
+
+
+def test_ome_zarr_key_rules(tmp_path, raw):
+    path = str(tmp_path / "collection.ome.zarr")
+    root = zarr.open_group(path, mode="w")
+    root.attrs["ome"] = {"version": "0.5", "bioformats2raw.layout": 3}
+    for series, name in (("0", "overview"), ("1", "embryo"), ("2", "embryo")):
+        write_ome_zarr(os.path.join(path, series), raw + int(series), n_scales=2, name=name)
+
+    # A key is the path or the unique name of an image, or the full path of an array.
+    assert resolve_container_key(path, "1") == "1/s0"
+    assert resolve_container_key(path, "overview") == "0/s0"
+    assert resolve_container_key(path, "1/s1") == "1/s1"
+    with pytest.raises(KeyError, match="name of 2 images"):
+        resolve_container_key(path, "embryo")
+    with pytest.raises(KeyError, match="not a path and not the name"):
+        resolve_container_key(path, "larva")
+
+    # The scale level is an index. It is not valid together with the full path of an array.
+    assert resolve_container_key(path, "overview", scale=1) == "0/s1"
+    np.testing.assert_array_equal(load_image_data(path, key="1", selection={"s": 1}), (raw + 1)[::2, ::2])
+    with pytest.raises(ValueError, match="must be in the range 0 to 1"):
+        load_image_data(path, key="1", selection={"s": 2})
+    with pytest.raises(ValueError, match="full path of an array"):
+        load_image_data(path, key="1/s1", selection={"s": 1})
+
+
+def test_selection(tmp_path):
+    path = str(tmp_path / "image.ome.zarr")
+    raw = _data(0, shape=(3, 2, 6, 32, 32))
+    write_ome_zarr(path, raw, n_scales=2, axes="tczyx")
+
+    selection = {"t": 1, "c": 0, "z": slice(1, 5), "y": slice(8, None), "x": slice(-16, -4)}
+    np.testing.assert_array_equal(load_image_data(path, selection=selection), raw[1, 0, 1:5, 8:, -16:-4])
+    # The channel axis is moved to the last position.
+    channels = load_image_data(path, selection={"t": 0, "c": [1, 0], "z": 2})
+    np.testing.assert_array_equal(channels, np.moveaxis(raw[0, [1, 0], 2], 0, -1))
+    low_res = load_image_data(path, selection={"s": 1, "t": -1, "c": 1, "y": slice(0, 8)})
+    np.testing.assert_array_equal(low_res, raw[2, 1, ::2, ::2, ::2][:, :8])
+
+    # The axes of the image give the dimensionality.
+    image, ndim, is_rgb, resolved = load_input(path, selection={"t": 0, "c": [0, 1], "z": 3})
+    assert (image.shape, ndim, is_rgb) == ((32, 32, 3), 2, True)
+    assert resolved.to_json() == {"s": 0, "t": 0, "c": [0, 1], "z": 3, "y": "0:32", "x": "0:32"}
+    assert load_input(path, selection={"t": 0, "c": 0})[:3] == (pytest.approx(raw[0, 0]), 3, False)
+    with pytest.raises(ValueError, match="3 time points"):
+        load_input(path, selection={"c": 0})
+
+    timeseries = load_timeseries(path, selection={"t": slice(1, 3), "c": 1, "z": 4})
+    np.testing.assert_array_equal(timeseries, raw[1:3, 1, 4])
+    with pytest.raises(ValueError, match="one time point"):
+        load_timeseries(path, selection={"t": 0, "c": 1, "z": 4})
+    with pytest.raises(ValueError, match="Expected a .T, Y, X. timeseries"):
+        load_timeseries(path, selection={"c": 1})
+
+    for invalid, message in [
+        ({"q": 0}, "has the axes"), ({"t": 3}, "out of bounds"), ({"z": slice(4, 9)}, "out of bounds"),
+        ({"z": slice(0, 6, 2)}, "step"), ({"z": [0, 1]}, "only valid for the channel axis"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            load_image_data(path, selection=invalid)
+    # A selection needs the axis names of an ome-zarr image.
+    imageio.imwrite(tmp_path / "image.tif", raw[0, 0, 0])
+    for input_ in (str(tmp_path / "image.tif"), raw):
+        with pytest.raises(ValueError, match="needs the axis names"):
+            load_input(input_, selection={"y": slice(0, 8)})
 
 
 def test_ome_zarr_invalid_metadata(tmp_path, raw):
@@ -432,12 +498,15 @@ def test_load_output_at_the_scale_level_of_the_input(tmp_path, raw, labels):
     write_segmentation(path, segmentation, label_name="cells")
 
     # The result of a lower scale level of the same file has the shape of this level.
-    np.testing.assert_array_equal(load_output(path, "cells", path, "s1"), segmentation)
-    assert load_output(path, "cells", path).shape == SHAPE
+    np.testing.assert_array_equal(load_output(path, "cells", resolve_selection(path, "s1")), segmentation)
+    np.testing.assert_array_equal(load_output(path, "cells", resolve_selection(path, None, {"s": 1})), segmentation)
+    assert load_output(path, "cells", resolve_selection(path)).shape == SHAPE
     # Any other input gives the highest resolution.
     assert load_output(path, "cells").shape == SHAPE
-    assert load_output(path, "cells", raw).shape == SHAPE
-    assert load_output(path, "cells", str(tmp_path / "other.tif")).shape == SHAPE
+    assert load_output(path, "cells", resolve_selection(raw)).shape == SHAPE
+    other = str(tmp_path / "other.ome.zarr")
+    write_ome_zarr(other, raw, n_scales=2)
+    assert load_output(path, "cells", resolve_selection(other, "s1")).shape == SHAPE
 
 
 @pytest.mark.parametrize("output", ["out.tif", "out.ome.zarr", "image.ome.zarr"])
@@ -461,6 +530,95 @@ def test_skip_and_overwrite_output(tmp_path, raw, labels, output, capsys):
     if output == "image.ome.zarr":
         assert _ome_attrs(path, "labels")["labels"] == ["cells"]
         np.testing.assert_array_equal(load_image_data(path, key="labels/cells/s1"), (labels + 1)[::2, ::2])
+
+
+# The results of selections.
+
+
+def test_write_selections_into_ome_zarr_image(tmp_path, capsys):
+    path = str(tmp_path / "image.ome.zarr")
+    raw = _data(0, shape=(3, 2, 6, 32, 32))
+    write_ome_zarr(path, raw, n_scales=2, axes="tczyx")
+    segmentation = np.random.default_rng(1).integers(0, 5, size=(4, 16, 32)).astype("uint32")
+    segmentation[0, 0, 0] = 4
+
+    def resolve(**selection):
+        return resolve_selection(path, None, {"c": 0, **selection})
+
+    first = resolve(t=1, z=slice(1, 5), y=slice(8, 24))
+    assert not skip_existing_output(path, "cells", False, first)
+    assert write_segmentation(path, segmentation, "cells", selection=first, unique_ids=True, provenance=[{}]) == 0
+
+    # The label image has the time axis of the image. The selected part is stored at all scale levels.
+    group = zarr.open_group(path, mode="r")["labels/cells"]
+    expected = np.zeros((3, 6, 32, 32), dtype="uint32")
+    expected[1, 1:5, 8:24] = segmentation
+    np.testing.assert_array_equal(group["s0"][:], expected)
+    np.testing.assert_array_equal(group["s1"][:], expected[:, ::2, ::2, ::2])
+    region = {"t": [1, 2], "z": [1, 5], "y": [8, 24], "x": [0, 32]}
+    assert group.attrs["micro_sam:regions"] == [{"scale": "s0", "region": region}]
+    np.testing.assert_array_equal(load_output(path, "cells", first), segmentation)
+
+    # Only a selection inside of a stored part at the same scale level is stored.
+    assert skip_existing_output(path, "cells", False, first)
+    assert skip_existing_output(path, "cells", False, resolve(t=1, z=2, y=slice(10, 20), x=slice(4, 8)))
+    for selection in (
+        resolve(t=0, z=slice(1, 5), y=slice(8, 24)), resolve(t=1, z=slice(0, 5), y=slice(8, 24)),
+        resolve(s=1, t=1, z=slice(1, 2), y=slice(4, 12)), resolve(t=1),
+    ):
+        assert not skip_existing_output(path, "cells", False, selection)
+    with pytest.raises(FileExistsError):
+        write_segmentation(path, segmentation, "cells", selection=first)
+
+    # The result of another time point is added. Its ids come after the stored ids.
+    second = resolve(t=2, z=slice(1, 5), y=slice(8, 24))
+    assert write_segmentation(path, segmentation, "cells", selection=second, unique_ids=True, provenance=[{}]) == 4
+    group = zarr.open_group(path, mode="r")["labels/cells"]
+    expected[2, 1:5, 8:24] = np.where(segmentation > 0, segmentation + 4, 0)
+    np.testing.assert_array_equal(group["s0"][:], expected)
+    assert len(group.attrs["micro_sam:regions"]) == 2 and group.attrs["micro_sam:max_id"] == 8
+    assert len(group.attrs["provenance:steps"]) == 2
+
+    # A 2d result of a lower scale level.
+    plane = resolve(s=1, t=0, z=0)
+    write_segmentation(path, segmentation[0, :, :16], "cells", selection=plane)
+    group = zarr.open_group(path, mode="r")["labels/cells"]
+    np.testing.assert_array_equal(group["s1"][0, 0], segmentation[0, :, :16])
+    np.testing.assert_array_equal(group["s0"][0, :2], np.broadcast_to(
+        np.repeat(np.repeat(segmentation[0, :, :16], 2, axis=0), 2, axis=1), (2, 32, 32)
+    ))
+    np.testing.assert_array_equal(group["s0"][1:], expected[1:])
+
+    # The result of the full image replaces the label image.
+    full = resolve_selection(path, None, {"t": 0, "c": 0})
+    capsys.readouterr()
+    assert not skip_existing_output(path, "nuclei", False, full)
+    write_segmentation(path, expected[0], "nuclei", selection=full)
+    write_segmentation(path, expected[0] + 1, "nuclei", selection=resolve(t=0), overwrite=True)
+    group = zarr.open_group(path, mode="r")["labels/nuclei"]
+    np.testing.assert_array_equal(group["s0"][0], expected[0] + 1)
+
+
+def test_write_selection_into_new_ome_zarr(tmp_path):
+    path, output = str(tmp_path / "image.ome.zarr"), str(tmp_path / "result.ome.zarr")
+    raw = _data(0, shape=(2, 6, 32, 32))
+    write_ome_zarr(path, raw, n_scales=2, axes="czyx")
+    segmentation = _data(1, shape=(2, 8, 16)).astype("uint32")
+    selection = resolve_selection(path, None, {"s": 1, "c": 0, "z": slice(1, 3), "y": slice(4, 12)})
+    write_segmentation(output, segmentation, "cells", selection=selection)
+
+    # The label image has the pixel size of the input and the translation of the selected part.
+    multiscale = _ome_attrs(output)["multiscales"][0]
+    assert [axis["name"] for axis in multiscale["axes"]] == ["z", "y", "x"]
+    assert multiscale["datasets"][0]["coordinateTransformations"] == [
+        {"type": "scale", "scale": [2.0, 2.0, 2.0]}, {"type": "translation", "translation": [2.0, 8.0, 0.0]},
+    ]
+    assert skip_existing_output(output, "cells", False, selection)
+    np.testing.assert_array_equal(load_output(output, "cells", selection), segmentation)
+    with pytest.raises(ValueError, match="another selection"):
+        skip_existing_output(output, "cells", False, resolve_selection(path, None, {"c": 1}))
+    with pytest.raises(ValueError, match="selection of the input has the shape"):
+        write_segmentation(output, segmentation[:, :4], "cells", selection=selection, overwrite=True)
 
 
 # Remote ome-zarr files. A local http server takes the place of the remote storage.

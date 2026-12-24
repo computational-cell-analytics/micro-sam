@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import nullcontext
 
 import pytest
+import zarr
 import numpy as np
 
 import torch
@@ -1016,6 +1017,61 @@ def test_automatic_instance_segmentation_skips_existing_output(tmp_path, extensi
         predictor=None, segmenter=None, input_path=image, output_path=output_path, label_name="cells",
     )
     np.testing.assert_array_equal(result, stored)
+
+
+def test_automatic_instance_segmentation_with_selections(tmp_path):
+    from micro_sam._test_util import write_ome_zarr
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    path, mask_path = str(tmp_path / "image.ome.zarr"), str(tmp_path / "mask.ome.zarr")
+    raw = np.random.default_rng(0).integers(0, 255, size=(3, 2, 32, 32)).astype("uint8")
+    write_ome_zarr(path, raw, n_scales=2, axes="tcyx")
+    mask = np.zeros((3, 32, 32), dtype="uint8")
+    mask[:, 8:] = 1
+    write_ome_zarr(mask_path, mask, axes="tyx")
+
+    # A segmenter without a model: it gives two objects for the image that it gets.
+    seen = {}
+
+    def initialize(image, verbose=False, mask=None):
+        seen.update(image=image, mask=mask)
+
+    def generate():
+        segmentation = np.zeros(seen["image"].shape, dtype="uint32")
+        segmentation[:4], segmentation[4:8] = 1, 2
+        return segmentation
+
+    segmenter = types.SimpleNamespace(initialize=initialize, generate=generate)
+    kwargs = dict(
+        predictor=None, segmenter=segmenter, input_path=path, output_path=path, label_name="cells",
+        mask_path=mask_path, verbose=False,
+    )
+
+    # The image and the mask are loaded with the selection. The mask has no channel axis.
+    first = automatic_instance_segmentation(selection={"t": 0, "c": 1, "y": slice(8, 24)}, **kwargs)
+    np.testing.assert_array_equal(seen["image"], raw[0, 1, 8:24])
+    assert seen["mask"].shape == (16, 32) and seen["mask"].all()
+    assert set(np.unique(first)) == {0, 1, 2}
+
+    # The result of the next time point is added to the label image, with unique ids.
+    second = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert set(np.unique(second)) == {0, 3, 4}
+    labels = zarr.open_group(path, mode="r")["labels/cells"]
+    assert labels["s0"].shape == (3, 32, 32) and labels["s1"].shape == (3, 16, 16)
+    np.testing.assert_array_equal(labels["s0"][0, 8:24], first)
+    np.testing.assert_array_equal(labels["s0"][1, 8:24], second)
+    assert not labels["s0"][2].any() and not labels["s0"][:, :8].any()
+    steps = labels.attrs["provenance:steps"]
+    assert [step["inputs"][0]["micro_sam:selection"]["t"] for step in steps] == [0, 1]
+
+    # A stored part is loaded and not computed again.
+    seen.clear()
+    stored = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert not seen
+    np.testing.assert_array_equal(stored, second)
+
+    with pytest.raises(ValueError, match="3 time points"):
+        automatic_instance_segmentation(**{**kwargs, "output_path": None})
 
 
 def _provenance_segmenter(engine, **config):

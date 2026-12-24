@@ -12,7 +12,7 @@ from torch_em.data.datasets.util import split_kwargs
 from .. import util
 from .._io import (
     check_output, check_unique_input_names, describe_output, get_input_name, get_input_paths, get_label_name,
-    is_ome_zarr_path, load_output, skip_existing_output, write_segmentation,
+    is_ome_zarr_path, load_output, resolve_selection, skip_existing_output, write_segmentation,
 )
 from .._provenance import (
     IMAGE_ANALYSIS, SEGMENTATION_MAP, default_parameters, image_reference, local_reference, make_step, timestamp,
@@ -308,7 +308,7 @@ def automatic_instance_segmentation(
         label_name = get_label_name(input_path, key=key, label_name=label_name)
         (_output_path, _label_name), (final_path, final_name) = _get_outputs(output_path, label_name, annotate)
         if skip_existing_output(final_path, final_name, overwrite):
-            instances = load_output(final_path, final_name, input_path, key)
+            instances = load_output(final_path, final_name, resolve_selection(input_path, key))
             return (instances, None) if return_embeddings else instances
     started = timestamp()
 

@@ -39,6 +39,8 @@ SEGMENTATION_MAP = {
 
 # The key of the array in a container file.
 KEY_FIELD = "micro_sam:key"
+# The part of an ome-zarr image that was used, see `micro_sam._selection.ResolvedSelection.to_json`.
+SELECTION_FIELD = "micro_sam:selection"
 
 
 def timestamp() -> str:
@@ -99,6 +101,7 @@ def registry_reference(url: str, known_hash: Optional[str], name: str) -> Dict[s
 def image_reference(
     input_path: Any, key: Optional[str], output_path: os.PathLike,
     name: str = "image", type: Optional[Dict[str, str]] = IMAGE, is_segmentation: bool = False,
+    selection: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Get the data reference for the input data of a result.
 
@@ -111,6 +114,8 @@ def image_reference(
         name: The role of the input.
         type: The ontology term for the kind of data.
         is_segmentation: Whether the input is a segmentation, see `micro_sam._io.resolve_container_key`.
+        selection: The resolved selection of the input, see `micro_sam._io.resolve_selection`.
+            A selection that the user gave is recorded in the field 'micro_sam:selection'.
 
     Returns:
         The data reference, or None if the input is not a file.
@@ -120,14 +125,20 @@ def image_reference(
     from ._io import is_remote, is_same_path, resolve_container_key  # '_io' imports this module.
 
     if is_remote(input_path):
-        return _add_key_and_type({"uri": input_path, "name": name}, key, type)
-    if not is_same_path(input_path, output_path):
-        return local_reference(input_path, name, key=key, type=type)
-
-    # The path of the group that holds the array. The spec does not define the path of the root: we use '.'.
-    array_key = resolve_container_key(input_path, key, is_segmentation=is_segmentation)
-    group = os.path.dirname(array_key) if array_key else ""
-    return _add_key_and_type({"path": group or ".", "name": name}, array_key, type)
+        reference = _add_key_and_type({"uri": input_path, "name": name}, key, type)
+    elif not is_same_path(input_path, output_path):
+        reference = local_reference(input_path, name, key=key, type=type)
+    else:
+        # The path of the group that holds the array. The spec does not define the path of the root: we use '.'.
+        if selection is None:
+            array_key = resolve_container_key(input_path, key, is_segmentation=is_segmentation)
+        else:
+            array_key = selection.array_key
+        group = os.path.dirname(array_key) if array_key else ""
+        reference = _add_key_and_type({"path": group or ".", "name": name}, array_key, type)
+    if selection is not None and selection.is_explicit:
+        reference[SELECTION_FIELD] = selection.to_json()
+    return reference
 
 
 def _to_json(value: Any) -> Any:
@@ -194,14 +205,19 @@ def make_step(
     return step
 
 
-def write_provenance(group, steps: Optional[List[Dict[str, Any]]]) -> None:
-    """Set the provenance steps of a zarr node. This replaces the steps that the node has.
+def write_provenance(group, steps: Optional[List[Dict[str, Any]]], append: bool = False) -> None:
+    """Set the provenance steps of a zarr node.
 
     Args:
         group: The zarr group or array, opened with z5py.
         steps: The step objects, in the order they ran. None or an empty list removes the steps.
+        append: Whether to add the steps to the steps that the node has. By default they are replaced.
     """
     attrs = group.attrs
+    if append:
+        if not steps:
+            return
+        steps = (attrs[STEPS_KEY] if STEPS_KEY in attrs else []) + list(steps)
     conventions = [
         convention for convention in (attrs[CONVENTIONS_KEY] if CONVENTIONS_KEY in attrs else [])
         if convention.get("uuid") != CONVENTION["uuid"]
