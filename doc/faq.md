@@ -137,7 +137,7 @@ If you installed via pip on Windows, install PyTorch for your GPU from [pytorch.
 
 
 ### 13. The installation succeeded, but I have an old version of `micro_sam`.
-Check your version with `micro_sam --version`. `conda` / `mamba` install an older version without an error if the current version cannot be installed together with the other packages. This happens for example if you install `micro_sam` in an existing environment with Python 3.10 (`micro_sam` 2 needs Python 3.11 or newer).
+Check your version with `micro_sam --version`. `conda` / `mamba` install an older version without an error if the current version cannot be installed together with the other packages. This happens for example if you install `micro_sam` in an existing environment with Python 3.10 (`micro_sam` 2 needs Python 3.12 or newer).
 Create a new environment with the commands from the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda). They contain `"micro_sam>=2"`, which gives you an error instead of an old version.
 Note: `micro_sam` 2 cannot be installed from conda-forge on Linux with an ARM CPU (e.g. NVIDIA Grace) yet.
 

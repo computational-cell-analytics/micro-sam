@@ -14,6 +14,7 @@ import shutil
 import hashlib
 import warnings
 from pathlib import Path
+from numbers import Integral
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -36,7 +37,9 @@ from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
-from ._io import get_input_paths, is_container, load_container_data, load_selection, resolve_selection
+from ._io import (
+    get_input_paths, is_container, is_wsi, load_container_data, load_selection, load_wsi_data, resolve_selection,
+)
 from ._selection import SCALE_AXIS, ResolvedSelection, Selection
 
 try:
@@ -158,6 +161,11 @@ def make_temp_embedding_path() -> str:
     path = str(parent / f"{uuid.uuid4().hex}.zarr")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
     return path
+
+
+# The data signature for a store from `make_temp_embedding_path`. Nothing reads such a store after the call
+# that creates it, so the input is not hashed for it.
+TEMPORARY_DATA_SIGNATURE = "temporary"
 
 
 #
@@ -540,6 +548,8 @@ def _load_checkpoint(checkpoint_path):
 
 def _ensure_rgb(image):
     """Map a 2D or channel-last image to a 3-channel (H, W, 3) array without normalizing."""
+    # A lazy array, e.g. a zarr or h5py dataset, does not support indexing with None.
+    image = np.asarray(image)
     ndim = image.ndim
     n_channels = 1 if ndim == 2 else image.shape[-1]
 
@@ -583,8 +593,10 @@ EMBEDDING_ZARR_FORMAT = 3
 # Compression codec for on-disk embeddings. blosc (byte-shuffle + lz4) is the fastest to read and write
 # and the smallest for float32 features. It is also z5py's default, so this just pins it explicitly.
 EMBEDDING_COMPRESSION = "blosc"
-# Upper bound on how much of the input is materialized at once when hashing it for the data signature.
+# The size of the blocks that are read from the input to hash it for the data signature.
 DATA_SIGNATURE_BLOCK_SIZE = 64 * 1024**2
+# A chunked input is read in blocks of full chunks, which can be larger. This is the upper bound for them.
+DATA_SIGNATURE_MAX_BLOCK_SIZE = 1024**3
 
 
 def _open_embeddings(save_path, mode="a"):
@@ -659,9 +671,15 @@ def _compute_data_signature(input_, update_progress=None):
 
     bytes_per_slice = itemsize * int(np.prod(shape[1:], dtype="int64"))
     block = max(1, DATA_SIGNATURE_BLOCK_SIZE // max(bytes_per_slice, 1))
+    # A chunked input decodes each chunk that a block touches. Blocks of full chunks decode each chunk once.
+    chunks = getattr(input_, "chunks", None)
+    if chunks and isinstance(chunks[0], Integral) and chunks[0] > 0:
+        aligned_block = max(block - block % chunks[0], chunks[0])
+        if aligned_block * bytes_per_slice <= DATA_SIGNATURE_MAX_BLOCK_SIZE:
+            block = aligned_block
     for start in range(0, shape[0], block):
-        data = np.asarray(input_[start:start + block])
-        signature.update(data.tobytes())
+        data = np.ascontiguousarray(input_[start:start + block])
+        signature.update(data)
         if update_progress is not None:
             update_progress(len(data))
     return signature.hexdigest()
@@ -840,7 +858,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
 
     Returns:
         A tuple of the normalized image, its spatial dimensionality (2 or 3), and whether
-        it has a trailing RGB channel axis.
+        it has a trailing RGB channel axis. An image that needs no change is returned as it is,
+        so a lazy array, e.g. a zarr array, is not loaded into memory.
 
     Raises:
         ValueError: If the (overridden) dimensionality cannot be applied to the image shape, or the
@@ -850,7 +869,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
         raise ValueError(f"Invalid ndim override: {ndim}. Expected None, 2 or 3.")
 
     input_ndim = image.ndim
-    image = np.squeeze(image)
+    if 1 in image.shape:
+        image = np.squeeze(image)
 
     # Forced 2D: read a 3D array as a 2D multi-channel image. The channel axis is taken to be the
     # smallest axis (so both channels-first (C, H, W) and channels-last (H, W, C) work); it is moved
@@ -860,7 +880,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             return image, 2, False
         if image.ndim == 3:
             channel_axis = int(np.argmin(image.shape))
-            image = np.moveaxis(image, channel_axis, -1)
+            if channel_axis != image.ndim - 1:
+                image = np.moveaxis(image, channel_axis, -1)
             return _channels_to_rgb(image), 2, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 2D image.")
 
@@ -876,7 +897,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             # Channels-last (Z, H, W, C), channels-second (Z, C, H, W) or channels-first (C, Z, H, W).
             channel_axis = next((axis for axis in (3, 1, 0) if image.shape[axis] in (2, 3, 4)), None)
             if channel_axis is not None:
-                image = np.moveaxis(image, channel_axis, -1)
+                if channel_axis != image.ndim - 1:
+                    image = np.moveaxis(image, channel_axis, -1)
                 return _channels_to_rgb(image), 3, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 3D volume.")
 
@@ -947,8 +969,10 @@ def read_cached_tiling(embedding_path: Optional[Union[str, os.PathLike]]) -> Opt
 # Note: the input size and orginal size are different if embeddings are tiled or not.
 # That's why we do not include them in the main signature that is being checked
 # (_get_embedding_signature), but just add it for serialization here.
-def _write_embedding_signature(f, input_, predictor, tile_shape, halo, input_size, original_size):
-    signature = _get_embedding_signature(input_, predictor, tile_shape, halo)
+def _write_embedding_signature(
+    f, input_, predictor, tile_shape, halo, input_size, original_size, data_signature=None,
+):
+    signature = _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature=data_signature)
     signature.update({"input_size": input_size, "original_size": original_size})
     for key, val in signature.items():
         f.attrs[key] = val
@@ -1099,6 +1123,7 @@ def load_input(
     selection: Optional[Union[Selection, ResolvedSelection]] = None,
     ndim: Optional[int] = None,
     allow_time: bool = False,
+    lazy_loading: bool = False,
 ) -> Tuple[np.ndarray, int, bool, Optional[ResolvedSelection]]:
     """Load an image and prepare it for a segmentation or annotation, see `prepare_annotation_image`.
 
@@ -1112,6 +1137,8 @@ def load_input(
             one pixel for an ome-zarr image. For any other input it is derived from the shape.
         allow_time: Whether the data can have several time points. The dimensionality of a time series
             is derived from the shape.
+        lazy_loading: Whether to lazily load the data, see `load_image_data`.
+            The data of an ome-zarr image is always loaded into memory.
 
     Returns:
         The prepared image.
@@ -1126,7 +1153,8 @@ def load_input(
     if resolved is None:
         if not isinstance(input_path, (str, os.PathLike)):
             return (*prepare_annotation_image(input_path, ndim=ndim), None)
-        return (*prepare_annotation_image(load_image_data(input_path, key=key), ndim=ndim), None)
+        image = load_image_data(input_path, key=key, lazy_loading=lazy_loading)
+        return (*prepare_annotation_image(image, ndim=ndim), None)
 
     is_timeseries = resolved.time_extent > 1
     if is_timeseries and not allow_time:
@@ -1239,10 +1267,13 @@ def load_image_data(
         path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
             e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
             It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
+            A whole slide image (svs, ndpi or scn) is read by pyramid level. Only RGB slides are supported.
         key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
             It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
             ome-zarr file, or the single array of a zarr or n5 file is loaded.
-        lazy_loading: Whether to lazyly load data. Only supported for n5 and zarr data.
+            For a whole slide image, it is the pyramid level: '0', the default, is the full resolution.
+        lazy_loading: Whether to lazyly load data. Only supported for n5, zarr and whole slide image data.
+            Without it, the full pyramid level of a whole slide image is loaded into memory.
         is_segmentation: Whether the data is a segmentation. Without a key, the single label image of an ome-zarr
             file is then loaded instead of the image, if the file has a 'labels' group.
         selection: The part of an ome-zarr image to load, see `micro_sam._selection`. It maps the name of an axis
@@ -1259,6 +1290,8 @@ def load_image_data(
 
     if is_container(path):
         return load_container_data(path, key, lazy_loading=lazy_loading, is_segmentation=is_segmentation)
+    if is_wsi(path):
+        return load_wsi_data(path, key, lazy_loading=lazy_loading)
 
     if key is None:
         import imageio.v3 as imageio

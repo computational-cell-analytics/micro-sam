@@ -1318,6 +1318,7 @@ def _compute_tiled_2d(
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    data_signature: Optional[str] = None,
 ) -> Optional[Dict]:
     """Compute 2d tile embeddings with batched encoders and queued input / output I/O.
 
@@ -1343,6 +1344,8 @@ def _compute_tiled_2d(
             are not computed: they have no embeddings and their prediction is not written.
         normalization: A function that normalizes each tile instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
+        data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
+            By default it is computed from the input.
 
     Returns:
         The tiled image embeddings. 'features' and 'high_res_feats' are the zarr groups holding the
@@ -1461,7 +1464,7 @@ def _compute_tiled_2d(
     if save_path is not None:
         _write_embedding_signature(
             root, input_, predictor, tile_shape=tile_shape, halo=halo, input_size=None,
-            original_size=None, preprocessing=IMAGE_PREPROCESSING,
+            original_size=None, preprocessing=IMAGE_PREPROCESSING, data_signature=data_signature,
         )
     features.attrs["complete"] = True
     return embeddings
@@ -1678,6 +1681,7 @@ def _compute_3d(
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    data_signature: Optional[str] = None,
 ) -> Optional[Dict]:
     """Compute volume embeddings by batching slices and overlapping preprocessing and zarr writes.
 
@@ -1707,6 +1711,8 @@ def _compute_3d(
             so with stored embeddings the mask has no effect here.
         normalization: A function that normalizes each slice instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
+        data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
+            By default it is computed from the input.
 
     Returns:
         The volume embeddings, with the per-slice 'features', 'pos_enc' and 'fpn' outputs of the
@@ -1840,7 +1846,7 @@ def _compute_3d(
         _write_embedding_signature(
             root, input_, predictor, tile_shape=None, halo=None,
             input_size=image_size, original_size=original_size, preprocessing=VIDEO_PREPROCESSING,
-            norm_bounds=norm_bounds,
+            norm_bounds=norm_bounds, data_signature=data_signature,
         )
         features = feature_dataset if lazy_loading else feature_dataset[:]
         pos_enc = _load_feature_levels(root["pos_enc"], lazy_loading)
@@ -1872,6 +1878,7 @@ def _compute_tiled_3d(
     target: Optional[_PredictionTarget] = None,
     mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    data_signature: Optional[str] = None,
 ) -> Optional[Dict]:
     """Compute tile / slice embeddings as one pipelined job stream across all available GPUs.
 
@@ -1905,6 +1912,8 @@ def _compute_tiled_3d(
             mask foreground in their Z context are also not computed.
         normalization: A function that normalizes each slice of each tile instead of the percentile normalization, see
             `micro_sam.v2.normalization.apply_normalization`.
+        data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
+            By default it is computed from the input.
 
     Returns:
         The tiled volume embeddings. 'features', 'pos_enc' and 'fpn' are the zarr groups holding the
@@ -2041,6 +2050,7 @@ def _compute_tiled_3d(
         _write_embedding_signature(
             root, input_, predictor, tile_shape=tile_shape, halo=halo, input_size=None,
             original_size=None, preprocessing=VIDEO_PREPROCESSING, norm_bounds=norm_bounds,
+            data_signature=data_signature,
         )
     features.attrs["complete"] = True
     return embeddings
@@ -2061,6 +2071,7 @@ def _compute_embeddings(
     norm_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     mask: Optional[np.ndarray] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    data_signature: Optional[str] = None,
     **inference_kwargs,
 ) -> Optional[Dict]:
     """Compute the embeddings and / or the decoder prediction for an image or a volume, with or without tiling.
@@ -2085,6 +2096,8 @@ def _compute_embeddings(
         normalization: A function that normalizes each image, tile or slice instead of the percentile
             normalization, see `micro_sam.v2.normalization.apply_normalization`. Embeddings cannot be stored
             with it, because their preprocessing tag would not describe them.
+        data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
+            By default it is computed from the input.
         inference_kwargs: The arguments 'batch_size', 'devices', 'num_prefetch_workers' and 'num_write_workers'
             for the batched pipelines. An image without tiling is a single encoder call and does not use them.
 
@@ -2111,21 +2124,24 @@ def _compute_embeddings(
             return None
         return _compute_2d(
             input_, predictor, root, save_path, pbar_init, pbar_update, target=target, normalization=normalization,
+            data_signature=data_signature,
         )
     if ndim == 2:
         return _compute_tiled_2d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, target=target,
-            mask=mask, normalization=normalization, **inference_kwargs,
+            mask=mask, normalization=normalization, data_signature=data_signature, **inference_kwargs,
         )
     if ndim == 3 and not tiled:
         return _compute_3d(
             input_, predictor, root, save_path, lazy_loading, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, mask=mask, normalization=normalization, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, data_signature=data_signature,
+            **inference_kwargs,
         )
     if ndim == 3:
         return _compute_tiled_3d(
             input_, predictor, tile_shape, halo, root, save_path, pbar_init, pbar_update, norm_bounds=norm_bounds,
-            target=target, mask=mask, normalization=normalization, **inference_kwargs,
+            target=target, mask=mask, normalization=normalization, data_signature=data_signature,
+            **inference_kwargs,
         )
     raise ValueError(f"Expected 2 or 3 spatial dimensions, got {ndim}.")
 

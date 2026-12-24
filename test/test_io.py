@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 import z5py
 import zarr
+import tifffile
 import imageio.v3 as imageio
 
 from micro_sam._io import (
     _storage_options, check_output, check_unique_input_names, get_image_shape, get_input_name, get_input_paths,
-    get_label_name, get_output_path, is_container, is_remote, is_same_path, load_output, output_exists,
+    get_label_name, get_output_path, is_container, is_remote, is_same_path, is_wsi, load_output, output_exists,
     resolve_container_key, resolve_selection, skip_existing_output, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
@@ -246,6 +247,70 @@ def test_ome_zarr_invalid_metadata(tmp_path, raw):
     root.attrs["ome"] = {"version": "0.5", "multiscales": [{"axes": [{"name": "y", "type": "space"}], "datasets": []}]}
     with pytest.raises(ValueError, match="invalid ome-zarr metadata"):
         load_image_data(path)
+
+
+# Whole slide images.
+
+
+def _write_pyramid(path, image, n_levels, overview=None):
+    with tifffile.TiffWriter(path) as f:
+        if overview is not None:
+            f.write(overview, photometric="rgb")
+        f.write(image, subifds=n_levels - 1, tile=(16, 16), photometric="rgb")
+        for level in range(1, n_levels):
+            f.write(image[::2 ** level, ::2 ** level], subfiletype=1, tile=(16, 16), photometric="rgb")
+
+
+def test_whole_slide_image(tmp_path):
+    image = _data(0, shape=(64, 96, 3))
+    path = str(tmp_path / "slide.svs")
+    _write_pyramid(path, image, n_levels=3)
+    assert is_wsi(path) and is_wsi(str(tmp_path / "SLIDE.NDPI"))
+    assert not is_container(path) and not is_wsi("https://data.org/slide.svs")
+
+    np.testing.assert_array_equal(load_image_data(path), image)
+    np.testing.assert_array_equal(load_image_data(path, key="2"), image[::4, ::4])
+    assert get_image_shape(path) == image.shape
+    assert get_image_shape(path, key="1") == (32, 48, 3)
+    lazy = load_image_data(path, key="1", lazy_loading=True)
+    assert isinstance(lazy, zarr.Array)
+    np.testing.assert_array_equal(lazy[:8, :8], image[::2, ::2][:8, :8])
+    with pytest.raises(KeyError, match="'0', '1', '2'"):
+        load_image_data(path, key="3")
+
+    assert get_input_paths(str(tmp_path), "*.svs") == [path]
+    assert get_input_name(path) == "slide"
+
+    # The main image is the largest image in the file, also after a smaller overview image.
+    path = str(tmp_path / "overview.scn")
+    _write_pyramid(path, image, n_levels=2, overview=image[::4, ::4])
+    np.testing.assert_array_equal(load_image_data(path), image)
+    np.testing.assert_array_equal(load_image_data(path, key="1"), image[::2, ::2])
+
+    # A slide without a pyramid has only the level '0'.
+    path = str(tmp_path / "flat.svs")
+    _write_pyramid(path, image, n_levels=1)
+    np.testing.assert_array_equal(load_image_data(path), image)
+    with pytest.raises(KeyError, match="'0'"):
+        load_image_data(path, key="1")
+
+    # Only RGB slides are supported.
+    path = str(tmp_path / "rgba.svs")
+    tifffile.imwrite(path, _data(0, shape=(64, 96, 4)), photometric="rgb", extrasamples=["unassalpha"])
+    with pytest.warns(UserWarning, match="Only RGB whole slide images"):
+        load_image_data(path)
+
+
+@pytest.mark.parametrize("lazy_loading", [False, True])
+def test_whole_slide_image_ycbcr(tmp_path, lazy_loading):
+    # The tile is not decoded, so its content does not matter.
+    path = str(tmp_path / "ycbcr.svs")
+    with tifffile.TiffWriter(path) as f:
+        f.write(
+            iter([b"tile"]), shape=(16, 16, 3), dtype="uint8", tile=(16, 16), photometric="rgb", compression=33003
+        )
+    with pytest.raises(ValueError, match="YCbCr"):
+        load_image_data(path, lazy_loading=lazy_loading)
 
 
 # Input paths and names.

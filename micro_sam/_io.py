@@ -21,6 +21,11 @@ An output path that ends with '.ome.zarr' stores a result as an ome-zarr label i
 - In a new file, as the root image, with a single scale level.
 Any other output path stores a result as an image file, by default a tif.
 
+A whole slide image (svs, ndpi or scn) is read by pyramid level with tifffile. The key selects the level:
+'0' is the full resolution and is used without a key. Each higher level has a lower resolution.
+Only RGB slides are supported. A level is loaded into memory in full, unless it is loaded lazily,
+see `load_wsi_data`.
+
 An input can be a remote ome-zarr file, given as a URL with the protocol 's3', 'http' or 'https':
 - Remote data must be ome-zarr. A zarr file without ome-zarr metadata is not supported.
 - The access is anonymous.
@@ -34,6 +39,7 @@ import os
 import re
 import json
 import shutil
+import warnings
 from glob import glob
 from numbers import Integral
 from pathlib import Path
@@ -44,8 +50,11 @@ import clearscale as cs
 import numpy as np
 import z5py
 import zarr
+import tifffile
 import imageio.v3 as imageio
 from elf.io import open_file
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest
+from zarr.storage import WrapperStore
 
 from ._provenance import write_provenance
 from ._selection import SCALE_AXIS, ResolvedSelection, Selection, normalize_index
@@ -56,6 +65,9 @@ MAX_LISTED_KEYS = 10
 DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
 REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
+WSI_EXTENSIONS = (".svs", ".ndpi", ".scn")
+# The TIFF compression of Aperio slides with JPEG 2000 data in YCbCr. tifffile does not convert it to RGB.
+APERIO_JP2000_YCBCR = 33003
 # The time in seconds to wait for a connection to an http server, and for data from it.
 REMOTE_TIMEOUT = 300
 # The parts of a label image that are stored, see `write_segmentation`. A label image without this attribute
@@ -539,6 +551,93 @@ def load_selection(selection: ResolvedSelection) -> np.ndarray:
     return data
 
 
+def is_wsi(path) -> bool:
+    """Check if a path is a local whole slide image: an svs, ndpi or scn file.
+
+    Args:
+        path: The path to check.
+
+    Returns:
+        Whether the path is a whole slide image.
+    """
+    return isinstance(path, (str, os.PathLike)) and not is_remote(path) and str(path).lower().endswith(WSI_EXTENSIONS)
+
+
+def _get_wsi_level(
+    f: tifffile.TiffFile, path: PathLike, key: Optional[str],
+) -> Tuple[tifffile.TiffPageSeries, int]:
+    """Get the main image of a whole slide image and the index of the pyramid level for a key.
+
+    The main image is the largest image in the file, not its label, macro or thumbnail image.
+    """
+    series = max(f.series, key=lambda series: series.size)
+    levels = [str(level) for level in range(len(series.levels))]
+    key = "0" if key is None else str(key)
+    if key not in levels:
+        raise KeyError(f"'{path}' has no pyramid level '{key}'. Its levels are {_format_keys(levels)}.")
+    return series, int(key)
+
+
+class _ByteRangeStore(WrapperStore):
+    """Serve a byte range request from the full chunk of the wrapped store.
+
+    zarr >= 3.5 reads a part of an uncompressed chunk with a byte range request.
+    The zarr store of tifffile gives uncompressed chunks, but it does not support byte range requests.
+    """
+
+    async def get(self, key, prototype, byte_range=None):
+        buffer = await self._store.get(key, prototype)
+        if buffer is None or byte_range is None:
+            return buffer
+        if isinstance(byte_range, RangeByteRequest):
+            return buffer[byte_range.start:byte_range.end]
+        if isinstance(byte_range, OffsetByteRequest):
+            return buffer[byte_range.offset:]
+        return buffer[max(len(buffer) - byte_range.suffix, 0):]
+
+    async def get_partial_values(self, prototype, key_ranges):
+        return [await self.get(key, prototype, byte_range) for key, byte_range in key_ranges]
+
+
+def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool = False):
+    """Load a pyramid level of a whole slide image.
+
+    Only the main image of the slide is read: the largest image in the file, not its label, macro or thumbnail image.
+    Only RGB slides with the axes (y, x, channel) are supported. Any other slide gives a warning.
+
+    Args:
+        path: The path to the whole slide image.
+        key: The pyramid level: '0' is the full resolution, and each higher level has a lower resolution.
+            If None, the full resolution is loaded.
+        lazy_loading: Whether to return the level as a zarr array that reads the tiles on demand.
+            The array keeps the file open until it is deleted.
+
+    Returns:
+        The image data, with the axes (y, x, channel).
+
+    Raises:
+        ValueError: If the slide stores JPEG 2000 data in the YCbCr color space.
+    """
+    with tifffile.TiffFile(path) as f:
+        series, level = _get_wsi_level(f, path, key)
+        shape = tuple(series.levels[level].shape)
+        if len(shape) != 3 or shape[-1] != 3:
+            warnings.warn(
+                f"'{path}' has the shape {shape}. Only RGB whole slide images with the shape (Y, X, 3) are "
+                "supported. Any other data can be read with wrong axes, or be loaded into memory in full."
+            )
+        if series.levels[level].keyframe.compression == APERIO_JP2000_YCBCR:
+            raise ValueError(
+                f"'{path}' stores JPEG 2000 data in the YCbCr color space (TIFF compression {APERIO_JP2000_YCBCR}), "
+                "which is not supported. Convert the slide to RGB first."
+            )
+        if not lazy_loading:
+            return series.asarray(level=level)
+        # The store opens the file again when it reads a tile.
+        store = series.aszarr(level=level)
+    return zarr.open(_ByteRangeStore(store), mode="r")
+
+
 def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...]:
     """Get the shape of image data without loading it.
 
@@ -551,6 +650,10 @@ def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...
     """
     if is_container(path):
         return tuple(load_container_data(path, key, lazy_loading=True).shape)
+    if is_wsi(path):
+        with tifffile.TiffFile(path) as f:
+            series, level = _get_wsi_level(f, path, key)
+            return tuple(series.levels[level].shape)
     if key is None:
         return tuple(imageio.improps(path).shape)
     with open_file(path, mode="r") as f:

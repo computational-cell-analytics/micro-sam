@@ -368,6 +368,8 @@ def automatic_instance_segmentation(
         input_path: The input image, either a filepath (e.g. tif or a container with `key`) or an array.
             A filepath can be the URL of a remote ome-zarr file ('s3', 'http' or 'https').
             A remote input needs an `output_path`.
+            An RGB whole slide image (svs, ndpi or scn) is read tile by tile, at the pyramid level `key`.
+            Only the input is read in parts: the segmentation is held in memory, unless `output` is given.
         output_path: Optional path to save the segmentation. A path that ends with '.ome.zarr' saves it as an
             ome-zarr label image: as 'labels/<label_name>' with the scale levels of an existing ome-zarr image,
             which can be the input itself, or at the root of a new file. Any other path saves it as an image file,
@@ -444,11 +446,11 @@ def automatic_instance_segmentation(
     import warnings
 
     from .._io import (
-        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, load_output,
+        check_output, describe_output, get_label_name, get_output_path, is_ome_zarr_path, is_wsi, load_output,
         resolve_selection, skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
-    from ..util import load_input, load_mask, make_temp_embedding_path
+    from ..util import TEMPORARY_DATA_SIGNATURE, load_input, load_mask, make_temp_embedding_path
     from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
     check_output(input_path, output_path)
@@ -470,7 +472,8 @@ def automatic_instance_segmentation(
     # is what the tiling decision and the segmenters need. An ome-zarr image gives its axes. For any other
     # input, 'ndim' disambiguates a 3d array; without it a trailing axis of size 2, 3 or 4 is taken as
     # channels and anything else as a volume.
-    raw, ndim, is_rgb, selection = load_input(input_path, key, selection, ndim)
+    # A whole slide image stays lazy: the tiled inference reads it tile by tile.
+    raw, ndim, is_rgb, selection = load_input(input_path, key, selection, ndim, lazy_loading=is_wsi(input_path))
     spatial_shape = raw.shape[:-1] if is_rgb else raw.shape
     mask = load_mask(mask_path, spatial_shape, mask_key=mask_key, selection=selection)
 
@@ -537,6 +540,8 @@ def automatic_instance_segmentation(
                 devices=devices if devices is not None else device,
                 num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
                 verbose=verbose, save_path=store, mask=mask,
+                # A temporary store is removed below. The input is not hashed for it.
+                data_signature=None if temporary_store is None else TEMPORARY_DATA_SIGNATURE,
             )
             if takes_mode:
                 segmentation = postprocess_prediction(
@@ -643,7 +648,7 @@ def automatic_tracking(
 
     from .._io import check_output
     from ..precompute_state import get_decoder_predictions
-    from ..util import load_timeseries, make_temp_embedding_path
+    from ..util import TEMPORARY_DATA_SIGNATURE, load_timeseries, make_temp_embedding_path
     from ..v1.multi_dimensional_segmentation import _require_trackastra, track_across_frames
     from .instance_segmentation import retile_instance_segmentation_generator
 
@@ -671,6 +676,7 @@ def automatic_tracking(
                 segmenter._encoder_predictor(3), segmenter._decoder, timeseries, 3, store,
                 state_index=range(n_frames), tile_shape=tile_shape, halo=halo, batch_size=1,
                 devices=segmenter._inference_devices(device), verbose=verbose,
+                data_signature=TEMPORARY_DATA_SIGNATURE,
             )
             for t in trange(n_frames, desc="Segment frames", disable=not verbose):
                 yield segment_from_prediction(
