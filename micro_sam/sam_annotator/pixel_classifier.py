@@ -190,6 +190,7 @@ def batch_pixel_classifier(
     return_viewer: bool = False,
     skip_done: bool = False,
     batch_size: Optional[int] = 1,
+    precompute_all: Optional[bool] = None,
     key: Optional[str] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the pixel classifier for a list of images.
@@ -219,6 +220,9 @@ def batch_pixel_classifier(
             Only has an effect on a GPU. Pass None to select it per device from the free VRAM
             (SAM2 only). By default a single tile / slice is used.
         skip_done: Whether to skip images whose prediction already exists in `output_folder`.
+        precompute_all: Whether to compute the embeddings of all images before the annotation starts.
+            Otherwise the tool computes the embeddings of an image when it loads the image. This needs
+            embedding paths. By default the embeddings are computed at the start if there are embedding paths.
         key: The key for loading the images from files, see `micro_sam.util.load_image_data`.
 
     Returns:
@@ -235,5 +239,5 @@ def batch_pixel_classifier(
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, key=key,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, precompute_all=precompute_all, key=key,
     )

@@ -129,6 +129,8 @@ The batch annotator runs one of the other tools for several images, one image af
 
 You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
 
+By default, the tool computes the embeddings of an image when it loads the image. If you set `Embeddings Save Path` (`--embedding_path` in the command line), it computes the embeddings of all images before the annotation starts and saves them. You then do not have to wait when you go to the next image. Clear `precompute all embeddings` in the `Embedding Settings` (`--no_precompute_all` in the command line) to turn this off.
+
 You can also annotate images that are open in napari:
 1. Set `Input` to `Selected Layers`.
 2. Select the image layers in the layer list (`Ctrl` or `Shift` + click). Select only 2d or only 3d images.

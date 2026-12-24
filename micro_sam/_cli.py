@@ -132,7 +132,7 @@ def _model_options(f):
         ),
         click.option(
             "-m", "--model_type", default=None,
-            help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_t_cells' is used."
+            help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_l_cells' is used."
         ),
         click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from."),
         click.option(
@@ -370,7 +370,7 @@ def annotator_object_classification(
 )
 @click.option(
     "-m", "--model_type", default=None,
-    help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_t_cells' is used."
+    help="The Segment Anything model to use. By default the finetuned SAM2 model 'hvit_l_cells' is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from.")
 @click.option(
@@ -389,10 +389,10 @@ def annotator_object_classification(
     "embeddings is reused, else the default overlap is used whenever tiling is active."
 )
 @click.option(
-    "--precompute_autoseg_state",
-    "precompute_autoseg_state", is_flag=True, default=False,
-    help="Whether to precompute the automatic segmentation state (the decoder predictions). "
-    "This needs a model with a decoder."
+    "--precompute_autoseg_state/--no_precompute_autoseg_state", default=None,
+    help="Whether to compute the automatic segmentation state (the decoder predictions) together with the "
+    "embeddings. This needs a model with a decoder. By default the segmentation task computes it for 2d images "
+    "and the tracking task does not compute it."
 )
 @click.option(
     "--prefer_decoder/--no_prefer_decoder", default=True,
@@ -402,10 +402,16 @@ def annotator_object_classification(
     "--skip_segmented/--no_skip_segmented", default=True,
     help="Whether to skip images that were already segmented."
 )
+@click.option(
+    "--precompute_all/--no_precompute_all", default=None,
+    help="Whether to compute the embeddings of all images before the annotation starts. By default the tool does "
+    "this if '--embedding_path' is given. Without it, the embeddings of an image are computed when the image is "
+    "loaded."
+)
 def annotator_batch(
     input_folder, output_folder, task, ndim, pattern, key, initial_segmentation_folder, initial_segmentation_pattern,
     segmentation_key, embedding_path, model_type, checkpoint_path, device, tile_shape, halo,
-    precompute_autoseg_state, prefer_decoder, skip_segmented,
+    precompute_autoseg_state, prefer_decoder, skip_segmented, precompute_all,
 ):
     """Annotate multiples images within a folder.
 
@@ -414,6 +420,8 @@ def annotator_batch(
     are supported.
     """
     _require_napari()
+    import os
+
     from ._io import get_input_paths
     from .v2.util import DEFAULT_MODEL
 
@@ -431,7 +439,7 @@ def annotator_batch(
             tile_shape=tile_shape, halo=halo,
             precompute_autoseg_state=precompute_autoseg_state,
             checkpoint_path=checkpoint_path, device=device,
-            prefer_decoder=prefer_decoder, skip_segmented=skip_segmented,
+            prefer_decoder=prefer_decoder, skip_segmented=skip_segmented, precompute_all=precompute_all,
         )
         return
 
@@ -445,13 +453,23 @@ def annotator_batch(
             images, output_folder, model_type=model_type, embedding_path=embedding_path,
             tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path, device=device,
             precompute_autoseg_state=precompute_autoseg_state,
-            skip_done=skip_segmented, key=key,
+            skip_done=skip_segmented, precompute_all=precompute_all, key=key,
         )
-    elif task == "pixel-classification":
+        return
+
+    # The classifiers take one embedding path per image. The names match the other tasks and the napari launcher.
+    embedding_paths = None
+    if embedding_path is not None:
+        from .sam_annotator._batch import get_entry_name
+        os.makedirs(embedding_path, exist_ok=True)
+        embedding_paths = [os.path.join(embedding_path, get_entry_name(image) + ".zarr") for image in images]
+
+    if task == "pixel-classification":
         from .sam_annotator.pixel_classifier import batch_pixel_classifier
         batch_pixel_classifier(
-            images, output_folder, model_type=model_type, tile_shape=tile_shape, halo=halo,
-            checkpoint_path=checkpoint_path, device=device, ndim=ndim, skip_done=skip_segmented, key=key,
+            images, output_folder, embedding_paths=embedding_paths, model_type=model_type,
+            tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path, device=device, ndim=ndim,
+            skip_done=skip_segmented, precompute_all=precompute_all, key=key,
         )
     else:  # object-classification
         from .sam_annotator.object_classifier import batch_object_classifier
@@ -459,9 +477,9 @@ def annotator_batch(
         if initial_segmentation_folder is not None:
             segmentations = get_input_paths(initial_segmentation_folder, initial_segmentation_pattern)
         batch_object_classifier(
-            images, segmentations, output_folder, model_type=model_type, tile_shape=tile_shape, halo=halo,
-            checkpoint_path=checkpoint_path, device=device, ndim=ndim, skip_done=skip_segmented,
-            key=key, segmentation_key=segmentation_key,
+            images, segmentations, output_folder, embedding_paths=embedding_paths, model_type=model_type,
+            tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path, device=device, ndim=ndim,
+            skip_done=skip_segmented, precompute_all=precompute_all, key=key, segmentation_key=segmentation_key,
         )
 
 
@@ -658,7 +676,7 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None, se
 @click.option("--mask_pattern", default=None, help="Glob pattern to select the masks in a folder, e.g. '*.tif'.")
 @click.option(
     "-m", "--model_type", default=None,
-    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
+    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint", "checkpoint_path", default=None,
@@ -854,7 +872,7 @@ def inference_segmentation(
 )
 @click.option(
     "-m", "--model_type", default=None,
-    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
+    help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint", "checkpoint_path", default=None,
@@ -1179,7 +1197,7 @@ def inference_object_classification(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to use: SAM1 ('vit_*'), SAM2 ('hvit_*') or a VFM (DINO / UNI) encoder. "
-    "By default the model of the annotators, 'hvit_t_cells', is used."
+    "By default the model of the annotators, 'hvit_l_cells', is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the SAM2 model from.")
 @click.option(
@@ -1317,7 +1335,7 @@ def _resolve_training_data(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to start from: a micro-sam2 model, e.g. 'hvit_t_cells', or a SAM2 model, e.g. 'hvit_t'. "
-    "By default 'hvit_t_cells'."
+    "By default 'hvit_l_cells'."
 )
 @click.option(
     "-c", "--checkpoint_path", default=None,

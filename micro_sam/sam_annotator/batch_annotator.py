@@ -99,10 +99,15 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         state.image_shape = image.shape[:self.ndim]
         # Resolve the tiling per image, since the shapes can differ across the batch.
         tile_shape, halo = resolve_default_tiling(state.image_shape, self.tile_shape, self.halo, embedding_path)
+        # The default is the rule of the annotator: a slice and the full volume use different predictions,
+        # so the automatic segmentation computes the predictions of a volume when it needs them.
+        precompute_autoseg_state = self.precompute_autoseg_state
+        if precompute_autoseg_state is None:
+            precompute_autoseg_state = self.ndim == 2
         state.initialize_predictor(
             image, model_type=self.model_type, save_path=embedding_path, halo=halo, tile_shape=tile_shape,
             ndim=self.ndim,
-            precompute_autoseg_state=self.precompute_autoseg_state,
+            precompute_autoseg_state=precompute_autoseg_state,
             checkpoint_path=self.checkpoint_path, batch_size=self.batch_size,
             device=self.device, use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
@@ -162,12 +167,13 @@ def batch_annotator(
     halo: Optional[Tuple[int, int]] = None,
     viewer: Optional["napari.viewer.Viewer"] = None,
     return_viewer: bool = False,
-    precompute_autoseg_state: bool = False,
+    precompute_autoseg_state: Optional[bool] = None,
     checkpoint_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
     prefer_decoder: bool = True,
     skip_segmented: bool = True,
     batch_size: Optional[int] = 1,
+    precompute_all: Optional[bool] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Run the segmentation annotation tool for a batch of images (2d or 3d).
 
@@ -192,10 +198,10 @@ def batch_annotator(
             This enables using a pre-initialized viewer.
         return_viewer: Whether to return the napari viewer to further modify it before starting the tool.
             By default, does not return the napari viewer.
-        precompute_autoseg_state: Whether to precompute the automatic segmentation state (the decoder
-            predictions). Requires an embedding path and a model with a decoder; it is ignored for a
-            model without one. This will take more time when precomputing embeddings, but will then
-            make automatic segmentation much faster. By default, set to 'False'.
+        precompute_autoseg_state: Whether to compute the automatic segmentation state (the decoder
+            predictions) together with the embeddings. The automatic segmentation then does not run
+            the image encoder again. It is ignored for a model without a decoder. By default, the
+            state is computed for a 2d image and not for a volume, as in the annotator.
         checkpoint_path: Path to a custom checkpoint from which to load the SAM model.
         prefer_decoder: Whether to use decoder based instance segmentation if
             the model used has an additional decoder for instance segmentation.
@@ -206,6 +212,9 @@ def batch_annotator(
         skip_segmented: Whether existing output files mark images as completed. If True, resume at
             the first image without an output and skip any later completed images. If False, start
             at the first image and load existing segmentations into the 'committed_objects' layer.
+        precompute_all: Whether to compute the embeddings of all images before the annotation starts.
+            Otherwise the tool computes the embeddings of an image when it loads the image. This needs
+            an embedding path. By default the embeddings are computed at the start if there is an embedding path.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -231,7 +240,7 @@ def batch_annotator(
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_segmented, key=key,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_segmented, precompute_all=precompute_all, key=key,
     )
 
 
@@ -478,11 +487,11 @@ class BatchAnnotator(widgets._WidgetBase):
         # The classifier tasks use the classification embedding widget. Its 'Advanced Models' selector also
         # offers SAM1. Tracking uses the timeseries widget. Segmentation uses the default widget.
         if self.task in ("Object Classification", "Pixel Classification"):
-            ew = widgets.ClassificationEmbeddingWidget(ndim_choice=True)
+            ew = widgets.ClassificationEmbeddingWidget(ndim_choice=True, precompute_all_choice=True)
         elif self.task == "Tracking":
-            ew = widgets.EmbeddingWidget(is_timeseries=True)
+            ew = widgets.EmbeddingWidget(is_timeseries=True, precompute_all_choice=True)
         else:
-            ew = widgets.EmbeddingWidget(ndim_choice=True)
+            ew = widgets.EmbeddingWidget(ndim_choice=True, precompute_all_choice=True)
         # The launcher works on a folder and the harness computes embeddings itself, so the
         # 'Compute Embeddings' button is not needed. The rebuild hides the image and model row,
         # after it moves the model dropdown next to the Task dropdown.
@@ -666,6 +675,27 @@ class BatchAnnotator(widgets._WidgetBase):
         if not skip_validate and self._validate_inputs():
             return
 
+        # The progress bars process the Qt events, so a second click could start a nested batch.
+        self.run_button.setEnabled(False)
+        launched = False
+        try:
+            launched = self._launch()
+        except widgets.JobCancelled:
+            pass
+        finally:
+            if not launched:
+                self._enable_run_button()
+
+    def _enable_run_button(self):
+        try:
+            self.run_button.setEnabled(True)
+        except RuntimeError:  # Qt already deleted the launcher, because the user closed napari.
+            pass
+
+    def _launch(self):
+        """Start the batch with the current settings. Returns whether the batch opened."""
+        ew = self._embedding_widget
+
         # Only forward tiling params when tiling is enabled (the tile/halo defaults are nonzero even
         # when tiling is 'no'). 'ndim' comes from the image-dimensions dropdown (None = auto-detect).
         if ew.tiling == "yes":
@@ -677,8 +707,11 @@ class BatchAnnotator(widgets._WidgetBase):
         common = dict(
             model_type=ew.model_type, tile_shape=tile_shape, halo=halo,
             checkpoint_path=ew.custom_weights, device=ew.device, batch_size=ew._effective_batch_size(),
+            precompute_all=bool(ew.precompute_all and ew.embeddings_save_path),
             viewer=self._viewer, return_viewer=True,
         )
+        # None selects the default of the segmentation task.
+        precompute_autoseg_state = None if ew.cache_state else False
 
         layers = self._get_selected_layers() if self._use_layers() else []
         if layers:
@@ -690,7 +723,8 @@ class BatchAnnotator(widgets._WidgetBase):
         if self.task == "Segmentation" and layers:
             launched_viewer = batch_annotator(
                 images, self.output_folder, ndim=ndim, embedding_path=ew.embeddings_save_path,
-                skip_segmented=bool(self.continue_annotation), **common,
+                skip_segmented=bool(self.continue_annotation),
+                precompute_autoseg_state=precompute_autoseg_state, **common,
             )
         elif self.task == "Segmentation":
             launched_viewer = image_folder_annotator(
@@ -699,7 +733,8 @@ class BatchAnnotator(widgets._WidgetBase):
                 initial_segmentation_folder=self.segmentation_folder or None,
                 initial_segmentation_pattern=self.segmentation_pattern,
                 segmentation_key=self.segmentation_key or None,
-                skip_segmented=bool(self.continue_annotation), **common,
+                skip_segmented=bool(self.continue_annotation),
+                precompute_autoseg_state=precompute_autoseg_state, **common,
             )
         else:
             if self.task == "Tracking":
@@ -737,7 +772,7 @@ class BatchAnnotator(widgets._WidgetBase):
             else:
                 message += "Choose a different output folder to start another batch."
             widgets._generate_message("info", message)
-            return
+            return False
 
         # The batch shows the images in its own layer, so hide the selected layers.
         for layer in layers:
@@ -746,6 +781,7 @@ class BatchAnnotator(widgets._WidgetBase):
         # The console has done its job (task + settings are locked in for this session); remove it so
         # the annotator has the screen to itself.
         self._dismiss()
+        return True
 
     def _dismiss(self):
         # Remove the console dock after a successful launch. Deferred so it runs after this click

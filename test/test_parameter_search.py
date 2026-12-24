@@ -108,3 +108,68 @@ def test_result_is_current_checks_the_scoring_marker(tmp_path):
 
     pd.DataFrame([{"msa": 0.5, "gt_slivers": 0}]).to_csv(path, index=False)
     assert common.result_is_current(path, SLIVER_DATASET)
+
+
+def _volume_with_two_objects():
+    labels = np.zeros((4, 32, 32), dtype="uint32")
+    labels[:, 2:10, 2:10] = 1
+    labels[:, 2:10, 14:22] = 2
+    return labels
+
+
+def test_cremi_metrics_ignore_label_zero():
+    labels = np.zeros((4, 8, 8), dtype="uint32")
+    labels[:, :4, :4], labels[:, :4, 4:] = 1, 2
+    seg = np.zeros_like(labels)
+    seg[:, :4] = 1  # Merges the two objects.
+    metrics = common.cremi_metrics(seg, labels)
+    assert metrics["vi_merge"] == pytest.approx(1.0)
+    assert metrics["vi_split"] == pytest.approx(0.0)
+    assert metrics["ignored_fraction"] == pytest.approx(0.5)
+
+    seg[:, 4:] = np.arange(2, 34).reshape(1, 4, 8)
+    assert common.cremi_metrics(seg, labels) == pytest.approx(metrics)
+
+
+def test_exclude_slivers_drops_small_cut_objects_only():
+    labels = np.zeros((8, 32, 32), dtype="uint32")
+    labels[2:6, :8, 2:10] = 1  # Cut by a face, but large.
+    labels[3, 20:22, 20:22] = 2  # Small, but whole.
+    labels[0, 2:6, 20:24] = 3  # A sliver.
+    seg = labels.copy()
+    seg[0, 2:6, 20:28] = 4  # Covers the sliver and 16 voxels next to it.
+    seg[7, 20:24, 2:6] = 5  # A predicted sliver on the opposite face.
+
+    gt, out, n_slivers = common.exclude_slivers(labels, seg, common.find_slivers(labels, min_size=20))
+    expected = np.where(labels == 3, 0, labels)
+    assert n_slivers == 1
+    np.testing.assert_array_equal(gt, expected)
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_compute_metrics_scores_inside_the_annotated_region_only():
+    labels = _volume_with_two_objects()
+    valid_roi = np.ones(labels.shape, dtype="bool")
+    valid_roi[:, 24:] = False
+    seg = labels.copy()
+    seg[:, 26:30, 26:30] = 3
+    assert parameter_search.compute_metrics(seg, labels, "sparse")["msa"] == pytest.approx(2 / 3)
+    assert parameter_search.compute_metrics(seg, labels, "sparse", valid_roi=valid_roi)["msa"] == pytest.approx(1.0)
+
+
+def test_compute_metrics_scores_a_perfect_and_a_wrong_segmentation():
+    labels = _volume_with_two_objects()
+    perfect = parameter_search.compute_metrics(labels.copy(), labels, "sparse")
+    assert perfect == pytest.approx({"msa": 1.0, "sa50": 1.0, "sbd": 1.0})
+
+    shrunk = labels.copy()
+    shrunk[:, 7:10, 14:22] = 0  # An IoU of 0.625, a match at 3 of the 10 thresholds.
+    metrics = parameter_search.compute_metrics(shrunk, labels, "sparse")
+    assert metrics["sa50"] == pytest.approx(1.0)
+    assert metrics["msa"] == pytest.approx((3 + 7 / 3) / 10)
+
+    missed = np.where(labels == 2, 0, labels)
+    metrics = parameter_search.compute_metrics(missed, labels, "sparse")
+    assert metrics["msa"] == pytest.approx(0.5)
+    assert metrics["sa50"] == pytest.approx(0.5)
+    assert metrics["sbd"] < 1.0

@@ -10,6 +10,9 @@ tooltips = {
         ),
         "device": "The device for the computation. 'auto' uses all GPUs.",
         "embeddings_save_path": "File to save or load the embeddings.",
+        "precompute_all": (
+            "Compute the embeddings of all images before the annotation starts. Needs an embeddings save path."
+        ),
         "halo": "Tile overlap. Enter only x for a square overlap.",
         "image": "The image layer.",
         "image_ndim": "'2d': read a multi-channel array as one image. '3d': read it as a volume.",

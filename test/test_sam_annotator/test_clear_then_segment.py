@@ -7,7 +7,7 @@ import numpy as np
 
 import torch
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator.annotator import annotator
 from micro_sam.sam_annotator._state import AnnotatorState
 
@@ -54,7 +54,7 @@ def add_positive_point(viewer, y, x):
 def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy, wait_for_job):
     image = two_objects_2d()
     viewer = annotator(
-        image, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(),
+        image, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
         device="cpu", return_viewer=True,
     )
     widget = interactive_widget()
@@ -104,7 +104,7 @@ def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy
     volume = two_objects_3d()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     viewer = annotator(
-        volume, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(),
+        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
         device=device, ndim=3, return_viewer=True,
     )
     widget = interactive_widget()
@@ -147,7 +147,7 @@ def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_p
     volume = two_objects_3d()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     viewer = annotator(
-        volume, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(),
+        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
         device=device, ndim=3, return_viewer=True,
     )
     widget = interactive_widget()
