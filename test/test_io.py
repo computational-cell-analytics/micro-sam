@@ -654,7 +654,8 @@ def test_remote_paths():
 
     # The access is anonymous. Only s3 has an option for it.
     assert _storage_options("s3://bucket/image.ome.zarr") == {"anon": True}
-    assert _storage_options("https://a.org/image.ome.zarr") is None
+    timeout = _storage_options("https://a.org/image.ome.zarr")["client_kwargs"]["timeout"]
+    assert timeout.total is None and timeout.sock_connect == 300
 
     assert is_same_path("image.tif", os.path.abspath("image.tif"))
     assert not is_same_path("s3://bucket/image.ome.zarr", "s3://bucket/image.ome.zarr")

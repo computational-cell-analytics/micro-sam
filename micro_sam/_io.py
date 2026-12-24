@@ -56,6 +56,8 @@ MAX_LISTED_KEYS = 10
 DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
 REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
+# The time in seconds to wait for a connection to an http server, and for data from it.
+REMOTE_TIMEOUT = 300
 # The parts of a label image that are stored, see `write_segmentation`. A label image without this attribute
 # is stored in full.
 REGIONS_KEY = "micro_sam:regions"
@@ -78,7 +80,13 @@ def is_remote(path) -> bool:
 
 def _storage_options(path: str) -> Optional[Dict[str, Any]]:
     # s3fs needs 'anon' to read a public bucket without credentials. The http file system rejects this option.
-    return {"anon": True} if path.lower().startswith("s3://") else None
+    if path.lower().startswith("s3://"):
+        return {"anon": True}
+    # zarr requests the chunks of a region in parallel. A server can then take longer than the 30 s that aiohttp
+    # allows by default to accept a connection, and the read fails. aiohttp also limits a request to 300 s in total.
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=REMOTE_TIMEOUT, sock_read=REMOTE_TIMEOUT)
+    return {"client_kwargs": {"timeout": timeout}}
 
 
 def is_same_path(path: PathLike, other: PathLike) -> bool:
