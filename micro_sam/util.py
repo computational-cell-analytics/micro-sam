@@ -1247,12 +1247,13 @@ def load_image_data(
         path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
             e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
             It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
-            A whole slide image (svs, ndpi or scn) is read by pyramid level.
+            A whole slide image (svs, ndpi or scn) is read by pyramid level. Only RGB slides are supported.
         key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
             It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
             ome-zarr file, or the single array of a zarr or n5 file is loaded.
             For a whole slide image, it is the pyramid level: '0', the default, is the full resolution.
         lazy_loading: Whether to lazyly load data. Only supported for n5, zarr and whole slide image data.
+            Without it, the full pyramid level of a whole slide image is loaded into memory.
         is_segmentation: Whether the data is a segmentation. Without a key, the single label image of an ome-zarr
             file is then loaded instead of the image, if the file has a 'labels' group.
         selection: The part of an ome-zarr image to load, see `micro_sam._selection`. It maps the name of an axis

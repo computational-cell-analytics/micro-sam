@@ -294,6 +294,12 @@ def test_whole_slide_image(tmp_path):
     with pytest.raises(KeyError, match="'0'"):
         load_image_data(path, key="1")
 
+    # Only RGB slides are supported.
+    path = str(tmp_path / "rgba.svs")
+    tifffile.imwrite(path, _data(0, shape=(64, 96, 4)), photometric="rgb", extrasamples=["unassalpha"])
+    with pytest.warns(UserWarning, match="Only RGB whole slide images"):
+        load_image_data(path)
+
 
 # Input paths and names.
 

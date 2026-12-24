@@ -36,6 +36,7 @@ dependencies:
     - sam-2 >=1.0.0.20241215
     - segment-anything >=1.0.1
     - tensordict
+    - tifffile
     - torchvision
     - torch_em >=0.11.2
     - tqdm

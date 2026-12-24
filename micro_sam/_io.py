@@ -23,6 +23,8 @@ Any other output path stores a result as an image file, by default a tif.
 
 A whole slide image (svs, ndpi or scn) is read by pyramid level with tifffile. The key selects the level:
 '0' is the full resolution and is used without a key. Each higher level has a lower resolution.
+Only RGB slides are supported. A level is loaded into memory in full, unless it is loaded lazily,
+see `load_wsi_data`.
 
 An input can be a remote ome-zarr file, given as a URL with the protocol 's3', 'http' or 'https':
 - Remote data must be ome-zarr. A zarr file without ome-zarr metadata is not supported.
@@ -37,6 +39,7 @@ import os
 import re
 import json
 import shutil
+import warnings
 from glob import glob
 from numbers import Integral
 from pathlib import Path
@@ -556,35 +559,50 @@ def is_wsi(path) -> bool:
     return isinstance(path, (str, os.PathLike)) and not is_remote(path) and str(path).lower().endswith(WSI_EXTENSIONS)
 
 
+def _get_wsi_level(
+    f: tifffile.TiffFile, path: PathLike, key: Optional[str],
+) -> Tuple[tifffile.TiffPageSeries, int]:
+    """Get the main image of a whole slide image and the index of the pyramid level for a key.
+
+    The main image is the largest image in the file, not its label, macro or thumbnail image.
+    """
+    series = max(f.series, key=lambda series: series.size)
+    levels = [str(level) for level in range(len(series.levels))]
+    key = "0" if key is None else str(key)
+    if key not in levels:
+        raise KeyError(f"'{path}' has no pyramid level '{key}'. Its levels are {_format_keys(levels)}.")
+    return series, int(key)
+
+
 def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool = False):
     """Load a pyramid level of a whole slide image.
 
     Only the main image of the slide is read: the largest image in the file, not its label, macro or thumbnail image.
+    Only RGB slides with the axes (y, x, channel) are supported. Any other slide gives a warning.
 
     Args:
         path: The path to the whole slide image.
         key: The pyramid level: '0' is the full resolution, and each higher level has a lower resolution.
             If None, the full resolution is loaded.
         lazy_loading: Whether to return the level as a zarr array that reads the tiles on demand.
+            The array keeps the file open until it is deleted.
 
     Returns:
-        The image data, with the axes (y, x, channel) for an RGB slide.
+        The image data, with the axes (y, x, channel).
     """
     with tifffile.TiffFile(path) as f:
-        series = max(range(len(f.series)), key=lambda i: np.prod(f.series[i].shape))
-    store = tifffile.imread(path, aszarr=True, series=series)
-    root = zarr.open(store, mode="r")
-    levels = ["0"] if _is_array(root) else sorted(root.keys(), key=int)
-    key = "0" if key is None else str(key)
-    if key not in levels:
-        store.close()
-        raise KeyError(f"'{path}' has no pyramid level '{key}'. Its levels are {_format_keys(levels)}.")
-    data = root if _is_array(root) else root[key]
-    if lazy_loading:
-        return data
-    data = data[:]
-    store.close()
-    return data
+        series, level = _get_wsi_level(f, path, key)
+        shape = tuple(series.levels[level].shape)
+        if len(shape) != 3 or shape[-1] != 3:
+            warnings.warn(
+                f"'{path}' has the shape {shape}. Only RGB whole slide images with the shape (Y, X, 3) are "
+                "supported. Any other data can be read with wrong axes, or be loaded into memory in full."
+            )
+        if not lazy_loading:
+            return series.asarray(level=level)
+        # The store opens the file again when it reads a tile.
+        store = series.aszarr(level=level)
+    return zarr.open(store, mode="r")
 
 
 def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...]:
@@ -600,7 +618,9 @@ def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...
     if is_container(path):
         return tuple(load_container_data(path, key, lazy_loading=True).shape)
     if is_wsi(path):
-        return tuple(load_wsi_data(path, key, lazy_loading=True).shape)
+        with tifffile.TiffFile(path) as f:
+            series, level = _get_wsi_level(f, path, key)
+            return tuple(series.levels[level].shape)
     if key is None:
         return tuple(imageio.improps(path).shape)
     with open_file(path, mode="r") as f:

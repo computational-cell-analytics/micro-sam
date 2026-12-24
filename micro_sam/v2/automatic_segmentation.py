@@ -368,6 +368,8 @@ def automatic_instance_segmentation(
         input_path: The input image, either a filepath (e.g. tif or a container with `key`) or an array.
             A filepath can be the URL of a remote ome-zarr file ('s3', 'http' or 'https').
             A remote input needs an `output_path`.
+            An RGB whole slide image (svs, ndpi or scn) is read tile by tile, at the pyramid level `key`.
+            Only the input is read in parts: the segmentation is held in memory, unless `output` is given.
         output_path: Optional path to save the segmentation. A path that ends with '.ome.zarr' saves it as an
             ome-zarr label image: as 'labels/<label_name>' with the scale levels of an existing ome-zarr image,
             which can be the input itself, or at the root of a new file. Any other path saves it as an image file,
