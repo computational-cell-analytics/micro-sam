@@ -75,7 +75,7 @@ If a result exists already (the tif file, or the label image in the OME-Zarr fil
 
 With `--select`, the commands write the result of the selected part:
 - If the output is the input OME-Zarr image, the command writes the result to the selected part of the label image `labels/<name>`, at all scale levels. The rest of the label image stays as it is. You can thus run the command once per time point or region and collect the results in one label image. The label image has the time axis of the image.
-- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that overlaps a stored part only partly is computed, and replaces the overlap.
+- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that overlaps a stored part only partly is computed, and replaces the overlap. The label image then does not record the replaced part as stored anymore.
 - `micro_sam inference segmentation` keeps the label ids unique in the label image: the ids of a new part start after the highest stored id.
 - A result for the full image replaces the label image and its stored parts.
 - A new OME-Zarr file or a tif file stores only the result of the selected part. The label image in a new OME-Zarr file has the pixel size of the input and the translation of the selected part. Such a file holds the result of one selection: use another output path for another selection.

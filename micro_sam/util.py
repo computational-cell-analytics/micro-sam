@@ -37,7 +37,7 @@ from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
 from ._io import get_input_paths, is_container, load_container_data, load_selection, resolve_selection
-from ._selection import ResolvedSelection, Selection
+from ._selection import SCALE_AXIS, ResolvedSelection, Selection
 
 try:
     # Avoid import warnigns from mobile_sam
@@ -1171,6 +1171,13 @@ def load_aligned_data(
     label_selection = None if selection is None else selection.label_selection()
     if label_selection:
         resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation, strict=False)
+        # The key of the image can give its scale level. The data is then loaded at this level,
+        # unless its own key gives the level or its highest resolution has the size of the image.
+        if resolved is not None and selection.scale_index is None and resolved.scale_index is not None and any(
+            resolved.size(axis) != selection.size(axis) for axis in resolved.axes if axis in selection.axes
+        ):
+            label_selection[SCALE_AXIS] = selection.scale_level
+            resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation)
         if resolved is not None:
             return load_selection(resolved)
     return load_image_data(path, key=key, is_segmentation=is_segmentation)

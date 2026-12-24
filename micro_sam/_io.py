@@ -507,9 +507,10 @@ def resolve_selection(
         for axis, size, axis_type in zip(axes, shape, axis_types)
     )
     is_array_key = key is not None and key.strip("/") == array_key
+    scale_level = list(multiscale).index(scale_key)
     return ResolvedSelection(
         path=path, group_key=group_key, scale_key=scale_key,
-        scale_index=None if is_array_key else list(multiscale).index(scale_key),
+        scale_index=None if is_array_key else scale_level, scale_level=scale_level,
         axes=axes, axis_types=axis_types, shape=shape, index=index, is_explicit=bool(selection), scale=scale,
     )
 
@@ -778,6 +779,14 @@ def _contains(record: Dict[str, Any], request: Dict[str, Any]) -> bool:
     return record["scale"] == request["scale"] and all(
         axis in region and region[axis][0] <= start and stop <= region[axis][1]
         for axis, (start, stop) in request["region"].items()
+    )
+
+
+def _overlaps(record: Dict[str, Any], written: Dict[str, Dict[str, Tuple[int, int]]]) -> bool:
+    """Whether a stored part overlaps the region that was written at its scale level."""
+    region = written.get(record["scale"])
+    return region is not None and all(
+        start < region[axis][1] and region[axis][0] < stop for axis, (start, stop) in record["region"].items()
     )
 
 
@@ -1093,6 +1102,7 @@ def _write_labels_image(
         group = labels.create_group(label_name)
         regions, stored_max_id, offset = (None if is_full else []), 0, 0
 
+    written = {}  # The region that is written at each scale level.
     axis_indices = [multiscale.axes.index(axis) for axis in axes]
     for key, shape in shapes.items():
         starts, data = _resize_region(segmentation, bounds, shapes[scale_key], shape)
@@ -1114,6 +1124,7 @@ def _write_labels_image(
         if data is not None:
             dataset.n_threads = n_threads
             dataset[tuple(slice(start, start + size) for start, size in zip(starts, data.shape))] = data
+            written[key] = {axis: (start, start + size) for axis, start, size in zip(axes, starts, data.shape)}
 
     # The metadata is written after the data, so that a write that fails leaves no stored result.
     if not add_to_stored:
@@ -1132,6 +1143,8 @@ def _write_labels_image(
         # A label image without the regions is stored in full. It stays so if a part of it is replaced.
         if regions is not None:
             record = {"scale": scale_key, "region": {axis: list(bound) for axis, bound in zip(axes, bounds)}}
+            # A part whose overlap was replaced is not stored anymore, unless it contains the new part.
+            regions = [part for part in regions if _contains(part, record) or not _overlaps(part, written)]
             group.attrs[REGIONS_KEY] = regions + [record] if record not in regions else regions
         group.attrs[MAX_ID_KEY] = max(stored_max_id, int(segmentation.max()))
     return group, add_to_stored, offset

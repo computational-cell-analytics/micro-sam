@@ -137,6 +137,8 @@ class ResolvedSelection:
     """The name of the array of the scale level in the image group."""
     scale_index: Optional[int]
     """The index of the scale level, or None if the key of the input is the full path of the array."""
+    scale_level: int
+    """The index of the scale level, also if the key of the input is the full path of the array."""
     axes: Tuple[str, ...]
     axis_types: Tuple[Optional[str], ...]
     shape: Tuple[int, ...]

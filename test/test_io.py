@@ -16,7 +16,7 @@ from micro_sam._io import (
     resolve_container_key, resolve_selection, skip_existing_output, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
-from micro_sam.util import load_image_data, load_input, load_timeseries
+from micro_sam.util import load_aligned_data, load_image_data, load_input, load_timeseries
 
 SHAPE = (32, 32)
 
@@ -220,6 +220,23 @@ def test_selection(tmp_path):
     for input_ in (str(tmp_path / "image.tif"), raw):
         with pytest.raises(ValueError, match="needs the axis names"):
             load_input(input_, selection={"y": slice(0, 8)})
+
+
+def test_aligned_data_has_the_scale_level_of_the_image(tmp_path, raw, labels):
+    path, low_res_path = str(tmp_path / "image.ome.zarr"), str(tmp_path / "low_res.ome.zarr")
+    write_ome_zarr(path, raw, labels, n_scales=2)
+    write_ome_zarr(low_res_path, labels[::2, ::2])
+    crop = {"y": slice(0, 8), "x": slice(4, 12)}
+    expected = labels[::2, ::2][:8, 4:12]
+
+    # The scale level is given by the selection or by the key of the image.
+    for key, selection in ((None, {"s": 1, **crop}), ("s1", crop)):
+        resolved = load_input(path, key, selection)[-1]
+        np.testing.assert_array_equal(load_aligned_data(path, "labels/cells", resolved), expected)
+        np.testing.assert_array_equal(load_aligned_data(path, None, resolved, is_segmentation=True), expected)
+    # The data can have its own key for the scale level, or only the resolution of the image.
+    np.testing.assert_array_equal(load_aligned_data(path, "labels/cells/s1", resolved), expected)
+    np.testing.assert_array_equal(load_aligned_data(low_res_path, None, resolved), expected)
 
 
 def test_ome_zarr_invalid_metadata(tmp_path, raw):
@@ -599,6 +616,32 @@ def test_write_selections_into_ome_zarr_image(tmp_path, capsys):
     np.testing.assert_array_equal(group["s0"][0], expected[0] + 1)
 
 
+def test_replaced_selection_is_not_stored(tmp_path):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, shape=(4, 32, 32)), n_scales=2)
+
+    def write(value, name, **selection):
+        resolved = resolve_selection(path, None, selection)
+        shape = tuple(stop - start for start, stop in resolved.region(resolved.kept_axes).values())
+        write_segmentation(path, np.full(shape, value, dtype="uint32"), name, selection=resolved, overwrite=True)
+        return resolved
+
+    def is_stored(name, selection):
+        return output_exists(path, name, selection)
+
+    # A part is not stored anymore if another part replaces some of it, also from another scale level.
+    first, other = write(1, "a", z=1, y=slice(0, 20)), write(2, "a", z=3)
+    second = write(3, "a", z=1, y=slice(10, 32))
+    assert [is_stored("a", part) for part in (first, second, other)] == [False, True, True]
+    low_res = write(4, "a", s=1, z=0)
+    assert [is_stored("a", part) for part in (second, low_res, other)] == [False, True, True]
+
+    # It stays stored if the new part is inside of it, as for a label image that is stored in full.
+    outer = write(1, "b", z=1)
+    inner = write(2, "b", z=1, y=slice(0, 8))
+    assert is_stored("b", outer) and is_stored("b", inner)
+
+
 def test_write_selection_into_new_ome_zarr(tmp_path):
     path, output = str(tmp_path / "image.ome.zarr"), str(tmp_path / "result.ome.zarr")
     raw = _data(0, shape=(2, 6, 32, 32))
@@ -654,11 +697,15 @@ def test_remote_paths():
 
     # The access is anonymous. Only s3 has an option for it.
     assert _storage_options("s3://bucket/image.ome.zarr") == {"anon": True}
-    timeout = _storage_options("https://a.org/image.ome.zarr")["client_kwargs"]["timeout"]
-    assert timeout.total is None and timeout.sock_connect == 300
 
     assert is_same_path("image.tif", os.path.abspath("image.tif"))
     assert not is_same_path("s3://bucket/image.ome.zarr", "s3://bucket/image.ome.zarr")
+
+
+def test_remote_timeout():
+    pytest.importorskip("aiohttp")
+    timeout = _storage_options("https://a.org/image.ome.zarr")["client_kwargs"]["timeout"]
+    assert timeout.total is None and timeout.sock_connect == 300
 
 
 @pytest.mark.parametrize("version", ["0.4", "0.5"])
