@@ -1,23 +1,28 @@
 ---
 name: Image Analysis Discussion
-about: Discuss questions, brainstorm ideas for feedback on your image analysis task.
+about: Ask a question or get feedback on your image analysis task
 title: "[DISCUSSION]"
 labels: 'discussion'
 assignees: ''
 
 ---
 
-**Motivate your image analysis topic of interest** :microscope:
-A clear and concise description of your images and expected task, and what do you expect from `micro-sam`.
+**Describe your task** :microscope:
+Describe what you want to segment or track, and what you expect from `micro_sam`.
 
-**Walk us through your ideal world image analysis workflow**
-Steps to reproduce the behavior:
-1. Get images from '...'
-2. Use `micro-sam` to segment '....'
-3. And get my desired outcome.
+**Describe your images**
+- Imaging method: [for example fluorescence microscopy or electron microscopy]
+- Image type: [for example 2D image, 3D volume or time series]
+- Image shape: [for example (1024, 1024)]
 
-**Screenshots**
-If applicable, add screenshots to help explain your desired outcome.
+**Describe your ideal workflow**
+List the steps. For example:
+1. Get the images from [the source of the images].
+2. Use `micro_sam` to segment [the objects].
+3. Use the segmentation to [the goal of your analysis].
 
-**Additional context**
-Add any other context about the discussion here.
+**Example images**
+If you can share your data, add example images. If you can, also show the result that you want.
+
+**More information**
+Add all other information that helps us to understand your task.

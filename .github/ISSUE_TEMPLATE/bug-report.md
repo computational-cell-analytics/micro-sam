@@ -1,31 +1,34 @@
 ---
 name: Bug Report
-about: Create a report to help us improve
+about: Report a bug in micro_sam
 title: "[BUG]"
 labels: 'bug'
 assignees: ''
 
 ---
 
-**Describe the bug**  :bug:
-A clear and concise description of what the bug is.
+**Describe the bug** :bug:
+Describe what happens. Then describe what you expected to happen.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error.
+**Steps to reproduce the bug**
+- How you use `micro_sam`: [for example the napari plugin, the command line or Python]
+- Model: [for example `hvit_t_cells`]
+- Image shape and data type: [for example (1024, 1024) and uint8]
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+List the steps, or paste the command or a short script:
+1.
+2.
+3.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Error message**
+If you see an error, paste the full error message here.
+```
+```
 
-**System Information (please complete the following information):**
-- OS: [e.g. Windows, Linux, Mac OS]
-- Version [e.g. Ubuntu 22.04]
+**System information**
+Run `micro_sam info` and paste the output here. It shows your system, your GPU, and the versions of `micro_sam` and PyTorch.
+```
+```
 
-**Additional context**
-Add any other context about the problem here.
+**More information**
+Add all other information that helps us to understand the bug, for example screenshots or an example image.

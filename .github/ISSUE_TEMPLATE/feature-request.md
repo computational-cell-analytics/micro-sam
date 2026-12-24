@@ -1,20 +1,20 @@
 ---
 name: Feature Request
-about: Suggest an idea / enhancement for this project
+about: Suggest a new feature or an improvement
 title: "[FEATURE]"
 labels: 'enhancement'
 assignees: ''
 
 ---
 
-**Is your feature request  :rocket: related to a problem encountered? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+**Describe the problem** :rocket:
+Describe what you want to do, and why you cannot do it with `micro_sam` now.
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+**Describe the solution**
+Describe the feature that you want, and how you want to use it.
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+**Describe the alternatives**
+Describe other solutions that you tried or thought about.
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+**More information**
+Add all other information that helps us to understand the request, for example screenshots.

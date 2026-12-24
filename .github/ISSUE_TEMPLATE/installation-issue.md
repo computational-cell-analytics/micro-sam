@@ -1,30 +1,35 @@
 ---
 name: Installation Issue
-about: Problems installation micro-sam
+about: Get help if you cannot install micro_sam
 title: "[INSTALLATION]"
 labels: 'install'
 assignees: ''
 
 ---
 
-**Describe the installation issue** :computer:
-A clear and concise description of how did you do the installation.
+**Describe the problem** :computer:
+Describe what happens when you install or start `micro_sam`.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Install using '...'
-2. Start this using '....'
-3. See error.
+**Steps to reproduce the problem**
+- Installation method: [for example conda, pip, uv or from source]
+- Python version: [for example 3.12]
 
-**Current Environment Information**
-We recommend providing us with `conda list` outputs of your `micro-sam` environment for us to understand the details on all relevant packages.
+Paste all commands that you used. Start with the command that creates the environment.
+```
+```
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Error message**
+Paste the full error message here.
+```
+```
 
-**System Information (please complete the following information):**
- - OS: [e.g. Windows, Linux, Mac OS]
- - Version [e.g. Ubuntu 22.04]
+**System information**
+- Operating system: [for example Windows 11, Ubuntu 22.04 or macOS 15]
+- GPU: [for example NVIDIA RTX 4090, Apple M2 or none]
 
-**Additional context**
-Add any other context about the problem here.
+If `micro_sam info` works, paste its output here. If it does not work, paste the output of `conda list` or `pip list`.
+```
+```
+
+**More information**
+Add all other information that helps us to understand the problem.
