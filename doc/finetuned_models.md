@@ -14,13 +14,13 @@ We provide the following models (`Model` dropdown name in brackets):
 - The `micro-sam2` model for mitochondria in electron microscopy (`Mitochondria (EM)`): `hvit_s_em_mito`.
 - The `micro-sam2` model for nuclei in electron microscopy (`Nuclei (EM)`): `hvit_s_em_nuclei`.
 
-The `micro-sam2` models support interactive segmentation and all automatic segmentation methods (AMG, AIS and APG, see [APG](#apg)). The default model is `hvit_t_cells`.
+The `micro-sam2` models support interactive segmentation and all automatic segmentation methods (AMG, AIS and APG, see [APG](#apg)). The default model is `hvit_l_cells`.
 
 ## Choosing a Model
 
 As a rule of thumb:
 - Use the `Microscopy` models (`hvit_*_cells`) for segmenting cells or nuclei in light microscopy and neurites in electron microscopy, in 2D and 3D.
-    - `hvit_t_cells` is the fastest and the default. The larger models (`hvit_s_cells`, `hvit_l_cells`) are more accurate, especially for automatic segmentation, but need more computational resources.
+    - `hvit_l_cells` is the default and the most accurate, especially for automatic segmentation. The smaller models (`hvit_s_cells`, `hvit_t_cells`) are faster and need less computational resources.
 - Use `hvit_s_em_mito` for segmenting mitochondria and `hvit_s_em_nuclei` for segmenting nuclei in electron microscopy.
 - For other use-cases, try one of the `micro-sam2` models first, or one of the original SAM2 models (`hvit_s`, `hvit_l`) for interactive segmentation.
 - If none of the models works well enough for your data, finetune a model on your own data, see [training your own model](#training-your-own-model).

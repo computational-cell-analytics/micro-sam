@@ -9,7 +9,9 @@ import z5py
 
 import torch
 
-MODEL_TYPE = "hvit_t_cells"
+from micro_sam._test_util import DEFAULT_TEST_MODEL
+
+MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
 def test_sam2_registry():
@@ -47,18 +49,18 @@ def test_sam2_backbone_detection(width, depth, expected):
 def test_find_decoder_checkpoint(tmp_path):
     from micro_sam.v2.instance_segmentation import find_decoder_checkpoint
 
-    model_path = os.path.join(tmp_path, "hvit_t_cells.pt")
+    model_path = os.path.join(tmp_path, f"{MODEL_TYPE}.pt")
     open(model_path, "w").close()
     assert find_decoder_checkpoint(model_path) is None
 
-    for decoder_name in ("hvit_t_cells_decoder", "hvit_t_cells_decoder.pt"):
+    for decoder_name in (f"{MODEL_TYPE}_decoder", f"{MODEL_TYPE}_decoder.pt"):
         decoder_path = os.path.join(tmp_path, decoder_name)
         open(decoder_path, "w").close()
         assert find_decoder_checkpoint(model_path) == decoder_path
         os.remove(decoder_path)
 
     # A model file without an extension, as in the model cache.
-    model_path = os.path.join(tmp_path, "hvit_t_cells")
+    model_path = os.path.join(tmp_path, MODEL_TYPE)
     open(model_path, "w").close()
     open(model_path + "_decoder", "w").close()
     assert find_decoder_checkpoint(model_path) == model_path + "_decoder"
@@ -75,17 +77,18 @@ def checkpoints(tmp_path_factory):
 
     pair = os.path.join(folder, "pair")
     os.makedirs(pair)
-    shutil.copyfile(model_path, os.path.join(pair, "hvit_t_cells.pt"))
-    shutil.copyfile(decoder_path, os.path.join(pair, "hvit_t_cells_decoder.pt"))
+    shutil.copyfile(model_path, os.path.join(pair, f"{MODEL_TYPE}.pt"))
+    shutil.copyfile(decoder_path, os.path.join(pair, f"{MODEL_TYPE}_decoder.pt"))
 
     joint = os.path.join(folder, "best.pt")
     torch.save({"model_state": load_checkpoint(model_path)["model"], **load_checkpoint(decoder_path)}, joint)
 
     alone = os.path.join(folder, "alone")
     os.makedirs(alone)
-    shutil.copyfile(model_path, os.path.join(alone, "hvit_t_cells.pt"))
+    shutil.copyfile(model_path, os.path.join(alone, f"{MODEL_TYPE}.pt"))
     return {
-        "pair": os.path.join(pair, "hvit_t_cells.pt"), "joint": joint, "alone": os.path.join(alone, "hvit_t_cells.pt"),
+        "pair": os.path.join(pair, f"{MODEL_TYPE}.pt"), "joint": joint,
+        "alone": os.path.join(alone, f"{MODEL_TYPE}.pt"),
     }
 
 
@@ -333,7 +336,7 @@ def test_annotator_state_takes_a_decoder_path(checkpoints, image):
     try:
         state.initialize_predictor(
             image, model_type="hvit_t", ndim=2, device="cpu", checkpoint_path=checkpoints["alone"],
-            decoder_path=os.path.join(pair_folder, "hvit_t_cells_decoder.pt"),
+            decoder_path=os.path.join(pair_folder, f"{MODEL_TYPE}_decoder.pt"),
         )
         assert state.decoder is not None
     finally:

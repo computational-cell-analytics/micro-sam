@@ -2253,8 +2253,11 @@ class EmbeddingWidget(_WidgetBase):
     # not the classification tools which have no automatic segmentation).
     supports_state_caching = True
 
-    def __init__(self, parent=None, ndim_choice=False, is_timeseries=False):
+    def __init__(self, parent=None, ndim_choice=False, is_timeseries=False, precompute_all_choice=False):
         super().__init__(parent=parent)
+        # Whether to offer the option to compute the embeddings of all images before the annotation starts.
+        # Only the batch launcher uses it.
+        self.precompute_all_choice = precompute_all_choice
         # Whether to expose the 'image dimensions' (ndim) override dropdown. Only the segmentation
         # annotator wires it into image normalization, so it is off by default (hidden for tracking
         # and the classifiers, which do not use it).
@@ -2266,7 +2269,7 @@ class EmbeddingWidget(_WidgetBase):
         # Section 1: the image and model rows.
         section1_layout = QtWidgets.QVBoxLayout()
         section1_layout.addLayout(self._create_image_section())
-        # Default to the single-source 'DEFAULT_MODEL' (the 'Microscopy' / 'hvit_t_cells' model);
+        # Default to the single-source 'DEFAULT_MODEL' (the 'Microscopy' / 'hvit_l_cells' model);
         # '_create_model_section' derives the synthetic selector string from it when no value is given.
         section1_layout.addLayout(
             self._create_model_section()
@@ -2507,6 +2510,19 @@ class EmbeddingWidget(_WidgetBase):
             tooltip=get_tooltip("embedding", "embeddings_save_path"),
         )
         setting_values.layout().addLayout(save_layout)
+
+        # The embeddings of all images can only be kept at a save path.
+        if self.precompute_all_choice:
+            self.precompute_all = True
+            self.precompute_all_checkbox = self._add_boolean_param(
+                "precompute_all", self.precompute_all, title="precompute all embeddings",
+                tooltip=get_tooltip("embedding", "precompute_all"),
+            )
+            self.precompute_all_checkbox.setEnabled(False)
+            self.embeddings_save_path_param.textChanged.connect(
+                lambda path: self.precompute_all_checkbox.setEnabled(bool(path.strip()))
+            )
+            setting_values.layout().addWidget(self.precompute_all_checkbox)
 
         # Create UI for the custom weights.
         self.custom_weights = None
@@ -2983,15 +2999,12 @@ class EmbeddingWidget(_WidgetBase):
 
         # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
         # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
-        # in the ephemeral zarr of a tiled image (removed on reset). Embeddings that are loaded from the save
+        # in an ephemeral zarr (removed on reset). Embeddings that are loaded from the save
         # path have no encoder pass, so their predictions are computed on the first run of the automatic
         # segmentation and stored then. The predictions of a volume or a time
         # series are computed when the automatic segmentation needs them, because a slice and the full
-        # volume use different predictions. An image without tiling and without a save path has no disk
-        # location, so its predictions are computed on the first run and kept in memory.
-        is_sam2 = self.model_type.startswith("hvit")
-        embeddings_on_disk = save_path is not None or (is_sam2 and tile_shape is not None)
-        precompute_autoseg_state = self.cache_state and embeddings_on_disk and ndim == 2
+        # volume use different predictions.
+        precompute_autoseg_state = self.cache_state and ndim == 2
 
         # The first use of a model downloads it. The download has its own progress bar.
         download = None if self.custom_weights else _download_model(self.model_type)
@@ -4982,7 +4995,8 @@ class AutoSegmentWidget(_WidgetBase):
 
         self.sigma = sigma
         self.sigma_param, layout = self._add_float_param(
-            "sigma", self.sigma, min_val=0.0, max_val=10.0, step=0.1, tooltip=get_tooltip("autosegment", "sigma"),
+            "sigma", self.sigma, min_val=0.0, max_val=10.0, step=0.1, decimals=4,
+            tooltip=get_tooltip("autosegment", "sigma"),
         )
         settings.layout().addLayout(layout)
 

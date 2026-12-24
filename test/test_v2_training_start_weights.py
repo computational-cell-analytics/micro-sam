@@ -6,7 +6,9 @@ import pytest
 
 import torch
 
-MODEL_TYPE = "hvit_t_cells"
+from micro_sam._test_util import DEFAULT_TEST_MODEL
+
+MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
 @pytest.fixture(scope="module")

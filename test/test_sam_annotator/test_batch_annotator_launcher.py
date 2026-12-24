@@ -8,6 +8,7 @@ import numpy as np
 import imageio.v3 as imageio
 from skimage.data import binary_blobs
 
+from micro_sam.sam_annotator._widgets import JobCancelled
 from micro_sam.sam_annotator.batch_annotator import BatchAnnotator, TASKS
 
 
@@ -310,3 +311,58 @@ def test_launcher_stays_open_when_all_images_are_annotated(make_napari_viewer_pr
         assert messages[0][0] == "info"
         assert "All images have already been annotated" in messages[0][1]
         assert "Continue Annotation" in messages[0][1]
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_launcher_ignores_a_second_click(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    # The progress bars process the Qt events, so a click can arrive while the batch computes the embeddings.
+    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+    monkeypatch.setattr(isa.widgets, "_generate_message", lambda *args: None)
+    widget = BatchAnnotator(make_napari_viewer_proxy())
+    widget.folder = widget.output_folder = str(tmp_path)
+    results = [None, JobCancelled(), ValueError("failed")]
+    calls = []
+
+    def launch(*args, **kwargs):
+        calls.append(kwargs)
+        assert len(calls) <= 3, "The launcher started a nested batch."
+        widget.run_button.click()
+        result = results[len(calls) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(isa, "image_folder_annotator", launch)
+
+    # The button works again if the batch does not open.
+    widget(skip_validate=True)
+    assert len(calls) == 1 and widget.run_button.isEnabled()
+    widget(skip_validate=True)
+    assert len(calls) == 2 and widget.run_button.isEnabled()
+    with pytest.raises(ValueError, match="failed"):
+        widget(skip_validate=True)
+    assert len(calls) == 3 and widget.run_button.isEnabled()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_launcher_forwards_the_state_caching(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+    calls = []
+
+    def launch(*args, **kwargs):
+        calls.append(kwargs)
+        return kwargs["viewer"]
+
+    monkeypatch.setattr(isa, "image_folder_annotator", launch)
+    widget = BatchAnnotator(make_napari_viewer_proxy())
+    widget.folder = widget.output_folder = str(tmp_path)
+
+    # None selects the default of the batch annotator.
+    widget(skip_validate=True)
+    assert calls[-1]["precompute_autoseg_state"] is None
+
+    widget._embedding_widget.cache_state_checkbox.setChecked(False)
+    widget(skip_validate=True)
+    assert calls[-1]["precompute_autoseg_state"] is False

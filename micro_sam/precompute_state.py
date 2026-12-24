@@ -686,7 +686,7 @@ def precompute_state(
         pattern: Glob pattern to select files in a folder. The embeddings will be computed
             for each of these files. To select all files in a folder pass "*".
         model_type: The model to use. Supports SAM1 ('vit_*'), SAM2 ('hvit_*') and VFM (DINO / UNI)
-            encoders. By default the default model of the annotators (`hvit_t_cells`) is used.
+            encoders. By default the default model of the annotators (`hvit_l_cells`) is used.
         checkpoint_path: Path to a checkpoint for a custom model.
         key: The key to the input file. This is needed for container files (e.g. hdf5 or zarr)
             or to load several images as 3d volume. Provide a glob pattern, e.g. "*.tif", for this case.

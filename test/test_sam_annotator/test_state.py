@@ -7,11 +7,11 @@ from skimage.data import binary_blobs
 
 from magicgui.widgets import Container
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 
 
 class TestState(unittest.TestCase):
-    model_type = DEFAULT_MODEL
+    model_type = DEFAULT_TEST_MODEL
 
     def test_state_for_interactive_segmentation(self):
         from micro_sam.sam_annotator._state import AnnotatorState
@@ -101,6 +101,71 @@ def test_stored_embeddings_are_loaded_without_decoder_predictions(monkeypatch):
 
     assert captured["with_embeddings"]
     assert not captured["decode_cached"]
+
+
+def test_embeddings_are_saved_to_a_path_object(monkeypatch, tmp_path):
+    """A save path from pathlib must not be replaced by a temporary Zarr."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(predictor, decoder, image, ndim, save_path, **kwargs):
+        captured["save_path"] = save_path
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    save_path = tmp_path / "embeddings.zarr"
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2, save_path=save_path,
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+        assert captured["save_path"] == state.embedding_path == str(save_path)
+        assert state.embedding_tmpdir is None
+    finally:
+        state.reset_state()
+
+
+def test_decoder_predictions_without_save_path_use_temporary_embeddings(monkeypatch):
+    """An image without tiling and without a save path needs a Zarr for its decoder predictions."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(predictor, decoder, image, ndim, save_path, **kwargs):
+        captured["save_path"] = save_path
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2,
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+        assert captured["save_path"] is not None
+        assert captured["save_path"] == state.embedding_tmpdir == state.embedding_path
+    finally:
+        state.reset_state()
 
 
 def run_initialize_predictor_with_embedding_fn(monkeypatch, embedding_fn, device):

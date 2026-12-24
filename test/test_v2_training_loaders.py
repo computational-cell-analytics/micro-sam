@@ -301,6 +301,7 @@ def captured_training(monkeypatch):
 ])
 def test_cli_train(data_folder, captured_training, mode, trainer):
     from micro_sam._cli import cli
+    from micro_sam.v2.util import DEFAULT_MODEL
 
     args = [
         "train", "-i", str(data_folder / "tif_images"), "--image_key", "*.tif",
@@ -311,7 +312,7 @@ def test_cli_train(data_folder, captured_training, mode, trainer):
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     kwargs = captured_training[trainer]
-    assert kwargs["name"] == f"sam2_{mode}" and kwargs["model_type"] == "hvit_t_cells"
+    assert kwargs["name"] == f"sam2_{mode}" and kwargs["model_type"] == DEFAULT_MODEL
     # All modes can start from a checkpoint.
     assert kwargs["checkpoint_path"] == "model.pt"
     assert kwargs["n_iterations"] == 5

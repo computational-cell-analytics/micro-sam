@@ -3,6 +3,7 @@ The singleton is implemented following the metaclass design described here:
 https://itnext.io/deciding-the-best-singleton-approach-in-python-65c61e90cdc4
 """
 
+import os
 import inspect
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -161,6 +162,8 @@ class AnnotatorState(metaclass=Singleton):
             checkpoint_path = None
         if isinstance(decoder_path, str) and not decoder_path.strip():
             decoder_path = None
+        if isinstance(save_path, os.PathLike):
+            save_path = os.fspath(save_path)
 
         from micro_sam.models.vfm import is_vfm_model
         self.is_sam2 = model_type.startswith("hvit")
@@ -227,8 +230,14 @@ class AnnotatorState(metaclass=Singleton):
             # an ephemeral on-disk zarr instead of holding the whole volume in RAM. All slices at once
             # cost about 200 MB per slice and run out of memory on large volumes. The disk cache lets
             # the consumers stream slices or tiles one at a time. It is removed on 'reset_state' and at
-            # process exit. Small non-tiled 2d stays in memory (a single image is cheap).
-            needs_disk_cache = self.is_sam2 and (ndim >= 3 or tile_shape is not None)
+            # process exit. Small non-tiled 2d stays in memory (a single image is cheap), unless its
+            # decoder predictions are computed too: these are stored with the embeddings.
+            #
+            # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
+            # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
+            # their predictions here: the automatic segmentation computes them on its first run.
+            with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
+            needs_disk_cache = self.is_sam2 and (ndim >= 3 or tile_shape is not None or with_predictions)
             # The temporary decoder predictions belong to the embeddings that are replaced now.
             self._cleanup_tmpdir("prediction_tmpdir")
             if needs_disk_cache and not isinstance(save_path, str):
@@ -236,10 +245,6 @@ class AnnotatorState(metaclass=Singleton):
                 save_path = util.make_temp_embedding_path()
                 self.embedding_tmpdir = save_path
 
-            # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
-            # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
-            # their predictions here: the automatic segmentation computes them on its first run.
-            with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
             if with_predictions and save_path is None:
                 raise RuntimeError("Require a save path to precompute the automatic segmentation state")
 

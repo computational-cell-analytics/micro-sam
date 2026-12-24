@@ -15,19 +15,19 @@ import numpy as np
 import imageio.v3 as imageio
 
 import napari
-from napari.utils.notifications import show_info
+from napari.utils.notifications import show_info, show_warning
 
 from magicgui.widgets import Container, PushButton, Label
 
 from qtpy import QtWidgets
-from qtpy.QtCore import QEvent, QObject, Qt, QTimer
+from qtpy.QtCore import QEvent, QEventLoop, QObject, Qt, QTimer
 
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from .util import _add_image_layer
 from ._titles import get_dock_title
-from ..util import prepare_annotation_image, read_cached_tiling
+from ..util import _progress_bar, handle_pbar, prepare_annotation_image, read_cached_tiling
 
 
 @dataclass(frozen=True)
@@ -278,6 +278,99 @@ class BatchAnnotatorTask:
         return []
 
 
+def _close_check(viewer):
+    """Create a function that stops the computation in the main thread after the user closed napari.
+
+    Args:
+        viewer: The napari viewer, or None.
+
+    Returns:
+        The function. It raises `JobCancelled` if the window was open before and is closed now.
+    """
+    # A plugin widget gets a PublicOnlyProxy viewer, which warns on each private attribute access.
+    window = None if viewer is None else getattr(viewer, "__wrapped__", viewer).window._qt_window
+    if window is None or not window.isVisible():
+        return lambda: None
+
+    def check():
+        try:
+            is_open = window.isVisible()
+        except RuntimeError:  # Qt already deleted the window.
+            is_open = False
+        if not is_open:
+            raise widgets.JobCancelled()
+
+    return check
+
+
+def _precompute_embeddings(task, embedding_paths, indices, load_pixels, precompute_all, viewer=None):
+    """Compute the embeddings of several items before the annotation starts.
+
+    The function skips an item without an embedding path, because the tool cannot keep its embeddings.
+    It continues after an error, unless the error is in the first item, which the tool opens next.
+
+    Args:
+        task: The task adapter. Its `prepare` computes the embeddings of one item.
+        embedding_paths: The embedding path of each item of the batch, or None.
+        indices: The indices of the items.
+        load_pixels: The function that loads the image of an item from its index.
+        precompute_all: Whether to compute the embeddings. None computes them if there is an embedding path.
+        viewer: The napari viewer, if it is already open. The computation stops if the user closes it.
+
+    Returns:
+        The error messages of the items that failed, by the index of the item.
+
+    Raises:
+        JobCancelled: If the user closed napari.
+    """
+    failed = {}
+    has_path = [isinstance(path, (str, os.PathLike)) for path in embedding_paths]
+    if precompute_all is None:
+        precompute_all = any(has_path)
+    elif precompute_all and not any(has_path):
+        raise ValueError("'precompute_all' needs an embedding path, where the tool saves the embeddings.")
+    if not precompute_all:
+        return failed
+
+    first = indices[0]
+    indices = [index for index in indices if has_path[index]]
+    message = f"Computing the embeddings of {len(indices)} images. This can take a while."
+    print(message)
+    # The computation blocks the main thread. Show the progress, but do not react to the user.
+    app = QtWidgets.QApplication.instance()
+    repaint = getattr(QEventLoop, "ProcessEventsFlag", QEventLoop).ExcludeUserInputEvents
+    if app is not None:
+        show_info(message)
+    check_closed = _close_check(viewer)
+    for index in _progress_bar(indices, desc="Precompute embeddings"):
+        if app is not None:
+            app.processEvents(repaint)
+        check_closed()
+        _, pbar_init, pbar_update, pbar_close = handle_pbar(True, None, None)
+
+        def init(total, description):
+            pbar_init(total, description)
+            check_closed()
+
+        def update(n=1):
+            pbar_update(n)
+            check_closed()
+
+        try:
+            task.prepare(load_pixels(index), embedding_paths[index], init, update)
+        except widgets.JobCancelled:
+            raise
+        except Exception as error:
+            check_closed()
+            if index == first:
+                raise
+            failed[index] = str(error)
+        finally:
+            pbar_close()
+    check_closed()
+    return failed
+
+
 def run_batch(
     images,
     output_folder,
@@ -287,6 +380,7 @@ def run_batch(
     viewer=None,
     return_viewer: bool = False,
     skip_done: bool = True,
+    precompute_all=None,
 ):
     """Drive a batch annotation session for any task.
 
@@ -298,6 +392,9 @@ def run_batch(
         viewer: An optional pre-initialized napari viewer.
         return_viewer: Whether to return the viewer instead of starting the napari event loop.
         skip_done: Whether to skip items whose result already exists in `output_folder`.
+        precompute_all: Whether to compute the embeddings of all items before the annotation starts.
+            Otherwise the tool computes the embeddings of an item when it loads the item. This needs
+            embedding paths. By default the embeddings are computed at the start if there are embedding paths.
 
     Returns:
         The napari viewer, only if `return_viewer=True`.
@@ -345,6 +442,9 @@ def run_batch(
         if current_index != 0:
             print("The first image to annotate is image number", current_index)
 
+    pending = [index for index in range(current_index, n_images) if not (skip_done and _is_done(index))]
+    failed = _precompute_embeddings(task, embedding_paths, pending, _load_pixels, precompute_all, viewer)
+
     if viewer is None:
         viewer = napari.Viewer()
 
@@ -366,6 +466,13 @@ def run_batch(
 
     # Open the annotator maximized vertically instead of shrunk to its size hint.
     _maximize_dock_vertically(annotator)
+
+    # The messages of the first image would cover an earlier warning.
+    if failed:
+        errors = "\n".join(f"{_item_title(index)}: {error}" for index, error in failed.items())
+        message = f"The tool could not compute the embeddings of these images:\n{errors}"
+        print(message)
+        show_warning(message)
 
     def _go_to(index):
         print(f"Loading {_item_title(index)}")

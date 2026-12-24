@@ -7,7 +7,7 @@ import numpy as np
 import imageio.v3 as imageio
 from skimage.data import binary_blobs
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking, batch_tracking_annotator
 
@@ -26,7 +26,7 @@ def test_batch_tracking_navigation(make_napari_viewer_proxy, wait_for_job):
         output_folder = os.path.join(tmpdir, "tracking_results")
         viewer = make_napari_viewer_proxy()
         viewer = batch_tracking_annotator(
-            videos, output_folder, model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True,
+            videos, output_folder, model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True,
         )
 
         state = AnnotatorState()

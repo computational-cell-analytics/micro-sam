@@ -10,13 +10,13 @@ from skimage.data import binary_blobs
 
 from bioimage_cpp.segmentation import label
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator import _annotator
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import batch_pixel_classifier
 from micro_sam.sam_annotator.object_classifier import batch_object_classifier
 
-MODEL_TYPE = DEFAULT_MODEL
+MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
 def _images(n, size=256):
