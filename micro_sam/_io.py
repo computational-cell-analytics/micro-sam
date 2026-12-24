@@ -53,6 +53,8 @@ import zarr
 import tifffile
 import imageio.v3 as imageio
 from elf.io import open_file
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest
+from zarr.storage import WrapperStore
 
 from ._provenance import write_provenance
 from ._selection import SCALE_AXIS, ResolvedSelection, Selection, normalize_index
@@ -574,6 +576,24 @@ def _get_wsi_level(
     return series, int(key)
 
 
+class _ByteRangeStore(WrapperStore):
+    """Serve a byte range request from the full chunk of the wrapped store.
+
+    zarr >= 3.5 reads a part of an uncompressed chunk with a byte range request.
+    The zarr store of tifffile gives uncompressed chunks, but it does not support byte range requests.
+    """
+
+    async def get(self, key, prototype, byte_range=None):
+        buffer = await self._store.get(key, prototype)
+        if buffer is None or byte_range is None:
+            return buffer
+        if isinstance(byte_range, RangeByteRequest):
+            return buffer[byte_range.start:byte_range.end]
+        if isinstance(byte_range, OffsetByteRequest):
+            return buffer[byte_range.offset:]
+        return buffer[len(buffer) - byte_range.suffix:]
+
+
 def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool = False):
     """Load a pyramid level of a whole slide image.
 
@@ -602,7 +622,7 @@ def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool 
             return series.asarray(level=level)
         # The store opens the file again when it reads a tile.
         store = series.aszarr(level=level)
-    return zarr.open(store, mode="r")
+    return zarr.open(_ByteRangeStore(store), mode="r")
 
 
 def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...]:
