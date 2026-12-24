@@ -3,6 +3,7 @@ The singleton is implemented following the metaclass design described here:
 https://itnext.io/deciding-the-best-singleton-approach-in-python-65c61e90cdc4
 """
 
+import os
 import inspect
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -161,6 +162,8 @@ class AnnotatorState(metaclass=Singleton):
             checkpoint_path = None
         if isinstance(decoder_path, str) and not decoder_path.strip():
             decoder_path = None
+        if isinstance(save_path, os.PathLike):
+            save_path = os.fspath(save_path)
 
         from micro_sam.models.vfm import is_vfm_model
         self.is_sam2 = model_type.startswith("hvit")

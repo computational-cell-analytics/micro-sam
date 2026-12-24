@@ -647,6 +647,27 @@ class BatchAnnotator(widgets._WidgetBase):
         if not skip_validate and self._validate_inputs():
             return
 
+        # The progress bars process the Qt events, so a second click could start a nested batch.
+        self.run_button.setEnabled(False)
+        launched = False
+        try:
+            launched = self._launch()
+        except widgets.JobCancelled:
+            pass
+        finally:
+            if not launched:
+                self._enable_run_button()
+
+    def _enable_run_button(self):
+        try:
+            self.run_button.setEnabled(True)
+        except RuntimeError:  # Qt already deleted the launcher, because the user closed napari.
+            pass
+
+    def _launch(self):
+        """Start the batch with the current settings. Returns whether the batch opened."""
+        ew = self._embedding_widget
+
         # Only forward tiling params when tiling is enabled (the tile/halo defaults are nonzero even
         # when tiling is 'no'). 'ndim' comes from the image-dimensions dropdown (None = auto-detect).
         if ew.tiling == "yes":
@@ -661,6 +682,8 @@ class BatchAnnotator(widgets._WidgetBase):
             precompute_all=bool(ew.precompute_all and ew.embeddings_save_path),
             viewer=self._viewer, return_viewer=True,
         )
+        # None selects the default of the segmentation task.
+        precompute_autoseg_state = None if ew.cache_state else False
 
         layers = self._get_selected_layers() if self._use_layers() else []
         if layers:
@@ -671,7 +694,8 @@ class BatchAnnotator(widgets._WidgetBase):
         if self.task == "Segmentation" and layers:
             launched_viewer = batch_annotator(
                 images, self.output_folder, ndim=ndim, embedding_path=ew.embeddings_save_path,
-                skip_segmented=bool(self.continue_annotation), **common,
+                skip_segmented=bool(self.continue_annotation),
+                precompute_autoseg_state=precompute_autoseg_state, **common,
             )
         elif self.task == "Segmentation":
             launched_viewer = image_folder_annotator(
@@ -679,7 +703,8 @@ class BatchAnnotator(widgets._WidgetBase):
                 pattern=self.pattern or "*", embedding_path=ew.embeddings_save_path,
                 initial_segmentation_folder=self.segmentation_folder or None,
                 initial_segmentation_pattern=self.segmentation_pattern,
-                skip_segmented=bool(self.continue_annotation), **common,
+                skip_segmented=bool(self.continue_annotation),
+                precompute_autoseg_state=precompute_autoseg_state, **common,
             )
         else:
             if self.task == "Tracking":
@@ -717,7 +742,7 @@ class BatchAnnotator(widgets._WidgetBase):
             else:
                 message += "Choose a different output folder to start another batch."
             widgets._generate_message("info", message)
-            return
+            return False
 
         # The batch shows the images in its own layer, so hide the selected layers.
         for layer in layers:
@@ -726,6 +751,7 @@ class BatchAnnotator(widgets._WidgetBase):
         # The console has done its job (task + settings are locked in for this session); remove it so
         # the annotator has the screen to itself.
         self._dismiss()
+        return True
 
     def _dismiss(self):
         # Remove the console dock after a successful launch. Deferred so it runs after this click
