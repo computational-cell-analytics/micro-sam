@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import nullcontext
 
 import pytest
+import zarr
 import numpy as np
 
 import torch
@@ -999,3 +1000,143 @@ def test_require_trackastra_reports_a_broken_dependency(failed_trackastra_import
     monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation.find_spec", lambda name: object())
     with pytest.raises(RuntimeError, match="fails to import: Numpy is not available"):
         failed_trackastra_import._require_trackastra()
+
+
+@pytest.mark.parametrize("extension", [".tif", ".ome.zarr"])
+def test_automatic_instance_segmentation_skips_existing_output(tmp_path, extension):
+    from micro_sam._io import write_segmentation
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    image = np.zeros((16, 16), dtype="uint8")
+    stored = np.arange(256, dtype="uint32").reshape(16, 16)
+    output_path = str(tmp_path / f"out{extension}")
+    write_segmentation(output_path, stored, label_name="cells")
+
+    # Without the model, the function can only return the stored result.
+    result = automatic_instance_segmentation(
+        predictor=None, segmenter=None, input_path=image, output_path=output_path, label_name="cells",
+    )
+    np.testing.assert_array_equal(result, stored)
+
+
+def test_automatic_instance_segmentation_with_selections(tmp_path):
+    from micro_sam._test_util import write_ome_zarr
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    path, mask_path = str(tmp_path / "image.ome.zarr"), str(tmp_path / "mask.ome.zarr")
+    raw = np.random.default_rng(0).integers(0, 255, size=(3, 2, 32, 32)).astype("uint8")
+    write_ome_zarr(path, raw, n_scales=2, axes="tcyx")
+    mask = np.zeros((3, 32, 32), dtype="uint8")
+    mask[:, 8:] = 1
+    write_ome_zarr(mask_path, mask, axes="tyx")
+
+    # A segmenter without a model: it gives two objects for the image that it gets.
+    seen = {}
+
+    def initialize(image, verbose=False, mask=None):
+        seen.update(image=image, mask=mask)
+
+    def generate():
+        segmentation = np.zeros(seen["image"].shape, dtype="uint32")
+        segmentation[:4], segmentation[4:8] = 1, 2
+        return segmentation
+
+    segmenter = types.SimpleNamespace(initialize=initialize, generate=generate)
+    kwargs = dict(
+        predictor=None, segmenter=segmenter, input_path=path, output_path=path, label_name="cells",
+        mask_path=mask_path, verbose=False,
+    )
+
+    # The image and the mask are loaded with the selection. The mask has no channel axis.
+    first = automatic_instance_segmentation(selection={"t": 0, "c": 1, "y": slice(8, 24)}, **kwargs)
+    np.testing.assert_array_equal(seen["image"], raw[0, 1, 8:24])
+    assert seen["mask"].shape == (16, 32) and seen["mask"].all()
+    assert set(np.unique(first)) == {0, 1, 2}
+
+    # The result of the next time point is added to the label image, with unique ids.
+    second = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert set(np.unique(second)) == {0, 3, 4}
+    labels = zarr.open_group(path, mode="r")["labels/cells"]
+    assert labels["s0"].shape == (3, 32, 32) and labels["s1"].shape == (3, 16, 16)
+    np.testing.assert_array_equal(labels["s0"][0, 8:24], first)
+    np.testing.assert_array_equal(labels["s0"][1, 8:24], second)
+    assert not labels["s0"][2].any() and not labels["s0"][:, :8].any()
+    steps = labels.attrs["provenance:steps"]
+    assert [step["inputs"][0]["micro_sam:selection"]["t"] for step in steps] == [0, 1]
+
+    # A stored part is loaded and not computed again.
+    seen.clear()
+    stored = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert not seen
+    np.testing.assert_array_equal(stored, second)
+
+    with pytest.raises(ValueError, match="3 time points"):
+        automatic_instance_segmentation(**{**kwargs, "output_path": None})
+
+
+def _provenance_segmenter(engine, **config):
+    model = types.SimpleNamespace(
+        model_type="hvit_t_cells", _weights_reference={"uri": "https://a.org/model", "name": "model"}
+    )
+    decoder = None if engine == "amg" else types.SimpleNamespace(
+        _weights_reference={"uri": "https://a.org/decoder", "name": "decoder"}
+    )
+
+    def generate(mode="sparse", min_object_size=0, pbar_init=None, **kwargs):
+        pass
+
+    segmenter = types.SimpleNamespace(
+        generate=generate,
+        _generator_config=dict(model=model, decoder=decoder, segmentation_mode=engine, is_tiled=False, **config),
+    )
+    return model, segmenter
+
+
+def test_provenance_step(tmp_path):
+    from micro_sam._test_util import write_ome_zarr
+    from micro_sam.v2.automatic_segmentation import _provenance_step
+
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, np.zeros((4, 4), dtype="uint8"))
+    model, segmenter = _provenance_segmenter("ais")
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=2, tile_shape=(64, 64), halo=(8, 8), mode="sparse",
+        norm_bounds=None, generate_kwargs={"min_object_size": 5}, started=None,
+    )
+    assert step["software"]["entry_point"].startswith("micro_sam.v2.automatic_segmentation")
+    assert [reference["name"] for reference in step["inputs"]] == ["image", "model", "decoder"]
+    assert step["inputs"][0]["path"] == "."
+    parameters = step["parameters"]
+    assert parameters["model_type"] == "hvit_t_cells" and parameters["segmentation_mode"] == "ais"
+    assert parameters["mode"] == "sparse" and parameters["tile_shape"] == [64, 64]
+    # The defaults of the model, updated with the parameters of the call.
+    defaults = default_postprocessing("hvit_t_cells", "sparse")
+    assert set(defaults) <= set(parameters["generate"])
+    assert parameters["generate"]["min_object_size"] == 5
+    assert "pbar_init" not in parameters["generate"] and "mode" not in parameters["generate"]
+
+    # A joint checkpoint is recorded once, and an array input is not recorded.
+    segmenter._generator_config["decoder"]._weights_reference = {**model._weights_reference, "name": "decoder"}
+    step = _provenance_step(
+        model, segmenter, np.zeros((4, 4)), None, path, ndim=2, tile_shape=None, halo=None, mode="dense",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    assert [reference["name"] for reference in step["inputs"]] == ["model"]
+
+    model, segmenter = _provenance_segmenter("amg", points_per_side=8)
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=3, tile_shape=None, halo=None, mode="sparse",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    parameters = step["parameters"]
+    assert "mode" not in parameters and parameters["segmenter"] == {"points_per_side": 8}
+    assert parameters["generate"] == {"min_object_size": 0} and parameters["norm_bounds"] == "default"
+
+    # A model without a model type has no default parameters.
+    model, segmenter = _provenance_segmenter("ais")
+    model.model_type = None
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=2, tile_shape=None, halo=None, mode="sparse",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    assert step["parameters"]["model_type"] is None and step["parameters"]["generate"] == {"min_object_size": 0}

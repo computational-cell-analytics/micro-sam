@@ -27,7 +27,8 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from .util import _add_image_layer
 from ._titles import get_dock_title
-from ..util import _progress_bar, handle_pbar, prepare_annotation_image, read_cached_tiling
+from .._io import get_input_name
+from ..util import _progress_bar, handle_pbar, load_image_data, prepare_annotation_image, read_cached_tiling
 
 
 @dataclass(frozen=True)
@@ -51,10 +52,10 @@ def get_entry_name(entry):
     """Return the layer name or the file name without extension. The names of the result files contain it."""
     if isinstance(entry, BatchLayer):
         return entry.name
-    return os.path.splitext(os.path.basename(entry))[0]
+    return get_input_name(entry)
 
 
-def load_batch_image(entry, ndim=None):
+def load_batch_image(entry, ndim=None, key=None):
     """Load one batch image and prepare it in the same way as the annotator does.
 
     Singleton axes are squeezed and a channel axis is mapped to a trailing RGB axis, with
@@ -63,6 +64,7 @@ def load_batch_image(entry, ndim=None):
     Args:
         entry: The image as an array, the path to its file, or a `BatchLayer`.
         ndim: The spatial dimensionality (2 or 3), or None to derive it from the image.
+        key: The key for loading the image from a file, see `micro_sam.util.load_image_data`.
 
     Returns:
         The prepared image and its spatial dimensionality.
@@ -70,7 +72,7 @@ def load_batch_image(entry, ndim=None):
     if isinstance(entry, BatchLayer):
         image = np.asarray(entry.data)  # This also loads lazy data, such as a dask array.
     else:
-        image = entry if isinstance(entry, np.ndarray) else imageio.imread(entry)
+        image = entry if isinstance(entry, np.ndarray) else load_image_data(entry, key=key)
     image, ndim, _ = prepare_annotation_image(image, ndim=ndim)
     return image, ndim
 
@@ -381,6 +383,7 @@ def run_batch(
     return_viewer: bool = False,
     skip_done: bool = True,
     precompute_all=None,
+    key=None,
 ):
     """Drive a batch annotation session for any task.
 
@@ -395,6 +398,7 @@ def run_batch(
         precompute_all: Whether to compute the embeddings of all items before the annotation starts.
             Otherwise the tool computes the embeddings of an item when it loads the item. This needs
             embedding paths. By default the embeddings are computed at the start if there are embedding paths.
+        key: The key for loading the images from files, see `micro_sam.util.load_image_data`.
 
     Returns:
         The napari viewer, only if `return_viewer=True`.
@@ -415,7 +419,7 @@ def run_batch(
         return os.path.exists(path)
 
     def _load_pixels(index):
-        return load_batch_image(images[index], ndim=task.ndim)[0]
+        return load_batch_image(images[index], ndim=task.ndim, key=key)[0]
 
     def _item_title(index):
         name = f"Image {index + 1}/{n_images}"

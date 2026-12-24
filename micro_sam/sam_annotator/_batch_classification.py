@@ -41,9 +41,10 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def __init__(
         self, *, ndim, model_type, embedding_paths=None, tile_shape=None, halo=None,
-        checkpoint_path=None, device=None, batch_size=1,
+        checkpoint_path=None, device=None, batch_size=1, image_key=None,
     ):
         self.ndim = ndim
+        self.image_key = image_key
         self.model_type = model_type
         self.embedding_paths = embedding_paths
         self.tile_shape = tile_shape
@@ -142,7 +143,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         annotations = self._load_annotations(entry, index)
         if annotations is None or not annotations.any():
             return None
-        image, _ = load_batch_image(entry, ndim=self.ndim)
+        image, _ = load_batch_image(entry, ndim=self.ndim, key=self.image_key)
         if annotations.shape != image.shape[:self.ndim]:
             return None
 

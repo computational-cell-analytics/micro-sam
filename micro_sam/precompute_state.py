@@ -7,10 +7,9 @@ import pickle
 import inspect
 import warnings
 from contextlib import contextmanager
-from glob import glob
 from numbers import Integral
 from pathlib import Path
-from typing import Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
 import numpy as np
@@ -20,6 +19,7 @@ import torch
 from segment_anything.predictor import SamPredictor
 
 from . import util
+from ._io import check_unique_input_names, get_input_name, get_input_paths
 from .util import AutoSegBase
 
 
@@ -669,6 +669,7 @@ def precompute_state(
     z_block: Optional[int] = None,
     z_halo: Optional[int] = None,
     slice_wise: bool = False,
+    selection: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Precompute and cache the image embeddings (and, optionally, the automatic-segmentation state).
 
@@ -678,9 +679,9 @@ def precompute_state(
 
     Args:
         input_path: The input image file(s). Can either be a single image file (e.g. tif or png),
-            a container file (e.g. hdf5 or zarr) or a folder with image files.
-            In case of a container file the argument `key` must be given. In case of a folder
-            the `pattern` argument must be given to subselect files.
+            a container file (e.g. hdf5, zarr, ome-zarr or n5) or a folder with image or container files.
+            In case of a container file the argument `key` selects the data, see `micro_sam.util.load_image_data`.
+            In case of a folder the `pattern` argument must be given to subselect files.
         output_path: The output path where the embeddings will be saved. For a single input this is the path
             to the embeddings zarr; for a folder of inputs this is the directory the embeddings are saved in.
         pattern: Glob pattern to select files in a folder. The embeddings will be computed
@@ -688,7 +689,7 @@ def precompute_state(
         model_type: The model to use. Supports SAM1 ('vit_*'), SAM2 ('hvit_*') and VFM (DINO / UNI)
             encoders. By default the default model of the annotators (`hvit_l_cells`) is used.
         checkpoint_path: Path to a checkpoint for a custom model.
-        key: The key to the input file. This is needed for container files (e.g. hdf5 or zarr)
+        key: The key to the input file. This is needed for hdf5 files and for zarr / n5 files with several arrays,
             or to load several images as 3d volume. Provide a glob pattern, e.g. "*.tif", for this case.
         ndim: The dimensionality of the data. By default, computed from the input data. Like the annotators,
             the function reads a trailing axis of size 3 as the RGB channels of a 2D image.
@@ -716,6 +717,8 @@ def precompute_state(
         z_halo: The number of context slices on each side of a Z block.
         slice_wise: Whether the decoder-based state of a 3D input holds one prediction per slice.
             Use it for a time series. The tracking tool reads these predictions.
+        selection: The part of each ome-zarr input to use, see `micro_sam.util.load_image_data`.
+            The embeddings then match only this part of the image.
     """
     from .v2.util import DEFAULT_MODEL, resolve_default_tiling
 
@@ -748,19 +751,19 @@ def precompute_state(
     if single:
         input_files, output_paths = [input_path], [output_path]
     else:
-        input_files = sorted(glob(os.path.join(input_path, pattern)))
+        input_files = get_input_paths(input_path, pattern)
         if len(input_files) == 0:
             raise ValueError(f"Could not find any files matching the pattern '{pattern}' in '{input_path}'.")
+        check_unique_input_names(input_files)
         os.makedirs(output_path, exist_ok=True)
-        output_paths = [os.path.join(output_path, os.path.basename(f)) for f in input_files]
+        output_paths = [os.path.join(output_path, f"{get_input_name(f)}.zarr") for f in input_files]
 
     predictor, current_ndim = None, None
     for input_file, out_path in util._progress_bar(
         zip(input_files, output_paths), total=len(input_files), desc="Precompute embeddings", disable=single
     ):
-        image_data = input_file if isinstance(input_file, np.ndarray) else util.load_image_data(input_file, key)
         # Use the image rule of the annotators, so that a trailing RGB axis does not become the z axis.
-        image_data, file_ndim, _ = util.prepare_annotation_image(image_data, ndim=ndim)
+        image_data, file_ndim, _, _ = util.load_input(input_file, key, selection, ndim, allow_time=True)
 
         # Build the predictor for the data dimensionality (for SAM2 a 2d image vs. 3d video predictor).
         # We reuse the annotator's model loader so the embeddings match what the GUI / CLI expect.

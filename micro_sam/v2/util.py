@@ -875,14 +875,19 @@ def get_sam2_model(
     if input_type not in ("images", "videos"):
         raise ValueError(f"'{input_type}' is not a valid input type.")
 
+    from micro_sam._provenance import local_reference, registry_reference
+
     # The cached embeddings of other weights with the same model name must not be reused.
     if checkpoint_path is None:
         checkpoint_path = _get_registry_checkpoint(model_type)
         # The registered checksum identifies the weights, also if new weights replace them under the same name.
         model_hash = FINETUNED_HASHES.get(model_type, HASHES.get(model_type))
+        url = FINETUNED_URLS[model_type] if model_type in FINETUNED_MODELS else URLS[model_type]
+        weights_reference = registry_reference(url, model_hash, "model")
     else:
         from micro_sam.util import _compute_hash
         model_hash = _compute_hash(checkpoint_path)
+        weights_reference = {**local_reference(checkpoint_path, "model"), "checksum": model_hash}
 
     state, model_state, encoder_only = _read_sam2_checkpoint(checkpoint_path)
     backbone = detect_sam2_backbone(model_state)
@@ -915,6 +920,8 @@ def get_sam2_model(
     model.model_type = model_type
     model.model_name = model_type  # TODO: What is this exactly?
     model._hash = model_hash
+    # The source of the weights, for the provenance metadata of results.
+    model._weights_reference = weights_reference
 
     return model
 
@@ -1015,7 +1022,7 @@ def get_sam2_image_predictor(model, **kwargs):
     """
     _use_half_precision_encoder(model)
     predictor = configure_image_predictor(_PrecisionImagePredictor(model, **kwargs))
-    for name in ("model_type", "model_name", "_hash"):
+    for name in ("model_type", "model_name", "_hash", "_weights_reference"):
         if hasattr(model, name):
             setattr(predictor, name, getattr(model, name))
     return predictor

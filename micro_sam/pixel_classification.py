@@ -1,6 +1,6 @@
 import os
 from multiprocessing import cpu_count
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from joblib import dump, load
@@ -507,7 +507,7 @@ def run_training_with_pixel_classifier(
         if isinstance(image, (str, os.PathLike)):
             image = util.load_image_data(image, key=image_key)
         if isinstance(annotation, (str, os.PathLike)):
-            annotation = util.load_image_data(annotation, key=annotation_key)
+            annotation = util.load_image_data(annotation, key=annotation_key, is_segmentation=True)
 
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
         image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
@@ -557,6 +557,7 @@ def run_prediction_with_pixel_classifier(
     upsampler=None,
     model_type: str = DEFAULT_MODEL,
     classical_features: Optional[Sequence[str]] = None,
+    selection: Optional[Dict[str, Any]] = None,
 ) -> List[np.ndarray]:
     """Run prediction with a pretrained pixel classifier on a series of images.
 
@@ -577,6 +578,8 @@ def run_prediction_with_pixel_classifier(
             (SAM1 / SAM2 / VFM). By default, the function uses the SAM2 model `DEFAULT_MODEL`.
         classical_features: The classical filter features to append to the embedding features.
             Use the same features that the classifier was trained with.
+        selection: The part of each ome-zarr image to use, see `micro_sam.util.load_image_data`.
+            It must give one time point.
 
     Returns:
         The pixel level predictions.
@@ -586,10 +589,8 @@ def run_prediction_with_pixel_classifier(
     rf = obj["rf"] if isinstance(obj, dict) and "rf" in obj else obj
     predictions = []
     for image in tqdm(images, total=len(images), desc="Run prediction with pixel classifier"):
-        if isinstance(image, (str, os.PathLike)):
-            image = util.load_image_data(image, key=image_key)
         # Prepared in the same way as in the annotator, so the features match those of the GUI.
-        image, this_ndim, _ = util.prepare_annotation_image(image, ndim=ndim)
+        image, this_ndim, _, _ = util.load_input(image, image_key, selection, ndim)
         image_shape = image.shape[:this_ndim]
         embeddings = util.compute_embeddings_with_default_tiling(
             predictor, image, this_ndim, model_type, tile_shape=tile_shape, halo=halo

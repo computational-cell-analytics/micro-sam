@@ -707,6 +707,7 @@ def batch_tracking_annotator(
     skip_done: bool = True,
     batch_size: Optional[int] = 1,
     precompute_all: Optional[bool] = None,
+    key: Optional[str] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Run the tracking annotation tool for a batch of timeseries (each item is one TYX video).
 
@@ -735,6 +736,7 @@ def batch_tracking_annotator(
         precompute_all: Whether to compute the embeddings of all videos before the annotation starts.
             Otherwise the tool computes the embeddings of a video when it loads the video. This needs
             an embedding path. By default the embeddings are computed at the start if there is an embedding path.
+        key: The key for loading the images from files, see `micro_sam.util.load_image_data`.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -747,5 +749,5 @@ def batch_tracking_annotator(
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, precompute_all=precompute_all,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, precompute_all=precompute_all, key=key,
     )

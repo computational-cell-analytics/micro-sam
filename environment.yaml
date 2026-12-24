@@ -2,11 +2,15 @@ name: sam2
 channels:
     - conda-forge
 dependencies:
+    # aiohttp, fsspec and s3fs are optional. They read remote OME-Zarr files.
+    - aiohttp
     - bioimage-cpp >=0.10.1
     - bioimage-py >=0.4.0
     # bioimageio.core 0.12 cannot test or run models with omitted optional inputs or data-dependent output sizes.
     - bioimageio.core >=0.11,<0.12
+    - clearscale >=0.9,<0.10
     - click
+    - fsspec
     - imagecodecs
     - magicgui
     - napari >=0.7.1,<0.11
@@ -26,6 +30,7 @@ dependencies:
     # To enforce a CPU installation, change to
     # - "pytorch=*=cpu*"
     - pytorch >=2.5
+    - s3fs
     # conda-forge's sam-2 registers as 'SAM-2', not 'sam2' as setup.cfg requires.
     # Install micro_sam with 'pip install --no-deps -e .', otherwise pip adds the PyPI sam2 on top.
     - sam-2 >=1.0.0.20241215

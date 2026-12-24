@@ -755,13 +755,16 @@ def get_decoder(model_type, checkpoint=None, device=None):
     Returns:
         The segmentation decoder in evaluation mode. Its attribute 'checkpoint_hash' identifies the decoder file.
     """
+    from micro_sam._provenance import local_reference, registry_reference
     from micro_sam.util import _compute_hash
-    from micro_sam.v2.util import has_registered_decoder, models
+    from micro_sam.v2.util import FINETUNED_HASHES, FINETUNED_URLS, has_registered_decoder, models
 
+    registered_name = None
     if checkpoint is None:
         if not has_registered_decoder(model_type):
             raise ValueError(f"No registered decoder for '{model_type}'. Supply a Hiera-U decoder checkpoint.")
-        checkpoint = models().fetch(f"{model_type}_decoder")
+        registered_name = f"{model_type}_decoder"
+        checkpoint = models().fetch(registered_name)
     else:
         checkpoint = find_decoder_checkpoint(checkpoint) or checkpoint
 
@@ -777,6 +780,13 @@ def get_decoder(model_type, checkpoint=None, device=None):
     decoder = SegmentationDecoder(model_type, entries["encoder_model_type"], entries["decoder_config"])
     decoder.load_state_dict(entries["decoder_state"])
     decoder.checkpoint_hash = _compute_hash(checkpoint)
+    # The source of the weights, for the provenance metadata of results.
+    if registered_name is None:
+        decoder._weights_reference = {**local_reference(checkpoint, "decoder"), "checksum": decoder.checkpoint_hash}
+    else:
+        decoder._weights_reference = registry_reference(
+            FINETUNED_URLS[registered_name], FINETUNED_HASHES[registered_name], "decoder"
+        )
     return decoder.to(device).eval()
 
 

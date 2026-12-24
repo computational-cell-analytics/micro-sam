@@ -13,7 +13,6 @@ import pickle
 import shutil
 import hashlib
 import warnings
-from glob import glob
 from pathlib import Path
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -37,6 +36,8 @@ from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
+from ._io import get_input_paths, is_container, load_container_data, load_selection, resolve_selection
+from ._selection import SCALE_AXIS, ResolvedSelection, Selection
 
 try:
     # Avoid import warnigns from mobile_sam
@@ -740,6 +741,7 @@ def load_mask(
     mask_path: Optional[Union[str, os.PathLike, np.ndarray]],
     spatial_shape: Tuple[int, ...],
     mask_key: Optional[str] = None,
+    selection: Optional[ResolvedSelection] = None,
 ) -> Optional[np.ndarray]:
     """Load a foreground mask for automatic segmentation and bring it to the shape of the image.
 
@@ -747,6 +749,7 @@ def load_mask(
         mask_path: The filepath to the mask, or the mask as an array. Non-zero values are foreground.
         spatial_shape: The spatial shape of the prepared image, see `prepare_annotation_image`.
         mask_key: The key for opening the mask with `elf.io.open_file`.
+        selection: The resolved selection of the image, see `load_aligned_data`.
 
     Returns:
         The mask as a boolean array with the spatial shape, or None if `mask_path` is None.
@@ -756,7 +759,10 @@ def load_mask(
     """
     if mask_path is None:
         return None
-    mask = load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    if isinstance(mask_path, (str, os.PathLike)):
+        mask = load_aligned_data(mask_path, mask_key, selection)
+    else:
+        mask = mask_path
     try:
         mask = match_image_shape(mask, spatial_shape)
     except ValueError:
@@ -799,30 +805,14 @@ def apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarr
     return segmentation
 
 
-def _get_inputs_from_paths(paths, pattern):
-    """Get the filepaths for a filepath, a folder or a list of them. Folders are matched with the pattern."""
-    if isinstance(paths, str):
-        paths = [paths]
-
-    fpaths = []
-    for path in paths:
-        if os.path.isfile(path):  # It is just one filepath.
-            fpaths.append(path)
-        else:  # A directory: match files with the pattern, defaulting to all files if none is given.
-            hits = sorted(glob(os.path.join(path, pattern if pattern is not None else "*")))
-            fpaths.extend(p for p in hits if os.path.isfile(p))
-
-    return fpaths
-
-
 def _get_mask_paths(input_paths: List[str], mask_paths, mask_pattern: Optional[str] = None) -> List[Optional[str]]:
-    """Get one mask filepath per input, see `_get_inputs_from_paths`. The masks are paired with the inputs in order.
+    """Get one mask path per input, see `micro_sam._io.get_input_paths`. The masks are paired with the inputs in order.
 
     Returns None for each input if no mask paths are given. Raises a ValueError if the numbers do not match.
     """
     if not mask_paths:
         return [None] * len(input_paths)
-    mask_paths = _get_inputs_from_paths(mask_paths, mask_pattern)
+    mask_paths = get_input_paths(mask_paths, mask_pattern)
     if len(mask_paths) != len(input_paths):
         raise ValueError(f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match.")
     return mask_paths
@@ -1103,17 +1093,173 @@ def get_centers_and_bounding_boxes(
     return center_coordinates, bbox_coordinates
 
 
-def load_image_data(path: str, key: Optional[str] = None, lazy_loading: bool = False) -> np.ndarray:
+def load_input(
+    input_path: Union[str, os.PathLike, np.ndarray],
+    key: Optional[str] = None,
+    selection: Optional[Union[Selection, ResolvedSelection]] = None,
+    ndim: Optional[int] = None,
+    allow_time: bool = False,
+) -> Tuple[np.ndarray, int, bool, Optional[ResolvedSelection]]:
+    """Load an image and prepare it for a segmentation or annotation, see `prepare_annotation_image`.
+
+    An ome-zarr image gives its axes: the dimensionality and the channel axis are not derived from the shape.
+
+    Args:
+        input_path: The filepath to the image data, see `load_image_data`, or the image data.
+        key: The key of the image data, see `load_image_data`.
+        selection: The part of an ome-zarr image to load, see `load_image_data`.
+        ndim: The number of spatial dimensions (2 or 3). By default it is the number of space axes with more than
+            one pixel for an ome-zarr image. For any other input it is derived from the shape.
+        allow_time: Whether the data can have several time points. The dimensionality of a time series
+            is derived from the shape.
+
+    Returns:
+        The prepared image.
+        Its spatial dimensionality (2 or 3).
+        Whether it has a trailing RGB channel axis.
+        The resolved selection of an ome-zarr image, see `micro_sam._io.resolve_selection`, otherwise None.
+
+    Raises:
+        ValueError: If the selection is not valid for the input, or if the selected data is not one image or volume.
+    """
+    resolved = resolve_selection(input_path, key, selection)
+    if resolved is None:
+        if not isinstance(input_path, (str, os.PathLike)):
+            return (*prepare_annotation_image(input_path, ndim=ndim), None)
+        return (*prepare_annotation_image(load_image_data(input_path, key=key), ndim=ndim), None)
+
+    is_timeseries = resolved.time_extent > 1
+    if is_timeseries and not allow_time:
+        raise ValueError(
+            f"The selected data of '{input_path}' has {resolved.time_extent} time points. "
+            "Select one time point, for example with the selection 't=0'."
+        )
+    if resolved.n_channels > 4:
+        raise ValueError(
+            f"The selected data of '{input_path}' has {resolved.n_channels} channels. "
+            "Select one or three channels, for example with the selection 'c=0'."
+        )
+    if ndim is None and not is_timeseries:
+        ndim = resolved.ndim
+        if ndim not in (2, 3):
+            raise ValueError(
+                f"The selected data of '{input_path}' has {ndim} space axes with more than one pixel. "
+                "It must be a 2d image or a 3d volume."
+            )
+    return (*prepare_annotation_image(load_selection(resolved), ndim=ndim), resolved)
+
+
+def load_aligned_data(
+    path: Union[str, os.PathLike],
+    key: Optional[str] = None,
+    selection: Optional[ResolvedSelection] = None,
+    is_segmentation: bool = False,
+) -> np.ndarray:
+    """Load a mask or segmentation that belongs to an image.
+
+    Args:
+        path: The filepath to the mask or segmentation.
+        key: The key of the data, see `load_image_data`.
+        selection: The resolved selection of the image, see `load_input`. Data in an ome-zarr file is loaded
+            with the same selection, without the channel axis. Any other data is loaded in full:
+            it must have the shape of the selected image.
+        is_segmentation: Whether the data is a segmentation, see `load_image_data`.
+
+    Returns:
+        The mask or segmentation.
+    """
+    label_selection = None if selection is None else selection.label_selection()
+    if label_selection:
+        resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation, strict=False)
+        # The key of the image can give its scale level. The data is then loaded at this level,
+        # unless its own key gives the level or its highest resolution has the size of the image.
+        if resolved is not None and selection.scale_index is None and resolved.scale_index is not None and any(
+            resolved.size(axis) != selection.size(axis) for axis in resolved.axes if axis in selection.axes
+        ):
+            label_selection[SCALE_AXIS] = selection.scale_level
+            resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation)
+        if resolved is not None:
+            return load_selection(resolved)
+    return load_image_data(path, key=key, is_segmentation=is_segmentation)
+
+
+def load_timeseries(
+    input_path: Union[str, os.PathLike, np.ndarray],
+    key: Optional[str] = None,
+    selection: Optional[Selection] = None,
+) -> np.ndarray:
+    """Load a 2d timeseries.
+
+    Args:
+        input_path: The filepath to the timeseries, see `load_image_data`, or the timeseries.
+        key: The key of the timeseries, see `load_image_data`.
+        selection: The part of an ome-zarr image to load, see `load_image_data`. It can select a range
+            of time points. It must select one channel and one plane of an image with several of them.
+
+    Returns:
+        The timeseries with the axes (T, Y, X).
+
+    Raises:
+        ValueError: If the selection is not valid for the input, or if the data is not a 2d timeseries.
+    """
+    resolved = resolve_selection(input_path, key, selection)
+    hint = ""
+    if resolved is None:
+        is_path = isinstance(input_path, (str, os.PathLike))
+        timeseries = load_image_data(input_path, key=key) if is_path else input_path
+    else:
+        time_axes = [axis for axis, axis_type in zip(resolved.axes, resolved.axis_types) if axis_type == "time"]
+        if time_axes and time_axes[0] not in resolved.kept_axes:
+            raise ValueError(
+                f"The selection of '{input_path}' has one time point. "
+                "Select a range of time points, for example with the selection 't=0:10'."
+            )
+        timeseries = load_selection(resolved)
+        # 'load_selection' moves the channel axis to the last position.
+        axes = [axis for axis in resolved.kept_axes if axis in resolved.label_axes]
+        axes += [axis for axis in resolved.kept_axes if axis not in resolved.label_axes]
+        # The singleton axes are removed, except for the time axis.
+        timeseries = np.squeeze(timeseries, axis=tuple(
+            position for position, (axis, size) in enumerate(zip(axes, timeseries.shape))
+            if size == 1 and axis not in time_axes
+        ))
+        hint = " Select one channel and one plane, for example with the selection 'c=0' and 'z=0'."
+    if timeseries.ndim != 3:
+        raise ValueError(f"Expected a (T, Y, X) timeseries, but the data has the shape {timeseries.shape}.{hint}")
+    return timeseries
+
+
+def load_image_data(
+    path: str, key: Optional[str] = None, lazy_loading: bool = False, is_segmentation: bool = False,
+    selection: Optional[Selection] = None,
+) -> np.ndarray:
     """Helper function to load image data from file.
 
     Args:
-        path: The filepath to the image data.
-        key: The internal filepath for complex data formats like hdf5.
+        path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
+            e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
+            It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
+        key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
+            It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
+            ome-zarr file, or the single array of a zarr or n5 file is loaded.
         lazy_loading: Whether to lazyly load data. Only supported for n5 and zarr data.
+        is_segmentation: Whether the data is a segmentation. Without a key, the single label image of an ome-zarr
+            file is then loaded instead of the image, if the file has a 'labels' group.
+        selection: The part of an ome-zarr image to load, see `micro_sam._selection`. It maps the name of an axis
+            to an index, a slice or, for the channel axis, a list of indices. The entry 's' is the index of the
+            scale level. The selected data is loaded into memory, with the channel axis at the last position.
 
     Returns:
         The image data.
     """
+    if selection:
+        if lazy_loading:
+            raise ValueError("A selection loads the data into memory. It does not support lazy loading.")
+        return load_selection(resolve_selection(path, key, selection, is_segmentation=is_segmentation))
+
+    if is_container(path):
+        return load_container_data(path, key, lazy_loading=lazy_loading, is_segmentation=is_segmentation)
+
     if key is None:
         import imageio.v3 as imageio
 

@@ -1,6 +1,5 @@
 import os
 import warnings
-from glob import glob
 from typing import List, Optional, Union, Tuple
 
 import numpy as np
@@ -18,8 +17,9 @@ from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
-from ..util import prepare_annotation_image
+from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from .._io import get_image_shape, get_input_paths
 from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
 from ._batch import (
     BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
@@ -42,7 +42,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
     def __init__(
         self, *, ndim, model_type, embedding_path, tile_shape, halo,
         precompute_autoseg_state, checkpoint_path, device, prefer_decoder,
-        initial_segmentations=None, batch_size=1,
+        initial_segmentations, segmentation_key=None, batch_size=1,
     ):
         _validate_sam2_model_type(model_type, "segmentation")
         self.ndim = ndim
@@ -55,6 +55,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         self.device = device
         self.prefer_decoder = prefer_decoder
         self.initial_segmentations = initial_segmentations
+        self.segmentation_key = segmentation_key
         self.batch_size = batch_size
         self.predictor = None
         self.decoder = None
@@ -82,7 +83,9 @@ class SegmentationBatchTask(BatchAnnotatorTask):
             return imageio.imread(save_path)
         if self.initial_segmentations is not None:
             initial = self.initial_segmentations[index]
-            return initial if isinstance(initial, np.ndarray) else imageio.imread(initial)
+            if isinstance(initial, np.ndarray):
+                return initial
+            return load_image_data(initial, key=self.segmentation_key, is_segmentation=True)
         return None
 
     def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
@@ -158,6 +161,8 @@ def batch_annotator(
     model_type: str = DEFAULT_MODEL,
     embedding_path: Optional[str] = None,
     initial_segmentations: Optional[Union[List[Union[os.PathLike, str]], List[np.ndarray]]] = None,
+    key: Optional[str] = None,
+    segmentation_key: Optional[str] = None,
     tile_shape: Optional[Tuple[int, int]] = None,
     halo: Optional[Tuple[int, int]] = None,
     viewer: Optional["napari.viewer.Viewer"] = None,
@@ -182,6 +187,8 @@ def batch_annotator(
         initial_segmentations: Initial segmentations to be corrected.
             By default no initial segmentations are loaded.
             If given, the initial segmentations will be loaded into 'committed_objects'.
+        key: The key for loading the images from files, see `micro_sam.util.load_image_data`.
+        segmentation_key: The key for loading the initial segmentations from files.
         tile_shape: Shape of tiles for tiled embedding prediction. If `None`, reuse the tiling of
             already cached embeddings, else use the default tiling for images exceeding the in-plane
             size threshold, and pass smaller images to Segment Anything without tiling.
@@ -222,18 +229,18 @@ def batch_annotator(
 
     # Derive the dimensionality from the first image if not given, and load every image with it.
     if ndim is None:
-        ndim = load_batch_image(images[0])[1]
+        ndim = load_batch_image(images[0], key=key)[1]
 
     task = SegmentationBatchTask(
         ndim=ndim, model_type=model_type, embedding_path=embedding_path,
         tile_shape=tile_shape, halo=halo,
         precompute_autoseg_state=precompute_autoseg_state,
         checkpoint_path=checkpoint_path, device=device, prefer_decoder=prefer_decoder,
-        initial_segmentations=initial_segmentations, batch_size=batch_size,
+        initial_segmentations=initial_segmentations, segmentation_key=segmentation_key, batch_size=batch_size,
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_segmented, precompute_all=precompute_all,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_segmented, precompute_all=precompute_all, key=key,
     )
 
 
@@ -256,7 +263,7 @@ def image_folder_annotator(
         output_folder: The folder where the segmentation results are saved.
         ndim: The number of spatial dimensions (2 or 3). If None, auto-detected from image shape.
         pattern: The glob pattern for loading files from `input_folder`.
-            By default all files will be loaded.
+            By default all files and zarr / n5 containers will be loaded.
         initial_segmentation_folder: A folder with initial segmentation results.
             By default no initial segmentations are loaded.
         initial_segmentation_pattern: The glob pattern for loading files from `initial_segmentation_folder`.
@@ -264,16 +271,17 @@ def image_folder_annotator(
             This enables using a pre-initialized viewer.
         return_viewer: Whether to return the napari viewer to further modify it before starting the tool.
             By default, does not return the napari viewer.
-        kwargs: The keyword arguments for `micro_sam.sam_annotator.batch_annotator.batch_annotator`.
+        kwargs: The keyword arguments for `micro_sam.sam_annotator.batch_annotator.batch_annotator`,
+            e.g. `key` and `segmentation_key` for loading container files.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
     """
-    image_files = sorted(glob(os.path.join(input_folder, pattern)))
+    image_files = get_input_paths(input_folder, pattern)
     if initial_segmentation_folder is None:
         initial_segmentations = None
     else:
-        initial_segmentations = sorted(glob(os.path.join(initial_segmentation_folder, initial_segmentation_pattern)))
+        initial_segmentations = get_input_paths(initial_segmentation_folder, initial_segmentation_pattern)
 
     return batch_annotator(
         image_files, output_folder, ndim=ndim,
@@ -393,6 +401,13 @@ class BatchAnnotator(widgets._WidgetBase):
         folder_layout.addLayout(layout)
         self._pattern_label = layout.itemAt(0).widget()
 
+        # Key for container files (zarr, n5, ome-zarr, hdf5). Empty: select the image automatically.
+        self.key = ""
+        self._key_param, layout = self._add_string_param(
+            "key", self.key, tooltip=get_tooltip("batch_annotator", "key")
+        )
+        folder_layout.addLayout(layout)
+
         # The task selector shows or hides the segmentation folder. The default task uses it, so it starts visible.
         self.segmentation_folder = None
         self.segmentation_pattern = "*"
@@ -406,6 +421,12 @@ class BatchAnnotator(widgets._WidgetBase):
         )
         seg_layout.addLayout(path_layout)
         self._seg_folder_label = path_layout.itemAt(0).widget()
+        self.segmentation_key = ""
+        _, key_layout = self._add_string_param(
+            "segmentation_key", self.segmentation_key, title="segmentation key",
+            tooltip=get_tooltip("batch_annotator", "segmentation_key"),
+        )
+        seg_layout.addLayout(key_layout)
         self._seg_folder_container.setLayout(seg_layout)
         self._seg_folder_container.setVisible(True)
         self._content.layout().addWidget(self._seg_folder_container)
@@ -458,6 +479,7 @@ class BatchAnnotator(widgets._WidgetBase):
         self.task_dropdown.currentTextChanged.connect(self._on_task_changed)
         self._folder_textbox.textChanged.connect(self._update_default_tiling)
         self._pattern_param.textChanged.connect(self._update_default_tiling)
+        self._key_param.textChanged.connect(self._update_default_tiling)
         self.input_dropdown.currentTextChanged.connect(self._on_input_changed)
         self._viewer.layers.selection.events.changed.connect(self._on_layer_selection_changed)
 
@@ -562,11 +584,11 @@ class BatchAnnotator(widgets._WidgetBase):
             return
         if not self.folder:
             return
-        files = sorted(glob(os.path.join(self.folder, self.pattern or "*")))
+        files = self._image_files()
         if not files:
             return
         try:
-            shape = imageio.improps(files[0]).shape
+            shape = get_image_shape(files[0], key=self.key or None)
         except Exception:
             return
         # Drop a trailing channel axis (RGB/RGBA) for the in-plane size judgement.
@@ -611,7 +633,7 @@ class BatchAnnotator(widgets._WidgetBase):
         if self._use_layers():
             return self._validate_layers()
 
-        missing_data = self.folder is None or len(glob(os.path.join(self.folder, self.pattern or "*"))) == 0
+        missing_data = self.folder is None or len(self._image_files()) == 0
         missing_output = self.output_folder is None
         if missing_data or missing_output:
             msg = ""
@@ -623,13 +645,19 @@ class BatchAnnotator(widgets._WidgetBase):
 
         # With a segmentation folder, the number of images and segmentations must match.
         if self.task in SEGMENTATION_FOLDER_TASKS and self.segmentation_folder:
-            n_img = len(glob(os.path.join(self.folder, self.pattern or "*")))
-            n_seg = len(glob(os.path.join(self.segmentation_folder, self.segmentation_pattern)))
+            n_img = len(self._image_files())
+            n_seg = len(self._segmentation_files())
             if n_img != n_seg:
                 return widgets._generate_message(
                     "error", f"The number of images ({n_img}) and segmentations ({n_seg}) does not match."
                 )
         return False
+
+    def _image_files(self):
+        return get_input_paths(self.folder, self.pattern or "*")
+
+    def _segmentation_files(self):
+        return get_input_paths(self.segmentation_folder, self.segmentation_pattern)
 
     def _embedding_paths_for(self, images):
         # Per-item embedding zarr paths under the chosen folder (the batch classification functions
@@ -689,7 +717,8 @@ class BatchAnnotator(widgets._WidgetBase):
         if layers:
             images = [BatchLayer.from_layer(layer) for layer in layers]
         else:
-            images = sorted(glob(os.path.join(self.folder, self.pattern or "*")))
+            images = self._image_files()
+            common["key"] = self.key or None
 
         if self.task == "Segmentation" and layers:
             launched_viewer = batch_annotator(
@@ -703,6 +732,7 @@ class BatchAnnotator(widgets._WidgetBase):
                 pattern=self.pattern or "*", embedding_path=ew.embeddings_save_path,
                 initial_segmentation_folder=self.segmentation_folder or None,
                 initial_segmentation_pattern=self.segmentation_pattern,
+                segmentation_key=self.segmentation_key or None,
                 skip_segmented=bool(self.continue_annotation),
                 precompute_autoseg_state=precompute_autoseg_state, **common,
             )
@@ -724,10 +754,10 @@ class BatchAnnotator(widgets._WidgetBase):
                     from .object_classifier import batch_object_classifier
                     seg_files = None
                     if self.segmentation_folder and not layers:
-                        seg_files = sorted(glob(os.path.join(self.segmentation_folder, self.segmentation_pattern)))
+                        seg_files = self._segmentation_files()
                     launched_viewer = batch_object_classifier(
-                        images, seg_files, self.output_folder,
-                        embedding_paths=embedding_paths, ndim=ndim, **common,
+                        images, seg_files, self.output_folder, embedding_paths=embedding_paths, ndim=ndim,
+                        segmentation_key=self.segmentation_key or None, **common,
                     )
 
         # A batch function returns None when all results already exist and continuing is enabled.
