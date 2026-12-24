@@ -126,9 +126,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
                 # Allow replacing if we can't sample enough coordinates otherwise
                 replace=True if n_positive_remaining > n_coordinates else False,
             )
-            coord_list.extend([
-                [object_coordinates[0][idx], object_coordinates[1][idx]] for idx in indices
-            ])
+            coord_list.extend([[object_coordinates[0][idx], object_coordinates[1][idx]] for idx in indices])
 
         label_list.extend([1] * self.n_positive_points)
         assert len(coord_list) == len(label_list) == self.n_positive_points
@@ -142,8 +140,9 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
         # for this we do the opposite and we set the mask to the bounding box - the object mask
         # we need to dilate the object mask before doing this: we use kornia.morphology.dilation for this
         dilated_object = object_mask[None, None]
+        kernel = torch.ones(3, 3, device=object_mask.device)
         for _ in range(self.dilation_strength):
-            dilated_object = morphology.dilation(dilated_object, torch.ones(3, 3), engine="convolution")
+            dilated_object = morphology.dilation(dilated_object, kernel, engine="convolution")
         dilated_object = dilated_object.squeeze()
 
         background_mask = torch.zeros(object_mask.shape, device=object_mask.device)
@@ -163,9 +162,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
             n_coordinates, replace=False,
             size=min(self.n_negative_points, n_coordinates)  # handles the cases with insufficient bg pixels
         )
-        coord_list.extend([
-            [background_coordinates[0][idx], background_coordinates[1][idx]] for idx in indices
-        ])
+        coord_list.extend([[background_coordinates[0][idx], background_coordinates[1][idx]] for idx in indices])
         label_list.extend([0] * len(indices))
 
         return coord_list, label_list
@@ -181,9 +178,7 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
             more_neg_points = torch.where(object_mask == 0)
             indices = np.random.choice(len(more_neg_points[0]), size=needed_points, replace=False)
 
-            coord_list.extend([
-                (more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices
-            ])
+            coord_list.extend([(more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices])
             label_list.extend([0] * needed_points)
 
         assert len(coord_list) == len(label_list) == num_points
@@ -234,8 +229,8 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
         if self.get_point_prompts:
             coord_list, label_list = self._sample_points(segmentation, bbox_coordinates, center_coordinates)
             # change the axis convention of the point coordinates to match the expected coordinate order of SAM
-            coord_list = np.array(coord_list)[:, :, ::-1].copy()
-            coord_list = torch.from_numpy(coord_list)
+            coord_list = torch.tensor(coord_list)
+            coord_list = torch.flip(coord_list, dims=(-1,))
             label_list = torch.tensor(label_list)
         else:
             coord_list, label_list = None, None
@@ -282,16 +277,16 @@ class IterativePromptGenerator(PromptGeneratorBase):
 
     def _get_negative_locations_in_obj_bbox(self, true_object, custom_df=3):
         true_loc = torch.where(true_object)
-        bbox = torch.stack(
-            [torch.min(true_loc[1]), torch.min(true_loc[2]), torch.max(true_loc[1]) + 1, torch.max(true_loc[2]) + 1]
+        spatial_locs = true_loc[1:]
+        spatial_shape = true_object.shape[1:]
+        slices = tuple(
+            slice(max(int(torch.min(loc)) - custom_df, 0), min(int(torch.max(loc)) + 1 + custom_df, dim))
+            for loc, dim in zip(spatial_locs, spatial_shape)
         )
 
         # custom dilation factor to perform dilation by expanding the pixels of bbox
         bbox_mask = torch.zeros_like(true_object).squeeze(0)
-        bbox_mask[
-            max(bbox[0] - custom_df, 0): min(bbox[2] + custom_df, true_object.shape[-2]),
-            max(bbox[1] - custom_df, 0): min(bbox[3] + custom_df, true_object.shape[-1])
-        ] = 1
+        bbox_mask[slices] = 1
         bbox_mask = bbox_mask[None].to(true_object.device)
         background_mask = torch.abs(bbox_mask - true_object)
         return torch.where(background_mask)

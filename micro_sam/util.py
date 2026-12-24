@@ -7,12 +7,10 @@ from . import _triton_guard  # noqa
 import os
 import json
 import uuid
-import pooch
 import types
 import atexit
 import pickle
 import shutil
-import xxhash
 import hashlib
 import warnings
 from pathlib import Path
@@ -22,9 +20,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import z5py
 import zarr
+import pooch
+import xxhash
 import numpy as np
-import imageio.v3 as imageio
-import segment_anything.utils.amg as amg_utils
 
 from skimage.measure import regionprops
 from skimage.segmentation import find_boundaries
@@ -32,14 +30,13 @@ from skimage.segmentation import find_boundaries
 import torch
 from torchvision.ops.boxes import batched_nms
 
-from elf.io import open_file
-import elf.parallel as parallel_impl
+import segment_anything.utils.amg as amg_utils
 
 from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
-from ._io import is_container, load_container_data
+from ._io import get_input_paths, is_container, load_container_data
 
 try:
     # Avoid import warnigns from mobile_sam
@@ -106,6 +103,12 @@ class AutoSegBase(ABC):
     @abstractmethod
     def clear_state(self) -> None:
         """Clear the cached state."""
+
+
+# The tag pins the files on HuggingFace, so that they always match the registered hashes.
+MICRO_SAM_URL = "https://huggingface.co/computational-cell-analytics/micro-sam/resolve/2026.12.1"
+PATHO_SAM_URL = "https://huggingface.co/computational-cell-analytics/patho-sam/resolve/2026.12"
+MEDICO_SAM_URL = "https://huggingface.co/computational-cell-analytics/medico-sam/resolve/2026.12"
 
 
 def get_cache_directory() -> Path:
@@ -178,6 +181,46 @@ def _get_default_device():
     else:
         device = "cpu"
     return device
+
+
+def _has_nvidia_gpu() -> bool:
+    gpu_dir = "/proc/driver/nvidia/gpus"
+    if os.path.isdir(gpu_dir):
+        return len(os.listdir(gpu_dir)) > 0
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None:
+        return False
+    import subprocess
+    try:
+        result = subprocess.run([nvidia_smi, "-L"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and "GPU" in result.stdout
+
+
+def get_gpu_setup_warning() -> Optional[str]:
+    """Check if the computer has an NVIDIA GPU that PyTorch cannot use.
+
+    Package managers sometimes install a CPU-only PyTorch on computers with an NVIDIA GPU.
+    micro_sam then runs on the CPU without an error, which is much slower.
+
+    Returns:
+        A warning that explains the problem and the fix, or None if PyTorch can use the GPU or there is no NVIDIA GPU.
+    """
+    if torch.cuda.is_available() or not _has_nvidia_gpu():
+        return None
+    if torch.version.cuda is None:
+        return (
+            "This computer has an NVIDIA GPU, but the installed PyTorch is a CPU-only build, so micro_sam runs on the "
+            "CPU. To use the GPU, install micro_sam with a CUDA build of PyTorch, e.g. by adding \"pytorch=*=cuda*\" "
+            "to the conda / mamba command. See https://computational-cell-analytics.github.io/micro-sam for details."
+        )
+    return (
+        f"This computer has an NVIDIA GPU, but PyTorch (built for CUDA {torch.version.cuda}) cannot use it, so "
+        "micro_sam runs on the CPU. The NVIDIA driver may be too old for this PyTorch build. Update the driver, or "
+        "install a PyTorch build for an older CUDA version, e.g. by adding \"cuda-version=12\" to the conda / mamba "
+        "command."
+    )
 
 
 def device_type(device: Union[str, torch.device]) -> str:
@@ -308,6 +351,39 @@ def get_embedding_function(model_type: str) -> callable:
         "Finetuned models keep their backbone prefix, e.g. 'vit_b_lm' or 'hvit_t_cells'. "
         "Run 'micro_sam info' to list all available models."
     )
+
+
+def compute_embeddings_with_default_tiling(
+    predictor,
+    image: np.ndarray,
+    ndim: int,
+    model_type: str,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
+) -> ImageEmbeddings:
+    """Compute the embeddings of an image with the tiling of the annotation tools.
+
+    The headless classifier functions use this function, so that their features match those of the GUI.
+
+    Args:
+        predictor: The predictor used to compute the embeddings.
+        image: The image, prepared with `prepare_annotation_image`.
+        ndim: The number of spatial dimensions of the image.
+        model_type: The model name of `predictor`, see `get_embedding_function`.
+        tile_shape: The in-plane tile shape, see `v2.util.resolve_default_tiling`.
+        halo: The in-plane overlap of the tiles, see `v2.util.resolve_default_tiling`.
+
+    Returns:
+        The image embeddings.
+    """
+    from .v2.util import resolve_default_tiling, SUPPORTED_MODELS as sam2_backbones
+
+    tile_shape, halo = resolve_default_tiling(image.shape[:ndim], tile_shape, halo)
+    if ndim == 3 and tile_shape is not None and isinstance(model_type, str) and model_type[:6] in sam2_backbones:
+        tile_shape = (image.shape[0], *tile_shape)
+        halo = (0, *halo)
+    compute_embeddings = get_embedding_function(model_type)
+    return compute_embeddings(predictor, image, verbose=False, ndim=ndim, tile_shape=tile_shape, halo=halo)
 
 
 # TODO: refactor this once we decide which models to support.
@@ -558,9 +634,7 @@ def _create_dataset_with_data(group, name, data, chunks=None):
 
 def _create_dataset_without_data(group, name, shape, dtype, chunks):
     if isinstance(group, z5py.Group):
-        return group.create_dataset(
-            name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION
-        )
+        return group.create_dataset(name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION)
     # In-memory zarr group (only used when no save_path is given).
     zarr_major_version = int(zarr.__version__.split(".")[0])
     if zarr_major_version == 2:
@@ -572,7 +646,7 @@ def _create_dataset_without_data(group, name, shape, dtype, chunks):
     return ds
 
 
-def _compute_data_signature(input_):
+def _compute_data_signature(input_, update_progress=None):
     # Hash the input in blocks along the leading axis, so a lazy input (dask / zarr / h5py) is never
     # materialized as a whole. The digest is unchanged: it is the same byte stream, fed in parts.
     shape = tuple(getattr(input_, "shape", ()))
@@ -585,8 +659,16 @@ def _compute_data_signature(input_):
     bytes_per_slice = itemsize * int(np.prod(shape[1:], dtype="int64"))
     block = max(1, DATA_SIGNATURE_BLOCK_SIZE // max(bytes_per_slice, 1))
     for start in range(0, shape[0], block):
-        signature.update(np.asarray(input_[start:start + block]).tobytes())
+        data = np.asarray(input_[start:start + block])
+        signature.update(data.tobytes())
+        if update_progress is not None:
+            update_progress(len(data))
     return signature.hexdigest()
+
+
+def _get_model_weights_id(predictor):
+    """Identify the weights loaded by a predictor or encoder."""
+    return getattr(predictor, "_hash", None) or getattr(predictor, "checkpoint_path", None)
 
 
 # Create all metadata that is stored along with the embeddings.
@@ -603,6 +685,11 @@ def _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature
         "micro_sam_version": __version__,
         "model_hash": getattr(predictor, "_hash", None),
     }
+    # The data signature is the digest of the bytes, so it does not change with the shape or the dtype.
+    # Axes of size one are left out: an image with the shape (Y, X, 1) has the same embeddings as (Y, X).
+    if input_ is not None:
+        signature["data_shape"] = [int(size) for size in input_.shape if size != 1]
+        signature["data_dtype"] = str(input_.dtype)
     return signature
 
 
@@ -647,6 +734,82 @@ def match_image_shape(labels: np.ndarray, image_shape: Tuple[int, ...]) -> np.nd
     if np.squeeze(labels).shape != tuple(size for size in image_shape if size != 1):
         raise ValueError(f"The labels of shape {labels.shape} do not match the image of shape {image_shape}.")
     return labels.reshape(image_shape)
+
+
+def load_mask(
+    mask_path: Optional[Union[str, os.PathLike, np.ndarray]],
+    spatial_shape: Tuple[int, ...],
+    mask_key: Optional[str] = None,
+) -> Optional[np.ndarray]:
+    """Load a foreground mask for automatic segmentation and bring it to the shape of the image.
+
+    Args:
+        mask_path: The filepath to the mask, or the mask as an array. Non-zero values are foreground.
+        spatial_shape: The spatial shape of the prepared image, see `prepare_annotation_image`.
+        mask_key: The key for opening the mask with `elf.io.open_file`.
+
+    Returns:
+        The mask as a boolean array with the spatial shape, or None if `mask_path` is None.
+
+    Raises:
+        ValueError: If the shape of the mask differs from the spatial shape in more than singleton axes.
+    """
+    if mask_path is None:
+        return None
+    mask = load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    try:
+        mask = match_image_shape(mask, spatial_shape)
+    except ValueError:
+        raise ValueError(
+            f"The mask of shape {np.shape(mask)} does not match the image of shape {tuple(spatial_shape)}."
+        ) from None
+    return mask.astype(bool, copy=False)
+
+
+def get_mask_signature(mask: Optional[np.ndarray]) -> Optional[str]:
+    """The signature of a foreground mask for the embedding and prediction caches. None without a mask."""
+    return None if mask is None else _compute_data_signature(np.asarray(mask, dtype=bool))
+
+
+def get_blocks_in_mask(mask: np.ndarray, blocking, halo: Tuple[int, ...], prefix: Tuple = ()) -> List[int]:
+    """Get the ids of the blocks whose outer block, i.e. the block with its halo, contains mask foreground.
+
+    Args:
+        mask: The foreground mask.
+        blocking: The blocking, a `bioimage_cpp.utils.Blocking`. It covers the trailing axes of the mask.
+        halo: The halo of the blocks.
+        prefix: The index for the leading mask axes that the blocking does not cover,
+            for example `(z,)` for one slice of a volume or `(slice(None),)` for all slices.
+
+    Returns:
+        The sorted block ids.
+    """
+    def in_mask(block_id):
+        outer = blocking.get_block_with_halo(block_id, list(halo)).outer_block
+        bb = tuple(prefix) + tuple(slice(begin, end) for begin, end in zip(outer.begin, outer.end))
+        return bool(np.any(mask[bb]))
+
+    return [block_id for block_id in range(blocking.number_of_blocks) if in_mask(block_id)]
+
+
+def apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """Set the segmentation to zero outside of the mask, in place. The segmentation is unchanged without a mask."""
+    if mask is not None:
+        segmentation[~mask] = 0
+    return segmentation
+
+
+def _get_mask_paths(input_paths: List[str], mask_paths, mask_pattern: Optional[str] = None) -> List[Optional[str]]:
+    """Get one mask path per input, see `micro_sam._io.get_input_paths`. The masks are paired with the inputs in order.
+
+    Returns None for each input if no mask paths are given. Raises a ValueError if the numbers do not match.
+    """
+    if not mask_paths:
+        return [None] * len(input_paths)
+    mask_paths = get_input_paths(mask_paths, mask_pattern)
+    if len(mask_paths) != len(input_paths):
+        raise ValueError(f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match.")
+    return mask_paths
 
 
 def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> Tuple[np.ndarray, int, bool]:
@@ -793,6 +956,25 @@ def _progress_bar(*args, disable=False, **kwargs):
     return tqdm(*args, **kwargs)
 
 
+def _aligned_chunk(block: int, size: int, limit: int) -> int:
+    """Get the chunk length for an axis that parallel writers fill in blocks of the length `block`.
+
+    Each block must cover full chunks, so that two writers never share a chunk. The chunk is thus a divisor of
+    the block. It is also not larger than the axis: a container clips a larger chunk, and the block is then
+    no multiple of the clipped chunk. The in-plane tile shapes and block shapes are multiples of 8
+    (see `micro_sam.v2.util.check_tile_shape`), so a divisor of a suitable size exists.
+
+    Args:
+        block: The length of the blocks along the axis. It can be larger than the axis.
+        size: The length of the axis.
+        limit: The maximal chunk length.
+
+    Returns:
+        The largest divisor of the block that is not larger than the axis and the limit.
+    """
+    return max(divisor for divisor in range(1, min(block, size, limit) + 1) if block % divisor == 0)
+
+
 # Helper function for optional external progress bars.
 def handle_pbar(verbose, pbar_init, pbar_update):
     """@private"""
@@ -801,7 +983,15 @@ def handle_pbar(verbose, pbar_init, pbar_update):
     def noop(*args):
         pass
 
-    if verbose and pbar_init is None:  # we are verbose and don't have an external progress bar.
+    # External callbacks are used whenever they are given. 'verbose' only decides whether the function
+    # creates its own progress bar. A caller that passes callbacks wants the progress, and the callbacks of
+    # the annotation tools also check for a cancelled job.
+    if pbar_init is not None:
+        assert pbar_update is not None
+        pbar = None
+        pbar_close = noop
+
+    elif verbose:  # we are verbose and don't have an external progress bar.
         assert pbar_update is None  # avoid inconsistent state of callbacks
 
         # Create our own progress bar and callbacks
@@ -816,11 +1006,6 @@ def handle_pbar(verbose, pbar_init, pbar_update):
 
         def pbar_close():
             pbar.close()
-
-    elif verbose and pbar_init is not None:  # external pbar -> we don't have to do anything
-        assert pbar_update is not None
-        pbar = None
-        pbar_close = noop
 
     else:  # we are not verbose, do nothing
         pbar = None
@@ -925,14 +1110,69 @@ def load_image_data(
         return load_container_data(path, key, lazy_loading=lazy_loading, is_segmentation=is_segmentation)
 
     if key is None:
+        import imageio.v3 as imageio
+
         image_data = imageio.imread(path)
     else:
+        from elf.io import open_file
+
         with open_file(path, mode="r") as f:
             image_data = f[key]
             if not lazy_loading:
                 image_data = image_data[:]
 
     return image_data
+
+
+def object_overlaps(
+    pred_masks: Union[np.ndarray, torch.Tensor],
+    gt_masks: Union[np.ndarray, torch.Tensor],
+    valid_roi: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Count the size of each ground-truth object, of its predicted mask, and of the overlap of the two.
+
+    Interactive segmentation predicts one mask per prompted object. These counts score each mask against its own
+    object, see `save_object_overlaps`. A segmentation that merges all masks would hide a mask where it overlaps
+    with another one.
+
+    Args:
+        pred_masks: The predicted masks, one per object, with the shape (n_objects, ...).
+        gt_masks: The ground-truth masks of the same objects, with the same shape.
+        valid_roi: Optional mask of the annotated region, with the spatial shape of the masks.
+            The predicted masks are counted only inside it.
+
+    Returns:
+        The counts, with the shape (n_objects, 3): the ground-truth size, the predicted size and the overlap.
+    """
+    def _flat(masks):
+        masks = masks.detach() if isinstance(masks, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(masks))
+        return masks.reshape(masks.shape[0], -1) > 0
+
+    gt = _flat(gt_masks)
+    pred = _flat(pred_masks).to(gt.device)
+    if pred.shape != gt.shape:
+        raise ValueError(f"The predicted masks {tuple(pred.shape)} and the ground truth {tuple(gt.shape)} differ.")
+    if valid_roi is not None:
+        pred = pred & torch.from_numpy(np.ascontiguousarray(valid_roi)).reshape(1, -1).to(gt.device)
+    counts = torch.stack([gt.sum(dim=1), pred.sum(dim=1), (gt & pred).sum(dim=1)], dim=1)
+    return counts.cpu().numpy().astype("int64")
+
+
+def object_overlaps_path(prediction_path: Union[str, os.PathLike]) -> str:
+    """Return the file with the object counts of a prediction file, see `save_object_overlaps`."""
+    return f"{os.path.splitext(str(prediction_path))[0]}.objects.npy"
+
+
+def save_object_overlaps(overlaps: np.ndarray, prediction_path: Union[str, os.PathLike]) -> None:
+    """Save the object counts of a prediction, from `object_overlaps`, next to the prediction file.
+
+    The file is written under a temporary name and then renamed, so that no reader sees a partial file.
+    """
+    path = object_overlaps_path(prediction_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.npy"
+    np.save(partial_path, np.asarray(overlaps, dtype="int64").reshape(-1, 3))
+    os.replace(partial_path, path)
 
 
 def segmentation_to_one_hot(segmentation: np.ndarray, segmentation_ids: Optional[np.ndarray] = None) -> torch.Tensor:
@@ -994,8 +1234,10 @@ def get_block_shape(shape: Tuple[int]) -> Tuple[int]:
         block_shape = tuple(min(bs, sh) for bs, sh in zip((1024, 1024), shape))
     elif ndim == 3:
         block_shape = tuple(min(bs, sh) for bs, sh in zip((32, 256, 256), shape))
+    elif ndim == 4:  # A 3d timeseries, (T, Z, Y, X).
+        block_shape = tuple(min(bs, sh) for bs, sh in zip((1, 32, 256, 256), shape))
     else:
-        raise ValueError(f"Only 2 or 3 dimensional shapes are supported, got {ndim}D.")
+        raise ValueError(f"Only 2, 3 or 4 dimensional shapes are supported, got {ndim}D.")
 
     return block_shape
 
@@ -1053,13 +1295,15 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
     os.makedirs(cache_dir, exist_ok=True)
 
     # The cache directory panel.
-    console.print(
-        Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory")
-    )
+    console.print(Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory"))
 
     # SAM1 models. 'sam1_display' holds the labeled names shown in the panel (the '(v2/v3/v4)' suffixes
     # refer to the BioImageIO ModelZoo upload version, not the SAM version); 'sam1_names' holds the bare
     # names accepted by the downloader.
+    bioimageio_versions = {
+        "vit_l_lm": "v4", "vit_b_lm": "v4", "vit_t_lm": "v3",
+        "vit_l_em_organelles": "v4", "vit_b_em_organelles": "v4", "vit_t_em_organelles": "v2",
+    }
     sam1_display, sam1_names = [], []
     for model_name, model_path in models().urls.items():  # We filter out the decoder models.
         if model_name.endswith("decoder"):
@@ -1068,23 +1312,13 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
         if "https://dl.fbaipublicfiles.com/segment_anything/" in model_path:  # Valid v1 SAM models.
             sam1_display.append(model_name)
-
-        if "https://owncloud.gwdg.de/" in model_path:  # Our own hosted models (in their v1 mode quite often)
-            if model_name == "vit_t":  # MobileSAM model.
-                sam1_display.append(model_name)
-            else:
-                sam1_display.append(f"{model_name} (v1)")
-
-        # Now for our models, the BioImageIO ModelZoo upload structure is such that:
-        # '/1/files' corresponds to v2 models.
-        # '/1.1/files' corresponds to v3 models.
-        # '/1.2/files' corresponds to v4 models.
-        if "/1/files" in model_path:
-            sam1_display.append(f"{model_name} (v2)")
-        if "/1.1/files" in model_path:
-            sam1_display.append(f"{model_name} (v3)")
-        if "/1.2/files" in model_path:
-            sam1_display.append(f"{model_name} (v4)")
+        # The models hosted on BioImageIO. The URL does not encode the upload version.
+        elif model_name in bioimageio_versions:
+            sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
+        elif model_name == "vit_t":  # MobileSAM model.
+            sam1_display.append(model_name)
+        else:  # Our own hosted models (in their v1 mode quite often).
+            sam1_display.append(f"{model_name} (v1)")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)
@@ -1094,12 +1328,8 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
     # The available models panels (SAM1 and SAM2 shown separately to avoid confusing the BioImageIO
     # version suffixes above with the SAM version).
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models")
-    )
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models")
-    )
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models"))
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models"))
 
     # The system information table.
     total_memory = psutil.virtual_memory().total / (1024 ** 3)
@@ -1153,6 +1383,9 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
         device_lines.append(f"[bold]Device count:[/bold] {torch.xpu.device_count()}")
     else:
         device_lines.append("[bold]Backend:[/bold] CPU (no GPU acceleration detected)")
+        gpu_warning = get_gpu_setup_warning()
+        if gpu_warning is not None:
+            device_lines.append(f"[bold red]Warning:[/bold red] {gpu_warning}")
     console.print(Panel("\n".join(device_lines), title="Accelerator Information"))
 
     # The section allowing to download models.
@@ -1269,15 +1502,9 @@ def _calculate_iomin_between_pred_masks(masks, boxes, eps=1e-6):
 
 
 def _batched_mask_nms(masks, boxes, scores, nms_thresh, intersection_over_min):
-    boxes = (
-        boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)
-    ).cpu()
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
-    masks = (
-        masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)
-    ).cpu()
+    boxes = (boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
+    masks = (masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)).cpu()
 
     if intersection_over_min:
         iou_matrix = _calculate_iomin_between_pred_masks(masks, boxes)
@@ -1372,9 +1599,7 @@ def _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersectio
 
 
 def _batched_tiled_mask_nms(masks, boxes, global_boxes, scores, nms_thresh, intersection_over_min):
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
 
     iou_matrix = _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersection_over_min)
     sorted_indices = torch.argsort(scores, descending=True)
@@ -1439,6 +1664,8 @@ def mask_data_to_segmentation(
     Returns:
         The instance segmentation.
     """
+    import elf.parallel as parallel_impl
+
     masks = sorted(masks, key=(lambda x: x["area"]), reverse=True)
     if shape is None:
         shape = next(iter(masks))["segmentation"].shape
@@ -1541,15 +1768,13 @@ def apply_nms(
         data["global_boxes"] = torch.tensor(np.array([pred["global_bbox"] for pred in predictions]))
 
     if min_size > 0:
-        keep_by_size = torch.tensor(
-            [i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long,
-        )
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]
 
     if max_size is not None:
-        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size])
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]

@@ -16,17 +16,18 @@ def registry_states():
 
     model_path, _, decoder_path = _download_finetuned_sam2_model(MODEL_TYPE)
     model_state = load_checkpoint(model_path)["model"]
-    decoder_state = load_checkpoint(decoder_path)
-    decoder_state = decoder_state.get("model_state", decoder_state)
-    return model_path, decoder_path, model_state, decoder_state
+    return model_path, decoder_path, model_state, load_checkpoint(decoder_path)
 
 
 @pytest.fixture(scope="module")
 def checkpoints(registry_states, tmp_path_factory):
     """Write the registry weights in each checkpoint format that a training can start from."""
-    model_path, decoder_path, model_state, decoder_state = registry_states
+    model_path, decoder_path, model_state, decoder = registry_states
     folder = tmp_path_factory.mktemp("checkpoints")
-    decoder_only = {k: v for k, v in decoder_state.items() if not k.startswith("encoder.")}
+    encoder_state = {
+        "encoder.inner." + k[len("image_encoder."):]: v
+        for k, v in model_state.items() if k.startswith("image_encoder.")
+    }
 
     paths = {"model_file": model_path}
     contents = {
@@ -35,8 +36,8 @@ def checkpoints(registry_states, tmp_path_factory):
         "ddp": {"model_state": {"module." + k: v for k, v in model_state.items()}},
         "compiled": {"model_state": {"_orig_mod." + k: v for k, v in model_state.items()}},
         # The 'best.pt' of joint training and of automatic training.
-        "joint": {"model_state": model_state, "decoder_state": decoder_only},
-        "automatic": {"model_state": decoder_state},
+        "joint": {"model_state": model_state, **decoder},
+        "automatic": {"model_state": {**encoder_state, **decoder["decoder_state"]}, **decoder},
     }
     for name, content in contents.items():
         paths[name] = os.path.join(folder, f"{name}.pt")
@@ -47,11 +48,6 @@ def checkpoints(registry_states, tmp_path_factory):
     shutil.copy(model_path, paths["pair"])
     shutil.copy(decoder_path, os.path.join(folder, "my_model_decoder.pt"))
     return paths
-
-
-def _decoder_settings(decoder_state):
-    output_channels, initial_features = decoder_state["out_conv.weight"].shape[:2]
-    return int(output_channels), int(initial_features)
 
 
 def _assert_same(state, expected, prefix_map=("", "")):
@@ -68,7 +64,7 @@ def test_interactive_training_starts_from_checkpoint(checkpoints, registry_state
     from micro_sam.v2.training.util import get_sam2_train_model
 
     # The backbone comes from the checkpoint, not from the model type.
-    model = get_sam2_train_model(model_type="hvit_b", device="cpu", checkpoint_path=checkpoints[name])
+    model = get_sam2_train_model(model_type="hvit_s", device="cpu", checkpoint_path=checkpoints[name])
     _assert_same(model.state_dict(), registry_states[2])
 
 
@@ -105,38 +101,31 @@ def test_interactive_training_starts_from_peft_checkpoint(tmp_path):
     [("joint", True), ("automatic", True), ("pair", True), ("ddp", False), ("interactive", False)],
 )
 def test_automatic_training_starts_from_checkpoint(checkpoints, registry_states, name, has_decoder):
-    from micro_sam.v2.training.training import _build_unisam2_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
 
-    _, _, model_state, decoder_state = registry_states
-    output_channels, initial_features = _decoder_settings(decoder_state)
-    model = _build_unisam2_model(
-        "hvit_t", "cpu", output_channels=output_channels, initial_features=initial_features,
-        checkpoint_path=checkpoints[name],
-    )
-    state = model.state_dict()
-    _assert_same(state, model_state, prefix_map=("image_encoder.", "encoder.inner."))
+    _, _, model_state, decoder = registry_states
+    sam2_model = _get_start_sam2_model("hvit_t", "cpu", checkpoints[name])
+    model = _build_hiera_u_model(sam2_model, checkpoints[name])
+    _assert_same(model.state_dict(), model_state, prefix_map=("image_encoder.", "encoder.inner."))
 
-    decoder_only = {k: v for k, v in decoder_state.items() if not k.startswith("encoder.")}
     if has_decoder:
-        _assert_same(state, decoder_only)
+        _assert_same(model.state_dict(), decoder["decoder_state"])
     else:  # Without a decoder in the checkpoint, the decoder starts from random weights.
-        assert not torch.equal(state["out_conv.weight"], decoder_only["out_conv.weight"])
+        key = "decoder.out_conv.weight"
+        assert not torch.equal(model.state_dict()[key], decoder["decoder_state"][key])
 
 
 @pytest.mark.slow
 def test_semantic_training_starts_from_checkpoint(checkpoints, registry_states):
-    from micro_sam.v2.training.training import _build_semantic_sam2_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
 
-    _, _, model_state, decoder_state = registry_states
-    _, initial_features = _decoder_settings(decoder_state)
-    model = _build_semantic_sam2_model(
-        "hvit_t", "cpu", num_classes=3, initial_features=initial_features, checkpoint_path=checkpoints["joint"],
-    )
-    state = model.state_dict()
+    _, _, model_state, decoder = registry_states
+    sam2_model = _get_start_sam2_model("hvit_t", "cpu", checkpoints["joint"])
+    state = _build_hiera_u_model(sam2_model, checkpoints["joint"], num_classes=3).state_dict()
     _assert_same(state, model_state, prefix_map=("image_encoder.", "encoder.inner."))
     # The decoder comes from the checkpoint. The output head for the classes is new.
-    _assert_same(state, {k: v for k, v in decoder_state.items() if not k.startswith(("encoder.", "out_conv."))})
-    assert state["out_conv.weight"].shape[0] == 3
+    _assert_same(state, {k: v for k, v in decoder["decoder_state"].items() if not k.startswith("decoder.out_conv.")})
+    assert state["decoder.out_conv.weight"].shape[0] == 3
 
 
 def test_strip_wrapper_prefixes():

@@ -1,35 +1,43 @@
 import os
+import warnings
 from typing import List, Optional, Union, Tuple
 
 import numpy as np
 import imageio.v3 as imageio
-
-import torch
 
 import napari
 
 from qtpy import QtWidgets
 from qtpy.QtCore import QTimer
 
+import torch
+
 from .annotator import Annotator
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
+from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from ._batch import BatchAnnotatorTask, load_batch_image, run_batch
-from .._io import get_image_shape, get_input_name, get_input_paths
-from ..util import load_image_data
+from .._io import get_image_shape, get_input_paths
 from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
+from ._batch import (
+    BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
+)
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
+# The inputs of the unified batch annotator.
+INPUTS = ["Folder", "Selected Layers"]
+# The tasks that load one segmentation per image from the segmentation folder.
+SEGMENTATION_FOLDER_TASKS = ["Segmentation", "Object Classification"]
 
 
 class SegmentationBatchTask(BatchAnnotatorTask):
     """Batch task for 2d/3d interactive segmentation."""
 
     empty_item_message = "Nothing is segmented yet. Do you wish to continue to the next image?"
+    supports_previous = True
 
     def __init__(
         self, *, ndim, model_type, embedding_path, tile_shape, halo,
@@ -55,7 +63,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
             return f"seg_{index:05}.tif"
-        return get_input_name(entry) + ".tif"
+        return get_entry_name(entry) + ".tif"
 
     def precompute(self, images):
         # The tool computes embeddings lazily per item in start and advance (via 'initialize_predictor',
@@ -66,9 +74,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         os.makedirs(self.embedding_path, exist_ok=True)
         if self.have_inputs_as_arrays:
             return [os.path.join(self.embedding_path, f"embedding_{i:05}.zarr") for i in range(len(images))]
-        return [
-            os.path.join(self.embedding_path, get_input_name(p) + ".zarr") for p in images
-        ]
+        return [os.path.join(self.embedding_path, get_entry_name(entry) + ".zarr") for entry in images]
 
     def _resolve_initial_result(self, entry, index):
         # Load an existing saved result if present, otherwise an initial segmentation if provided.
@@ -82,7 +88,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
             return load_image_data(initial, key=self.segmentation_key, is_segmentation=True)
         return None
 
-    def _init_predictor(self, viewer, image, embedding_path):
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Only the first item loads the model and its decoder. The later items reuse them.
         if self.predictor is not None:
@@ -98,20 +104,19 @@ class SegmentationBatchTask(BatchAnnotatorTask):
             ndim=self.ndim,
             precompute_autoseg_state=self.precompute_autoseg_state,
             checkpoint_path=self.checkpoint_path, batch_size=self.batch_size,
-            device=self.device, use_cli=True, **kwargs,
+            device=self.device, use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         # Capture the loaded model so subsequent items reuse it instead of reloading.
         self.predictor, self.decoder = state.predictor, state.decoder
-        # Establish the scale for this image (matching the segmentation annotator) so the layers do not
-        # inherit a stale 'image_scale' of a different dimensionality from a previous image / session.
-        state.image_scale = tuple(viewer.layers["image"].scale)
         return tile_shape, halo
 
     def start(self, viewer, entry, image, embedding_path, index):
-        viewer.add_image(image, name="image", rgb=image.ndim > self.ndim)
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path)
+        self._add_image_layer(viewer, image)
+        tile_shape, halo = self.prepare(image, embedding_path)
+        self._set_image_scale(entry)
 
-        annotator = Annotator(viewer, ndim=self.ndim, reset_state=False)
+        annotator = Annotator(viewer, ndim=self.ndim, reset_state=False, image_layer=self.image_layer)
+        annotator._embedding_widget.fix_image_layer(self.image_layer)
         annotator._update_image(segmentation_result=self._resolve_initial_result(entry, index))
 
         state = AnnotatorState()
@@ -124,12 +129,14 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         )
         return annotator
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index):
+    def advance(self, viewer, annotator, entry, image, index, prepared):
+        tile_shape, halo = prepared
         # Clear the committed segmentation first to avoid laggy removal of the previous result.
         viewer.layers["committed_objects"].data = np.zeros_like(viewer.layers["committed_objects"].data)
         segmentation_result = self._resolve_initial_result(entry, index)
-        viewer.layers["image"].data = image
-        tile_shape, halo = self._init_predictor(viewer, image, embedding_path)
+        self.image_layer.rgb = image.ndim > self.ndim
+        self.image_layer.data = image
+        self._set_image_scale(entry)
         _sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
         annotator._update_image(segmentation_result=segmentation_result)
 
@@ -138,7 +145,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
 
     def save_item(self, viewer, entry, index):
         save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-        imageio.imwrite(save_path, viewer.layers["committed_objects"].data, compression="zlib")
+        write_label_image(save_path, viewer.layers["committed_objects"].data)
 
 
 def batch_annotator(
@@ -292,6 +299,14 @@ def _hide_layout_widgets(item):
         _hide_layout_widgets(layout.itemAt(i))
 
 
+def _get_entry_ndim(entry, ndim):
+    """Get the spatial dimensionality of a `BatchLayer` from its shape. This does not load the data."""
+    image = np.broadcast_to(np.zeros(1, dtype="uint8"), entry.data.shape)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return prepare_annotation_image(image, ndim=ndim)[1]
+
+
 class BatchAnnotator(widgets._WidgetBase):
     def __init__(self, viewer: napari.Viewer, parent=None):
         super().__init__(parent=parent)
@@ -338,13 +353,35 @@ class BatchAnnotator(widgets._WidgetBase):
             self._rebuild_embedding_widget()
 
     def _create_options(self):
+        self.input = "Folder"
+        self.input_dropdown, layout = self._add_choice_param(
+            "input", self.input, INPUTS, title="Input", tooltip=get_tooltip("batch_annotator", "input"),
+        )
+        # The dropdown takes the extra width of the row.
+        size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
+        self.input_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
+        self._content.layout().addLayout(layout)
+
+        # The input selector shows either this summary of the selected layers or the folder options.
+        self._layers_label = QtWidgets.QLabel()
+        self._layers_label.setToolTip(get_tooltip("batch_annotator", "layers"))
+        self._layers_label.setWordWrap(True)
+        self._layers_label.setVisible(False)
+        self._content.layout().addWidget(self._layers_label)
+
+        self._folder_container = QtWidgets.QWidget()
+        folder_layout = QtWidgets.QVBoxLayout()
+        folder_layout.setContentsMargins(0, 0, 0, 0)
+        self._folder_container.setLayout(folder_layout)
+        self._content.layout().addWidget(self._folder_container)
+
         self.folder = None
         self._folder_textbox, layout = self._add_path_param(
             "folder", self.folder, "directory",
             title="Input Folder", placeholder="Folder with images ...",
             tooltip=get_tooltip("batch_annotator", "folder")
         )
-        self._content.layout().addLayout(layout)
+        folder_layout.addLayout(layout)
         self._folder_label = layout.itemAt(0).widget()
 
         # File pattern qualifying the input folder: which files form the batch.
@@ -352,7 +389,7 @@ class BatchAnnotator(widgets._WidgetBase):
         self._pattern_param, layout = self._add_string_param(
             "pattern", self.pattern, tooltip=get_tooltip("batch_annotator", "pattern")
         )
-        self._content.layout().addLayout(layout)
+        folder_layout.addLayout(layout)
         self._pattern_label = layout.itemAt(0).widget()
 
         # Key for container files (zarr, n5, ome-zarr, hdf5). Empty: select the image automatically.
@@ -360,10 +397,9 @@ class BatchAnnotator(widgets._WidgetBase):
         self._key_param, layout = self._add_string_param(
             "key", self.key, tooltip=get_tooltip("batch_annotator", "key")
         )
-        self._content.layout().addLayout(layout)
-        self._key_label = layout.itemAt(0).widget()
+        folder_layout.addLayout(layout)
 
-        # Segmentation folder (object classification only), toggled by the task selector.
+        # The task selector shows or hides the segmentation folder. The default task uses it, so it starts visible.
         self.segmentation_folder = None
         self.segmentation_pattern = "*"
         self._seg_folder_container = QtWidgets.QWidget()
@@ -382,9 +418,8 @@ class BatchAnnotator(widgets._WidgetBase):
             tooltip=get_tooltip("batch_annotator", "segmentation_key"),
         )
         seg_layout.addLayout(key_layout)
-        self._seg_key_label = key_layout.itemAt(0).widget()
         self._seg_folder_container.setLayout(seg_layout)
-        self._seg_folder_container.setVisible(False)
+        self._seg_folder_container.setVisible(True)
         self._content.layout().addWidget(self._seg_folder_container)
 
         self.output_folder = None
@@ -414,11 +449,8 @@ class BatchAnnotator(widgets._WidgetBase):
 
         self.task = "Segmentation"
         self.task_dropdown, task_layout = self._add_choice_param(
-            "task", self.task, TASKS, title="Task:", tooltip=get_tooltip("batch_annotator", "task"),
+            "task", self.task, TASKS, title="Task", tooltip=get_tooltip("batch_annotator", "task"),
         )
-        # Let the dropdown absorb the row's extra width so the 'Task:' label hugs it (otherwise the
-        # label expands and leaves a gap between the text and the dropdown).
-        size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
         self.task_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         self._content.layout().addLayout(task_layout)
         self._task_label = task_layout.itemAt(0).widget()
@@ -439,6 +471,8 @@ class BatchAnnotator(widgets._WidgetBase):
         self._folder_textbox.textChanged.connect(self._update_default_tiling)
         self._pattern_param.textChanged.connect(self._update_default_tiling)
         self._key_param.textChanged.connect(self._update_default_tiling)
+        self.input_dropdown.currentTextChanged.connect(self._on_input_changed)
+        self._viewer.layers.selection.events.changed.connect(self._on_layer_selection_changed)
 
     def _build_embedding_widget(self):
         # The classifier tasks use the classification embedding widget. Its 'Advanced Models' selector also
@@ -474,27 +508,56 @@ class BatchAnnotator(widgets._WidgetBase):
 
         # Relocate the model-family dropdown into the model row (above Task), then hide the now-empty
         # image / model row at the top of the embedding widget.
-        self._model_label = QtWidgets.QLabel("Model:")
+        self._model_label = QtWidgets.QLabel("Model")
         self._relocated_model_dropdown = self._embedding_widget.model_family_dropdown
-        # Expanding so the 'Model:' label hugs the dropdown (matching the Task field).
+        # The dropdown takes the extra width of the row, as in the Task row.
         size_policy = getattr(QtWidgets.QSizePolicy, "Policy", QtWidgets.QSizePolicy)
         self._relocated_model_dropdown.setSizePolicy(size_policy.Expanding, size_policy.Fixed)
         self._model_row.addWidget(self._model_label)
         self._model_row.addWidget(self._relocated_model_dropdown)
         _hide_layout_widgets(self._embedding_widget.layout().itemAt(0))
 
-        # Uniform label widths so the input / segmentation / output / pattern fields and the model /
-        # task dropdowns all start at the same x and span the same width.
-        self._align_widths([
-            self._folder_label, self._pattern_label, self._key_label, self._seg_folder_label, self._seg_key_label,
-            self._output_label, self._task_label, self._model_label,
-        ])
+        # One label column for the launcher rows and the embedded embedding settings.
+        widgets._make_panel(self._content)
 
         self._update_default_tiling()
 
+    def _use_layers(self):
+        return self.input == "Selected Layers"
+
+    def _get_selected_layers(self):
+        # The selection has no order, so use the order of the layer list.
+        selection = self._viewer.layers.selection
+        return [layer for layer in self._viewer.layers if isinstance(layer, napari.layers.Image) and layer in selection]
+
+    def _update_segmentation_folder_visibility(self):
+        # The tool cannot match the layers to the segmentations in a folder.
+        self._seg_folder_container.setVisible(self.task in SEGMENTATION_FOLDER_TASKS and not self._use_layers())
+
+    def _on_input_changed(self, *args):
+        self.input = self.input_dropdown.currentText()
+        self._folder_container.setVisible(not self._use_layers())
+        self._layers_label.setVisible(self._use_layers())
+        self._update_segmentation_folder_visibility()
+        self._on_layer_selection_changed()
+
+    def _on_layer_selection_changed(self, *args):
+        # The viewer still sends events after the user closes the launcher. Then Qt raises a RuntimeError.
+        try:
+            if not self._use_layers():
+                return
+            n_layers = len(self._get_selected_layers())
+            self._layers_label.setText(
+                f"{n_layers} image layer{'s' if n_layers > 1 else ''} selected." if n_layers
+                else "Select the images in the layer list."
+            )
+            self._update_default_tiling()
+        except RuntimeError:
+            return
+
     def _on_task_changed(self, *args):
         self.task = self.task_dropdown.currentText()
-        self._seg_folder_container.setVisible(self.task == "Object Classification")
+        self._update_segmentation_folder_visibility()
         self.continue_annotation_checkbox.setVisible(self.task == "Segmentation")
         self._rebuild_embedding_widget()
 
@@ -502,7 +565,15 @@ class BatchAnnotator(widgets._WidgetBase):
         # Judge default tiling from the first image in the batch, mirroring the embedding widget's
         # per-image auto-tiling (which keys off a selected layer that the launcher does not have).
         ew = self._embedding_widget
-        if ew is None or not self.folder:
+        if ew is None:
+            return
+        if self._use_layers():
+            layers = self._get_selected_layers()
+            if layers:
+                shape = BatchLayer.from_layer(layers[0]).data.shape
+                ew._apply_default_tiling_for_shape(shape[:-1] if layers[0].rgb else shape)
+            return
+        if not self.folder:
             return
         files = self._image_files()
         if not files:
@@ -515,7 +586,44 @@ class BatchAnnotator(widgets._WidgetBase):
         spatial = shape[:-1] if (len(shape) >= 3 and shape[-1] in (3, 4)) else shape
         ew._apply_default_tiling_for_shape(spatial)
 
+    def _validate_layers(self):
+        layers = self._get_selected_layers()
+        msg = ""
+        if not layers:
+            msg += "No image layer is selected. Select the images in the layer list. "
+        if self.output_folder is None:
+            msg += "The output folder is missing."
+        if msg:
+            return widgets._generate_message("error", msg)
+
+        # The result files use the names of the layers. Some file systems ignore the case.
+        entries = [BatchLayer.from_layer(layer) for layer in layers]
+        names = [entry.name.lower() for entry in entries]
+        duplicates = [layer.name for layer, name in zip(layers, names) if names.count(name) > 1]
+        if duplicates:
+            return widgets._generate_message(
+                "error", f"The layers {', '.join(duplicates)} have the same result file. Rename these layers."
+            )
+
+        # A batch uses one dimensionality for all images.
+        ndim = 3 if self.task == "Tracking" else self._embedding_widget._ndim_override()
+        ndims = {}
+        for layer, entry in zip(layers, entries):
+            try:
+                ndims[layer.name] = _get_entry_ndim(entry, ndim)
+            except ValueError as e:
+                return widgets._generate_message("error", f"The layer '{layer.name}' is not supported. {e}")
+        if len(set(ndims.values())) > 1:
+            description = ", ".join(f"{name} ({value}d)" for name, value in ndims.items())
+            return widgets._generate_message(
+                "error", f"The layers have different dimensions: {description}. Select only 2d or only 3d images."
+            )
+        return False
+
     def _validate_inputs(self):
+        if self._use_layers():
+            return self._validate_layers()
+
         missing_data = self.folder is None or len(self._image_files()) == 0
         missing_output = self.output_folder is None
         if missing_data or missing_output:
@@ -526,8 +634,8 @@ class BatchAnnotator(widgets._WidgetBase):
                 msg += "The output folder is missing."
             return widgets._generate_message("error", msg)
 
-        # For object classification with provided segmentations, the counts must match.
-        if self.task == "Object Classification" and self.segmentation_folder:
+        # With a segmentation folder, the number of images and segmentations must match.
+        if self.task in SEGMENTATION_FOLDER_TASKS and self.segmentation_folder:
             n_img = len(self._image_files())
             n_seg = len(self._segmentation_files())
             if n_img != n_seg:
@@ -542,16 +650,14 @@ class BatchAnnotator(widgets._WidgetBase):
     def _segmentation_files(self):
         return get_input_paths(self.segmentation_folder, self.segmentation_pattern)
 
-    def _embedding_paths_for(self, image_files):
+    def _embedding_paths_for(self, images):
         # Per-item embedding zarr paths under the chosen folder (the batch classification functions
         # take an explicit list); 'None' when no embedding folder is set.
         save_path = self._embedding_widget.embeddings_save_path
         if not save_path:
             return None
         os.makedirs(save_path, exist_ok=True)
-        return [
-            os.path.join(save_path, get_input_name(f) + ".zarr") for f in image_files
-        ]
+        return [os.path.join(save_path, get_entry_name(entry) + ".zarr") for entry in images]
 
     def __call__(self, skip_validate=False):
         ew = self._embedding_widget
@@ -574,35 +680,48 @@ class BatchAnnotator(widgets._WidgetBase):
             viewer=self._viewer, return_viewer=True,
         )
 
-        if self.task == "Segmentation":
+        layers = self._get_selected_layers() if self._use_layers() else []
+        if layers:
+            images = [BatchLayer.from_layer(layer) for layer in layers]
+        else:
+            images = self._image_files()
+            common["key"] = self.key or None
+
+        if self.task == "Segmentation" and layers:
+            launched_viewer = batch_annotator(
+                images, self.output_folder, ndim=ndim, embedding_path=ew.embeddings_save_path,
+                skip_segmented=bool(self.continue_annotation), **common,
+            )
+        elif self.task == "Segmentation":
             launched_viewer = image_folder_annotator(
                 input_folder=self.folder, output_folder=self.output_folder, ndim=ndim,
                 pattern=self.pattern or "*", embedding_path=ew.embeddings_save_path,
-                skip_segmented=bool(self.continue_annotation), key=self.key or None, **common,
+                initial_segmentation_folder=self.segmentation_folder or None,
+                initial_segmentation_pattern=self.segmentation_pattern,
+                segmentation_key=self.segmentation_key or None,
+                skip_segmented=bool(self.continue_annotation), **common,
             )
         else:
-            image_files = self._image_files()
-            common["key"] = self.key or None
             if self.task == "Tracking":
                 from .annotator_tracking import batch_tracking_annotator
                 launched_viewer = batch_tracking_annotator(
-                    image_files, self.output_folder, embedding_path=ew.embeddings_save_path, **common,
+                    images, self.output_folder, embedding_path=ew.embeddings_save_path, **common,
                 )
             else:
-                embedding_paths = self._embedding_paths_for(image_files)
+                embedding_paths = self._embedding_paths_for(images)
                 if self.task == "Pixel Classification":
                     from .pixel_classifier import batch_pixel_classifier
                     launched_viewer = batch_pixel_classifier(
-                        image_files, self.output_folder, embedding_paths=embedding_paths, ndim=ndim, **common,
+                        images, self.output_folder, embedding_paths=embedding_paths, ndim=ndim, **common,
                     )
                 else:
                     # Object Classification: load the per-image segmentations if a folder is given.
                     from .object_classifier import batch_object_classifier
                     seg_files = None
-                    if self.segmentation_folder:
+                    if self.segmentation_folder and not layers:
                         seg_files = self._segmentation_files()
                     launched_viewer = batch_object_classifier(
-                        image_files, seg_files, self.output_folder, embedding_paths=embedding_paths, ndim=ndim,
+                        images, seg_files, self.output_folder, embedding_paths=embedding_paths, ndim=ndim,
                         segmentation_key=self.segmentation_key or None, **common,
                     )
 
@@ -619,6 +738,10 @@ class BatchAnnotator(widgets._WidgetBase):
                 message += "Choose a different output folder to start another batch."
             widgets._generate_message("info", message)
             return
+
+        # The batch shows the images in its own layer, so hide the selected layers.
+        for layer in layers:
+            layer.visible = False
 
         # The console has done its job (task + settings are locked in for this session); remove it so
         # the annotator has the screen to itself.

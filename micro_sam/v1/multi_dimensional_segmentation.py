@@ -3,6 +3,7 @@
 
 import os
 import warnings
+import importlib
 from pathlib import Path
 import multiprocessing as mp
 from concurrent import futures
@@ -30,10 +31,9 @@ from segment_anything.predictor import SamPredictor
 
 import torch
 
-import elf.segmentation as seg_utils
-import elf.tracking.tracking_utils as track_utils
 from elf.tracking.motile_tracking import recolor_segmentation
 
+from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition
 from bioimage_cpp.graph import UndirectedGraph
 from bioimage_cpp.utils import segmentation_overlap
 from bioimage_cpp.segmentation import label, relabel_sequential
@@ -251,7 +251,9 @@ def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
         # Closing does not work for the first and last gap slices
         if z < gap_closing or z >= (n_slices - gap_closing):
             seg_z, _, _ = relabel_sequential(seg_z, offset=offset)
-            offset = int(seg_z.max()) + 1
+            max_z = seg_z.max()
+            if max_z > 0:
+                offset = int(max_z) + 1
             return seg_z, offset
 
         # Apply connected components to the closed segmentation.
@@ -311,10 +313,26 @@ def _filter_z_extent(segmentation, min_z_extent):
     return segmentation
 
 
+def _overlap_edges(slice_segmentation):
+    """Compute the overlap between the objects of adjacent slices.
+
+    Returns:
+        The pairs of object ids (lower slice, upper slice), uint64 array of shape (n, 2).
+        The fraction of each lower object that the upper object covers.
+    """
+    uv_ids, overlaps = [], []
+    for z in range(slice_segmentation.shape[0] - 1):
+        table = segmentation_overlap(slice_segmentation[z], slice_segmentation[z + 1]).overlap_table(normalize_by="a")
+        table = table[(table["label_a"] != 0) & (table["label_b"] != 0)]
+        uv_ids.append(np.stack([table["label_a"], table["label_b"]], axis=1))
+        overlaps.append(table["fraction"])
+    if not uv_ids:
+        return np.zeros((0, 2), dtype="uint64"), np.zeros(0, dtype="float64")
+    return np.concatenate(uv_ids).astype("uint64"), np.concatenate(overlaps)
+
+
 def merge_instance_segmentation_3d(
     slice_segmentation: np.ndarray,
-    beta: float = 0.5,
-    with_background: bool = True,
     gap_closing: Optional[int] = None,
     min_z_extent: Optional[int] = None,
     verbose: bool = True,
@@ -324,15 +342,11 @@ def merge_instance_segmentation_3d(
     """Merge stacked 2d instance segmentations into a consistent 3d segmentation.
 
     Solves a multicut problem based on the overlap of objects to merge across z.
+    Label 0 is the background. It is not merged with an object.
 
     Args:
         slice_segmentation: The stacked segmentation across the slices.
             We assume that the segmentation is labeled consecutive across z.
-        beta: The bias term for the multicut. Higher values lead to a larger
-            degree of over-segmentation and vice versa. by default, set to '0.5'.
-        with_background: Whether this is a segmentation problem with background.
-            In that case all edges connecting to the background are set to be repulsive.
-            By default, set to 'True'.
         gap_closing: If given, gaps in the segmentation are closed with a binary closing
             operation. The value is used to determine the number of iterations for the closing.
         min_z_extent: Require a minimal extent in z for the segmented objects.
@@ -355,24 +369,17 @@ def merge_instance_segmentation_3d(
         pbar_init(1, "Merge segmentation")
 
     # Extract the overlap between slices.
-    edges = track_utils.compute_edges_from_overlap(slice_segmentation, verbose=False)
-    if len(edges) == 0:  # Nothing to merge.
+    uv_ids, overlaps = _overlap_edges(slice_segmentation)
+    if len(uv_ids) == 0:  # Nothing to merge.
         return slice_segmentation
-
-    uv_ids = np.array([[edge["source"], edge["target"]] for edge in edges], dtype=np.uint64)
-    overlaps = np.array([edge["score"] for edge in edges])
 
     n_nodes = int(slice_segmentation.max() + 1)
     graph = UndirectedGraph(n_nodes)
     graph.insert_edges(uv_ids)
 
-    costs = seg_utils.multicut.compute_edge_costs(overlaps)
-    # Set background weights to be maximally repulsive.
-    if with_background:
-        bg_edges = (uv_ids == 0).any(axis=1)
-        costs[bg_edges] = -8.0
-
-    node_labels = seg_utils.multicut.multicut_decomposition(graph, 1.0 - costs, beta=beta)
+    # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
+    costs = compute_edge_costs(overlaps)
+    node_labels = multicut_decomposition(graph, 1.0 - costs)
 
     segmentation = node_labels[slice_segmentation]
     if min_z_extent is not None and min_z_extent > 0:
@@ -385,7 +392,7 @@ def merge_instance_segmentation_3d(
 
 
 def _segment_slices(
-    data, predictor, segmentor, embedding_path, verbose, tile_shape, halo, batch_size=1, **kwargs
+    data, predictor, segmentor, embedding_path, verbose, tile_shape, halo, batch_size=1, mask=None, **kwargs
 ):
     assert data.ndim == 3
 
@@ -398,14 +405,18 @@ def _segment_slices(
         halo=halo,
         verbose=verbose,
         batch_size=batch_size,
+        mask=mask,
     )
 
     offset = 0
     segmentation = np.zeros(data.shape, dtype="uint32")
 
     for i in util._progress_bar(range(segmentation.shape[0]), desc="Segment slices", disable=not verbose):
+        if mask is not None and not mask[i].any():
+            continue
         segmentor.initialize(data[i], image_embeddings=image_embeddings, verbose=False, i=i)
         seg = segmentor.generate(**kwargs)
+        seg = util.apply_mask(seg, None if mask is None else mask[i])
 
         # Set offset for instance per slice.
         max_z = int(seg.max())
@@ -423,7 +434,6 @@ def automatic_3d_segmentation(
     predictor: SamPredictor,
     segmentor: AutoSegBase,
     embedding_path: Optional[Union[str, os.PathLike]] = None,
-    with_background: bool = True,
     gap_closing: Optional[int] = None,
     min_z_extent: Optional[int] = None,
     tile_shape: Optional[Tuple[int, int]] = None,
@@ -431,6 +441,7 @@ def automatic_3d_segmentation(
     verbose: bool = True,
     return_embeddings: bool = False,
     batch_size: int = 1,
+    mask: Optional[np.ndarray] = None,
     **kwargs,
 ) -> np.ndarray:
     """Automatically segment objects in a volume.
@@ -443,7 +454,6 @@ def automatic_3d_segmentation(
         predictor: The Segment Anything predictor.
         segmentor: The instance segmentation class.
         embedding_path: The path to save pre-computed embeddings.
-        with_background: Whether the segmentation has background. By default, set to 'True'.
         gap_closing: If given, gaps in the segmentation are closed with a binary closing
             operation. The value is used to determine the number of iterations for the closing.
         min_z_extent: Require a minimal extent in z for the segmented objects.
@@ -453,6 +463,9 @@ def automatic_3d_segmentation(
         verbose: Verbosity flag. By default, set to 'True'.
         return_embeddings: Whether to return the precomputed image embeddings. By default, set to 'False'.
         batch_size: The batch size to compute image embeddings over planes. By default, set to '1'.
+        mask: An optional boolean foreground mask with the shape of the volume. The segmentation is zero outside
+            of the mask. Slices without mask foreground are not segmented. With tiling, the embeddings are not
+            computed for tiles that have no mask foreground in the tile or its halo.
         kwargs: Keyword arguments for the 'generate' method of the 'segmentor'.
 
     Returns:
@@ -467,16 +480,17 @@ def automatic_3d_segmentation(
         tile_shape=tile_shape,
         halo=halo,
         batch_size=batch_size,
+        mask=mask,
         **kwargs
     )
     segmentation = merge_instance_segmentation_3d(
         segmentation,
-        beta=0.5,
-        with_background=with_background,
         gap_closing=gap_closing,
         min_z_extent=min_z_extent,
         verbose=verbose,
     )
+    # The gap closing can extend objects outside of the mask.
+    segmentation = util.apply_mask(segmentation, mask)
     if return_embeddings:
         return segmentation, image_embeddings
     else:
@@ -489,10 +503,26 @@ def _require_trackastra():
     Trackastra being absent and trackastra failing to import because one of its dependencies is
     broken look the same here, but only the first is fixed by installing trackastra.
 
+    The import is tried again, because the module-level import can be stale: for example, the user
+    installs trackastra while napari is open.
+
     Raises:
         RuntimeError: If trackastra could not be imported.
     """
+    global Trackastra, graph_to_ctc, graph_to_napari_tracks, TRACKASTRA_IMPORT_ERROR
     if Trackastra is not None:
+        return
+
+    importlib.invalidate_caches()
+    try:
+        from trackastra.model import Trackastra
+        from trackastra.tracking import graph_to_ctc, graph_to_napari_tracks
+    # A broken dependency can raise more than ImportError, e.g. AttributeError or RuntimeError from numpy.
+    except Exception as e:
+        Trackastra = graph_to_ctc = graph_to_napari_tracks = None
+        TRACKASTRA_IMPORT_ERROR = e
+    else:
+        TRACKASTRA_IMPORT_ERROR = None
         return
 
     # A broken dependency raises a plain ImportError, which does not say which package is missing.
@@ -504,7 +534,8 @@ def _require_trackastra():
         message = (
             f"Automatic tracking requires trackastra, which is installed but fails to import: {cause}. "
             "One of its dependencies is missing or incompatible, so reinstalling trackastra will not "
-            "fix this. See the traceback above for the failing import."
+            "fix this. See the traceback in the terminal for the failing import. If you installed or "
+            "updated packages after starting napari, restart it first."
         )
     raise RuntimeError(message) from TRACKASTRA_IMPORT_ERROR
 
@@ -794,23 +825,33 @@ def get_napari_track_data(
         n_threads = mp.cpu_count()
 
     def compute_props(t):
-        props = regionprops(segmentation[t])
         # Create the track data representation for napari, which expects:
-        # track_id, timepoint, y, x
-        track_data = np.array([[prop.label, t] + list(prop.centroid) for prop in props])
-        return track_data
+        # track_id, timepoint, (z,) y, x
+        # The position is the centroid of the object. Only the foreground pixels are used to compute it.
+        frame = segmentation[t]
+        foreground = np.flatnonzero(frame)
+        if len(foreground) == 0:
+            return np.zeros((0, segmentation.ndim + 1), dtype="float64")
+        # The index of each object id keeps the arrays small also for large ids.
+        track_ids, index, counts = np.unique(frame.ravel()[foreground], return_inverse=True, return_counts=True)
+        coordinates = np.unravel_index(foreground, frame.shape)
+        centroid = [np.bincount(index, weights=axis_coordinates) / counts for axis_coordinates in coordinates]
+        return np.column_stack([track_ids, np.full(len(track_ids), t), *centroid]).astype("float64")
 
     with futures.ThreadPoolExecutor(n_threads) as tp:
         track_data = list(tp.map(compute_props, range(segmentation.shape[0])))
     track_data = [data for data in track_data if data.size > 0]
     # The segmentation can be empty, e.g. if 'min_time_extent' filtered out all tracks.
-    track_data = np.concatenate(track_data) if track_data else np.zeros((0, 4), dtype="float64")
+    track_data = np.concatenate(track_data) if track_data else np.zeros((0, segmentation.ndim + 1), dtype="float64")
 
     # The graph representation of napari uses the children as keys and the parents as values,
     # whereas our representation uses parents as keys and children as values.
     # Hence, we need to translate the representation.
+    # napari fails for a graph node without track data, e.g. a mother or daughter that the user erased.
+    present_ids = set(track_data[:, 0].astype(int).tolist())
     parent_graph = {
         child: [parent] for lineage in lineages for parent, children in lineage.items() for child in children
+        if parent in present_ids and child in present_ids
     }
 
     return track_data, parent_graph
@@ -830,12 +871,12 @@ def export_tracking_result_to_ctc(
     - 'SEG/man_seg<frame>.tif', the per-frame segmentation masks.
 
     Args:
-        segmentation: The tracking result of shape (T, Y, X), with each object labeled by its track id.
+        segmentation: The tracking result of shape (T, Y, X) or (T, Z, Y, X), with each object labeled by its
+            track id.
         lineages: The lineage information, a list of dicts mapping each parent track id to its child track ids.
         output_folder: The folder where the CTC results are written, with 'TRA' and 'SEG' subfolders.
     """
-    if segmentation.ndim != 3:
-        raise ValueError(f"Expected a 3d (T, Y, X) tracking result, got shape {segmentation.shape}.")
+    _validate_tracking_result(segmentation)
 
     tra_folder = os.path.join(output_folder, "TRA")
     seg_folder = os.path.join(output_folder, "SEG")
@@ -865,6 +906,8 @@ def export_tracking_result_to_ctc(
     with open(os.path.join(tra_folder, "man_track.txt"), "w") as f:
         for label_id in sorted(first_frame.keys()):
             parent = child_to_parent.get(label_id, 0)
+            # The parent can be missing from the segmentation, e.g. if the user erased it.
+            parent = parent if parent in first_frame else 0
             f.write(f"{label_id} {first_frame[label_id]} {last_frame[label_id]} {parent}\n")
 
     # Write the per-frame masks, using uint16 if the track ids fit and uint32 otherwise.

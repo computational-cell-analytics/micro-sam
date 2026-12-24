@@ -13,6 +13,7 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from torch_em.trainer.logger_base import TorchEmLogger
 
+from micro_sam.v2.models.segmentation_decoder import read_decoder_entries
 from .sam2_trainer import (
     Sam2Trainer, _colorize_instance_map, _overlay_binary_masks, _pinned_validation_rng,
     VALIDATION_SEED,
@@ -43,7 +44,7 @@ def _grad_buckets(grads: List[torch.Tensor], bucket_bytes: int = GRAD_SYNC_BUCKE
 
 
 class JointSam2Trainer(Sam2Trainer):
-    """Trainer for joint interactive + automatic segmentation with SAM2 and UniSAM2.
+    """Trainer for joint interactive + automatic segmentation with SAM2 and the Hiera-U decoder.
 
     Uses a single **5-channel label tensor** per batch built by
     :func:`~micro_sam.v2.datasets.generalist_loader._build_joint_datasets`:
@@ -57,13 +58,13 @@ class JointSam2Trainer(Sam2Trainer):
     Each branch is trained with a separate forward-backward-step cycle per
     iteration (matching micro-sam v1), so their loss scales never compete.
     In DDP, only ``model`` (sam2_train_model) is DDP-wrapped; every gradient the
-    automatic backward produces - the ``unetr`` decoder *and* the shared image
+    automatic backward produces - the ``hiera_u`` decoder *and* the shared image
     encoder - is manually all_reduced via :meth:`_sync_automatic_grads`.
     The shared encoder therefore takes two optimizer steps per batch, one per branch.
 
     Args:
-        unetr: UniSAM2 model constructed with ``encoder=sam2_train_model.image_encoder``
-            so the backbone is shared with the interactive model.
+        hiera_u: The `micro_sam.v2.models.hiera_u.HieraUSAM2` model, constructed with
+            ``encoder=sam2_train_model.image_encoder`` so the backbone is shared with the interactive model.
         convert_inputs: Converts (x, y_instances) torch-em tuples from the
             loader into ``BatchedVideoDatapoint`` expected by SAM2Train.
         interactive_loss: Loss for the interactive branch (e.g. ``CustomSAM2Loss``).
@@ -85,7 +86,7 @@ class JointSam2Trainer(Sam2Trainer):
 
     def __init__(
         self,
-        unetr: torch.nn.Module,
+        hiera_u: torch.nn.Module,
         convert_inputs: Callable,
         interactive_loss: torch.nn.Module,
         automatic_loss: torch.nn.Module,
@@ -94,28 +95,26 @@ class JointSam2Trainer(Sam2Trainer):
         clip_grad_norm: Optional[float] = None,
         **kwargs,
     ):
-        super().__init__(
-            convert_inputs=convert_inputs, loss=interactive_loss, clip_grad_norm=clip_grad_norm, **kwargs,
-        )
-        self.unetr = unetr
+        super().__init__(convert_inputs=convert_inputs, loss=interactive_loss, clip_grad_norm=clip_grad_norm, **kwargs)
+        self.hiera_u = hiera_u
         self.automatic_loss = automatic_loss
         # Automatic metric mirrors train_automatic's metric=loss convention when not given.
         self.automatic_metric = automatic_metric if automatic_metric is not None else automatic_loss
         self.automatic_metric_weight = automatic_metric_weight
 
     def save_checkpoint(self, name, current_metric, best_metric, **extra_save_dict):
-        # The encoder of the UniSAM2 is the SAM2 image encoder, which 'model_state' already holds.
-        decoder_state = {k: v for k, v in self.unetr.state_dict().items() if not k.startswith("encoder.")}
-        super().save_checkpoint(name, current_metric, best_metric, decoder_state=decoder_state, **extra_save_dict)
+        # 'model_state' already holds the image encoder, which both models share.
+        extra_save_dict = {**self.hiera_u.decoder_checkpoint(), **extra_save_dict}
+        super().save_checkpoint(name, current_metric, best_metric, **extra_save_dict)
 
     def load_checkpoint(self, checkpoint="best"):
         save_dict = super().load_checkpoint(checkpoint)
         if save_dict is not None:
-            # A checkpoint from before v6 holds 'unetr_state' and would otherwise resume with a random decoder.
-            assert "decoder_state" in save_dict, f"Not a v6 joint checkpoint, it holds {sorted(save_dict)}."
-            missing, unexpected = self.unetr.load_state_dict(save_dict["decoder_state"], strict=False)
-            assert not unexpected and all(key.startswith("encoder.") for key in missing), (missing, unexpected)
-            self.unetr.to(self.device)
+            decoder = read_decoder_entries(save_dict, "the checkpoint")
+            if decoder is None:
+                raise ValueError("The joint training cannot resume: the checkpoint holds no decoder.")
+            self.hiera_u.load_decoder_state(decoder["decoder_state"])
+            self.hiera_u.to(self.device)
         return save_dict
 
     def _skip_batch_without_objects(self, y):
@@ -129,15 +128,6 @@ class JointSam2Trainer(Sam2Trainer):
             dist.all_reduce(skip, op=dist.ReduceOp.MAX)
         return bool(skip.item())
 
-    def _sync_decoder_buffers(self):
-        """Average the BatchNorm statistics of the decoder, which no DDP wrapper keeps in step across ranks."""
-        if not (dist.is_available() and dist.is_initialized()):
-            return
-        for name, buffer in self.unetr.named_buffers():
-            if name.startswith("encoder") or not buffer.is_floating_point():
-                continue
-            dist.all_reduce(buffer, op=dist.ReduceOp.AVG)
-
     def _interactive_step(self, x, y):
         # Slice channel 0 (instance IDs) from the 5-channel joint label tensor.
         return super()._interactive_step(x, y[:, 0:1].to(torch.int64))
@@ -146,7 +136,7 @@ class JointSam2Trainer(Sam2Trainer):
         x = x.to(self.device, non_blocking=True)
         # Channels 1-4: foreground mask + 3 directed-distance channels.
         y_dist = y[:, 1:].to(self.device, non_blocking=True)
-        pred = self.unetr(x)
+        pred = self.hiera_u(x)
         if retain_grad:
             pred.retain_grad()
         return self.automatic_loss(pred, y_dist), y_dist, pred
@@ -158,10 +148,13 @@ class JointSam2Trainer(Sam2Trainer):
         already - including the encoder it shares with the interactive model. The gradients
         are flattened into buckets before the collective, so the shared encoder costs a
         handful of all-reduces per iteration instead of one per parameter tensor.
+
+        The decoder skips its z layers for 2D batches, so these get no gradient. The ranks still reduce the
+        same parameters, because `DistributedUniBatchSampler` yields the same data group on every rank.
         """
         if not (dist.is_available() and dist.is_initialized()):
             return
-        grads = [p.grad for p in self.unetr.parameters() if p.grad is not None]
+        grads = [p.grad for p in self.hiera_u.parameters() if p.grad is not None]
         for bucket in _grad_buckets(grads):
             flat = _flatten_dense_tensors(bucket)
             dist.all_reduce(flat, op=dist.ReduceOp.AVG)
@@ -172,7 +165,7 @@ class JointSam2Trainer(Sam2Trainer):
         """Clip the automatic branch to the same norm as the interactive branch."""
         if self.clip_grad_norm is None:
             return None
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.unetr.parameters(), self.clip_grad_norm)
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.hiera_u.parameters(), self.clip_grad_norm)
         return grad_norm.item()
 
     def _backprop_automatic(self, loss):
@@ -193,7 +186,7 @@ class JointSam2Trainer(Sam2Trainer):
 
     def _train_epoch_impl(self, progress, forward_context, backprop):
         self.model.train()
-        self.unetr.train()
+        self.hiera_u.train()
 
         if hasattr(self.train_loader, "batch_sampler") and \
                 hasattr(self.train_loader.batch_sampler, "set_epoch"):
@@ -241,11 +234,14 @@ class JointSam2Trainer(Sam2Trainer):
                 break
             progress.update(1)
 
+        # All ranks skip the same batches, so they all stop here.
+        if n_iter == 0:
+            raise RuntimeError("The training data has no batch with objects, so the epoch ran no training step.")
         return (time.time() - t_per_iter) / n_iter
 
     def _validate_impl(self, forward_context):
         self.model.eval()
-        self.unetr.eval()
+        self.hiera_u.eval()
 
         # Accumulated on the device as [inter_loss, inter_metric, auto_loss, auto_metric], so the
         # whole pass costs one host sync instead of four per iteration.
@@ -257,7 +253,6 @@ class JointSam2Trainer(Sam2Trainer):
         # Pick one validation sample to log via reservoir sampling, seeded per epoch.
         log_rng = random.Random(VALIDATION_SEED + self._epoch)
 
-        self._sync_decoder_buffers()
         # Pin the RNGs so the sampled prompts are identical every epoch.
         with _pinned_validation_rng(self.model):
             with torch.no_grad():
@@ -279,7 +274,10 @@ class JointSam2Trainer(Sam2Trainer):
                         log_x, log_y, log_batch, log_outputs = x, y, batch, outputs
                         log_y_dist, log_pred = y_dist, pred
 
-        totals /= max(n_iter, 1)
+        # Without a batch the metric would be 0, which is the best value.
+        if n_iter == 0:
+            raise RuntimeError("The validation data has no batch with objects, so there is no validation metric.")
+        totals /= n_iter
         combined = totals[1] + self.automatic_metric_weight * totals[3]
         stats = torch.cat([totals, combined.unsqueeze(0)])
 
@@ -329,9 +327,7 @@ class JointSam2Logger(TorchEmLogger):
         self.tb.add_image(f"{prefix}/interactive/gt_all", _colorize_instance_map(gt_lbl), step)
 
         gt_chosen = self._masks_for_batch_item(batch, b=0, t=0)
-        self.tb.add_image(
-            f"{prefix}/interactive/gt_chosen", _overlay_binary_masks(gt_chosen, target_hw=(H, W)), step
-        )
+        self.tb.add_image(f"{prefix}/interactive/gt_chosen", _overlay_binary_masks(gt_chosen, target_hw=(H, W)), step)
 
         b_indices = batch.obj_to_frame_idx[0, :, 1]
         pred_step0 = outputs[0]["multistep_pred_masks_high_res"][b_indices == 0, 0].detach()

@@ -1,13 +1,15 @@
 import os
+import warnings
 
-import numpy as np
 import pytest
 import z5py
 import zarr
+import numpy as np
 import imageio.v3 as imageio
-from bioimage_cpp.segmentation import label
 from click.testing import CliRunner
 from skimage.data import binary_blobs
+
+from bioimage_cpp.segmentation import label
 
 from micro_sam._test_util import write_container, write_ome_zarr
 from micro_sam.v2.training.loaders import (
@@ -156,6 +158,64 @@ def test_arrays():
     _check_sample(dataset, "automatic", depth=1)
 
 
+@pytest.mark.parametrize("n_channels", [2, 3, 4])
+def test_channels_match_the_inference(n_channels):
+    from micro_sam.v2.normalization import to_image
+
+    # The channels have different intensity ranges. The patch is the full image, so that the training
+    # and the inference normalize the same data.
+    raw, labels = _data(SHAPE_2D, seed=3)
+    # Arrays have the channels first.
+    raw = np.stack([raw.astype("float32") * (channel + 1) + 1000 * channel for channel in range(n_channels)])
+    dataset = default_sam2_dataset([raw], None, [labels], None, SHAPE_2D, "interactive")
+    x, _ = dataset[0]
+    assert x.shape == (3, 1) + SHAPE_2D
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # The inference warns that it uses the first three of four channels.
+        expected = to_image(raw.transpose(1, 2, 0)).transpose(2, 0, 1).astype("float32") / 255
+    # The dataset flips and rotates the image, so compare the sorted values of each channel.
+    actual = np.sort(x[:, 0].numpy().reshape(3, -1), axis=1)
+    np.testing.assert_allclose(actual, np.sort(expected.reshape(3, -1), axis=1), atol=1 / 255, rtol=0)
+    # Each channel uses its full range. A missing third channel is empty.
+    for channel in range(min(n_channels, 3)):
+        assert float(x[channel].min()) == 0.0 and float(x[channel].max()) == 1.0
+    if n_channels == 2:
+        assert not x[2].any()
+
+
+def _no_augmentation(raw, labels):
+    return raw, labels
+
+
+@pytest.mark.parametrize("rgb_first", [True, False])
+def test_folder_with_mixed_channels(tmp_path, rgb_first):
+    from micro_sam.v2.normalization import normalize_raw, normalize_raw_per_channel
+
+    gray, labels = _data(PATCH_2D, seed=0)
+    rgb = np.stack([gray, gray // 2, gray // 4], axis=-1)
+    images = [rgb, gray] if rgb_first else [gray, rgb]
+    raw_paths, label_paths = [], []
+    for i, image in enumerate(images):
+        raw_paths.append(str(tmp_path / f"image{i}.tif"))
+        label_paths.append(str(tmp_path / f"labels{i}.tif"))
+        imageio.imwrite(raw_paths[-1], image)
+        imageio.imwrite(label_paths[-1], labels)
+
+    # The patch is the full image and there is no augmentation, so that the normalized images can be compared.
+    dataset = default_sam2_dataset(
+        raw_paths, None, label_paths, None, PATCH_2D, mode="interactive", n_samples=20, transform=_no_augmentation,
+    )
+    expected = [np.stack([normalize_raw(gray)] * 3), normalize_raw_per_channel(rgb.transpose(2, 0, 1))]
+    found = set()
+    for i in range(len(dataset)):
+        x = dataset[i][0][:, 0].numpy()
+        matches = [j for j, image in enumerate(expected) if np.allclose(x, image, atol=1e-5)]
+        assert len(matches) == 1
+        found.update(matches)
+    assert found == {0, 1}
+
+
 def test_loader(data_folder):
     path = str(data_folder / "data.h5")
     loader = default_sam2_loader(path, "raw", path, "labels", PATCH_2D, "interactive", batch_size=2, num_workers=0)
@@ -254,7 +314,7 @@ def test_cli_train_containers(data_folder, captured_training):
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     kwargs = captured_training["train_automatic"]
-    assert kwargs["model_type"] == "hvit_s_cells" and kwargs["with_boundaries"]
+    assert kwargs["model_type"] == "hvit_s_cells" and "with_boundaries" not in kwargs
     x, y = next(iter(kwargs["val_loader"]))
     assert x.shape == (1, 3, 4, 64, 64) and y.shape == (1, 5, 4, 64, 64)
 

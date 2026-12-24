@@ -21,7 +21,7 @@ from ..util import AutoSegBase
 from .util import get_sam_model, precompute_image_embeddings, get_model_names
 from .multi_dimensional_segmentation import automatic_3d_segmentation, automatic_tracking_implementation
 from .instance_segmentation import (
-    get_instance_segmentation_generator, get_decoder,
+    get_instance_segmentation_generator, get_decoder, has_instance_decoder,
     AutomaticMaskGenerator, TiledAutomaticMaskGenerator,
     AutomaticPromptGenerator, TiledAutomaticPromptGenerator,
     InstanceSegmentationWithDecoder, TiledInstanceSegmentationWithDecoder,
@@ -50,7 +50,7 @@ def get_predictor_and_segmenter(
         device: The torch device. By default, automatically chooses the best available device.
         segmentation_mode: The segmentation mode. One of 'amg', 'ais', or 'apg'.
             By default, '{DEFAULT_SEGMENTATION_MODE_WITH_DECODER}' is used
-            if a decoder is passed, otherwise 'amg' is used.
+            if the model has a decoder for instance segmentation, otherwise 'amg' is used.
         is_tiled: Whether to return segmenter for performing segmentation in tiling window style.
             By default, set to 'False'.
         predictor: The pre-loaded predictor (optional).
@@ -71,14 +71,15 @@ def get_predictor_and_segmenter(
         assert state is not None
 
     if segmentation_mode in (None, "auto"):
-        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if "decoder_state" in state else "amg"
+        segmentation_mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if has_instance_decoder(state) else "amg"
 
     if segmentation_mode.lower() == "amg":
         decoder = None
     else:
-        if "decoder_state" not in state:
+        if not has_instance_decoder(state):
             raise RuntimeError(
-                f"You have passed 'segmentation_mode={segmentation_mode}', but your model does not contain a decoder."
+                f"You have passed 'segmentation_mode={segmentation_mode}', but your model does not contain a decoder "
+                "for instance segmentation."
             )
         decoder_state = state["decoder_state"]
         decoder = get_decoder(image_encoder=predictor.model.image_encoder, decoder_state=decoder_state, device=device)
@@ -204,10 +205,11 @@ def automatic_tracking(
     # Otherwise we assume it is a numpy array like object.
     image_data = util.load_image_data(input_path, key) if isinstance(input_path, (str, os.PathLike)) else input_path
 
-    if (image_data.ndim != 3) and (image_data.ndim != 4 and image_data.shape[-1] != 3):
+    if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
         raise ValueError(f"The inputs does not match the shape expectation of 3d inputs: {image_data.shape}")
 
-    gap_closing, min_time_extent = generate_kwargs.get("gap_closing"), generate_kwargs.get("min_time_extent")
+    gap_closing = generate_kwargs.pop("gap_closing", None)
+    min_time_extent = generate_kwargs.pop("min_time_extent", None)
     segmentation, lineage, image_embeddings = automatic_tracking_implementation(
         image_data,
         predictor,
@@ -273,7 +275,9 @@ def automatic_instance_segmentation(
             '_automatic' and '_corrected': as two label images in an existing ome-zarr image,
             otherwise as two files, e.g. 'out_automatic.tif' and 'out_corrected.tif'.
         embedding_path: The path where the embeddings are cached already / will be saved.
-        mask_path: The path to an optional foreground mask. Areas outside of the foreground will not be processed.
+        mask_path: The path to an optional foreground mask, or the mask as an array. It must have the spatial shape
+            of the input, except for singleton axes. The segmentation is zero outside of the mask.
+            Tiled segmentation does not process the tiles that have no mask foreground in the tile or its halo.
         key: The key to the input file. This is needed for container files (eg. hdf5 or zarr)
             or to load several images as 3d volume. Provide a glob patterm, eg. "*.tif", for this case.
         mask_key: The key to the (optional) foreground mask.
@@ -314,14 +318,13 @@ def automatic_instance_segmentation(
 
     ndim = image_data.ndim if ndim is None else ndim
 
-    # Load the mask defining foreground if it was given.
-    if mask_path is None:
-        mask = None
-    else:
-        mask = util.load_image_data(mask_path, mask_key) if isinstance(mask_path, (str, os.PathLike)) else mask_path
+    spatial_shape = image_data.shape[:-1] if image_data.ndim == ndim + 1 else image_data.shape
+    mask = util.load_mask(mask_path, spatial_shape, mask_key=mask_key)
+    if mask is not None and generate_kwargs.get("output_mode", "instance_segmentation") != "instance_segmentation":
+        raise ValueError("A mask is only supported for output_mode='instance_segmentation'.")
 
     if ndim == 2:
-        if (image_data.ndim != 2) and (image_data.ndim != 3 and image_data.shape[-1] != 3):
+        if (image_data.ndim != 2) and (image_data.ndim != 3 or image_data.shape[-1] != 3):
             raise ValueError(f"The inputs does not match the shape expectation of 2d inputs: {image_data.shape}")
 
         # Precompute the image embeddings.
@@ -337,7 +340,8 @@ def automatic_instance_segmentation(
             mask=mask,
         )
         initialize_kwargs = dict(image=image_data, image_embeddings=image_embeddings, verbose=verbose)
-        if mask is not None:
+        # Only the tiled segmenters skip the tiles outside of the mask.
+        if mask is not None and tile_shape is not None:
             initialize_kwargs["mask"] = mask
 
         # If we run AIS with tiling then we use the same tile shape for the watershed postprocessing.
@@ -350,12 +354,11 @@ def automatic_instance_segmentation(
 
         segmenter.initialize(**initialize_kwargs)
         instances = segmenter.generate(**generate_kwargs)
+        instances = util.apply_mask(instances, mask)
 
     else:
-        if (image_data.ndim != 3) and (image_data.ndim != 4 and image_data.shape[-1] != 3):
+        if (image_data.ndim != 3) and (image_data.ndim != 4 or image_data.shape[-1] != 3):
             raise ValueError(f"The inputs does not match the shape expectation of 3d inputs: {image_data.shape}")
-        if mask is not None:
-            raise NotImplementedError
 
         instances, image_embeddings = automatic_3d_segmentation(
             volume=image_data,
@@ -367,6 +370,7 @@ def automatic_instance_segmentation(
             verbose=verbose,
             return_embeddings=True,
             batch_size=batch_size,
+            mask=mask,
             **generate_kwargs
         )
 
@@ -496,6 +500,14 @@ def main(argv=None):
         "for an image stack it is a wild-card, e.g. '*.png' and for mrc it is 'data'."
     )
     parser.add_argument(
+        "--mask_path", default=None, type=str, nargs="+",
+        help="The filepath(s) to optional foreground masks, one per input. The segmentation is zero outside of the "
+        "mask. Tiled segmentation does not process the tiles without mask foreground. Folders and '--mask_pattern' "
+        "work as for '--input_path'."
+    )
+    parser.add_argument("--mask_key", default=None, type=str, help="The key for opening the masks.")
+    parser.add_argument("--mask_pattern", type=str, help="Pattern / wildcard for selecting masks in a folder.")
+    parser.add_argument(
         "-m", "--model_type", default=util.DEFAULT_SAM1_MODEL, type=str,
         help=f"The segment anything model that will be used, one of {available_models}."
     )
@@ -560,6 +572,9 @@ def main(argv=None):
     # Check whether the inputs are as expected, otherwise assort them.
     input_paths = get_input_paths(args.input_path, args.pattern)
     assert len(input_paths) > 0, "'micro-sam' could not extract any image data internally."
+    if args.mask_path is not None and args.tracking:
+        raise ValueError("Automatic tracking does not support a mask.")
+    mask_paths = util._get_mask_paths(input_paths, args.mask_path, args.mask_pattern)
 
     output_path = args.output_path
     embedding_path = args.embedding_path
@@ -573,7 +588,7 @@ def main(argv=None):
 
     # Resolve the output and embedding paths per input, and skip the inputs with existing results.
     jobs = []
-    for input_path in input_paths:
+    for input_path, mask_path in zip(input_paths, mask_paths):
         if has_one_input:  # When we have only one image / volume.
             _embedding_fpath = embedding_path  # Either folder or zarr file, would work for both.
 
@@ -624,7 +639,7 @@ def main(argv=None):
             args.overwrite,
         ):
             continue
-        jobs.append((input_path, _output_fpath, _embedding_fpath))
+        jobs.append((input_path, mask_path, _output_fpath, _embedding_fpath))
 
     # Load the model only if there is something to compute.
     if not jobs:
@@ -641,7 +656,7 @@ def main(argv=None):
         predictor, state = get_sam_model(
             model_type=args.model_type, device=device, checkpoint_path=args.checkpoint, return_state=True
         )
-        mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if "decoder_state" in state else "amg"
+        mode = DEFAULT_SEGMENTATION_MODE_WITH_DECODER if has_instance_decoder(state) else "amg"
     else:
         predictor, state = None, None
 
@@ -672,7 +687,7 @@ def main(argv=None):
     )
 
     # Run automatic segmentation per image.
-    for input_path, _output_fpath, _embedding_fpath in tqdm(
+    for input_path, mask_path, _output_fpath, _embedding_fpath in tqdm(
         jobs, desc="Run automatic " + ("tracking" if args.tracking else "segmentation")
     ):
         instance_seg_function(
@@ -687,5 +702,6 @@ def main(argv=None):
             annotate=args.annotate,
             verbose=args.verbose,
             batch_size=args.batch_size,
+            **({} if mask_path is None else {"mask_path": mask_path, "mask_key": args.mask_key}),
             **generate_kwargs,
         )

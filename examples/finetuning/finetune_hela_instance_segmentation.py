@@ -91,8 +91,6 @@ def main():
         train_loader=train_loader,
         val_loader=val_loader,
         n_epochs=50,
-        # The decoders of the micro-sam2 models also predict the object boundaries.
-        with_boundaries=True,
         device=get_device(),
     )
 

@@ -9,10 +9,12 @@ def check_loader(loader, n_samples: int = 50, n_target_channels: int = 4):
             The current default is set to 4, i.e. foreground, and the three directed distances.
     """
     raw_channel_errors, label_channel_errors = [], []
+    n_checked = 0
 
     for i, (x, y) in enumerate(loader):
         if i >= n_samples:
             break
+        n_checked += 1
 
         if x.shape[1] != 3:
             raw_channel_errors.append(
@@ -24,7 +26,7 @@ def check_loader(loader, n_samples: int = 50, n_target_channels: int = 4):
                 f"  batch {i}: target has {y.shape[1]} channels, expected {n_target_channels} - shape {tuple(y.shape)}"
             )
 
-    print(f"Checked {min(n_samples, i + 1)} batches.")
+    print(f"Checked {n_checked} batches.")
     if raw_channel_errors:
         print(f"Raw channel errors ({len(raw_channel_errors)}):\n" + "\n".join(raw_channel_errors))
     else:

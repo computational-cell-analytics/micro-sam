@@ -1,8 +1,9 @@
 import napari
+import numpy as np
 from elf.io import open_file
 
 import micro_sam.util as util
-from micro_sam.v1.visualization import compute_pca
+from micro_sam.visualization import compute_feature_pca
 from micro_sam.segment_instances import (
     segment_instances_from_embeddings,
     segment_instances_sam,
@@ -30,7 +31,7 @@ def nucleus_segmentation(use_sam=False, use_mws=False) -> None:
         seg_sam = None
 
     image_embeddings = util.precompute_image_embeddings(predictor, raw, EMBEDDINGS_PATH)
-    embedding_pca = compute_pca(image_embeddings["features"])[z]
+    embedding_pca = compute_feature_pca(image_embeddings, raw.shape)[z]
 
     if use_mws:
         print("Run prediction from embeddings ...")
@@ -44,7 +45,7 @@ def nucleus_segmentation(use_sam=False, use_mws=False) -> None:
 
     v = napari.Viewer()
     v.add_image(raw[z])
-    v.add_image(embedding_pca, scale=(12, 12), visible=False)
+    v.add_image(embedding_pca, scale=np.array(raw.shape[1:]) / embedding_pca.shape[:2], visible=False)
     if seg_sam is not None:
         v.add_labels(seg_sam)
     if seg is not None:
@@ -79,7 +80,7 @@ def cell_segmentation(use_sam=False, use_mws=False) -> None:
 
     image_embeddings = util.precompute_image_embeddings(predictor, timeseries, EMBEDDINGS_TRACKING_PATH)
 
-    embedding_pca = compute_pca(image_embeddings["features"][frame])
+    embedding_pca = compute_feature_pca(image_embeddings, timeseries.shape)[frame]
 
     if use_mws:
         print("Run embedding segmentation ...")
@@ -99,7 +100,7 @@ def cell_segmentation(use_sam=False, use_mws=False) -> None:
 
     v = napari.Viewer()
     v.add_image(timeseries[frame])
-    v.add_image(embedding_pca, scale=(8, 8), visible=False)
+    v.add_image(embedding_pca, scale=np.array(timeseries.shape[1:]) / embedding_pca.shape[:2], visible=False)
 
     if seg_mws is not None:
         v.add_labels(seg_mws)

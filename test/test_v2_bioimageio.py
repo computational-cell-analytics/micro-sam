@@ -20,9 +20,10 @@ def registry_files():
 
 
 @pytest.fixture(scope="module")
-def image(tmp_path_factory):
+def image():
     from micro_sam.sample_data import fetch_livecell_example_data
-    return imageio.imread(fetch_livecell_example_data(tmp_path_factory.mktemp("sample_data")))
+    from micro_sam.util import get_cache_directory
+    return imageio.imread(fetch_livecell_example_data(get_cache_directory() / "sample_data"))
 
 
 def _predict(package, inputs):
@@ -37,7 +38,7 @@ def _predict(package, inputs):
 
 
 @pytest.mark.slow
-def test_weights_hold_the_decoder_once(registry_files, tmp_path):
+def test_weights_hold_the_model_and_the_decoder(registry_files, tmp_path):
     from micro_sam.util import load_checkpoint
     from micro_sam.v2.bioimageio.model_export import _get_weights
 
@@ -48,8 +49,10 @@ def test_weights_hold_the_decoder_once(registry_files, tmp_path):
     model_state = load_checkpoint(registry_files[0])["model"]
     assert weights["model_state"].keys() == model_state.keys()
     assert all(torch.equal(weights["model_state"][k], v) for k, v in model_state.items())
-    assert not any(k.startswith("encoder.inner.") for k in weights["decoder_state"])
-    assert "out_conv.weight" in weights["decoder_state"]
+    decoder = load_checkpoint(registry_files[1])
+    assert weights["decoder_state"].keys() == decoder["decoder_state"].keys()
+    assert weights["decoder_config"] == decoder["decoder_config"]
+    assert weights["encoder_model_type"] == MODEL_TYPE
 
 
 @pytest.mark.slow
@@ -57,11 +60,10 @@ def test_weights_reject_a_decoder_with_another_encoder(registry_files, tmp_path)
     from micro_sam.util import load_checkpoint
     from micro_sam.v2.bioimageio.model_export import _get_weights
 
-    decoder_state = load_checkpoint(registry_files[1])
-    key = next(k for k in decoder_state if k.startswith("encoder.inner."))
-    decoder_state[key] = decoder_state[key] + 1
+    decoder = load_checkpoint(registry_files[1])
+    decoder["encoder_model_type"] = "hvit_s_cells"
     decoder_path = os.path.join(tmp_path, "decoder.pt")
-    torch.save(decoder_state, decoder_path)
+    torch.save(decoder, decoder_path)
     with pytest.raises(ValueError, match="image encoder"):
         _get_weights(MODEL_TYPE, registry_files[0], decoder_path, tmp_path)
 

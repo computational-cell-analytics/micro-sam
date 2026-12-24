@@ -76,7 +76,6 @@ def train_lucchi(args):
         n_iterations=args.n_iterations,
         save_root=args.save_root,
         lr=args.lr,
-        initial_features=args.initial_features,
         dice_weight=args.dice_weight,
     )
 
@@ -92,7 +91,6 @@ def main():
     parser.add_argument("-z", "--z_slices", type=int, default=8, help="The number of z slices per patch.")
     parser.add_argument("--lr", type=float, default=1e-5, help="The learning rate.")
     parser.add_argument("--dice_weight", type=float, default=0.5, help="The weight of the dice loss.")
-    parser.add_argument("--initial_features", type=int, default=32, help="The width of the convolutional decoder.")
     parser.add_argument("--n_train_samples", type=int, default=200, help="The number of patches per training epoch.")
     parser.add_argument("--n_val_samples", type=int, default=25, help="The number of patches per validation epoch.")
     parser.add_argument("--n_workers", type=int, default=8, help="The number of workers per loader.")

@@ -163,9 +163,7 @@ class SemanticSamTrainer(DefaultTrainer):
         print(f"The Average Validation Metric Score for the Current Epoch is {dice_metric}")
 
         if self.logger is not None:
-            self.logger.log_validation(
-                self._iteration, metric_val, loss_val, x, y, torch.softmax(masks, dim=1)
-            )
+            self.logger.log_validation(self._iteration, metric_val, loss_val, x, y, torch.softmax(masks, dim=1))
 
         return metric_val
 
@@ -175,6 +173,6 @@ class SemanticMapsSamTrainer(SemanticSamTrainer):
         target = y.to(self.device, non_blocking=True)
 
         # Compute loss for the predictions
-        net_loss = self.loss(target, masks)
+        net_loss = self.loss(masks, target)
 
         return net_loss

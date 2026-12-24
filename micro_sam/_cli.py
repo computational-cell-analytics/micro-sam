@@ -21,6 +21,10 @@ Examples:
   micro_sam inference segmentation -i images/ -o results/ --pattern '*.tif'
 
 \b
+  # Automatic segmentation only inside of a foreground mask
+  micro_sam inference segmentation -i image.tif -o segmentation.tif --mask mask.tif
+
+\b
   # Precompute and cache embeddings so they can be reused across sessions
   micro_sam precompute-embeddings -i image.tif -e embeddings.zarr
 
@@ -64,6 +68,15 @@ LABEL_NAME_HELP = (
     "e.g. '<name>_segmentation'."
 )
 OVERWRITE_HELP = "Whether to replace existing results. By default, the inputs with existing results are skipped."
+
+
+def _require_napari():
+    from importlib.util import find_spec
+
+    if find_spec("napari") is None:
+        raise click.ClickException(
+            'napari is required to start the annotation tool. Install it with: pip install "micro_sam[all]"'
+        )
 
 
 @click.group(context_settings=dict(help_option_names=["-h", "--help"]), epilog=CLI_EPILOG)
@@ -121,7 +134,7 @@ def _model_options(f):
             "--tile_shape", type=int, nargs=2, default=None,
             help="The tile shape for tiled prediction. By default the tiling of already cached embeddings "
             "is reused, else images larger than 768 pixels in-plane are tiled with the default tile shape. "
-            "Pass '0 0' to run untiled."
+            "Pass '0 0' to run untiled. The in-plane entries must be multiples of 8."
         ),
         click.option(
             "--overlap", "halo", type=int, nargs=2, default=None,
@@ -163,15 +176,20 @@ def _interactive_options(f):
     help="Whether to precompute the state for automatic instance segmentation (longer start-up, faster first run)."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
+    "--prefer_decoder/--no_prefer_decoder", default=True,
     help="Whether to use decoder based instance segmentation if the model has an additional decoder for that purpose."
+)
+@click.option(
+    "--view_decoder_predictions", is_flag=True, default=False,
+    help="Whether to show the decoder predictions as image layers. You must use a model with a decoder."
 )
 @_interactive_options
 def annotator_segmentation(
     input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo,
-    segmentation_result, segmentation_key, ndim, precompute_autoseg_state, prefer_decoder,
+    segmentation_result, segmentation_key, ndim, precompute_autoseg_state, prefer_decoder, view_decoder_predictions,
 ):
     """Interactively segment a 2d or 3d image."""
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.annotator import annotator
     from .v2.util import DEFAULT_MODEL
@@ -194,20 +212,27 @@ def annotator_segmentation(
         decoder_path=decoder_path,
         device=device,
         prefer_decoder=prefer_decoder,
+        view_decoder_predictions=view_decoder_predictions,
     )
 
 
 @annotator_group.command("tracking")
 @_interactive_options
+@click.option(
+    "--volumetric/--no-volumetric", default=None,
+    help="Whether the input is a 3d timeseries (T, Z, Y, X). By default the tool derives this from its shape.",
+)
 def annotator_tracking(
-    input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo,
+    input_, key, embedding_path, model_type, checkpoint_path, decoder_path, device, tile_shape, halo, volumetric,
 ):
-    """Interactively track cells in a timeseries."""
+    """Interactively track cells in a 2d or 3d timeseries."""
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.annotator_tracking import annotator_tracking as run_annotator_tracking
     from .v2.util import DEFAULT_MODEL
 
-    image = load_image_data(input_, key=key)
+    lazy_loading = key is not None and input_.rstrip("/").lower().endswith((".zarr", ".n5"))
+    image = load_image_data(input_, key=key, lazy_loading=lazy_loading)
     run_annotator_tracking(
         image,
         embedding_path=embedding_path,
@@ -217,6 +242,7 @@ def annotator_tracking(
         checkpoint_path=checkpoint_path,
         decoder_path=decoder_path,
         device=device,
+        volumetric=volumetric,
     )
 
 
@@ -234,6 +260,7 @@ def annotator_pixel_classification(
     This tool is well suited to segment different tissue types or
     other areas.
     """
+    _require_napari()
     from .util import load_image_data
     from .sam_annotator.pixel_classifier import pixel_classifier
     from .v2.util import DEFAULT_MODEL
@@ -273,6 +300,7 @@ def annotator_object_classification(
     This tool enables classification of already segmented objects into
     different categories.
     """
+    _require_napari()
     import numpy as np
     from .v2.util import DEFAULT_MODEL
     from .util import load_image_data, prepare_annotation_image
@@ -344,7 +372,7 @@ def annotator_object_classification(
     "--tile_shape", type=int, nargs=2, default=None,
     help="The tile shape for tiled prediction. By default the tiling of already cached embeddings "
     "is reused, else images larger than 768 pixels in-plane are tiled with the default tile shape. "
-    "Pass '0 0' to run untiled."
+    "Pass '0 0' to run untiled. The in-plane entries must be multiples of 8."
 )
 @click.option(
     "--overlap", "halo", type=int, nargs=2, default=None,
@@ -354,15 +382,15 @@ def annotator_object_classification(
 @click.option(
     "--precompute_autoseg_state",
     "precompute_autoseg_state", is_flag=True, default=False,
-    help="Whether to precompute the automatic segmentation state (AMG masks, or decoder predictions "
-    "if the model has a decoder)."
+    help="Whether to precompute the automatic segmentation state (the decoder predictions). "
+    "This needs a model with a decoder."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
+    "--prefer_decoder/--no_prefer_decoder", default=True,
     help="Whether to use decoder based instance segmentation if the model has an additional decoder for that purpose."
 )
 @click.option(
-    "--skip_segmented", is_flag=True, default=True, flag_value=False,
+    "--skip_segmented/--no_skip_segmented", default=True,
     help="Whether to skip images that were already segmented."
 )
 def annotator_batch(
@@ -376,6 +404,7 @@ def annotator_batch(
     The tools 'segmentation' 'tracking' 'pixel-classification', and 'object-classification'
     are supported.
     """
+    _require_napari()
     from ._io import get_input_paths
     from .v2.util import DEFAULT_MODEL
 
@@ -527,14 +556,40 @@ def _resolve_output_paths(input_paths, output_path):
     return [os.path.join(output_folder, f"{get_input_name(p)}.tif") for p in input_paths]
 
 
-def _view_result(image_path, key, segmentation):
-    """Open a napari viewer showing an image and a segmentation for a quick look at the result."""
+def _get_input_ndim(path, key, ndim):
+    """Get the spatial dimensionality of an input from its shape. This does not load the data.
+
+    The image rule of the segmentation gives the dimensionality, so that a trailing RGB axis does not become the z axis.
+    """
+    import warnings
+
+    import numpy as np
+
+    from ._io import get_image_shape
+    from .util import prepare_annotation_image
+
+    image = np.broadcast_to(np.zeros(1, dtype="uint8"), get_image_shape(path, key=key))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return prepare_annotation_image(image, ndim=ndim)[1]
+
+
+def _view_result(image_path, key, segmentation, decoder_prediction_path=None):
+    """Open a napari viewer that shows an image and a segmentation, so that you can inspect the result.
+
+    If you pass a 'decoder_prediction_path', the viewer also shows the stored decoder predictions.
+    Napari reads them lazily from disk.
+    """
     import napari
     from .util import load_image_data
 
     image = load_image_data(image_path, key=key)
     viewer = napari.Viewer()
     viewer.add_image(image, name="image")
+    if decoder_prediction_path is not None:
+        from .visualization import add_decoder_predictions
+        from .precompute_state import open_decoder_predictions
+        add_decoder_predictions(viewer, open_decoder_predictions(decoder_prediction_path))
     viewer.add_labels(segmentation, name="segmentation")
     napari.run()
 
@@ -549,11 +604,24 @@ def _view_result(image_path, key, segmentation):
 @click.option("-o", "--output", "output_path", required=True, help=OUTPUT_HELP)
 @click.option("--label_name", default=None, help=LABEL_NAME_HELP)
 @click.option("--overwrite", is_flag=True, default=False, help=OVERWRITE_HELP)
-@click.option("-e", "--embedding_path", default=None, help="Optional path where the embeddings will be cached.")
+@click.option(
+    "--decoder_prediction_path", default=None,
+    help="Optional Zarr path to store the predictions of the segmentation decoder (engines 'ais' and 'apg'). "
+    "A later run with the same input, model and tiling reads them and runs no model. "
+    "The engine 'apg' also stores the image embeddings there. For multiple inputs use a folder."
+)
 @click.option(
     "--pattern", default=None, help=f"{PATTERN_HELP} Quote it so the shell does not expand it first."
 )
 @click.option("-k", "--key", default=None, help=KEY_HELP)
+@click.option(
+    "--mask", "mask_path", multiple=True,
+    help="Optional foreground mask(s), one per input, as files or a folder together with '--mask_pattern'. "
+    "The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground. "
+    "The masks are paired with the inputs in order. The files of a folder are sorted by name."
+)
+@click.option("--mask_key", default=None, help="The key for opening the masks with elf.io.open_file.")
+@click.option("--mask_pattern", default=None, help="Glob pattern to select the masks in a folder, e.g. '*.tif'.")
 @click.option(
     "-m", "--model_type", default=None,
     help="The SAM2 model to use. Needs a registered decoder or a '--checkpoint'. Default: 'hvit_t_cells'."
@@ -565,18 +633,21 @@ def _view_result(image_path, key, segmentation):
 @click.option(
     "--tile_shape", default=None,
     help="The tile shape for tiled prediction, comma-separated, e.g. '384,384' (2D) or '4,384,384' (3D). "
-    "By default the tiling of already cached embeddings is reused, else images larger than 768 pixels "
-    "in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled."
+    "By default the tiling of the predictions at '--decoder_prediction_path' is reused, else images larger than "
+    "768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled. "
+    "The in-plane entries must be multiples of 8."
 )
 @click.option(
     "--overlap", "halo", default=None,
     help="The tile overlap for tiled prediction, comma-separated, e.g. '64,64' (2D) or '2,64,64' (3D). "
-    "By default the overlap of already cached embeddings is reused, else the default overlap is used. "
+    "By default the overlap of the predictions at '--decoder_prediction_path' is reused, else the default "
+    "overlap is used. "
     "Pass 'none' together with '--tile_shape none' to run untiled."
 )
 @click.option(
     "-n", "--ndim", type=int, default=None,
-    help="The number of spatial dimensions. Specify this if your data has a channel dimension."
+    help="The number of spatial dimensions. By default, the tool detects it from the image shape. "
+    "It reads a trailing axis of size 3 as RGB channels."
 )
 @click.option(
     "--engine", default="ais", type=click.Choice(["amg", "ais", "apg"]),
@@ -600,11 +671,17 @@ def _view_result(image_path, key, segmentation):
     help="Comma-separated devices for inference, e.g. 'cuda:0,cuda:1'. By default all visible GPUs are used."
 )
 @click.option("--view", is_flag=True, default=False, help="Whether to open the results in napari after segmentation.")
+@click.option(
+    "--view_decoder_predictions", is_flag=True, default=False,
+    help="Whether to also show the decoder predictions in napari. This flag also sets '--view'. "
+    "It does not work with '--engine amg'."
+)
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
 @click.pass_context
 def inference_segmentation(
-    ctx, input_path, output_path, label_name, overwrite, embedding_path, pattern, key, model_type, checkpoint_path,
-    tile_shape, halo, ndim, engine, mode, device, batch_size, devices, view, verbose,
+    ctx, input_path, output_path, label_name, overwrite, decoder_prediction_path, pattern, key, mask_path, mask_key,
+    mask_pattern, model_type, checkpoint_path, tile_shape, halo, ndim, engine, mode, device, batch_size, devices,
+    view, view_decoder_predictions, verbose,
 ):
     """Run automatic instance segmentation.
 
@@ -615,12 +692,23 @@ def inference_segmentation(
     to the segmenter.
     """
     import os
+    import shutil
 
     from tqdm import tqdm
 
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
-    from ._io import get_image_shape, get_input_name, get_input_paths, load_output
+    from ._io import get_input_name, get_input_paths, load_output
+    from .util import _get_mask_paths, make_temp_embedding_path
+
+    if (view_decoder_predictions or decoder_prediction_path is not None) and engine == "amg":
+        raise click.UsageError(
+            "The engine 'amg' has no decoder, so it has no decoder predictions to store or show. "
+            "Use '--engine ais' or '--engine apg'."
+        )
+    view = view or view_decoder_predictions
+    if view:
+        _require_napari()
     from .v2.automatic_segmentation import get_predictor_and_segmenter, automatic_instance_segmentation
 
     model_type = model_type or DEFAULT_MODEL
@@ -637,45 +725,48 @@ def inference_segmentation(
             "so the shell does not expand it, e.g. --pattern '*.tif'."
         )
 
+    try:
+        mask_paths = _get_mask_paths(input_paths, list(mask_path), mask_pattern)
+    except ValueError as e:
+        raise click.UsageError(str(e))
+
     has_one_input = len(input_paths) == 1
     # Check the existing results before the model is loaded.
     outputs, stored = _outputs_to_compute(input_paths, output_path, key, label_name, overwrite)
     if view:
         for i, output_fpath, name in stored:
             _view_result(input_paths[i], key, load_output(output_fpath, name, input_paths[i], key))
-    if not outputs:
-        return
 
-    # Only APG builds a different segmenter per dimensionality, and it is built before any input is read.
-    segmenter_ndim = ndim or 2
-    if engine == "apg" and ndim is None:
-        segmenter_ndim = len(get_image_shape(input_paths[outputs[0][0]], key=key))
-
-    # Only an initial guess: 'automatic_instance_segmentation' swaps in the tiling variant that
-    # matches the image it reads, rebuilding it from the already loaded model and decoder.
-    try:
-        predictor, segmenter = get_predictor_and_segmenter(
-            model_type=model_type, checkpoint=checkpoint_path, device=device,
-            segmentation_mode=engine, is_tiled=tile_shape is not None, ndim=segmenter_ndim,
-        )
-    except NoDecoderError as e:
-        raise click.ClickException(str(e))
-
+    predictor, segmenter, segmenter_ndim = None, None, None
     for i, output_fpath, name in tqdm(outputs, desc="Run automatic segmentation"):
         path = input_paths[i]
-        if has_one_input or embedding_path is None:
-            embedding_fpath = embedding_path
-        else:
-            embedding_folder = os.path.splitext(embedding_path)[0]
-            os.makedirs(embedding_folder, exist_ok=True)
-            embedding_fpath = os.path.join(embedding_folder, f"{get_input_name(path)}.zarr")
+        # Only APG builds a different segmenter per dimensionality.
+        input_ndim = _get_input_ndim(path, key, ndim) if engine == "apg" else 2
+        if segmenter is None or input_ndim != segmenter_ndim:
+            # The tiling is only an initial guess: 'automatic_instance_segmentation' swaps in the tiling variant
+            # that matches the image, rebuilding it from the already loaded model and decoder.
+            try:
+                predictor, segmenter = get_predictor_and_segmenter(
+                    model_type=model_type, checkpoint=checkpoint_path, device=device,
+                    segmentation_mode=engine, is_tiled=tile_shape is not None, ndim=input_ndim,
+                )
+            except NoDecoderError as e:
+                raise click.ClickException(str(e))
+            segmenter_ndim = input_ndim
+
+        prediction_fpath, temporary_path = decoder_prediction_path, None
+        if prediction_fpath is not None and not has_one_input:
+            prediction_folder = os.path.splitext(prediction_fpath)[0]
+            os.makedirs(prediction_folder, exist_ok=True)
+            prediction_fpath = os.path.join(prediction_folder, f"{get_input_name(path)}.zarr")
+        elif prediction_fpath is None and view_decoder_predictions:
+            prediction_fpath = temporary_path = make_temp_embedding_path()
 
         segmentation = automatic_instance_segmentation(
             predictor=predictor,
             segmenter=segmenter,
             input_path=path,
             output_path=output_fpath,
-            embedding_path=embedding_fpath,
             model_type=model_type,
             checkpoint=checkpoint_path,
             key=key,
@@ -689,10 +780,15 @@ def inference_segmentation(
             verbose=verbose,
             label_name=name,
             overwrite=overwrite,
+            decoder_prediction_path=prediction_fpath,
+            mask_path=mask_paths[i],
+            mask_key=mask_key,
             **generate_kwargs,
         )
         if view:
-            _view_result(path, key, segmentation)
+            _view_result(path, key, segmentation, prediction_fpath if view_decoder_predictions else None)
+        if temporary_path is not None:
+            shutil.rmtree(temporary_path, ignore_errors=True)
 
 
 @inference_group.command(
@@ -720,7 +816,7 @@ def inference_segmentation(
     "--tile_shape", default=None,
     help="The tile shape for tiled per-frame prediction, comma-separated, e.g. '384,384'. By default "
     "frames larger than 768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or "
-    "'0,0') to run untiled."
+    "'0,0') to run untiled. The entries must be multiples of 8."
 )
 @click.option(
     "--overlap", "halo", default=None,
@@ -747,8 +843,11 @@ def inference_tracking(
     """
     from .v2.util import DEFAULT_MODEL
     from .v2.instance_segmentation import NoDecoderError
+    from .v1.multi_dimensional_segmentation import _require_trackastra
     from .v2.automatic_segmentation import get_predictor_and_segmenter, automatic_tracking
 
+    # Check before the model is downloaded and loaded.
+    _require_trackastra()
     model_type = model_type or DEFAULT_MODEL
     tile_shape = _parse_shape(tile_shape)
     halo = _parse_shape(halo)
@@ -789,13 +888,16 @@ def _classifier_model_spec(rf_path):
 def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device):
     """Build the predictor, upsampler and classical features for classifier inference from the training config."""
     from .util import _get_sam_model
+    from .upsampling import get_upsampler
+    from .v2.util import tiling_is_turned_off
 
     spec = _classifier_model_spec(rf_path)
     model_type = model_type or spec.get("model_type")
     checkpoint_path = checkpoint_path or spec.get("custom_weights")
     if tile_shape is None and spec.get("tile_shape") is not None:
         tile_shape = tuple(spec["tile_shape"])
-    if halo is None and spec.get("halo") is not None:
+    # The overlap of the training run only applies when tiling is on.
+    if halo is None and spec.get("halo") is not None and not tiling_is_turned_off(tile_shape):
         halo = tuple(spec["halo"])
     if model_type is None:
         from .v2.util import DEFAULT_MODEL
@@ -807,10 +909,7 @@ def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo
         checkpoint_path=checkpoint_path, decoder_path=None, use_cli=True,
     )
 
-    upsampler = None
-    if spec.get("upsampling") == "anyup":
-        from .pixel_classification import get_anyup_upsampler
-        upsampler = get_anyup_upsampler(device=device)
+    upsampler = get_upsampler(spec.get("upsampling") or "interpolation", device=device)
 
     return predictor, upsampler, spec.get("classical_features"), model_type, tile_shape, halo
 
@@ -835,7 +934,10 @@ def _classifier_common_options(f):
             help="The model to compute embeddings with. By default the model the classifier was trained with is used."
         ),
         click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from."),
-        click.option("--tile_shape", default=None, help="The tile shape for tiled prediction, e.g. '384,384'."),
+        click.option(
+            "--tile_shape", default=None,
+            help="The tile shape for tiled prediction in multiples of 8, e.g. '384,384'."
+        ),
         click.option("--overlap", "halo", default=None, help="The tile overlap for tiled prediction, e.g. '64,64'."),
         click.option("-n", "--ndim", type=int, default=None, help="The number of spatial dimensions in the data."),
         click.option(
@@ -905,8 +1007,8 @@ def inference_pixel_classification(
 
     started = timestamp()
     predictions = run_prediction_with_pixel_classifier(
-        images=input_paths, predictor=predictor, rf_path=rf_path, image_key=key, ndim=ndim,
-        upsampler=upsampler, model_type=model_type, classical_features=classical_features,
+        images=input_paths, predictor=predictor, rf_path=rf_path, image_key=key, ndim=ndim, tile_shape=tile_shape,
+        halo=halo, upsampler=upsampler, model_type=model_type, classical_features=classical_features,
     )
     for prediction, input_fpath, (_, output_fpath, name) in zip(predictions, input_paths, outputs):
         steps = _classifier_provenance(
@@ -962,8 +1064,8 @@ def inference_object_classification(
     started = timestamp()
     predictions = run_prediction_with_object_classifier(
         images=input_paths, segmentations=segmentation_paths, predictor=predictor, rf_path=rf_path,
-        image_key=key, segmentation_key=segmentation_key, ndim=ndim, upsampler=upsampler, model_type=model_type,
-        classical_features=classical_features,
+        image_key=key, segmentation_key=segmentation_key, ndim=ndim, tile_shape=tile_shape, halo=halo,
+        upsampler=upsampler, model_type=model_type, classical_features=classical_features,
     )
     for prediction, input_fpath, segmentation_fpath, (_, output_fpath, name) in zip(
         predictions, input_paths, segmentation_paths, outputs
@@ -991,12 +1093,13 @@ def inference_object_classification(
 @click.option(
     "-m", "--model_type", default=None,
     help="The model to use: SAM1 ('vit_*'), SAM2 ('hvit_*') or a VFM (DINO / UNI) encoder. "
-    "By default the base backbone 'hvit_t' is used."
+    "By default the model of the annotators, 'hvit_t_cells', is used."
 )
 @click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the SAM2 model from.")
 @click.option(
     "-n", "--ndim", type=int, default=None,
-    help="The number of spatial dimensions. Specify this if your data has a channel dimension."
+    help="The number of spatial dimensions. By default, the tool detects it from the image shape. "
+    "It reads a trailing axis of size 3 as RGB channels."
 )
 @click.option(
     "--precompute_autoseg_state",
@@ -1004,8 +1107,9 @@ def inference_object_classification(
     help="Whether to also precompute the automatic-segmentation state in the embedding Zarr (SAM2 only)."
 )
 @click.option(
-    "--prefer_decoder", is_flag=True, default=True, flag_value=False,
-    help="Whether to use decoder-based state (AIS) when the model has a decoder, instead of grid-based AMG."
+    "--prefer_decoder/--no_prefer_decoder", default=True,
+    help="Whether to use the segmentation decoder for the automatic-segmentation state. "
+    "Without the decoder, the tool computes only the embeddings."
 )
 @click.option(
     "--batch_size", default="auto",
@@ -1019,29 +1123,42 @@ def inference_object_classification(
     "--tile_shape", default=None,
     help="The in-plane tile shape, comma-separated, e.g. '384,384'. By default, the tool uses the tiling of cached "
     "embeddings. Without them, it tiles images that are larger than 768 pixels in-plane, as the annotation tools "
-    "and 'inference segmentation' do. Pass 'none' (or '0,0') to compute the embeddings without tiles."
+    "and 'inference segmentation' do. Pass 'none' (or '0,0') to compute the embeddings without tiles. "
+    "The entries must be multiples of 8."
 )
 @click.option(
     "--overlap", "halo", default=None,
     help="The in-plane tile overlap, comma-separated, e.g. '64,64'. By default, the tool uses the overlap of "
     "cached embeddings, or else the default overlap. Pass 'none' together with '--tile_shape none'."
 )
+@click.option(
+    "--z_block", type=int, default=None,
+    help="The number of slices that the segmentation decoder processes together for a volume. "
+    "Only used with '--precompute_autoseg_state'. By default the decoder selects it."
+)
+@click.option(
+    "--z_halo", type=int, default=None,
+    help="The number of context slices on each side of a Z block of the segmentation decoder."
+)
+@click.option(
+    "--slice_wise", is_flag=True, default=False,
+    help="Whether to precompute one decoder prediction per slice for a 3D input. Use it for a time series."
+)
 def precompute_embeddings(
     input_path, embedding_path, pattern, key, model_type, checkpoint_path, ndim,
-    precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo,
+    precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo, z_block, z_halo, slice_wise,
 ):
     """Precompute image embeddings (and optionally the automatic-segmentation state)."""
     from .precompute_state import precompute_state
-    from .v2.util import DEFAULT_BASE_MODEL
 
     precompute_state(
-        input_path, embedding_path,
-        model_type=model_type or DEFAULT_BASE_MODEL, checkpoint_path=checkpoint_path,
+        input_path, embedding_path, model_type=model_type, checkpoint_path=checkpoint_path,
         pattern=pattern, key=key, ndim=ndim,
         precompute_autoseg_state=precompute_autoseg_state,
         prefer_decoder=prefer_decoder,
         batch_size=_parse_batch_size(batch_size), devices=_parse_devices(devices),
         tile_shape=_parse_shape(tile_shape), halo=_parse_shape(halo),
+        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise,
     )
 
 
@@ -1191,12 +1308,10 @@ def train(
         train_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     elif mode == "automatic":
         from .v2.training import train_automatic
-        train_automatic(checkpoint_path=checkpoint_path, with_boundaries=True, **kwargs)
+        train_automatic(checkpoint_path=checkpoint_path, **kwargs)
     elif mode == "joint":
         from .v2.training import train_joint_sam2
-        train_joint_sam2(
-            checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, with_boundaries=True, **kwargs,
-        )
+        train_joint_sam2(checkpoint_path=checkpoint_path, max_num_objects=max_num_objects, **kwargs)
     else:
         from .v2.training import train_semantic
         train_semantic(checkpoint_path=checkpoint_path, num_classes=num_classes, **kwargs)
@@ -1205,7 +1320,7 @@ def train(
 
 @cli.command("train-generalist")
 @click.option("-i", "--input_path", required=True, help="Root of the generalist training data (dataset subfolders).")
-@click.option("-m", "--model_type", default="hvit_t", help="SAM2 variant: hvit_t, hvit_s, hvit_b, hvit_l.")
+@click.option("-m", "--model_type", default="hvit_t", help="SAM2 variant: hvit_t, hvit_s, hvit_l.")
 @click.option("-s", "--save_root", default=None, help="Directory for checkpoints and logs. Default: current dir.")
 @click.option("--name", default=None, help="Checkpoint/log folder name. Auto-generated if unset.")
 @click.option("--dataset_choice", default="all", help="Data modality to train on: 'lm', 'em', 'hp' or 'all'.")
@@ -1219,7 +1334,7 @@ def train_generalist(
     input_path, model_type, save_root, name, dataset_choice, n_epochs, n_iterations,
     batch_size, batch_size_2d, z_slices, checkpoint_path,
 ):
-    """Train a joint SAM2 + UniSAM2 `micro-sam2` model on the generalist datasets."""
+    """Train a joint SAM2 + Hiera-U `micro-sam2` model on the generalist datasets."""
     import torch
 
     n_gpus = torch.cuda.device_count()
@@ -1358,6 +1473,12 @@ def v1_train(ctx, **kwargs):
 @click.option("-e", "--embedding_path", default=None, help="Optional path where the embeddings will be cached.")
 @click.option("--pattern", default=None, help="Glob pattern to select files in a folder, e.g. '*'.")
 @click.option("-k", "--key", default=None, help=KEY_HELP)
+@click.option(
+    "--mask_path", multiple=True,
+    help="Optional foreground mask(s), one per input. The segmentation is zero outside of the mask.",
+)
+@click.option("--mask_key", default=None, help="The key for opening the masks.")
+@click.option("--mask_pattern", default=None, help="Glob pattern to select masks in a folder, e.g. '*.tif'.")
 @click.option("-m", "--model_type", default=None, help="The Segment Anything model to use.")
 @click.option("-c", "--checkpoint", default=None, help="Checkpoint to load the SAM model from.")
 @click.option("--tile_shape", nargs=2, type=int, help="The tile shape for tiled prediction, e.g. '384 384'.")

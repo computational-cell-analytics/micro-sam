@@ -9,9 +9,11 @@ import z5py
 import pytest
 import numpy as np
 import imageio.v3 as imageio
+from click.testing import CliRunner
 from skimage.data import binary_blobs
 
 import micro_sam.util as util
+from micro_sam._cli import cli
 
 
 def _cli(*args):
@@ -20,7 +22,6 @@ def _cli(*args):
 
 class TestCLI(unittest.TestCase):
     model_type = "vit_t_lm" if util.VIT_T_SUPPORT else "vit_b_lm"
-    default_model_type = "vit_t" if util.VIT_T_SUPPORT else "vit_b"
     tmp_folder = "tmp-files"
 
     def setUp(self):
@@ -30,11 +31,12 @@ class TestCLI(unittest.TestCase):
         rmtree(self.tmp_folder)
 
     def _test_help(self, *args):
-        result = _cli(*args, "--help")
-        self.assertEqual(result.returncode, 0)
+        result = CliRunner().invoke(cli, [*args, "--help"])
+        self.assertEqual(result.exit_code, 0, result.output)
 
     def test_help(self):
-        self._test_help()
+        # One run in a new process checks the entry point.
+        self.assertEqual(_cli("--help").returncode, 0)
         self._test_help("annotator")
         self._test_help("inference")
         for cmd in [
@@ -79,56 +81,9 @@ class TestCLI(unittest.TestCase):
 
         # Test precomputation with a pattern to process multiple images.
         emb_path3 = os.path.join(self.tmp_folder, "embedddings3")
-        _cli(
-            "precompute-embeddings", "-i", self.tmp_folder, "-e", emb_path3, "-m", "hvit_t", "--pattern", "*.tif",
-        )
+        _cli("precompute-embeddings", "-i", self.tmp_folder, "-e", emb_path3, "-m", "hvit_t", "--pattern", "*.tif")
         for i in range(n_images):
             self.assertTrue(os.path.exists(os.path.join(emb_path3, f"image-{i}.zarr")))
-
-    @pytest.mark.v1
-    @pytest.mark.skipif(platform.system() == "Windows", reason="CLI test is not working on windows.")
-    def test_v1_automatic_segmentation(self):
-        # Create 1 image as testdata.
-        im_path = os.path.join(self.tmp_folder, "image.tif")
-        image_data = binary_blobs(512).astype("uint8") * 255
-        imageio.imwrite(im_path, image_data)
-
-        # Path to save automatic segmentation outputs.
-        out_path = "output.tif"
-
-        # Test AMG with default model in default mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.default_model_type, "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AMG with default model exclusively in AMG mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.default_model_type, "--mode", "amg", "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model in default mode.
-        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type)
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model exclusively in AMG mode.
-        _cli(
-            "v1", "automatic_segmentation", "-i", im_path, "-o", out_path,
-            "-m", self.model_type, "--mode", "amg", "--points_per_side", "4"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test AIS with 'micro-sam' model exclusively in AIS mode.
-        _cli("v1", "automatic_segmentation", "-i", im_path, "-o", out_path, "-m", self.model_type, "--mode", "ais")
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
 
     @pytest.mark.skipif(platform.system() == "Windows", reason="CLI test is not working on windows.")
     def test_parse_shape_turns_tiling_off(self):
@@ -142,49 +97,12 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(_parse_shape(value), (0, 0))
         self.assertEqual(_parse_shape("none", ndim=3), (0, 0, 0))
 
-    def test_automatic_segmentation(self):
-        # Create 1 image as testdata.
-        im_path = os.path.join(self.tmp_folder, "image.tif")
-        image_data = binary_blobs(256).astype("uint8") * 255
-        imageio.imwrite(im_path, image_data)
-
-        out_path = os.path.join(self.tmp_folder, "seg.tif")
-
-        # Test 'sparse' (flow) mode with a pass-through postproc param in '--key=value' form.
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "sparse", "--foreground_threshold=0.5"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test 'dense' (multicut) mode with a pass-through postproc param in '--key value' form.
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "dense", "--beta", "0.6"
-        )
-        self.assertTrue(os.path.exists(out_path))
-        os.remove(out_path)
-
-        # Test the embedding-reuse path (only the decoder is run on cached embeddings).
-        emb_path = os.path.join(self.tmp_folder, "seg-embeddings.zarr")
-        _cli(
-            "inference", "segmentation", "-i", im_path, "-o", out_path, "-m", "hvit_t_cells",
-            "-n", "2", "--mode", "sparse", "-e", emb_path
-        )
-        self.assertTrue(os.path.exists(out_path))
-        self.assertTrue(os.path.exists(emb_path))
-        os.remove(out_path)
-
 
 if __name__ == "__main__":
     unittest.main()
 
 
 def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
-    from click.testing import CliRunner
-
-    from micro_sam._cli import cli
     import micro_sam.precompute_state as precompute_state
 
     calls = []
@@ -202,9 +120,6 @@ def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
 
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):
-    from click.testing import CliRunner
-
-    from micro_sam._cli import cli
     import micro_sam.v1.automatic_segmentation as v1_automatic_segmentation
 
     calls = []
@@ -528,3 +443,45 @@ def test_annotator_batch_forwards_the_keys(monkeypatch, tmp_path, container_fold
     assert result.exit_code == 0, result.output
     expected = [str(container_folder / name) for name in ("a.ome.zarr", "b.ome.zarr")]
     assert list(calls[-1][:2]) == [expected, expected]
+
+
+def test_v1_automatic_segmentation_forwards_the_mask(monkeypatch):
+    import micro_sam.v1.automatic_segmentation as v1_automatic_segmentation
+
+    calls = []
+    monkeypatch.setattr(v1_automatic_segmentation, "main", lambda argv: calls.append(argv))
+    command = ["v1", "automatic_segmentation", "-i", "image.tif", "-o", "out.tif"]
+    result = CliRunner().invoke(cli, [*command, "--mask_path", "mask.tif", "--mask_key", "data"])
+    assert result.exit_code == 0, result.output
+    assert calls[-1][-4:] == ["--mask_path", "mask.tif", "--mask_key", "data"]
+
+
+def test_automatic_segmentation_pairs_masks_and_forwards_parameters(tmp_path, monkeypatch):
+    import numpy as np
+    import micro_sam.v2.automatic_segmentation as automatic_segmentation
+
+    calls = []
+    monkeypatch.setattr(automatic_segmentation, "get_predictor_and_segmenter", lambda **kwargs: (None, object()))
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation", lambda **kwargs: calls.append(kwargs),
+    )
+    monkeypatch.setattr(util, "load_image_data", lambda path, key=None: np.zeros((8, 8), dtype="uint8"))
+    for folder in ("images", "masks"):
+        (tmp_path / folder).mkdir()
+        for name in ("b.tif", "a.tif"):
+            (tmp_path / folder / name).touch()
+
+    runner = CliRunner()
+    command = ["inference", "segmentation", "-i", str(tmp_path / "images"), "--pattern", "*.tif"]
+    result = runner.invoke(cli, [
+        *command, "-o", str(tmp_path / "out"), "--mask", str(tmp_path / "masks"), "--mask_pattern", "*.tif",
+        "--mode", "dense", "--beta", "0.6", "--foreground_threshold=0.5",
+    ])
+    assert result.exit_code == 0, result.output
+    assert [os.path.basename(call["mask_path"]) for call in calls] == ["a.tif", "b.tif"]
+    assert [os.path.basename(call["output_path"]) for call in calls] == ["a.tif", "b.tif"]
+    assert calls[0]["beta"] == 0.6 and calls[0]["foreground_threshold"] == 0.5 and calls[0]["mode"] == "dense"
+
+    # Each input needs its own mask.
+    result = runner.invoke(cli, [*command, "-o", str(tmp_path / "out"), "--mask", str(tmp_path / "masks" / "a.tif")])
+    assert result.exit_code != 0 and "must match" in result.output

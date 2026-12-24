@@ -12,7 +12,8 @@ The figure compares tracking with micro-sam2 (hvit_l) to the baselines. The scri
   with a point or a box as the first prompt.
 - 'interactive_tracking_qualitative' (panel d): one dividing lineage per domain in 3d, with time going up: the movie,
   the reference lineage and the lineage of micro-sam and micro-sam2 after the first point or box prompt.
-- 'beke_tracking' (panel e): the tracked nuclei of the Beke time-lapse of Platynereis.
+- 'beke_tracking' (panel e): the tracked nuclei of the Platynereis time-lapse of the Huisken lab (2.5 min), ten
+  lineage trees in colour and all other tracks in grey.
 - 'figure_5' (in 'figures/final'): panels a to e in one figure.
 
 Usage:
@@ -22,7 +23,7 @@ Usage:
     python plots_for_figure5.py --render lineage_scores lineages spacetime floor beke  # the renders, on a GPU node
 
 The inputs are the central tracking tables, written by '--collect' of the two tracking evaluation scripts, the
-tracking predictions in TRACKING_ROOT, and the Beke tracks of 'scripts/user_study/v2/huisken_lab/huisken_tracks_h5'.
+tracking predictions in TRACKING_ROOT, and the export of the Platynereis time-lapse in BEKE_EXPORT.
 The renders go to TRACKING_ROOT ('lineage_renders', 'automatic_renders', 'lineage_search') and to
 'figures/figure5/beke'.
 """
@@ -43,8 +44,9 @@ import plots_for_figure2 as fig2
 from plot_style import MAX_FONT_SIZE, METHOD_COLORS, TEXT_COLOR, set_style
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-AUTOMATIC_CSV = os.path.join(ROOT, "figures", "cells_automatic_tracking_results.csv")
-INTERACTIVE_CSV = os.path.join(ROOT, "figures", "cells_interactive_tracking_results.csv")
+# The final tables, collected by 'hiera_u/collect_figure5_results.py': micro-sam2 is the Hiera-U decoder in AIS mode.
+AUTOMATIC_CSV = os.path.join(ROOT, "hiera_u", "cells_automatic_tracking_results.csv")
+INTERACTIVE_CSV = os.path.join(ROOT, "hiera_u", "cells_interactive_tracking_results.csv")
 OUTPUT_DIR = os.path.join(ROOT, "figures", "figure5")
 
 # DET is left out: it stays within 0.02 of TRA everywhere.
@@ -114,11 +116,10 @@ def load_automatic(metric):
         parts = []
         for method, (table_method, model) in AUTOMATIC_METHODS.items():
             part = rows[(rows["method"] == table_method) & (rows["model"] == model)]
-            # Only micro-sam2 shows its two modes; micro-sam shows AIS, its default.
-            mode = part["mode"].fillna("") if method == "micro-sam2" else ""
+            # Every method has one bar: micro-sam and micro-sam2 (the Hiera-U decoder) run in AIS mode.
             parts.append(pd.DataFrame({
                 "dataset": part["dataset"], "domain": part["domain"], "score": part[metric], "method": method,
-                "mode": mode,
+                "mode": "",
             }))
         results[name] = pd.concat(parts, ignore_index=True)
     return results
@@ -132,8 +133,8 @@ AUTOMATIC_GROUPS = [("tracking_2d", "ID"), ("tracking_2d", "OOD"), ("tracking_3d
 AUTOMATIC_TOP = 0.36
 AUTOMATIC_ROW_GAP = 0.1
 AUTOMATIC_BOTTOM = 0.2
-AUTOMATIC_SCORE_WIDTH = 0.16
-AUTOMATIC_SHRINK = 0.86
+AUTOMATIC_SCORE_WIDTH = 0.21
+AUTOMATIC_SHRINK = 0.62
 
 
 def plot_automatic(region=None):
@@ -141,7 +142,7 @@ def plot_automatic(region=None):
     3D+t out of domain (there is no 3D+t data in domain of micro-sam2), so that the grid has no empty panel.
     """
     methods = list(AUTOMATIC_METHODS)
-    n_bars = {"micro-sam2": 2}
+    n_bars = {}
     y = fig2.method_positions(methods, n_bars, fig2.GROUP_GAP)
     half = np.array([fig2.BAR_HEIGHT * n_bars.get(method, 1) / 2 for method in methods])
     panel_height = ((y + half).max() - (y - half).min() + 0.48) * fig2.BAR_ROW_HEIGHT * AUTOMATIC_SHRINK
@@ -186,7 +187,7 @@ def plot_automatic(region=None):
                 ax.tick_params(axis="y", labelleft=False)
             axes[metric, k] = ax
         # The score of the row stands vertically right of its panels.
-        right = lefts[-1] + width + 0.05
+        right = lefts[-1] + width + 0.1
         fig.text(
             right / fig2.FIGURE_WIDTH, (bottom + panel_height / 2) / height, f"{metric.upper()} ↑", ha="left",
             va="center", rotation=270, fontsize=MAX_FONT_SIZE, fontweight="bold", color=TEXT_COLOR
@@ -233,7 +234,7 @@ def load_interactive(metric):
 
 
 # The layout of the interactive plot, in inches.
-INTERACTIVE_PANEL_HEIGHT = 0.85
+INTERACTIVE_PANEL_HEIGHT = 0.67
 INTERACTIVE_GRID = (0.55, fig2.RIGHT_MARGIN + fig2.INTERACTIVE_DOMAIN_WIDTH, 0.35)
 
 
@@ -257,6 +258,8 @@ def plot_interactive(region=None):
         if high > 1.0:
             ax.set_yticks([tick for tick in ax.get_yticks() if low <= tick <= 1.0 + 1e-6])
             ax.set_ylim(low, 1.0 + 0.02 * (1.0 - low))
+    # The panels are low, so the value ticks get wider steps.
+    fig2.space_value_ticks(fig.axes, INTERACTIVE_PANEL_HEIGHT)
     return fig
 
 
@@ -284,7 +287,7 @@ LINEAGE_HEADER = 0.16
 # The gap between the two lineage blocks, in inches.
 LINEAGE_ROW_GAP = 0.08
 LINEAGE_LEGEND = 0.16
-LINEAGE_ASPECT = 1.0
+LINEAGE_ASPECT = 0.84
 LINEAGE_PAD = 0.03
 # The size of the reference over the movie crop, and its gap to the crop.
 LINEAGE_REFERENCE_HEIGHT = 0.28
@@ -453,7 +456,7 @@ def plot_interactive_qualitative(region=None, right=None, beke=False):
     draw_lineage_legend(fig, lift + LINEAGE_LEGEND / 2, center=left_margin + room / 2)
     if beke:
         box_left = fig2.FIGURE_WIDTH - right_margin + BEKE_GAP
-        draw_beke(fig, (box_left, 0.0, fig2.FIGURE_WIDTH - box_left, height))
+        draw_beke(fig, (box_left, 0.0, fig2.FIGURE_WIDTH - box_left, height), letter_room=BEKE_LETTER_HEIGHT)
         fig.text(
             box_left / fig2.FIGURE_WIDTH, 1.0, "e", ha="left", va="top", fontsize=fig2.PANEL_LABEL_SIZE,
             fontweight="bold", color=TEXT_COLOR, transform=fig.transSubfigure if region else fig.transFigure
@@ -461,7 +464,9 @@ def plot_interactive_qualitative(region=None, right=None, beke=False):
     return fig
 
 
-# One movie per column of panel a, where micro-sam2 has fewer tracking errors than CellposeSAM.
+# One movie per column of panel a, where micro-sam2 has fewer tracking errors than CellposeSAM. The renders and
+# their scores are the ones of the earlier micro-sam2 decoder in APG mode (QUALITATIVE_METHODS), not of the Hiera-U
+# decoder of panel a.
 AUTOMATIC_QUALITATIVE = [
     (
         "DynamicNuclearNet", "3T3_nuc_s2_p1_1c", "DynamicNuclearNet_3T3_nuc_s2_p1_1c_stretch1.4", "ID",
@@ -481,7 +486,7 @@ AUTOMATIC_QUALITATIVE_GRID = (0.05, 0.2, 0.15)
 AUTOMATIC_QUALITATIVE_HEADER = 0.25
 AUTOMATIC_QUALITATIVE_LEGEND = 0.02
 # the width of the first frame below the views, as a share of the column width, and the gap above it, in inches
-PYRAMID_OVERVIEW_SHARE = 0.4
+PYRAMID_OVERVIEW_SHARE = 0.37
 PYRAMID_GAP = 0.02
 
 
@@ -511,7 +516,7 @@ def draw_link_legend(fig, x, top, length):
         ))
         text = fig.text(
             x / fig2.FIGURE_WIDTH, (y - 0.09) / height, label, ha="center", va="top", rotation=270,
-            fontsize=MAX_FONT_SIZE - 1, color=TEXT_COLOR
+            fontsize=MAX_FONT_SIZE, color=TEXT_COLOR
         )
         # the next entry starts below this label, measured, or at the next third of 'length' if that is lower
         figure = fig.figure if hasattr(fig, "figure") and fig.figure is not None else fig
@@ -595,39 +600,82 @@ PLOTS = {
 }
 
 
-# Panel e: the tracked nuclei of the Beke time-lapse of Platynereis; render with '--render beke'.
-BEKE_TRACKS = os.path.join(
-    ROOT, "..", "..", "..", "user_study", "v2", "huisken_lab", "huisken_tracks_h5", "tracks_new_defaults.h5"
-)
-BEKE_DATA = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/huisken_data/platynereis_timelapse_3-6hpf"
+# Panel e: the tracked nuclei of the Platynereis time-lapse (Huisken lab, 2.5 min interval), from its final export;
+# render with '--render beke'.
+BEKE_EXPORT = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/huisken_timelapse_2.5min/export"
+# The tracks without nine false divisions, from 'correct_huisken_tracks_2p5min.py' in 'user_study/v2/huisken_lab'.
+BEKE_TRACKS = os.path.join(ROOT, "hiera_u", "user_study", "platynereis-tracking-corrected")
+BEKE_RAW = "/mnt/vast-nhr/projects/cidas/cca/data/huisken_data/classic_lsm/timelapse_2.5min"
 BEKE_RENDERS = os.path.join(OUTPUT_DIR, "beke")
-# z spacing over the xy spacing (2.5 / 0.406 um, xy downsampled 2x), and the xy pixel size
-BEKE_Z_SCALE = 2.5 / 0.812
-BEKE_XY_UM = 0.812
-BEKE_START_HPF, BEKE_MINUTES_PER_TIMEPOINT = 3.0, 2.0
-BEKE_TIMEPOINTS = (0, 30, 60, 88)
+# The renders use the volumes downsampled in y and x by this factor.
+BEKE_DOWNSAMPLE = 2
+# The z spacing over the xy spacing: the estimate 6 of the export, for the downsampled volumes.
+BEKE_Z_SCALE = 6 / BEKE_DOWNSAMPLE
+# The xy pixel size of the downsampled volumes in um, for the scale bar: the tifs have no voxel size, the 0.406 um
+# of the full frames are the value of the Huisken lab scripts (segment_huisken_timelapse.py). None leaves the bar out.
+BEKE_XY_UM = 0.406 * BEKE_DOWNSAMPLE
+BEKE_FIRST_TL, BEKE_TL_STEP, BEKE_MINUTES_PER_TIMEPOINT = 50, 5, 2.5
+# Four time points in steps of 70 minutes (TL50, TL190, TL330, TL470).
+BEKE_TIMEPOINTS = (0, 28, 56, 84)
+# This many lineage trees are shown in colour, with thick paths; all other tracks are thin and grey.
+BEKE_HIGHLIGHT = 10
+BEKE_PATH_RADIUS, BEKE_GREY_PATH_RADIUS = 1.5, 0.4
+BEKE_FORK_TIMEPOINTS = 6
+BEKE_GREY_PATH = np.array([0.66, 0.66, 0.66])
+BEKE_GREY_NUCLEUS = np.array([0.84, 0.84, 0.83])
 # the scene height of one time point in the stack
 BEKE_T_HEIGHT = 3.5
 BEKE_GREY = np.array([0.78, 0.78, 0.76])
 # The width of the Beke panel right of panel d, the gap between them and the least height of their row, in inches.
 BEKE_WIDTH = 2.9
 BEKE_GAP = 0.05
-BEKE_HEIGHT = 4.33
+BEKE_HEIGHT = 3.65
+# The room above the stack for the panel letter, in inches.
+BEKE_LETTER_HEIGHT = 0.1
 MM = 1 / 25.4
 
 
-def beke_to_hpf(t):
-    return BEKE_START_HPF + np.asarray(t) * BEKE_MINUTES_PER_TIMEPOINT / 60
+def beke_to_minutes(t):
+    return np.asarray(t) * BEKE_MINUTES_PER_TIMEPOINT
 
 
 def beke_load():
-    """The lineage table and the tracks of the track file (downsampled 2x in y and x)."""
+    """The lineage table and the corrected tracks, with y and x in the downsampled volumes."""
     import h5py
-    with h5py.File(BEKE_TRACKS, "r") as f:
-        lineage = pd.DataFrame(f["lineage"][:], columns=["track_id", "t_start", "t_end", "parent_id"])
-        tracks = pd.DataFrame(f["tracks"][:], columns=["track_id", "t", "z", "y", "x"])
-    tracks[["track_id", "t"]] = tracks[["track_id", "t"]].astype(int)
-    return lineage.set_index("track_id"), tracks
+    with h5py.File(os.path.join(BEKE_TRACKS, "nuclei_tracks_fixed.h5"), "r") as f:
+        lineage, tracks = (pd.DataFrame(f[name][:], columns=f[name].attrs["columns"]) for name in ("lineage", "tracks"))
+    tracks = tracks.astype({"track_id": "int64", "t": "int64"})
+    tracks[["y", "x"]] /= BEKE_DOWNSAMPLE
+    return lineage.set_index("track_id")[["t_start", "t_end", "parent_id"]], tracks
+
+
+def beke_new_ids(t):
+    """The corrected id of each track id of the export at a time point, as an array over the ids of the export."""
+    track_ids = pd.read_csv(os.path.join(BEKE_TRACKS, "track_ids.csv"))
+    lookup = np.arange(track_ids["track_id"].max() + 1)
+    new_ids = track_ids[track_ids["t"] == t]
+    lookup[new_ids["track_id"]] = new_ids["new_id"]
+    return lookup
+
+
+def beke_load_volumes():
+    """The raw nuclei channel and the nuclei at BEKE_TIMEPOINTS, downsampled in y and x: (t, z, y, x) each."""
+    import zarr
+    import tifffile
+    from skimage.transform import downscale_local_mean
+    d = BEKE_DOWNSAMPLE
+    root = zarr.open_group(os.path.join(BEKE_EXPORT, "platynereis_timelapse_2.5min_segmentation.ome.zarr"), mode="r")
+    segmentation = np.stack([root["nuclei/s0"][t][:, ::d, ::d] for t in BEKE_TIMEPOINTS])
+    # The export has the ids of the original tracks.
+    for labels, t in zip(segmentation, BEKE_TIMEPOINTS):
+        labels[:] = beke_new_ids(t)[labels]
+    raw = np.stack([
+        downscale_local_mean(
+            tifffile.imread(os.path.join(BEKE_RAW, f"img_TL{BEKE_FIRST_TL + BEKE_TL_STEP * t}_Ch2.tif")), (1, d, d)
+        ).astype("float32")
+        for t in BEKE_TIMEPOINTS
+    ])
+    return raw, segmentation
 
 
 def beke_track_colors(lineage):
@@ -659,8 +707,42 @@ def beke_track_colors(lineage):
     return out
 
 
+def beke_roots(lineage):
+    """The root of the lineage tree of each track."""
+    roots = {}
+    for i in lineage.index:
+        j = i
+        while lineage.at[j, "parent_id"] > 0:
+            j = lineage.at[j, "parent_id"]
+        roots[i] = j
+    return roots
+
+
+def beke_highlighted(lineage, tracks):
+    """The tracks of the lineage trees that are shown in colour: BEKE_HIGHLIGHT trees that start with the movie,
+    reach the last time point that is shown and divide, spread over the embryo (the tree with the most tracks first,
+    then always the one that starts furthest from the trees chosen so far)."""
+    roots = beke_roots(lineage)
+    start = {}
+    for root in sorted(set(roots.values())):
+        members = [i for i, r in roots.items() if r == root]
+        if lineage.at[root, "t_start"] > 0 or lineage.loc[members, "t_end"].max() < BEKE_TIMEPOINTS[-1]:
+            continue
+        if len(members) >= 3:
+            first = tracks[tracks.track_id == root].sort_values("t").iloc[0]
+            start[root] = (np.array([first.y, first.x]), len(members))
+    candidates = sorted(start, key=lambda r: (-start[r][1], r))
+    chosen = candidates[:1]
+    while len(chosen) < min(BEKE_HIGHLIGHT, len(candidates)):
+        rest = [r for r in candidates if r not in chosen]
+        chosen.append(max(rest, key=lambda r: min(np.linalg.norm(start[r][0] - start[c][0]) for c in chosen)))
+    return {i for i, root in roots.items() if root in chosen}
+
+
 def beke_paths(lineage, tracks, smooth=2.0):
-    """The smoothed centroid path of each track, with the last point of the parent first."""
+    """The smoothed centroid path of each track, with the last point of the parent first. The path leaves this point
+    gradually, over BEKE_FORK_TIMEPOINTS: sister nuclei are far apart within one time point, which looks like a flat
+    fork without this."""
     from scipy import ndimage
     out = {}
     for i, group in tracks.sort_values("t").groupby("track_id"):
@@ -673,7 +755,15 @@ def beke_paths(lineage, tracks, smooth=2.0):
         if parent > 0 and parent in out:
             t, zyx = out[i]
             pt, pzyx = out[parent]
-            out[i] = (np.r_[pt[-1], t], np.r_[pzyx[-1:], zyx])
+            k = max(np.searchsorted(pt, t[0]) - 1, 0)
+            out[i] = (np.r_[pt[k], t], np.r_[pzyx[k:k + 1], zyx])
+    ends = {i: zyx[-1] for i, (_, zyx) in out.items()}
+    for i, (t, zyx) in list(out.items()):
+        parent = lineage.at[i, "parent_id"]
+        if parent > 0 and parent in ends:
+            share = np.clip((t - t[0]) / BEKE_FORK_TIMEPOINTS, 0, 1)
+            share = (share ** 2 * (3 - 2 * share))[:, None]
+            out[i] = (t, ends[parent] + (zyx - ends[parent]) * share)
     return out
 
 
@@ -699,14 +789,14 @@ def beke_add_rgb(plotter, mesh, specular=0.3, specular_power=30):
         )
 
 
-def beke_raw_mip(raw, t):
-    mip = raw[t].max(axis=0).astype("float32")
+def beke_raw_mip(raw, k):
+    mip = raw[k].max(axis=0).astype("float32")
     lo, hi = np.percentile(mip, [1, 99.8])
     return np.clip((mip - lo) / max(hi - lo, 1), 0, 1)
 
 
 def beke_crop_to_embryo(raw, segmentation, tracks, margin=10):
-    """Crop y and x to the nuclei of all time points plus a margin, and shift the tracks."""
+    """Crop y and x to the nuclei of the shown time points plus a margin, and shift the tracks."""
     rows, cols = np.nonzero((segmentation > 0).any(axis=(0, 1)))
     y0, x0 = max(rows.min() - margin, 0), max(cols.min() - margin, 0)
     y1, x1 = rows.max() + margin + 1, cols.max() + margin + 1
@@ -716,31 +806,40 @@ def beke_crop_to_embryo(raw, segmentation, tracks, margin=10):
     return raw[:, :, y0:y1, x0:x1], segmentation[:, :, y0:y1, x0:x1], tracks
 
 
-def beke_render_stack(raw, segmentation, lineage, tracks, colors):
-    """The stack of raw cards with the outlines of the nuclei and the paths; returns the image positions of the card
-    corners and of the scale bar."""
+def beke_render_stack(raw, segmentation, lineage, tracks, colors, highlighted):
+    """The stack of raw cards with the paths: the paths of the highlighted tracks thick and in their colours, with
+    the outlines of their nuclei on the cards, all other paths thin and grey. Nothing casts a shadow. Returns the
+    image positions of the card corners and of the scale bar."""
     from skimage.segmentation import find_boundaries
     from plots_for_figure1 import d_backdrop, d_card, d_crop_white, d_project, d_screenshot, d_studio, d_view
     gap = 30 * BEKE_T_HEIGHT
     h, w = raw.shape[2:]
     cards = []
     for k, t in enumerate(BEKE_TIMEPOINTS):
-        mip = beke_raw_mip(raw, t)
-        labels = segmentation[t].max(axis=0)
+        mip = beke_raw_mip(raw, k)
+        labels = segmentation[k].max(axis=0)
         image = np.stack([mip] * 3, -1) * 0.85
         edge = find_boundaries(labels, mode="inner")
         for i in np.unique(labels[edge]):
-            image[edge & (labels == i)] = colors[int(i)]
+            if int(i) in highlighted:
+                image[edge & (labels == i)] = colors[int(i)]
         cards.append(((image * 255).astype("uint8"), k * gap))
     levels = np.arange(len(BEKE_TIMEPOINTS)) * gap
+    # the grey paths first, the coloured ones over them
+    paths = sorted(beke_paths(lineage, tracks).items(), key=lambda item: item[0] in highlighted)
     tubes = [
-        beke_tube(np.c_[zyx[:, 2], -zyx[:, 1], np.interp(t, BEKE_TIMEPOINTS, levels) + 2], [colors[i] for _ in t], 1.0)
-        for i, (t, zyx) in beke_paths(lineage, tracks).items()
+        beke_tube(
+            np.c_[zyx[:, 2], -zyx[:, 1], np.interp(t, BEKE_TIMEPOINTS, levels) + 2],
+            [colors[i] if i in highlighted else BEKE_GREY_PATH for _ in t],
+            BEKE_PATH_RADIUS if i in highlighted else BEKE_GREY_PATH_RADIUS
+        ) for i, (t, zyx) in paths
     ]
     bounds = (0, w, -h, 0, 0, (len(BEKE_TIMEPOINTS) - 1) * gap + 4)
     size = (1800, 2200)
     view = d_view(22, -60)[0]
     plotter = d_studio(size, bounds, view, 900, 1.15)
+    # Without shadows: the paths would cast a curtain of them on the walls.
+    plotter.disable_shadows()
     for image, z in cards:
         d_card(plotter, image, (0, 0, z), 1.0, 2)
     for mesh in tubes:
@@ -748,7 +847,7 @@ def beke_render_stack(raw, segmentation, lineage, tracks, colors):
     d_backdrop(plotter, bounds, view, 10, 300, 40)
     image = d_screenshot(plotter, size)
     corners = [d_project(plotter, [(0, 0, z + 2), (w, 0, z + 2), (w, -h, z + 2), (0, -h, z + 2)]) for _, z in cards]
-    bar = d_project(plotter, [(8, -h, 0), (8 + 50 / BEKE_XY_UM, -h, 0)])
+    bar = d_project(plotter, [(8, -h, 0), (8 + 50 / (BEKE_XY_UM or 1), -h, 0)])
     plotter.close()
     image, offset = d_crop_white(image, 10)
     Image.fromarray(image).save(os.path.join(BEKE_RENDERS, "stack.png"))
@@ -756,41 +855,39 @@ def beke_render_stack(raw, segmentation, lineage, tracks, colors):
     return {"card_corners": corners[:-1], "stack_bar": corners[-1]}
 
 
-def beke_render_nuclei(segmentation, colors):
-    """The nuclei at the time points of the cards, with the same camera; y is flipped to match the cards."""
-    from plots_for_figure1 import d_colored_mesh, d_px_per_unit, d_screenshot, d_studio, d_view
+def beke_render_nuclei(segmentation, colors, highlighted):
+    """The nuclei at the time points of the cards, with the same camera; y is flipped to match the cards. The nuclei
+    of the highlighted tracks have their colours, all others are light grey."""
+    from plots_for_figure1 import d_colored_mesh, d_screenshot, d_studio, d_view
     _, _, h, w = segmentation.shape
     bounds = (0, w, 0, h, 0, segmentation.shape[1] * BEKE_Z_SCALE)
     view = d_view(22, -60)[0]
-    ppu = None
-    for t in BEKE_TIMEPOINTS:
-        labels = segmentation[t][:, ::-1].astype("uint32")
+    for k, t in enumerate(BEKE_TIMEPOINTS):
+        labels = segmentation[k][:, ::-1].astype("uint32")
         ids = np.unique(labels)
         remap = np.zeros(int(ids.max()) + 1, "uint32")
         remap[ids] = np.arange(len(ids))
-        mesh = d_colored_mesh(remap[labels], np.array([BEKE_GREY] + [colors[int(i)] for i in ids[1:]]), BEKE_Z_SCALE)
+        shown = [colors[int(i)] if int(i) in highlighted else BEKE_GREY_NUCLEUS for i in ids[1:]]
+        mesh = d_colored_mesh(remap[labels], np.array([BEKE_GREY] + shown), BEKE_Z_SCALE)
         plotter = d_studio((1400, 1400), bounds, view, 700, 1.05)
         # Without shadows: no floor and no shadow pass.
         plotter.disable_shadows()
         beke_add_rgb(plotter, mesh, specular=0.2, specular_power=20)
         Image.fromarray(d_screenshot(plotter, (1400, 1400))).save(os.path.join(BEKE_RENDERS, f"nuclei_t{t:03d}.png"))
-        ppu = d_px_per_unit(plotter, np.array([w / 2, h / 2, bounds[5] / 2]))
         plotter.close()
         print("rendered the Beke nuclei at", t, flush=True)
-    return {"nuclei_px_per_um": ppu / BEKE_XY_UM}
 
 
 def render_beke():
     """Render the stack and the nuclei views of the Beke panel (GPU node) into BEKE_RENDERS."""
-    import h5py
     os.makedirs(BEKE_RENDERS, exist_ok=True)
     lineage, tracks = beke_load()
-    with h5py.File(BEKE_TRACKS, "r") as f:
-        raw, segmentation = f["raw"][:], f["segmentation"][:]
+    raw, segmentation = beke_load_volumes()
     raw, segmentation, tracks = beke_crop_to_embryo(raw, segmentation, tracks)
     colors = beke_track_colors(lineage)
-    layout = beke_render_stack(raw, segmentation, lineage, tracks, colors)
-    layout.update(beke_render_nuclei(segmentation, colors))
+    highlighted = beke_highlighted(lineage, tracks)
+    layout = beke_render_stack(raw, segmentation, lineage, tracks, colors, highlighted)
+    beke_render_nuclei(segmentation, colors, highlighted)
     with open(os.path.join(BEKE_RENDERS, "layout.json"), "w") as f:
         json.dump(layout, f, indent=1)
 
@@ -806,16 +903,26 @@ def beke_crop_box(image, keep, points=(), margins=(30, 30, 30, 30)):
     return int(max(c0 - left, 0)), int(max(r0 - top, 0)), int(min(c1 + right, w)), int(min(r1 + bottom, h))
 
 
-def beke_scale_bar(ax, p0, p1, label):
-    """A dark scale bar between two image points, with its label to the right."""
+def beke_scale_bar(ax, p0, p1, label, below=False):
+    """A dark scale bar between two image points, with its label to the right, or 'below' and parallel to the bar."""
     (x0, y0), (x1, y1) = p0, p1
     ax.plot([x0, x1], [y0, y1], color=TEXT_COLOR, lw=1.0, solid_capstyle="butt", clip_on=False)
-    ax.text(x1 + 12, y1, label, ha="left", va="center", fontsize=MAX_FONT_SIZE - 1, color=TEXT_COLOR, clip_on=False)
+    if below:
+        # The y axis of the image points down.
+        ax.annotate(
+            label, ((x0 + x1) / 2, (y0 + y1) / 2), xytext=(0, -2.5), textcoords="offset points", ha="center", va="top",
+            rotation=-np.degrees(np.arctan2(y1 - y0, x1 - x0)), rotation_mode="anchor", fontsize=MAX_FONT_SIZE,
+            color=TEXT_COLOR, annotation_clip=False
+        )
+        return
+    ax.text(x1 + 12, y1, label, ha="left", va="center", fontsize=MAX_FONT_SIZE, color=TEXT_COLOR, clip_on=False)
 
 
-def draw_beke(fig, box):
+def draw_beke(fig, box, label_below=False, letter_room=0.0):
     """The Beke panel in the box (left, bottom, width, height) of 'fig', in inches: the stack of raw cards with the
-    paths, and beside each card the nuclei of its time point, joined by dashed lines."""
+    paths, and beside each card the nuclei of its time point, joined by dashed lines. With 'label_below' the label of
+    the scale bar is below the bar, for a small panel in which it would reach the lowest card. 'letter_room'
+    is the room above the stack for a panel letter, in inches."""
     from matplotlib.patches import ConnectionPatch
     with open(os.path.join(BEKE_RENDERS, "layout.json")) as f:
         layout = json.load(f)
@@ -851,13 +958,15 @@ def draw_beke(fig, box):
     view_w = view_h * nuclei[0].shape[1] / nuclei[0].shape[0]
     gap = 0.2
     stack_w = width - view_w - gap
-    stack_h = min(stack_w * stack.shape[0] / stack.shape[1], height - 2 * margin)
+    stack_h = min(stack_w * stack.shape[0] / stack.shape[1], height - 2 * margin - letter_room)
     stack_w = stack_h * stack.shape[1] / stack.shape[0]
     left = box_left
-    stack_ax = axes(left, box_bottom + (height - stack_h) / 2, stack_w, stack_h)
+    stack_bottom = min((height - stack_h) / 2, height - margin - letter_room - stack_h)
+    stack_ax = axes(left, box_bottom + stack_bottom, stack_w, stack_h)
     stack_ax.imshow(stack)
     stack_ax.axis("off")
-    beke_scale_bar(stack_ax, bar[0], bar[1], "50 µm")
+    if BEKE_XY_UM is not None:
+        beke_scale_bar(stack_ax, bar[0], bar[1], "50 µm", below=label_below)
     view_left = left + stack_w + gap
     for k, (t, image) in enumerate(zip(BEKE_TIMEPOINTS, nuclei)):
         # the latest time point on top, as in the stack
@@ -866,8 +975,8 @@ def draw_beke(fig, box):
         ax = fig2.framed_axes(fig, view_left, bottom, view_w, view_h)
         ax.imshow(image, aspect="auto")
         ax.text(
-            0, 1.02, f"{beke_to_hpf(t):.1f} hpf", transform=ax.transAxes, ha="left", va="bottom",
-            fontsize=MAX_FONT_SIZE - 1, color=TEXT_COLOR, fontweight="bold"
+            0, 1.02, f"{beke_to_minutes(t):g} min", transform=ax.transAxes, ha="left", va="bottom",
+            fontsize=MAX_FONT_SIZE, color=TEXT_COLOR, fontweight="bold"
         )
         right = corners[k][np.argmax(corners[k][:, 0])]
         # the connector runs from the right corner of the card to the left edge of its view, touching both
@@ -1656,7 +1765,7 @@ def ls_sample_lineages(args):
 # Each entry is (dataset, sequence, Trackastra model, window share, time stretch).
 PYRAMID_RENDERS = [
     ("DynamicNuclearNet", "3T3_nuc_s2_p1_1c", "general_2d_w_SAM2_features", 0.3, 1.0),
-    ("WingDisc", "Ecd_20150608_P1", "general_2d_w_SAM2_features", 0.12, 1.0),
+    ("WingDisc", "Ecd_20150608_P1", "general_2d_w_SAM2_features", 0.27, 1.0),
     ("Fluo-N3DH-SIM+", "01", "ctc", 0.35, 1.0),
 ]
 PYRAMID_SIZE = (1400, 1400)

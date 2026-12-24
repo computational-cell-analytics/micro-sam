@@ -7,19 +7,52 @@ task-agnostic; everything task-specific lives in the concrete adapter.
 """
 
 import os
+import re
+from typing import Any, Tuple
+from dataclasses import dataclass
 
 import numpy as np
+import imageio.v3 as imageio
 
 import napari
-from magicgui.widgets import Container, PushButton
+from napari.utils.notifications import show_info
+
+from magicgui.widgets import Container, PushButton, Label
 
 from qtpy import QtWidgets
 from qtpy.QtCore import QEvent, QObject, Qt, QTimer
 
 from . import _widgets as widgets
 from ._state import AnnotatorState
+from ._tooltips import get_tooltip
+from .util import _add_image_layer
 from ._titles import get_dock_title
-from ..util import load_image_data, prepare_annotation_image
+from .._io import get_input_name
+from ..util import load_image_data, prepare_annotation_image, read_cached_tiling
+
+
+@dataclass(frozen=True)
+class BatchLayer:
+    """A napari image layer as an entry of a batch.
+
+    The name is fixed, so the names of the result files do not change if the user renames the layer.
+    """
+    name: str
+    data: Any
+    scale: Tuple[float, ...]
+
+    @classmethod
+    def from_layer(cls, layer):
+        """Create the batch entry for an image layer. The name of the entry is a valid file name."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", layer.name)
+        return cls(name=name, data=layer.data[0] if layer.multiscale else layer.data, scale=tuple(layer.scale))
+
+
+def get_entry_name(entry):
+    """Return the layer name or the file name without extension. The names of the result files contain it."""
+    if isinstance(entry, BatchLayer):
+        return entry.name
+    return get_input_name(entry)
 
 
 def load_batch_image(entry, ndim=None, key=None):
@@ -29,16 +62,31 @@ def load_batch_image(entry, ndim=None, key=None):
     `micro_sam.util.prepare_annotation_image`, so all batch tools treat an image in the same way.
 
     Args:
-        entry: The image as an array, or the path to its file.
+        entry: The image as an array, the path to its file, or a `BatchLayer`.
         ndim: The spatial dimensionality (2 or 3), or None to derive it from the image.
         key: The key for loading the image from a file, see `micro_sam.util.load_image_data`.
 
     Returns:
         The prepared image and its spatial dimensionality.
     """
-    image = entry if isinstance(entry, np.ndarray) else load_image_data(entry, key=key)
+    if isinstance(entry, BatchLayer):
+        image = np.asarray(entry.data)  # This also loads lazy data, such as a dask array.
+    else:
+        image = entry if isinstance(entry, np.ndarray) else load_image_data(entry, key=key)
     image, ndim, _ = prepare_annotation_image(image, ndim=ndim)
     return image, ndim
+
+
+def write_label_image(path, labels):
+    """Save a label image as a tif file with one page per slice or frame.
+
+    Without the explicit photometric tag, tifffile stores a stack with three or four slices as one RGB image.
+
+    Args:
+        path: The path of the tif file.
+        labels: The label image.
+    """
+    imageio.imwrite(path, labels, compression="zlib", photometric="minisblack")
 
 
 def _hide_embedding_widget(annotator):
@@ -76,6 +124,7 @@ def _embed_navigation(viewer, annotator, nav_container):
     group_layout.setContentsMargins(8, 14, 8, 8)
     group_layout.addWidget(nav_container.native)
     group.setLayout(group_layout)
+    group.setProperty("micro_sam_keep_margins", True)
     # Pin to the top of the annotator panel so it stays visible (the task annotators are tall and
     # the navigation would otherwise sit below the fold at the bottom of the scroll area).
     inner.layout().insertWidget(0, group)
@@ -140,7 +189,7 @@ class BatchAnnotatorTask:
     #: Folder where per-item results are written. Set by the harness before the session starts.
     output_folder = None
 
-    #: Whether the batch inputs are in-memory arrays (True) or file paths (False). Set by the harness.
+    #: Whether the batch inputs are arrays (True) or file paths and layers (False). The harness sets this.
     have_inputs_as_arrays = False
 
     #: Whether the task supports going back to the previous item.
@@ -148,6 +197,24 @@ class BatchAnnotatorTask:
 
     #: The spatial dimensionality (2 or 3) that every item is loaded with.
     ndim = None
+
+    #: The napari layer that shows the image of the current item.
+    image_layer = None
+
+    def _add_image_layer(self, viewer, image):
+        """Add the image layer of the batch. The viewer can already contain other image layers."""
+        self.image_layer = _add_image_layer(viewer, image, rgb=image.ndim > self.ndim)
+
+    def _set_image_scale(self, entry):
+        """Set the scale of the current image. Only an image layer has a scale other than one."""
+        ndim = self.image_layer.ndim
+        scale = entry.scale if isinstance(entry, BatchLayer) else (1.0,) * ndim
+        if len(scale) != ndim:  # The batch image does not have the singleton axes of the layer.
+            scale = tuple(value for value, size in zip(scale, entry.data.shape) if size > 1)
+        if len(scale) != ndim:
+            scale = (1.0,) * ndim
+        self.image_layer.scale = scale
+        AnnotatorState().image_scale = scale
 
     def result_filename(self, entry, index: int) -> str:
         """Return the filename (relative to `output_folder`) of this item's saved result.
@@ -168,8 +235,24 @@ class BatchAnnotatorTask:
         """Initialize the predictor/state for the first item, dock the annotator and return it."""
         raise NotImplementedError
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index: int):
-        """Load a subsequent item into the existing viewer and annotator."""
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
+        """Compute the embeddings of a subsequent item.
+
+        This function runs in the thread of a background job. Thus it must not use Qt widgets or napari layers.
+
+        Args:
+            image: The image of the item.
+            embedding_path: The embedding path of the item, or None.
+            pbar_init: The optional function that starts a stage of the progress bar.
+            pbar_update: The optional function that advances the progress bar.
+
+        Returns:
+            The result that `advance` gets.
+        """
+        raise NotImplementedError
+
+    def advance(self, viewer, annotator, entry, image, index: int, prepared):
+        """Load a subsequent item into the existing viewer and annotator, after `prepare` computed its embeddings."""
         raise NotImplementedError
 
     def has_unsaved_content(self, viewer) -> bool:
@@ -211,10 +294,10 @@ def run_batch(
     """Drive a batch annotation session for any task.
 
     Args:
-        images: The batch entries (in-memory arrays or file paths).
+        images: The batch entries (in-memory arrays, file paths or `BatchLayer` objects).
         output_folder: The folder where per-item results are saved.
         task: The task adapter that encodes the task-specific behavior.
-        have_inputs_as_arrays: Whether `images` holds arrays (True) or file paths (False).
+        have_inputs_as_arrays: Whether `images` holds arrays (True) or file paths and layers (False).
         viewer: An optional pre-initialized napari viewer.
         return_viewer: Whether to return the viewer instead of starting the napari event loop.
         skip_done: Whether to skip items whose result already exists in `output_folder`.
@@ -241,6 +324,13 @@ def run_batch(
     def _load_pixels(index):
         return load_batch_image(images[index], ndim=task.ndim, key=key)[0]
 
+    def _item_title(index):
+        name = f"Image {index + 1}/{n_images}"
+        if not have_inputs_as_arrays:
+            entry = images[index]
+            name += f": {entry.name if isinstance(entry, BatchLayer) else os.path.basename(entry)}"
+        return name
+
     # Prepare the shared model and per-item embeddings (task-specific).
     embedding_paths = task.precompute(images)
 
@@ -262,6 +352,14 @@ def run_batch(
     if viewer is None:
         viewer = napari.Viewer()
 
+    # The first image is prepared in the main thread, so tell the user when this can take a while.
+    message = f"Loading {_item_title(current_index)}."
+    if read_cached_tiling(embedding_paths[current_index]) is None:
+        message += " Computing the embeddings can take a while for large images."
+    print(message)
+    show_info(message)
+    QtWidgets.QApplication.processEvents()
+
     visited.add(current_index)
     image = _load_pixels(current_index)
     annotator = task.start(viewer, images[current_index], image, embedding_paths[current_index], current_index)
@@ -274,20 +372,41 @@ def run_batch(
     _maximize_dock_vertically(annotator)
 
     def _go_to(index):
-        nonlocal current_index
-        current_index = index
-        visited.add(index)
-        image = _load_pixels(index)
-        print("Loading image:", images[index] if not have_inputs_as_arrays else f"at index {index}")
-        task.advance(viewer, annotator, images[index], image, embedding_paths[index], index)
-        if prev_button is not None:
-            prev_button.enabled = index > 0
+        print(f"Loading {_item_title(index)}")
+        _, pbar_signals = widgets._create_pbar_for_threadworker(f"Load image {index + 1}/{n_images}")
+
+        # Load the image and compute its embeddings in a background job, so that the viewer stays responsive.
+        def load():
+            try:
+                image = _load_pixels(index)
+                pbar_init, pbar_update = widgets._progress_init(pbar_signals), widgets._progress_update(pbar_signals)
+                return image, task.prepare(image, embedding_paths[index], pbar_init, pbar_update)
+            finally:
+                pbar_signals.pbar_stop.emit()
+
+        def show(result):
+            nonlocal current_index
+            current_index = index
+            visited.add(index)
+            image, prepared = result
+            previous_scale = AnnotatorState().image_scale
+            task.advance(viewer, annotator, images[index], image, index, prepared)
+            # With another scale, the image can be outside of the current view.
+            if AnnotatorState().image_scale != previous_scale:
+                viewer.reset_view()
+            item_label.value = _item_title(index)
+            if prev_button is not None:
+                prev_button.enabled = index > 0
+
+        return widgets._start_job(annotator, load, show, viewer=viewer)
 
     def _save_current():
         task.on_leave_item(viewer, images[current_index], current_index)
         task.save_item(viewer, images[current_index], current_index)
 
     def _do_next(*args):
+        if widgets._job_running():
+            return
         # Prompt before advancing if nothing was produced for this item.
         if not task.has_unsaved_content(viewer):
             if widgets._generate_message("info", task.empty_item_message):
@@ -304,13 +423,18 @@ def run_batch(
             if not widgets._generate_message("info", end_msg):
                 QTimer.singleShot(0, viewer.close)
             return
-        _go_to(index)
+        return _go_to(index)
 
     def _do_previous(*args):
-        if current_index == 0:
+        if widgets._job_running() or current_index == 0:
             return
-        _save_current()
-        _go_to(current_index - 1)
+        # Do not save an empty result. Otherwise 'skip_done' skips this item in the next session.
+        path = os.path.join(output_folder, task.result_filename(images[current_index], current_index))
+        if task.has_unsaved_content(viewer) or os.path.exists(path):
+            _save_current()
+        else:
+            task.on_leave_item(viewer, images[current_index], current_index)
+        return _go_to(current_index - 1)
 
     # Embed the navigation controls in the docked annotator, so they travel with the batch
     # annotator instead of as a separate floating dock widget. The action is also tracked in the
@@ -318,6 +442,7 @@ def run_batch(
     # own widgets.
     state = AnnotatorState()
     next_button = PushButton(text="Next Image [N]")
+    next_button.native.setToolTip(get_tooltip("batch_annotator", "next_image"))
     next_button.clicked.connect(lambda: _do_next())
     state.widgets["batch_next"] = _do_next
 
@@ -325,13 +450,18 @@ def run_batch(
     prev_button = None
     if task.supports_previous:
         prev_button = PushButton(text="Previous Image [Shift + N]", enabled=current_index > 0)
+        prev_button.native.setToolTip(get_tooltip("batch_annotator", "previous_image"))
         prev_button.clicked.connect(lambda: _do_previous())
         state.widgets["batch_previous"] = _do_previous
         nav_buttons.insert(0, prev_button)
     # Task-specific controls placed next to Next (e.g. the classifiers' 'Keep Classifier').
     nav_buttons.extend(task.nav_extra_widgets())
 
-    nav_container = Container(layout="horizontal", widgets=nav_buttons, labels=False)
+    # Show the name of the current image above the navigation buttons.
+    item_label = Label(value=_item_title(current_index))
+    buttons = Container(layout="horizontal", widgets=nav_buttons, labels=False)
+    buttons.native.layout().setContentsMargins(0, 0, 0, 0)
+    nav_container = Container(widgets=[item_label, buttons], labels=False)
     nav_container.native.layout().setContentsMargins(0, 0, 0, 0)
     _embed_navigation(viewer, annotator, nav_container)
 

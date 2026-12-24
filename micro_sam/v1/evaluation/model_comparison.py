@@ -284,9 +284,7 @@ def _compare_eval(
         box_shape = [b.stop - b.start for b in bb]
         longest_side = max(box_shape)
         padding = [(longest_side - sh) // 2 for sh in box_shape]
-        bb = tuple(
-            slice(max(b.start - pad, 0), min(b.stop + pad, sh)) for b, pad, sh in zip(bb, padding, shape)
-        )
+        bb = tuple(slice(max(b.start - pad, 0), min(b.stop + pad, sh)) for b, pad, sh in zip(bb, padding, shape))
         return bb
 
     def plot_ax(axis, i, row):
@@ -306,9 +304,7 @@ def _compare_eval(
         if is_box_prompt:
             fg_mask = binary_dilation(fg_mask, iterations=5)
         bb = np.where(fg_mask)
-        bb = tuple(
-            slice(int(b.min()), int(b.max() + 1)) for b in bb
-        )
+        bb = tuple(slice(int(b.min()), int(b.max() + 1)) for b in bb)
         bb = make_square(bb, fg_mask.shape)
 
         offset = np.array([b.start for b in bb])
@@ -449,10 +445,9 @@ def model_comparison(
 #
 
 
-def _check_group(g, show_points):
+def _check_group(g, image, show_points):
     import napari
 
-    image = g["image"][:]
     gt = g["gt_mask"][:]
     if show_points:
         m1 = g["points/mask1"][:]
@@ -462,9 +457,7 @@ def _check_group(g, show_points):
         m1 = g["box/mask1"][:]
         m2 = g["box/mask2"][:]
         box = g.attrs["box"]
-        box = np.array([
-            [box[0], box[1]], [box[2], box[3]]
-        ])
+        box = np.array([[box[0], box[1]], [box[2], box[3]]])
 
     v = napari.Viewer()
     v.add_image(image)
@@ -473,18 +466,9 @@ def _check_group(g, show_points):
     v.add_labels(m2)
     if show_points:
         # TODO use point labels for coloring
-        v.add_points(
-            points,
-            edge_color="#00FF00",
-            symbol="o",
-            face_color="transparent",
-            edge_width=0.5,
-            size=12,
-        )
+        v.add_points(points, edge_color="#00FF00", symbol="o", face_color="transparent", edge_width=0.5, size=12)
     else:
-        v.add_shapes(
-            box, face_color="transparent", edge_color="green", edge_width=4,
-        )
+        v.add_shapes(box, face_color="transparent", edge_color="green", edge_width=4)
     napari.run()
 
 
@@ -499,7 +483,8 @@ def model_comparison_with_napari(output_folder: Union[str, os.PathLike], show_po
     for path in files:
         print("Comparing models in", path)
         with h5py.File(path, "r") as f:
+            image = f["image"][:]
             for name, g in f.items():
                 if name == "image":
                     continue
-                _check_group(g, show_points=show_points)
+                _check_group(g, image, show_points=show_points)

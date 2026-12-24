@@ -2,10 +2,10 @@ from typing import Optional, Tuple, Union
 
 import numpy as np
 
-import torch
-
 import napari
 from napari.utils.notifications import show_info
+
+import torch
 
 from .. import util
 from . import util as vutil
@@ -60,7 +60,7 @@ class Annotator(_AnnotatorBase):
         The interactive segmentation widget merges the prompt menu, the segment and the
         clear controls into a single ndim-aware widget placed right after the embeddings.
         """
-        # Automatic segmentation needs a UniSAM2 decoder. At startup the decoder is not loaded yet
+        # Automatic segmentation needs a segmentation decoder. At startup the decoder is not loaded yet
         # (only on 'Compute Embeddings'), so also treat the default model as decoder-capable when it
         # has a registered decoder - otherwise the widget would start disabled for the Microscopy
         # default. This is re-synced after compute via '_sync_autosegment_widget' once the actual
@@ -110,7 +110,8 @@ class Annotator(_AnnotatorBase):
 
         @self._viewer.bind_key("c", overwrite=True)
         def _commit(viewer):
-            self._widgets["commit"](viewer)
+            if not widgets._job_running():
+                self._widgets["commit"](viewer)
 
         @self._viewer.bind_key("t", overwrite=True)
         def _toggle_label(event=None):
@@ -125,6 +126,7 @@ class Annotator(_AnnotatorBase):
         viewer: "napari.viewer.Viewer",
         ndim: Optional[int] = None,
         reset_state: bool = True,
+        image_layer: Optional["napari.layers.Image"] = None,
     ) -> None:
         """Create the annotator GUI.
 
@@ -132,6 +134,7 @@ class Annotator(_AnnotatorBase):
             viewer: The napari viewer.
             ndim: The number of spatial dimensions (2 or 3). If None, auto-detected from the image.
             reset_state: Whether to reset the annotator state.
+            image_layer: The image layer to select. If None, the widget selects the first image layer of the viewer.
 
         Raises:
             ValueError: If ndim is invalid or doesn't match the image shape.
@@ -157,6 +160,12 @@ class Annotator(_AnnotatorBase):
 
         state.annotator = self
 
+        # The names of the image handlers that wait for the running background job.
+        self._deferred_image_handlers = set()
+
+        if image_layer is not None:
+            self._embedding_widget.select_image_layer(viewer, image_layer)
+
         # Rebuild the annotator if an image with a different dimensionality is selected as input.
         # This handles loading e.g. a 3D image after the widget was opened from the Plugins menu.
         self._embedding_widget.image_selection.changed.connect(self._on_image_selection_changed)
@@ -169,10 +178,44 @@ class Annotator(_AnnotatorBase):
         # Plugins menu after an image was loaded, so no selection-changed event will fire).
         self._on_image_selection_changed()
 
+    def _defer_during_job(self, handler):
+        """Run an image handler after the running background job.
+
+        The image handlers reset the state and rebuild the layers, which the job still uses.
+
+        Args:
+            handler: The image handler, a method of this class without arguments.
+
+        Returns:
+            Whether a job runs. If no job runs, the function does not call the handler.
+        """
+        name = handler.__name__
+
+        def run():
+            self._deferred_image_handlers.discard(name)
+            # Qt raises a RuntimeError if the user closed the annotator while the job ran.
+            try:
+                self.isVisible()
+            except RuntimeError:
+                return
+            handler()
+
+        if name in self._deferred_image_handlers:
+            return True
+        if not widgets._run_after_job(run):
+            return False
+        # The user sees one message, also if both image handlers wait.
+        if not self._deferred_image_handlers:
+            show_info("The annotator changes the image when the running computation finishes.")
+        self._deferred_image_handlers.add(name)
+        return True
+
     def _on_image_selection_changed(self, *args):
         """Normalize the selected image and rebuild the annotator if its dimensionality changed."""
         # Skip while we replace the image layer ourselves during normalization.
         if self._suppress_selection_rebuild:
+            return
+        if self._defer_during_job(self._on_image_selection_changed):
             return
         image_layer = self._embedding_widget.image_selection.get_value()
         if image_layer is None:
@@ -223,6 +266,8 @@ class Annotator(_AnnotatorBase):
         """
         if self._suppress_selection_rebuild:
             return
+        if self._defer_during_job(self._on_ndim_mode_changed):
+            return
         image_layer = self._embedding_widget.image_selection.get_value()
         if image_layer is None:
             return
@@ -257,6 +302,30 @@ class Annotator(_AnnotatorBase):
         self._rebuild_for_ndim(ndim, force=True)
 
 
+def _store_decoder_predictions(state, image, ndim, model_type):
+    """Store the decoder predictions on disk and open them lazily."""
+    from ..precompute_state import get_decoder_predictions
+    from ..v2.util import load_normalization_bounds
+
+    if ndim not in (2, 3):
+        raise ValueError("The annotator can show the decoder predictions only for an image or a volume.")
+    if state.decoder is None:
+        name = getattr(state.predictor, "model_type", model_type)
+        raise ValueError(
+            f"There is no decoder for the model '{name}', so the annotator cannot show the decoder predictions. "
+            "Use a model that has a decoder, with 'prefer_decoder=True'."
+        )
+
+    # The automatic segmentation widget reads the predictions from the same Zarr.
+    tile_shape, halo = state.embedding_tiling()
+    prediction, _ = get_decoder_predictions(
+        state.predictor, state.decoder, image, ndim, state.decoder_prediction_path(cache=True, on_disk=True),
+        tile_shape=tile_shape, halo=halo, data_signature=state.data_signature, devices=state.inference_devices,
+        norm_bounds=load_normalization_bounds(state.embedding_path) if ndim == 3 else None,
+    )
+    return prediction
+
+
 def annotator(
     image: np.ndarray,
     *,
@@ -273,6 +342,7 @@ def annotator(
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
     prefer_decoder: bool = True,
+    view_decoder_predictions: bool = False,
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the annotation tool for a given image.
 
@@ -306,6 +376,9 @@ def annotator(
         prefer_decoder: Whether to use decoder based instance segmentation if
             the model used has an additional decoder for instance segmentation.
             By default, set to 'True'.
+        view_decoder_predictions: Whether to add the decoder predictions as image layers. You must use a model
+            with a decoder. The annotator stores the predictions in the embedding Zarr. If there is no embedding
+            path, it uses a temporary Zarr. Napari reads the predictions lazily from disk. By default, set to 'False'.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -344,13 +417,16 @@ def annotator(
         prefer_decoder=prefer_decoder,
         use_cli=True,
     )
+    decoder_predictions = None
+    if view_decoder_predictions:
+        decoder_predictions = _store_decoder_predictions(state, image, ndim, model_type)
 
     # Create or get viewer
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
-    annotator_instance = Annotator(viewer, ndim=ndim, reset_state=False)
+    image_layer = vutil._add_image_layer(viewer, image, rgb)
+    annotator_instance = Annotator(viewer, ndim=ndim, reset_state=False, image_layer=image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     # And initialize the 'committed_objects' with the segmentation result if it was given.
@@ -371,6 +447,13 @@ def annotator(
         tile_shape=tile_shape,
         halo=halo,
     )
+
+    # Add the layers last, so that the annotator does not use them as its image. Move them under the annotation layers.
+    if decoder_predictions is not None:
+        from ..visualization import add_decoder_predictions
+        layers = add_decoder_predictions(viewer, decoder_predictions)
+        sources = [viewer.layers.index(layer) for layer in layers]
+        viewer.layers.move_multiple(sources, viewer.layers.index(image_layer.name) + 1)
 
     if return_viewer:
         return viewer

@@ -1,3 +1,5 @@
+# NOTE: This script is outdated. The SAM2 entry uses the model 'hvit_b', which micro_sam.v2 does not support
+# any more. Update the script before you run it.
 """The post-hoc script of Figure 4: object and pixel classification examples for the qualitative plots.
 
 The script reproduces the few-shot classification of the paper with our torch-em loaders and micro-sam. The source is
@@ -936,9 +938,9 @@ def predict_image(rf, task, embedding, raw, instances, semantic, upsampler):
             for seg_id, value in zip(seg_ids, rf.predict(features)):
                 prediction[instances == seg_id] = value
         return prediction
-    from micro_sam.pixel_classification import project_prediction_to_image
+    from micro_sam.pixel_classification import predict_pixel_classifier
     features, grid_shape = pixel_features(embedding, raw, upsampler)
-    return project_prediction_to_image(rf.predict(features), grid_shape, raw.shape[:2]).astype("uint8")
+    return predict_pixel_classifier(rf, features, grid_shape, raw.shape[:2]).astype("uint8")
 
 
 def forest_path(name, budget, method):
@@ -964,13 +966,14 @@ def prediction_path(name, budget, method):
 
 def predict(name, budget, methods, max_test):
     """Train each encoder's random forest and predict the test images (protocol) or each annotated test image."""
-    from micro_sam.pixel_classification import get_anyup_upsampler
+    from micro_sam.upsampling import get_upsampler
     task = DATASETS[name][0]
     budget = budget or DEFAULT_BUDGET[task]
     stems = stems_of(name, "test")
     if max_test and len(stems) > max_test:
         stems = sorted(np.random.default_rng(SEED).choice(stems, size=max_test, replace=False).tolist())
-    upsampler = get_anyup_upsampler(device="cuda" if torch.cuda.is_available() else "cpu") if task == "pixel" else None
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    upsampler = get_upsampler("anyup", device=device) if task == "pixel" else None
     for method in methods:
         if method in NOT_APPLICABLE.get(name, ()):
             continue
@@ -1204,7 +1207,8 @@ def predict_slide(name, budget, method, slide, part=(0, 1), row_range=None):
     row_range = (first, last), it does these rows. 'merge_slide' joins all files of a slide.
     """
     from skimage.transform import resize
-    from micro_sam.pixel_classification import get_anyup_upsampler, project_prediction_to_image
+    from micro_sam.upsampling import get_upsampler
+    from micro_sam.pixel_classification import predict_pixel_classifier
     task = DATASETS[name][0]
     assert task == "pixel", "Only pixel classification is supported for slides."
     budget = budget or DEFAULT_BUDGET[task]
@@ -1212,7 +1216,7 @@ def predict_slide(name, budget, method, slide, part=(0, 1), row_range=None):
     image = read_slide_level(slide_path)
     height, width = image.shape[:2]
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    upsampler = get_anyup_upsampler(device=device)
+    upsampler = get_upsampler("anyup", device=device)
     embedder = Embedder(name, method)
     rf = trained_forest(name, embedder, budget, upsampler, method)
     core = PATCH_SIZE - 2 * SLIDE_HALO
@@ -1256,7 +1260,7 @@ def predict_slide(name, budget, method, slide, part=(0, 1), row_range=None):
                     embedding = embedder.encoder(window)
                 features, grid_shape = pixel_features(embedding.astype("float32"), window, upsampler)
                 full = PATCH_SIZE // SLIDE_DOWNSCALE
-                prediction = project_prediction_to_image(rf.predict(features), grid_shape, (full, full))
+                prediction = predict_pixel_classifier(rf, features, grid_shape, (full, full))
                 classes[region] = prediction[small_halo:small_halo + small, small_halo:small_halo + small]
             f["classes"][row * small:(row + 1) * small] = classes
             f["thumbnail"][row * small:(row + 1) * small] = thumbnail

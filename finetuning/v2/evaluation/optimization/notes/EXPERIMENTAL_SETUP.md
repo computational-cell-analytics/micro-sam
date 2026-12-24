@@ -99,7 +99,7 @@ the refinement statistics columns, and the configuration files under `optimizati
   as `joint_sam2_<model_type>_multi_gpu/<checkpoint>.pt` (`get_joint_checkpoint`). The root is read
   on every call, never at import time, so set the variable before the process starts.
 - `export_joint_checkpoint` splits a joint file into `<name>.pt` (SAM2) and `<name>_decoder.pt`
-  (UniSAM2) under `_joint_export_root()` (`$MICRO_SAM2_JOINT_EXPORT_ROOT` or `.../exported/joint/v2`),
+  (decoder) under `_joint_export_root()` (`$MICRO_SAM2_JOINT_EXPORT_ROOT` or `.../exported/joint/v2`),
   keyed by `checkpoint_checksum` (xxh128 of the file bytes), so a re-trained `best` never reuses a
   stale export. A run's checkpoint identity is `combine_checkpoint_checksums(joint, decoder)`.
 - The campaigns used `hvit_t` only, developing on joint/v2 `best` (checksum `85fb099c…`) and
@@ -109,7 +109,7 @@ the refinement statistics columns, and the configuration files under `optimizati
   symlink to `.../joint/v4/checkpoints/joint_sam2_hvit_t_geodesic_multi_gpu/best.pt`, then
   `export MICRO_SAM2_JOINT_CHECKPOINT_ROOT=<root>/v4_geodesic_checkpoints` before submitting. The v4
   decoders are 32 features wide (the v2 ones 64); the loader reads the width off `out_conv.weight` and
-  passes `initial_features` through `UniSAM2` to torch_em's `UNETR3D`, which honours it from torch_em
+  passes `initial_features` to torch_em, which honours it from torch_em
   0.10.4 on (0.10.1 silently built a 64-wide decoder, so v4 checkpoints need the newer torch_em).
 - 3D campaign roots per checkpoint: v2 under `<root>/3d_v2`, v4 geodesic under `<root>/3d_v4geo`
   (`package_apg3d_cases.CHECKPOINTS`).
@@ -194,6 +194,16 @@ Constants: `DEEP_DEPTH = 32` (`MIN_REALIZED_DEPTH = 24` slices of annotation mak
     ignored). SBD exists since 2026-09-14. Older result files have no `SBD` column.
   - Dense EM: `cremi`, `vi_split`, `vi_merge` and `adapted_rand`, without SBD.
   - Volumes also report the sums `unmatched` and `genuine_misses`.
+  - The volumes of `common.SLIVER_DATASETS` (the light microscopy volumes and densecell) are
+    scored without slivers, in the test and in the parameter search (`common.exclude_slivers`): an object that a
+    face of the crop cuts and that is smaller than a tenth of the median object of its dataset
+    (`common.SLIVER_FRACTION`; the size per dataset and split is measured on the ground truth of all crops and
+    stored in `sliver_sizes.json`, `preprocess_data_for_evaluation.py --sliver_sizes`) is cleared in the ground truth,
+    the segmentation is cleared in its place, and the predicted objects on a face below the same size are dropped.
+    A crop whose objects are all slivers is skipped. Their results hold `gt_slivers` (the number of
+    ground-truth slivers left out). A stored result, sample row or sweep without `gt_slivers` is computed again
+    (`common.result_is_current`, `parameter_search.sweep_cache_is_current`). The EM organelle volumes keep
+    their scoring.
   - 3D test volumes are scored on the pinned crops of `eval_crops_3d.json` (`common.EVAL_CROPS_3D`), with one
     sample per crop. The crops are 32 deep and at most 512 in plane. They tile the annotated bounding box
     without overlap and stay clear of tuning data. Near-empty crops are left out.
@@ -327,7 +337,7 @@ Historical trees written only by code that lives on `apg-optim-fable` (data, rea
    over the AIS post-processing grids in `parameter_search.py` (`LM_GRID` for the sparse flow
    pipeline, `EM_GRID` for the dense multicut pipeline; `tuning_config` picks the grid per dataset).
    Build the model with `common.build_ais_model_from_checkpoint` or `common.build_model(mode="ais")`,
-   predict with `common.predict_unisam2` and post-process with `common.postprocess_unisam2`.
+   predict with `common.predict_ais` and post-process with `common.postprocess_ais`.
 3. Keep the runner conventions: one run directory per (manifest, parameters, implementation,
    hardware), atomic per-sample CSV/JSON, `__dataset_balanced__` for 2D and the family/unseen macros
    with object counts for 3D.

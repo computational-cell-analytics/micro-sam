@@ -2,9 +2,15 @@
 
 from types import SimpleNamespace
 
-import torch
+import pytest
 import numpy as np
+
 from napari.layers import Points, Shapes
+
+import torch
+
+# These tests check the prompt logic. Thus the propagation jobs run in the thread of the test.
+pytestmark = pytest.mark.usefixtures("run_jobs_inline")
 
 
 class Signal:
@@ -60,9 +66,7 @@ class Segmenter:
 
 
 def make_signals():
-    return SimpleNamespace(
-        pbar_total=Signal(), pbar_description=Signal(), pbar_update=Signal(), pbar_stop=Signal(),
-    )
+    return SimpleNamespace(pbar_total=Signal(), pbar_description=Signal(), pbar_update=Signal(), pbar_stop=Signal())
 
 
 def prompt_objects(segmenter):
@@ -93,7 +97,7 @@ def run_volume_segmentation(monkeypatch, point_layer, prompt_layer, batched, sha
     )
     messages = []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: messages.append(msg))
 
@@ -116,7 +120,20 @@ def test_batched_volume_gives_each_positive_point_its_own_object(monkeypatch):
 
     segmenter, _ = run_volume_segmentation(monkeypatch, point_layer, empty_shape_layer(), batched=True)
 
-    assert prompt_objects(segmenter) == [([1, 1], [1, 0]), ([2, 2], [1, 0])]
+    # The second object is too far from the negative point.
+    assert prompt_objects(segmenter) == [([1, 1], [1, 0]), ([2], [1])]
+
+
+def test_batched_volume_gives_a_negative_point_to_the_nearest_shape(monkeypatch):
+    point_layer = Points(
+        data=np.array([[2.0, 25.0, 25.0], [2.0, 5.0, 5.0]]),
+        properties={"label": np.array(["positive", "negative"])},
+    )
+
+    segmenter, _ = run_volume_segmentation(monkeypatch, point_layer, polygon_layer(), batched=True)
+
+    # The polygon is object 1 and the positive point is object 2.
+    assert prompt_objects(segmenter) == [([1], [0]), ([2], [1])]
 
 
 def test_batched_volume_rejects_a_negative_only_prompt_set(monkeypatch):
@@ -125,9 +142,7 @@ def test_batched_volume_rejects_a_negative_only_prompt_set(monkeypatch):
         properties={"label": np.array(["negative", "negative"])},
     )
 
-    segmenter, messages = run_volume_segmentation(
-        monkeypatch, point_layer, empty_shape_layer(), batched=True
-    )
+    segmenter, messages = run_volume_segmentation(monkeypatch, point_layer, empty_shape_layer(), batched=True)
 
     assert segmenter.point_calls == [] and segmenter.predict_calls == []
     assert any("positive point, box or mask prompt" in msg for msg in messages)
@@ -155,7 +170,7 @@ def single_negative_layer(frame=2.0):
     return Points(data=np.array([[frame, 5.0, 5.0]]), properties={"label": np.array(["negative"])})
 
 
-def test_batched_volume_shares_a_single_negative_with_a_box_object(monkeypatch):
+def test_batched_volume_gives_a_single_negative_to_a_box_object(monkeypatch):
     """A lone negative is only a stop when nothing else on the slice defines an object."""
     segmenter, _ = run_volume_segmentation(
         monkeypatch, single_negative_layer(), rectangle_layer(frame=2.0), batched=True
@@ -166,10 +181,8 @@ def test_batched_volume_shares_a_single_negative_with_a_box_object(monkeypatch):
     assert prompt_objects(segmenter) == [([1], [0])]
 
 
-def test_batched_volume_shares_a_single_negative_with_a_mask_object(monkeypatch):
-    segmenter, _ = run_volume_segmentation(
-        monkeypatch, single_negative_layer(), polygon_layer(), batched=True
-    )
+def test_batched_volume_gives_a_single_negative_to_a_mask_object(monkeypatch):
+    segmenter, _ = run_volume_segmentation(monkeypatch, single_negative_layer(), polygon_layer(), batched=True)
 
     assert segmenter.mask_calls[0]["object_id"] == [1]
     assert prompt_objects(segmenter) == [([1], [0])]
@@ -223,7 +236,7 @@ def run_slice_segmentation(monkeypatch, point_layer, prompt_layer, batched, shap
     return segmenter, messages
 
 
-def test_batched_slice_shares_a_single_negative_with_the_box_object(monkeypatch):
+def test_batched_slice_gives_a_single_negative_to_the_box_object(monkeypatch):
     segmenter, _ = run_slice_segmentation(
         monkeypatch, single_negative_layer(), rectangle_layer(frame=2.0), batched=True
     )
@@ -235,10 +248,20 @@ def test_batched_slice_shares_a_single_negative_with_the_box_object(monkeypatch)
     assert np.asarray(call["labels"]).tolist() == [0]
 
 
-def test_batched_slice_ignores_a_lone_negative_without_a_shape(monkeypatch):
-    segmenter, _ = run_slice_segmentation(
-        monkeypatch, single_negative_layer(), empty_shape_layer(), batched=True
+def test_batched_slice_gives_a_negative_point_to_the_nearest_object(monkeypatch):
+    point_layer = Points(
+        data=np.array([[2.0, 25.0, 25.0], [2.0, 5.0, 5.0]]),
+        properties={"label": np.array(["positive", "negative"])},
     )
+
+    segmenter, _ = run_slice_segmentation(monkeypatch, point_layer, polygon_layer(), batched=True)
+
+    # The positive point is object 1 and the polygon is object 2.
+    assert [np.asarray(call["labels"]).tolist() for call in segmenter.calls] == [[1], [0]]
+
+
+def test_batched_slice_ignores_a_lone_negative_without_a_shape(monkeypatch):
+    segmenter, _ = run_slice_segmentation(monkeypatch, single_negative_layer(), empty_shape_layer(), batched=True)
 
     assert segmenter.calls == []
 
@@ -270,18 +293,23 @@ def test_stop_annotations_bound_the_volume_propagation(monkeypatch):
     assert segmenter.predict_calls[0]["z_range"] == (2, 5)
 
 
-def test_a_stop_between_prompted_slices_is_ignored(monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_lone_negative_point_between_prompted_slices_is_a_correction(monkeypatch, batched):
     point_layer = Points(
         data=np.array([[2.0, 10.0, 12.0], [4.0, 5.0, 5.0], [6.0, 10.0, 12.0]]),
         properties={"label": np.array(["positive", "negative", "positive"])},
     )
 
     segmenter, messages = run_volume_segmentation(
-        monkeypatch, point_layer, empty_shape_layer(), batched=False, shape=(8, 32, 32)
+        monkeypatch, point_layer, empty_shape_layer(), batched=batched, shape=(8, 32, 32)
     )
 
     assert segmenter.predict_calls[0]["z_range"] is None
-    assert any("[4]" in message for message in messages)
+    corrections = [call for call in segmenter.point_calls if call["frame_ids"] == 4]
+    if batched:  # A negative point corrects only the objects of its slice, and this slice has none.
+        assert corrections == [] and any("[4]" in message for message in messages)
+    else:
+        assert [call["point_labels"].tolist() for call in corrections] == [[0]] and messages == []
 
 
 def test_bound_z_range_by_stops_keeps_the_user_range():
@@ -376,9 +404,7 @@ def test_adding_a_point_behind_a_box_keeps_the_state(monkeypatch):
     segmenter = make_stateful_segmenter()
     boxes = rectangle_layer()
 
-    run_volume_segmentation(
-        monkeypatch, make_point_layer([], []), boxes, batched=True, segmenter=segmenter
-    )
+    run_volume_segmentation(monkeypatch, make_point_layer([], []), boxes, batched=True, segmenter=segmenter)
     run_volume_segmentation(
         monkeypatch, make_point_layer([[1.0, 10.0, 12.0]], ["positive"]), boxes, batched=True, segmenter=segmenter
     )
@@ -454,7 +480,7 @@ def run_tracking(monkeypatch, point_layer, prompt_layer, shape=(6, 32, 32)):
     widget = SimpleNamespace(_viewer=viewer)
     messages = []
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
 
     _widgets.UnifiedSegmentWidget._run_tracking(widget)
@@ -473,9 +499,7 @@ def test_tracking_negative_point_beside_a_scribble_is_a_correction_not_a_stop(mo
     """A negative point on a scribbled frame corrects the scribble; it must not stop propagation."""
     properties = track_points(2)
     properties["label"] = np.array(["positive", "negative"])
-    point_layer = Points(
-        data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties,
-    )
+    point_layer = Points(data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties)
     prompt_layer = Shapes(
         data=[np.array([[3.0, 8.0, 8.0], [3.0, 16.0, 16.0]])],
         shape_type=["path"],
@@ -496,16 +520,13 @@ def test_tracking_negative_point_beside_a_scribble_is_a_correction_not_a_stop(mo
 def test_tracking_lone_negative_point_still_stops_propagation(monkeypatch):
     properties = track_points(2)
     properties["label"] = np.array(["positive", "negative"])
-    point_layer = Points(
-        data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties,
-    )
+    point_layer = Points(data=np.array([[1.0, 10.0, 12.0], [3.0, 20.0, 22.0]]), properties=properties)
 
     segmenter, _ = run_tracking(monkeypatch, point_layer, empty_shape_layer(with_track_id=True))
 
-    # No scribble on frame 3, so the lone negative point is a stop. Following the v1 convention
-    # ('stop_upper' -> stop at the topmost prompted slice), propagation ends at the last prompted
-    # frame rather than running to the end of the timeseries.
-    assert segmenter.predict_calls[0]["z_range"] == (1, 1)
+    # No scribble on frame 3, so the lone negative point is a stop. The propagation ends at the
+    # frame before the stop rather than running to the end of the timeseries.
+    assert segmenter.predict_calls[0]["z_range"] == (1, 2)
 
 
 def test_tracking_without_a_stop_propagates_to_the_end(monkeypatch):
@@ -603,7 +624,7 @@ def run_volume_segmentation_twice(monkeypatch, first_points, second_points, seco
     viewer = SimpleNamespace(layers={"current_object": current_object, "prompts": empty_shape_layer()})
     widget = SimpleNamespace(_viewer=viewer, batched=False, early_stop_patience=0, z_range=None, _last_volume_run=None)
     monkeypatch.setattr(_widgets, "AnnotatorState", lambda: state)
-    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda: (None, make_signals()))
+    monkeypatch.setattr(_widgets, "_create_pbar_for_threadworker", lambda *args: (None, make_signals()))
     monkeypatch.setattr(_widgets, "show_info", lambda msg: None)
 
     for points, z_range in ((first_points, None), (second_points, second_z_range)):
@@ -616,9 +637,7 @@ def run_volume_segmentation_twice(monkeypatch, first_points, second_points, seco
 
 
 def test_repressing_without_changes_reuses_the_last_volume_result(monkeypatch):
-    segmenter, current_object = run_volume_segmentation_twice(
-        monkeypatch, [[3.0, 10.0, 12.0]], [[3.0, 10.0, 12.0]]
-    )
+    segmenter, current_object = run_volume_segmentation_twice(monkeypatch, [[3.0, 10.0, 12.0]], [[3.0, 10.0, 12.0]])
 
     assert len(segmenter.predict_calls) == 1
     assert current_object.data.all()
@@ -641,9 +660,9 @@ def test_pressing_segment_during_a_run_is_ignored(monkeypatch):
 
     calls, messages = [], []
     widget = SimpleNamespace(
-        is_running=True, apply_to_volume=True, tracking=False,
-        _run_volumetric_segmentation=lambda: calls.append("volume"),
+        apply_to_volume=True, tracking=False, _run_volumetric_segmentation=lambda: calls.append("volume"),
     )
+    monkeypatch.setattr(_widgets, "AnnotatorState", lambda: SimpleNamespace(job=object()))
     monkeypatch.setattr(_widgets, "show_info", messages.append)
 
     _widgets.UnifiedSegmentWidget.__call__(widget)

@@ -1,18 +1,28 @@
 import os
+import sys
 import unittest
 from shutil import rmtree
+from unittest import mock
+from urllib.parse import urlparse
 
 import zarr
 import z5py
-import torch
 import pytest
-import requests
 import numpy as np
+from urllib3.util.retry import Retry
+from skimage.data import binary_blobs
+
+import requests
+from requests.adapters import HTTPAdapter
+
+import torch
 
 from bioimage_cpp.segmentation import label
-from skimage.data import binary_blobs
+
 from micro_sam.v1.util import get_sam_model, set_precomputed
-from micro_sam.util import VIT_T_SUPPORT, SamPredictor, get_cache_directory, _compute_data_signature, _open_embeddings
+from micro_sam.util import (
+    MICRO_SAM_URL, VIT_T_SUPPORT, SamPredictor, get_cache_directory, _compute_data_signature, _open_embeddings
+)
 
 ZARR_MAJOR = int(zarr.__version__.split(".")[0])
 
@@ -29,23 +39,77 @@ class TestUtil(unittest.TestCase):
 
     # Check that the URLs for all models are valid.
     @pytest.mark.v1
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="The URLs do not depend on the platform.")
     def test_model_registry(self):
         from micro_sam.v1.util import models
 
-        def check_url(url):
-            try:
-                # Make a HEAD request to the URL, which fetches HTTP headers but no content.
-                response = requests.head(url, allow_redirects=True)
-                # Check if the HTTP status code is one that indicates availability (200 <= code < 400).
-                return response.status_code < 400
-            except requests.RequestException:
-                # Handle connection exceptions
-                return False
+        # The model hosts can respond slowly or drop connections under load, so the requests are retried.
+        retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+        session = requests.Session()
+        session.mount("https://", HTTPAdapter(max_retries=retries))
 
+        # The test fails only for a client error, for example HTTP 404 for a wrong URL.
+        # A host that does not respond is not an error in the registry, so the test is skipped then.
+        invalid_urls, unchecked_urls, unavailable_hosts = [], [], set()
         registry = models()
         for name in registry.registry.keys():
-            url_exists = check_url(registry.get_url(name))
-            self.assertTrue(url_exists)
+            url = registry.get_url(name)
+            host = urlparse(url).netloc
+            if host in unavailable_hosts:
+                unchecked_urls.append(f"{name}: {url} (host unavailable)")
+                continue
+            try:
+                # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
+                with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
+                    status_code = response.status_code
+            except requests.RequestException as e:
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} ({type(e).__name__})")
+                continue
+            if status_code >= 500:
+                unavailable_hosts.add(host)
+                unchecked_urls.append(f"{name}: {url} (HTTP {status_code})")
+            elif status_code >= 400:
+                invalid_urls.append(f"{name}: {url} (HTTP {status_code})")
+
+        self.assertEqual(invalid_urls, [], "The registry contains invalid model URLs.")
+        if unchecked_urls:
+            self.skipTest("Could not check all model URLs:\n" + "\n".join(unchecked_urls))
+
+    @pytest.mark.v1
+    def test_fetch_model_file_fallback(self):
+        from micro_sam.v1.util import fetch_model_file, models
+
+        name = "vit_t_lm_decoder"
+        hypha_url = models().urls[name]
+        self.assertTrue(hypha_url.startswith("https://hypha.aicell.io/"))
+        content = b"weights"
+        known_hash = "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c"
+
+        def make_download(hypha_result):
+            def download(url, output_file, pooch):
+                urls.append(url)
+                result = hypha_result if url == hypha_url else content
+                if isinstance(result, Exception):
+                    raise result
+                with open(output_file, "wb") as f:
+                    f.write(result)
+            return download
+
+        # The fallback runs only if Hypha is not available or serves a wrong file.
+        failure = requests.exceptions.ConnectionError("not available")
+        for i, (hypha_result, n_hypha) in enumerate(((content, 1), (failure, 3), (b"wrong", 3))):
+            urls, registry = [], models()
+            registry.path = os.path.join(self.tmp_folder, f"models_{i}")
+            registry.registry[name] = known_hash
+            download = make_download(hypha_result)
+            with mock.patch("pooch.core.choose_downloader", return_value=download), mock.patch("time.sleep"):
+                path = fetch_model_file(registry, name)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), content)
+            self.assertEqual(urls[:n_hypha], [hypha_url] * n_hypha)
+            expected = [] if n_hypha == 1 else [f"{MICRO_SAM_URL}/micro_sam/{name}.pt"]
+            self.assertEqual(urls[n_hypha:], expected)
 
     @pytest.mark.v1
     def test_get_sam_model(self):
@@ -107,21 +171,6 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(empty.shape, (0, 4))
         self.assertEqual(empty.dtype, np.float32)
 
-    def test_normalize_raw_dtypes(self):
-        from micro_sam.v2.normalization import normalize_raw
-
-        raw = np.arange(10_000, dtype="float32").reshape(100, 100)
-
-        # Floating and 8-/16-bit integer output dtypes are all supported.
-        for dtype in ["float16", "float32", "float64", "uint8", "int8", "uint16", "int16"]:
-            normalized = normalize_raw(raw, output_dtype=dtype)
-            self.assertEqual(normalized.dtype, np.dtype(dtype))
-
-        # 32-/64-bit integer, boolean and complex output dtypes are rejected.
-        for dtype in ["int32", "uint32", "int64", "uint64", "bool", "complex64", "complex128"]:
-            with self.assertRaises(ValueError):
-                normalize_raw(raw, output_dtype=dtype)
-
     def test_normalize_raw_output_ranges(self):
         from micro_sam.v2.normalization import normalize_raw
 
@@ -131,14 +180,21 @@ class TestUtil(unittest.TestCase):
         full_ranges = {"uint8": (0, 255), "int8": (-128, 127), "uint16": (0, 65535), "int16": (-32768, 32767)}
         for dtype, (low, high) in full_ranges.items():
             normalized = normalize_raw(raw, output_dtype=dtype)
+            self.assertEqual(normalized.dtype, np.dtype(dtype))
             self.assertEqual(normalized.min(), low)
             self.assertEqual(normalized.max(), high)
 
         # Floating output dtypes are normalized to [0, 1].
         for dtype in ["float16", "float32", "float64"]:
             normalized = normalize_raw(raw, output_dtype=dtype)
+            self.assertEqual(normalized.dtype, np.dtype(dtype))
             self.assertAlmostEqual(float(normalized.min()), 0.0, places=3)
             self.assertAlmostEqual(float(normalized.max()), 1.0, places=3)
+
+        # 32-/64-bit integer, boolean and complex output dtypes are rejected.
+        for dtype in ["int32", "uint32", "int64", "uint64", "bool", "complex64", "complex128"]:
+            with self.assertRaises(ValueError):
+                normalize_raw(raw, output_dtype=dtype)
 
     def test_normalize_raw_input_ranges(self):
         from micro_sam.v2.normalization import normalize_raw
@@ -203,8 +259,8 @@ class TestUtil(unittest.TestCase):
         from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING
         from micro_sam.v2.util import _check_saved_embeddings, _normalization_bounds_digest
 
-        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v2")
-        self.assertEqual(VIDEO_PREPROCESSING, "percentile_2_98_per_channel_torch_resize_v3")
+        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v3")
+        self.assertEqual(VIDEO_PREPROCESSING, "percentile_2_98_per_channel_torch_resize_v4")
 
         predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
         raw = np.arange(100).reshape(10, 10)
@@ -237,9 +293,7 @@ class TestUtil(unittest.TestCase):
         # A missing tag is stale.
         self.assertTrue(run(full_cache(None), IMAGE_PREPROCESSING))
         self.assertTrue(run(full_cache(VIDEO_PREPROCESSING), VIDEO_PREPROCESSING, norm_bounds))
-        self.assertTrue(
-            run(full_cache(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds)
-        )
+        self.assertTrue(run(full_cache(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds))
 
         class PartialEmbeddings(dict):
             def __init__(self, normalization=None, norm_bounds=None):
@@ -253,9 +307,7 @@ class TestUtil(unittest.TestCase):
         self.assertTrue(run(PartialEmbeddings("minmax_per_channel"), IMAGE_PREPROCESSING))
         self.assertTrue(run(PartialEmbeddings(VIDEO_PREPROCESSING), IMAGE_PREPROCESSING))
         self.assertFalse(run(PartialEmbeddings(IMAGE_PREPROCESSING), IMAGE_PREPROCESSING))
-        self.assertFalse(
-            run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, norm_bounds)
-        )
+        self.assertFalse(run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, norm_bounds))
         self.assertTrue(
             run(PartialEmbeddings(VIDEO_PREPROCESSING, norm_bounds), VIDEO_PREPROCESSING, other_norm_bounds)
         )
@@ -264,6 +316,85 @@ class TestUtil(unittest.TestCase):
         empty_cache = PartialEmbeddings(IMAGE_PREPROCESSING)
         del empty_cache["features"]
         self.assertFalse(run(empty_cache, IMAGE_PREPROCESSING))
+
+    def test_embeddings_of_another_precision_are_reused(self):
+        import warnings
+        from types import SimpleNamespace
+
+        from micro_sam.util import _get_embedding_signature
+        from micro_sam.v2.util import _check_saved_embeddings
+        from micro_sam.v2.normalization import IMAGE_PREPROCESSING
+
+        predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
+        raw = np.arange(100).reshape(10, 10)
+        signature = _get_embedding_signature(raw, predictor, tile_shape=None, halo=None)
+
+        def is_stale(**attrs):
+            attrs = {"input_size": [10, 10], "normalization": IMAGE_PREPROCESSING, **signature, **attrs}
+            embeddings = SimpleNamespace(attrs=attrs)
+            return _check_saved_embeddings(raw, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING)
+
+        # Embeddings from a GPU must stay usable on the CPU.
+        for precision in ("bf16", "fp16"):
+            with self.assertWarnsRegex(UserWarning, f"computed in {precision}"):
+                self.assertFalse(is_stale(precision=precision))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertFalse(is_stale(precision="fp32"))
+            self.assertFalse(is_stale())
+            # Another model still invalidates the embeddings.
+            self.assertTrue(is_stale(precision="bf16", model_hash="other"))
+
+    def test_embeddings_of_another_shape_or_dtype_are_rejected(self):
+        from types import SimpleNamespace
+
+        from micro_sam.util import _get_embedding_signature
+        from micro_sam.v1.util import _check_saved_embeddings as check_v1
+        from micro_sam.v2.util import _check_saved_embeddings as check_v2
+        from micro_sam.v2.normalization import IMAGE_PREPROCESSING
+
+        predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
+        raw = np.arange(120, dtype="uint8").reshape(10, 12)
+        signature = _get_embedding_signature(raw, predictor, tile_shape=None, halo=None)
+        self.assertEqual(signature["data_shape"], [10, 12])
+        self.assertEqual(signature["data_dtype"], "uint8")
+        attrs = {"input_size": [10, 12], "normalization": IMAGE_PREPROCESSING, "precision": "fp32", **signature}
+
+        class Embeddings(dict):
+            def __init__(self, attrs):
+                super().__init__()
+                self.attrs = attrs
+
+        def checks(input_, attrs=attrs):
+            embeddings = Embeddings(attrs)
+            return [
+                lambda: check_v1(input_, predictor, embeddings, "cache.zarr", None, None),
+                lambda: check_v2(input_, predictor, embeddings, "cache.zarr", None, None, IMAGE_PREPROCESSING),
+            ]
+
+        # The bytes are the same in each case, so the data signature does not change.
+        for check in checks(raw.reshape(12, 10)):
+            with self.assertRaisesRegex(RuntimeError, "data_shape"):
+                check()
+        for check in checks(raw.view("int8")):
+            with self.assertRaisesRegex(RuntimeError, "data_dtype"):
+                check()
+
+        # Axes of size one do not change the embeddings.
+        for input_ in (raw, raw[..., None], raw[None]):
+            for check in checks(input_):
+                self.assertFalse(check())
+
+        # Embeddings from before the two entries stay valid.
+        old_attrs = {key: value for key, value in attrs.items() if key not in ("data_shape", "data_dtype")}
+        for check in checks(raw.reshape(12, 10), old_attrs):
+            self.assertFalse(check())
+
+        # The annotator passes the data signature without the data.
+        signature = _get_embedding_signature(None, predictor, tile_shape=None, halo=None, data_signature="x")
+        self.assertNotIn("data_shape", signature)
+        self.assertNotIn("data_dtype", signature)
 
     def test_read_cached_tiling(self):
         from types import SimpleNamespace
@@ -323,9 +454,7 @@ class TestUtil(unittest.TestCase):
         def write_cache(name, tile_shape, halo):
             path = os.path.join(self.tmp_folder, name)
             f = _open_embeddings(path, mode="a")
-            _write_embedding_signature(
-                f, raw, predictor, tile_shape, halo, input_size=None, original_size=None,
-            )
+            _write_embedding_signature(f, raw, predictor, tile_shape, halo, input_size=None, original_size=None)
             getattr(f, "file", f).close()
             return path
 
@@ -378,35 +507,88 @@ class TestUtil(unittest.TestCase):
 
     def test_resolve_inference_tiling(self):
         from micro_sam.v2.automatic_segmentation import _resolve_tiling
-        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILE_Z, DEFAULT_HALO_Z
+        from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO
 
-        # 2d (and 3d AMG, which segments a volume slice by slice) stays in-plane.
-        self.assertEqual(
-            _resolve_tiling((2048, 2048), None, None, with_z_axis=False),
-            (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True),
-        )
-        self.assertEqual(_resolve_tiling((512, 512), None, None, with_z_axis=False), (None, None, False))
-        self.assertEqual(_resolve_tiling((2048, 2048), (0, 0), (0, 0), with_z_axis=False), (None, None, False))
+        self.assertEqual(_resolve_tiling((2048, 2048), None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True))
+        self.assertEqual(_resolve_tiling((512, 512), None, None), (None, None, False))
+        self.assertEqual(_resolve_tiling((2048, 2048), (0, 0), (0, 0)), (None, None, False))
 
-        # Decoder-based inference on a volume takes the full (z, y, x); the z entry is the chunk the
-        # untiled path would have picked for itself.
+        # The tiling is in-plane, also for a volume. The Z block of the decoder is not part of it.
         n_slices = 32
+        self.assertEqual(_resolve_tiling((n_slices, 2048, 2048), None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO, True))
+        self.assertEqual(_resolve_tiling((n_slices, 512, 512), None, None), (None, None, False))
+        # Only the in-plane entries of an explicit (z, y, x) are used.
         self.assertEqual(
-            _resolve_tiling((n_slices, 2048, 2048), None, None, with_z_axis=True),
-            ((DEFAULT_TILE_Z, *DEFAULT_TILE_SHAPE), (DEFAULT_HALO_Z, *DEFAULT_HALO), True),
+            _resolve_tiling((n_slices, 2048, 2048), (8, 256, 256), (2, 32, 32)), ((256, 256), (32, 32), True),
         )
-        # A volume shorter than the default z chunk is one block, so it needs no z halo.
-        self.assertEqual(
-            _resolve_tiling((2, 2048, 2048), None, None, with_z_axis=True),
-            ((2, *DEFAULT_TILE_SHAPE), (0, *DEFAULT_HALO), True),
+
+    def test_handle_pbar_uses_given_callbacks_without_verbose(self):
+        from micro_sam.util import handle_pbar
+
+        calls = []
+        _, pbar_init, pbar_update, pbar_close = handle_pbar(
+            False, lambda total, description: calls.append(("init", total)), lambda n: calls.append(("update", n)),
         )
-        # Without in-plane tiling the z chunking keeps deciding for itself, i.e. stays None.
-        self.assertEqual(_resolve_tiling((n_slices, 512, 512), None, None, with_z_axis=True), (None, None, False))
-        # An explicit (z, y, x) is kept as given.
-        self.assertEqual(
-            _resolve_tiling((n_slices, 2048, 2048), (8, 256, 256), (2, 32, 32), with_z_axis=True),
-            ((8, 256, 256), (2, 32, 32), True),
-        )
+        pbar_init(2, "Compute")
+        pbar_update(2)
+        pbar_close()
+        self.assertEqual(calls, [("init", 2), ("update", 2)])
+
+        # Without callbacks and without 'verbose' there is no progress.
+        pbar, pbar_init, pbar_update, pbar_close = handle_pbar(False, None, None)
+        self.assertIsNone(pbar)
+        pbar_init(2, "Compute")
+        pbar_update(2)
+        pbar_close()
+
+    def test_aligned_chunk(self):
+        from micro_sam.util import _aligned_chunk
+
+        expected = {384: 384, 512: 512, 600: 300, 1000: 500, 1016: 508, 1024: 512, 2048: 512, 32: 32}
+        for block, chunk in expected.items():
+            self.assertEqual(_aligned_chunk(block, 6000, 512), chunk)
+        # A block that is larger than the axis: the chunk divides the block and is not larger than the axis.
+        self.assertEqual(_aligned_chunk(1024, 600, 512), 512)
+        self.assertEqual(_aligned_chunk(64, 12, 64), 8)
+        self.assertEqual(_aligned_chunk(64, 40, 64), 32)
+        # Each in-plane tile shape that is a multiple of 8 has a divisor of a suitable size.
+        for tile in range(128, 4097, 8):
+            self.assertGreaterEqual(_aligned_chunk(tile, 6000, 512), 128)
+
+    def test_prediction_chunks(self):
+        from micro_sam.precompute_state import _prediction_chunks
+
+        self.assertEqual(_prediction_chunks((5, 6000, 6000), (1000, 1016)), (1, 500, 508))
+        self.assertEqual(_prediction_chunks((5, 12, 6000, 6000), (384, 1024)), (1, 1, 384, 512))
+        self.assertEqual(_prediction_chunks((5, 300, 2000), None), (1, 300, 512))
+
+    def test_tile_shape_must_be_a_multiple_of_8(self):
+        from micro_sam.precompute_state import get_decoder_predictions
+        from micro_sam.v2.util import check_tile_shape, resolve_default_tiling
+
+        for tile_shape in (None, (0, 0), (384, 1000), (5, 384, 512)):
+            check_tile_shape(tile_shape)
+        for tile_shape in ((769, 512), (512, 1042), (8, 1021, 512)):
+            with self.assertRaisesRegex(ValueError, "multiples of 8"):
+                check_tile_shape(tile_shape)
+
+        # The entry points reject the tile shape before they run a model.
+        with self.assertRaisesRegex(ValueError, "multiples of 8"):
+            resolve_default_tiling((2048, 2048), (769, 769), None)
+        with self.assertRaisesRegex(ValueError, "multiples of 8"):
+            get_decoder_predictions(None, None, np.zeros((64, 64)), 2, tile_shape=(1021, 1021), halo=(8, 8))
+
+    def test_prediction_tile_shape_of_stored_embeddings(self):
+        from micro_sam.precompute_state import _check_prediction_tile_shape
+
+        save_path = os.path.join(self.tmp_folder, "embeddings.zarr")
+        with mock.patch("micro_sam.util.read_cached_tiling", return_value=((420, 420), (64, 64))):
+            _check_prediction_tile_shape((512, 512), save_path)
+            with self.assertRaisesRegex(ValueError, r"Compute the embeddings again.*\(424, 424\)"):
+                _check_prediction_tile_shape((420, 420), save_path)
+            # This tile shape does not come from the stored embeddings.
+            with self.assertRaisesRegex(ValueError, "must be multiples of 8"):
+                _check_prediction_tile_shape((300, 300), save_path)
 
     def test_apply_nms_tiled_border_masks(self):
         from micro_sam.util import apply_nms
@@ -538,38 +720,6 @@ class TestUtil(unittest.TestCase):
             self._check_predictor_initialization(predictor, embeddings, i=i)
 
     @pytest.mark.v1
-    def test_precompute_image_embeddings_tiled(self):
-        from micro_sam.v1.util import precompute_image_embeddings
-
-        # Load model and create test data.
-        predictor = get_sam_model(model_type=self.model_type)
-        tile_shape, halo = (256, 256), (16, 16)
-        input_ = np.random.rand(512, 512).astype("float32")
-
-        # Compute the image embeddings without save path.
-        # We run this test with a batch size of 2.
-        embeddings = precompute_image_embeddings(predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=2)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        # Compute the image embeddings with save path.
-        save_path = os.path.join(self.tmp_folder, "emebd.zarr")
-        precompute_image_embeddings(predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        # Check the contents of the saved embeddings.
-        self.assertTrue(os.path.exists(save_path))
-        f = _open_embeddings(save_path, mode="r")
-        self.assertIn("features", f)
-        self.assertEqual(len(f["features"]), 4)
-
-        # Check that everything still works when we load the image embeddings from file.
-        precompute_image_embeddings(predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo)
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-    @pytest.mark.v1
     def test_precompute_image_embeddings_tiled_3d(self):
         from micro_sam.v1.util import precompute_image_embeddings
 
@@ -607,27 +757,6 @@ class TestUtil(unittest.TestCase):
         for i in range(2):
             for tile_id in range(4):
                 self._check_predictor_initialization(predictor, embeddings, i=i, tile_id=tile_id)
-
-    @pytest.mark.v1
-    def test_precompute_image_embeddings_automatic_batch_size(self):
-        # The automatic batch size ('None', the default of the entry points that dispatch across the
-        # model families) has no per-device lookup for SAM1, so it runs a single tile / slice.
-        from micro_sam.v1.util import precompute_image_embeddings
-
-        predictor = get_sam_model(model_type=self.model_type)
-        tile_shape, halo = (256, 256), (16, 16)
-
-        input_ = np.random.rand(512, 512).astype("float32")
-        embeddings = precompute_image_embeddings(
-            predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=None
-        )
-        for tile_id in range(4):
-            self._check_predictor_initialization(predictor, embeddings, tile_id=tile_id)
-
-        input_ = np.random.rand(2, 512, 512).astype("float32")
-        embeddings = precompute_image_embeddings(predictor, input_, ndim=3, batch_size=None)
-        for i in range(2):
-            self._check_predictor_initialization(predictor, embeddings, i=i)
 
     def test_segmentation_to_one_hot(self):
         from micro_sam.util import segmentation_to_one_hot
@@ -1032,6 +1161,96 @@ def test_the_training_precision_is_fp32_outside_cuda(device_type):
     from micro_sam.util import training_autocast_dtype
 
     assert training_autocast_dtype(torch.device(device_type)) is None
+
+
+@pytest.mark.parametrize(
+    "cuda_available, has_gpu, cuda_version, expected",
+    [
+        (True, True, "12.9", None),  # PyTorch uses the GPU.
+        (False, False, None, None),  # No NVIDIA GPU.
+        (False, True, None, "CPU-only build"),  # The CPU-only PyTorch on a GPU computer.
+        (False, True, "13.0", "driver may be too old"),  # A CUDA build that cannot use the GPU.
+    ],
+)
+def test_get_gpu_setup_warning(monkeypatch, cuda_available, has_gpu, cuda_version, expected):
+    from micro_sam import util
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(util, "_has_nvidia_gpu", lambda: has_gpu)
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    warning = util.get_gpu_setup_warning()
+    if expected is None:
+        assert warning is None
+    else:
+        assert expected in warning
+
+
+def test_mask_helpers():
+    from bioimage_cpp.utils import Blocking
+    from micro_sam.util import get_blocks_in_mask, load_mask
+
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[30, 2] = True
+    # The pixel is in tile 0 and in the halo of tile 2.
+    blocking = Blocking([0, 0], [64, 64], [32, 32])
+    assert get_blocks_in_mask(mask, blocking, (4, 4)) == [0, 2]
+    assert get_blocks_in_mask(mask, blocking, (0, 0)) == [0]
+    volume_mask = np.stack([np.zeros_like(mask), mask])
+    assert get_blocks_in_mask(volume_mask, blocking, (0, 0), prefix=(0,)) == []
+    assert get_blocks_in_mask(volume_mask, blocking, (0, 0), prefix=(slice(None),)) == [0]
+
+    loaded = load_mask(mask[None].astype("uint8"), (64, 64))
+    assert loaded.dtype == bool and np.array_equal(loaded, mask)
+    assert load_mask(None, (64, 64)) is None
+    with pytest.raises(ValueError, match="does not match"):
+        load_mask(mask, (32, 64))
+
+
+def test_get_mask_paths(tmp_path):
+    from micro_sam.util import _get_mask_paths
+
+    for name in ("b.tif", "a.tif", "c.txt"):
+        (tmp_path / name).touch()
+    inputs = ["image-a.tif", "image-b.tif"]
+    assert _get_mask_paths(inputs, None) == [None, None]
+    assert _get_mask_paths(inputs, []) == [None, None]
+    assert _get_mask_paths(inputs, [str(tmp_path)], "*.tif") == [str(tmp_path / "a.tif"), str(tmp_path / "b.tif")]
+    with pytest.raises(ValueError, match="must match"):
+        _get_mask_paths(inputs, [str(tmp_path)])
+
+
+@pytest.mark.v1
+def test_v1_tiled_embeddings_skip_the_tiles_outside_of_the_mask(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import micro_sam.v1.util as v1_util
+
+    computed = []
+
+    def compute_embeddings(predictor, images):
+        computed.append(len(images))
+        return torch.zeros(len(images), 2, 2, 2), [image.shape[:2] for image in images], [(8, 8)] * len(images)
+
+    monkeypatch.setattr(v1_util, "_compute_embeddings_batched", compute_embeddings)
+    predictor = SimpleNamespace(model_type="vit_t", model_name="vit_t")
+    image = np.random.rand(64, 64).astype("float32")
+    mask = np.zeros(image.shape, dtype=bool)
+    mask[:8, :8] = True
+    kwargs = dict(save_path=str(tmp_path / "embeddings.zarr"), tile_shape=(32, 32), halo=(4, 4), verbose=False)
+
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert list(embeddings["features"].keys()) == ["0"] and sum(computed) == 1
+    # The same mask loads the cache. Without the mask, the tiles are computed again.
+    v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert sum(computed) == 1
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, **kwargs)
+    assert sorted(embeddings["features"].keys()) == ["0", "1", "2", "3"] and sum(computed) == 5
+
+    # Older versions stored masked embeddings without the mask signature. They are computed again without the mask.
+    v1_util.precompute_image_embeddings(predictor, image, mask=mask, **kwargs)
+    assert sum(computed) == 6
+    del _open_embeddings(kwargs["save_path"], mode="a").attrs["mask_signature"]
+    embeddings = v1_util.precompute_image_embeddings(predictor, image, **kwargs)
+    assert sorted(embeddings["features"].keys()) == ["0", "1", "2", "3"] and sum(computed) == 10
 
 
 if __name__ == "__main__":

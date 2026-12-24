@@ -15,6 +15,7 @@ import torch_em
 from torch_em.trainer.logger_base import TorchEmLogger
 
 from micro_sam.util import training_autocast_dtype
+from .util import load_training_checkpoint
 from micro_sam.v2.loss.custom_sam2_loss import CORE_LOSS_KEY, CustomSAM2Metric
 
 # Fixed seed for the main-process randomness during validation (prompt/correction-click
@@ -48,11 +49,14 @@ def _seed_all(seed):
         torch.cuda.manual_seed_all(seed)
 
 
+def _unwrap_ddp(model):
+    """Return the module that a DDP wrapper holds, or the model itself."""
+    return model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+
 def _sam2_model_rng(model):
     """Return SAM2Train's private numpy Generator, unwrapping DDP. None if the model has none."""
-    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-        model = model.module
-    return getattr(model, "rng", None)
+    return getattr(_unwrap_ddp(model), "rng", None)
 
 
 @contextlib.contextmanager
@@ -125,7 +129,23 @@ class CheckpointAdapter:
         finally:
             self.model = original_model
 
+    def _read_checkpoint(self, checkpoint):
+        """Read a checkpoint: the path of a file, the name of a checkpoint of this training, or a loaded checkpoint."""
+        if isinstance(checkpoint, dict):
+            return checkpoint
+        path = os.fspath(checkpoint)
+        if not os.path.isfile(path):
+            path = os.path.join(self.checkpoint_folder, f"{checkpoint}.pt")
+        # The base trainer only warns here, so the training would start again and overwrite the checkpoints.
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Cannot resume the training: the checkpoint '{checkpoint}' does not exist.")
+        # The training set-up of the checkpoint is not used, so it is not rebuilt.
+        return load_training_checkpoint(path)
+
     def load_checkpoint(self, checkpoint="best"):
+        """Load a checkpoint: the path of a file, the name of a checkpoint of this training, or a loaded checkpoint."""
+        checkpoint = self._read_checkpoint(checkpoint)
+
         original_model = self.model
         if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
             self.model = self.model.module
@@ -241,9 +261,12 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
         # only moves the metadata tensors, which are built on the host.
         x = x.to(self.device, non_blocking=True)
         y = y.to(self.device, non_blocking=True)
-        batch = self.convert_inputs(x, y)
+        # The model draws the frame it starts from, and the objects are sampled from this frame.
+        # So each object is visible on the frame that gets its first prompt.
+        start_frame = _unwrap_ddp(self.model).sample_start_frame(x.shape[2] if x.ndim == 5 else 1)
+        batch = self.convert_inputs(x, y, start_frame=start_frame)
         batch = batch.to(self.device, non_blocking=True)
-        outputs = self.model(batch)
+        outputs = self.model(batch, start_frame_idx=start_frame)
         loss = self.interactive_loss(outputs, batch.masks)[CORE_LOSS_KEY]
         return loss, batch, outputs
 
@@ -329,9 +352,7 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
             val_loss, val_dice_loss = stats[0].item(), stats[1].item()
 
         if self.logger is not None:
-            self.logger.log_validation(
-                self._iteration, val_loss, val_dice_loss, log_x, log_y, log_batch, log_outputs,
-            )
+            self.logger.log_validation(self._iteration, val_loss, val_dice_loss, log_x, log_y, log_batch, log_outputs)
 
         # Return the v1-style best-mask Dice loss (lower is better) so checkpoint and
         # early-stopping selection track segmentation quality rather than the raw loss.
@@ -424,20 +445,39 @@ class Sam2Logger(TorchEmLogger):
             self._log_images(step, x, y, batch, outputs, "validation")
 
 
-class UniSAM2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
-    """DefaultTrainer subclass for UniSAM2 automatic segmentation.
+class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
+    """Trainer for `micro_sam.v2.models.hiera_u.HieraUSAM2`, for automatic and semantic segmentation.
 
-    Adds two DDP-compatible behaviours on top of DefaultTrainer:
+    Adds three behaviours on top of DefaultTrainer:
     - :class:`CheckpointAdapter` saves and loads checkpoints unwrapped, so they
       transfer between DDP and non-DDP models.
-    - :meth:`_validate_impl` all_reduces the validation loss across ranks
+    - :meth:`_validate_impl` all_reduces the validation metric and loss across ranks
       so every rank makes the same early-stopping decision, and passes
       the last batch to the logger for image visualization.
+    - :meth:`save_checkpoint` also stores the decoder on its own, in the format of the inference.
     """
+
+    def save_checkpoint(self, name, current_metric, best_metric, **extra_save_dict):
+        is_ddp = isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
+        model = self.model.module if is_ddp else self.model
+        extra_save_dict = {**model.decoder_checkpoint(), **extra_save_dict}
+        super().save_checkpoint(name, current_metric, best_metric, **extra_save_dict)
+
+    def load_checkpoint(self, checkpoint="best"):
+        checkpoint = self._read_checkpoint(checkpoint)
+        # The weights of the other task load without an error if the numbers of output channels are the same.
+        task = _unwrap_ddp(self.model).decoder_checkpoint()["decoder_task"]
+        checkpoint_task = checkpoint.get("decoder_task", "instance")
+        if checkpoint_task != task:
+            raise ValueError(
+                f"Cannot resume the training of a model for {task} segmentation: "
+                f"the checkpoint holds a model for {checkpoint_task} segmentation."
+            )
+        return super().load_checkpoint(checkpoint)
 
     def _validate_impl(self, forward_context):
         self.model.eval()
-        metric_val = 0.0
+        metric_val = loss_val = 0.0
         n_iter = 0
         last_x = last_y = last_pred = None
 
@@ -448,25 +488,32 @@ class UniSAM2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
                     x, y = x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
                     with forward_context():
                         pred, loss = self._forward_and_loss(x, y)
-                    metric_val += loss.item()
+                        # The automatic training uses its loss as the metric.
+                        metric = loss if self.metric is self.loss else self.metric(pred, y)
+                    metric_val += metric.item()
+                    loss_val += loss.item()
                     n_iter += 1
                     last_x, last_y, last_pred = x, y, pred
 
-        metric_val /= max(n_iter, 1)
+        if n_iter == 0:
+            raise RuntimeError("The validation loader has no batch, so there is no validation metric.")
+        metric_val /= n_iter
+        loss_val /= n_iter
 
         if dist.is_available() and dist.is_initialized():
-            val_tensor = torch.tensor(metric_val, device=self.device)
-            dist.all_reduce(val_tensor, op=dist.ReduceOp.AVG)
-            metric_val = val_tensor.item()
+            stats = torch.tensor([metric_val, loss_val], device=self.device)
+            dist.all_reduce(stats, op=dist.ReduceOp.AVG)
+            metric_val, loss_val = stats[0].item(), stats[1].item()
 
         if self.logger is not None:
-            self.logger.log_validation(self._iteration, metric_val, last_x, last_y, last_pred)
+            self.logger.log_validation(self._iteration, metric_val, loss_val, last_x, last_y, last_pred)
 
+        # The metric selects the checkpoints and drives the scheduler and the early stopping.
         return metric_val
 
 
-class UniSAM2Logger(TorchEmLogger):
-    """TensorBoard logger for UniSAM2Trainer.
+class SegmentationLogger(TorchEmLogger):
+    """TensorBoard logger for SegmentationTrainer.
 
     Only rank 0 writes; all other ranks get a no-op logger.
     Logs scalars every step and per-channel images of input, target, and
@@ -506,9 +553,10 @@ class UniSAM2Logger(TorchEmLogger):
             gradients = pred.grad if log_gradients else None
             self._log_images(step, x, y, pred, "train", gradients=gradients)
 
-    def log_validation(self, step, metric, x, y, pred):
+    def log_validation(self, step, metric, loss, x, y, pred):
         if self.tb is None:
             return
-        self.tb.add_scalar("validation/loss", metric, step)
+        self.tb.add_scalar("validation/loss", loss, step)
+        self.tb.add_scalar("validation/metric", metric, step)
         if x is not None:
             self._log_images(step, x, y, pred, "validation")

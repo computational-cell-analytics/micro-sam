@@ -1,11 +1,11 @@
 from typing import Any, Dict, List, Tuple
 
-from segment_anything.modeling import Sam
-from segment_anything.utils.transforms import ResizeLongestSide
-
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from segment_anything.modeling import Sam
+from segment_anything.utils.transforms import ResizeLongestSide
 
 
 # simple wrapper around SAM in order to keep things trainable
@@ -107,8 +107,6 @@ class TrainableSAM(nn.Module):
                 masks=low_res_masks, input_size=image_record["input_size"], original_size=image_record["original_size"],
             )
 
-            outputs.append(
-                {"low_res_masks": low_res_masks, "masks": masks, "iou_predictions": iou_predictions}
-            )
+            outputs.append({"low_res_masks": low_res_masks, "masks": masks, "iou_predictions": iou_predictions})
 
         return outputs

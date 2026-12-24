@@ -66,7 +66,7 @@ def main():
     To also finetune the decoder for automatic segmentation, see 'finetune_hela_instance_segmentation.py'.
     """
     # The model that is finetuned. We start from the micro-sam2 model for cells.
-    # You can also start from a base SAM2 model, e.g. 'hvit_t', or use a larger model, e.g. 'hvit_b_cells'.
+    # You can also start from a base SAM2 model, e.g. 'hvit_t', or use a larger model, e.g. 'hvit_s_cells'.
     model_type = "hvit_t_cells"
 
     # The name of the checkpoint. The checkpoints will be stored in './checkpoints/<checkpoint_name>'.

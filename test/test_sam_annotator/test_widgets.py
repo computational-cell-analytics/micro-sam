@@ -17,7 +17,7 @@ import torch
 import zarr
 
 from micro_sam.sam_annotator._state import AnnotatorState
-from micro_sam.sam_annotator._widgets import _WidgetBase, EmbeddingWidget
+from micro_sam.sam_annotator._widgets import _WidgetBase, EmbeddingWidget, _mask_matched_objects
 from micro_sam.util import _compute_data_signature
 
 
@@ -89,58 +89,45 @@ def test_embedding_widget(make_napari_viewer, tmp_path):
 
 
 @pytest.mark.gui
-def test_batch_size_visibility_follows_device_and_model(qtbot):
-    """The batch size control is only shown where it has an effect (GPU, and not a VFM encoder)."""
-    from micro_sam.sam_annotator._widgets import ClassificationEmbeddingWidget
+@pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
+def test_show_activity_dock(make_napari_viewer_proxy):
+    from micro_sam.sam_annotator._widgets import _show_activity_dock
 
-    widget = ClassificationEmbeddingWidget()
-    qtbot.addWidget(widget)
+    viewer = make_napari_viewer_proxy()
+    dialog = viewer.__wrapped__.window._qt_window._activity_dialog
+    assert dialog.isHidden()
 
-    widget.device = "cpu"
-    widget.model_type = "hvit_t_cells"
-    widget._refresh_batch_size()
-    assert widget._batch_size_widget.isHidden()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        restore = _show_activity_dock(viewer)
+    assert not dialog.isHidden()
+    restore()
+    assert dialog.isHidden()
 
-    widget.device = "cuda"
-    widget._refresh_batch_size()
-    assert not widget._batch_size_widget.isHidden()
+    # A dock that the user opened stays open after the run.
+    dialog.show()
+    _show_activity_dock(viewer)()
+    assert not dialog.isHidden()
 
-    # The VFM encoders offered by the classifiers compute their embeddings unbatched.
-    widget.model_type = "vit_b_dinov2"
-    widget._refresh_batch_size()
-    assert widget._batch_size_widget.isHidden()
-
-    widget.model_type = "vit_b_lm"
-    widget._refresh_batch_size()
-    assert not widget._batch_size_widget.isHidden()
+    # Without the private napari API, the function does nothing.
+    _show_activity_dock(object())()
 
 
-@pytest.mark.gui
-def test_hidden_batch_size_is_not_applied(qtbot, monkeypatch):
-    """A GPU batch size must not stay in effect after switching to a device that cannot use it."""
-    from micro_sam.sam_annotator._widgets import ClassificationEmbeddingWidget
+def test_mask_matched_objects():
+    """A committed object is preserved if its intersection over union with a new object reaches the threshold."""
+    committed = np.zeros((64, 64), dtype="uint32")
+    committed[0:10, 0:10] = 1  # Matches the new object 1: the intersection over union is 0.9.
+    committed[20:30, 0:10] = 2  # The new object 2 covers it, but is larger: the intersection over union is 0.69.
+    committed[40, 0] = 3  # A small rest inside of the large new object 3.
+    committed[50:60, 50:60] = 4  # Without a new object.
+    seg = np.zeros((64, 64), dtype="uint32")
+    seg[1:10, 0:10] = 1
+    seg[20:32, 0:12] = 2
+    seg[40:50, 0:10] = 3
+    seg[0:10, 30:40] = 4  # Without a committed object.
 
-    widget = ClassificationEmbeddingWidget()
-    qtbot.addWidget(widget)
-
-    widget.model_type = "hvit_t_cells"
-    widget.device = "cuda"
-    widget.batch_size_param.setValue(32)
-    assert widget.batch_size == 32
-    assert widget._effective_batch_size() == 32
-
-    widget.device = "cpu"
-    widget._refresh_batch_size()
-    assert widget._batch_size_widget.isHidden()
-    assert widget._effective_batch_size() == 1
-    # The remembered GPU preference survives, so switching back restores it.
-    assert widget.batch_size == 32
-    widget.device = "cuda"
-    assert widget._effective_batch_size() == 32
-
-    # 'auto' follows whatever it resolves to.
-    widget.device = "auto"
-    monkeypatch.setattr("micro_sam.util._get_default_device", lambda: "cpu")
-    assert widget._effective_batch_size() == 1
-    monkeypatch.setattr("micro_sam.util._get_default_device", lambda: "cuda")
-    assert widget._effective_batch_size() == 32
+    # The mask contains the matched committed objects and their new objects.
+    np.testing.assert_array_equal(_mask_matched_objects(seg, committed, 0.75), committed == 1)
+    np.testing.assert_array_equal(
+        _mask_matched_objects(seg, committed, 0.5), (committed == 1) | (committed == 2) | (seg == 2)
+    )

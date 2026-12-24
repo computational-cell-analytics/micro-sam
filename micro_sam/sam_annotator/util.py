@@ -1,4 +1,3 @@
-import os
 import warnings
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -9,6 +8,7 @@ from skimage import draw
 import napari
 
 from .. import util
+from ._state import AnnotatorState
 
 # Green and Red
 LABEL_COLOR_CYCLE = ["#00FF00", "#FF0000"]
@@ -32,30 +32,104 @@ prepare_annotation_image = util.prepare_annotation_image
 
 
 def _validate_sam2_model_type(model_type: str, tool: str) -> None:
-    """Check that the model is a Segment Anything 2 model.
+    """Check that the segmentation and tracking tools support the model.
 
-    Only the classification tools support other models.
+    Only the classification tools support other models and the backbones without a segmentation decoder.
 
     Args:
         model_type: The name of the model.
         tool: The name of the annotation tool, for example 'segmentation' or 'tracking'.
 
     Raises:
-        ValueError: If the model is not a Segment Anything 2 model.
+        ValueError: If the tool does not support the model.
     """
+    from ..v2.util import CLASSIFICATION_BACKBONES
+
     if not model_type.startswith("hvit_"):
         raise ValueError(
             f"The {tool} annotator does not support the model '{model_type}'. Use a (µ)SAM2 model ('hvit_*')."
         )
+    if model_type.startswith(CLASSIFICATION_BACKBONES):
+        raise ValueError(
+            f"The {tool} annotator does not support the model '{model_type}'. Only the classification tools support it."
+        )
+
+
+def _add_image_layer(viewer, image, rgb):
+    """Add the image that the tool works on. The viewer can already contain other image layers.
+
+    Args:
+        viewer: The napari viewer.
+        image: The image data.
+        rgb: Whether the last axis of the image is a color axis.
+
+    Returns:
+        The image layer.
+    """
+    layer = viewer.add_image(image, name="image", rgb=rgb)
+    # napari changes the name if the viewer already contains a layer with this name.
+    AnnotatorState().image_name = layer.name
+    return layer
+
+
+def _set_current_property(layer, name, value):
+    """Set the value of a property for the next prompt. The selected prompts keep their values."""
+    current_properties = layer.current_properties
+    current_properties[name] = np.array([value])
+    # Napari would otherwise write every current property to the selected prompts.
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
+
+
+def _set_property_of_prompts(layer, name, value, indices):
+    """Set the value of one property for the given prompts."""
+    values = np.asarray(layer.properties.get(name, []), dtype=object).copy()
+    indices = [index for index in indices if index < len(values)]
+    # The lengths differ while napari removes a prompt.
+    if len(values) != len(layer.data) or all(values[index] == value for index in indices):
+        return
+
+    values[indices] = value
+    current_properties = layer.current_properties
+    layer.properties = {**layer.properties, name: values}
+    # The assignment to 'properties' resets the current properties.
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
+    layer.refresh_colors()
+
+
+def set_track_property(layer, name, value, viewer=None):
+    """Set the track id or the track state for the next prompt.
+
+    The selected prompts also take the new value if their layer is active and one of them is in the
+    current frame. Otherwise the function clears the selection, because napari keeps a finished prompt
+    selected. For example, the mother keeps its division when the user starts to track a daughter.
+
+    Args:
+        layer: The prompt layer.
+        name: The name of the property, 'track_id' or 'state'.
+        value: The new value.
+        viewer: The napari viewer. Without it, all selected prompts take the new value.
+    """
+    selected = [index for index in layer.selected_data if index < len(layer.data)]
+    set_selected = relabels_selection(layer, viewer)
+    if set_selected and viewer is not None:
+        frame = current_slice(viewer, layer)
+        set_selected = any(int(np.round(np.atleast_2d(layer.data[index])[0, 0])) == frame for index in selected)
+    if selected and not set_selected:
+        layer.selected_data = set()
+
+    _set_current_property(layer, name, value)
+    if selected and set_selected:
+        _set_property_of_prompts(layer, name, value, selected)
 
 
 def set_prompt_label(layer, new_label, relabel_selected: bool = True):
     """Set the current prompt label and relabel selected shapes consistently.
 
-    Napari Points applies ``current_properties`` changes to selected points in all modes. Shapes,
-    however, only applies them to selected shapes in select or pan/zoom mode. Explicitly updating
-    the selected open shapes here keeps changing the prompt menu or pressing ``T`` consistent for
-    both layer types, including immediately after drawing a path, polyline or line.
+    The function updates the selected points and open shapes in all modes. Napari updates selected
+    shapes only in the select and pan/zoom modes. So the prompt menu and the ``T`` key have the same
+    effect on both layer types. The other properties keep their values.
 
     Args:
         layer: The prompt layer.
@@ -76,33 +150,16 @@ def set_prompt_label(layer, new_label, relabel_selected: bool = True):
 
     is_shapes = isinstance(layer, napari.layers.Shapes)
     if not relabel_selected and layer.selected_data:
-        # Napari applies current_properties to the selection itself - to selected points in every mode,
-        # and to selected shapes in select and pan/zoom mode - and it selects a prompt right after it is
-        # placed. A prompt that has to keep its own label therefore cannot stay selected while the
-        # drawing default changes. Dropping the selection is right here anyway: that prompt is finished
-        # and the user has moved to the other layer.
+        # Napari keeps the last prompt selected, so a later change would still reach it.
         layer.selected_data = set()
 
-    current_properties = layer.current_properties
-    current_properties["label"] = np.array([new_label])
-    layer.current_properties = current_properties
-
-    if relabel_selected and is_shapes and layer.selected_data:
-        properties = dict(layer.properties)
-        labels = np.asarray(properties.get("label", []), dtype=object).copy()
-        shape_types = list(layer.shape_type)
-        if len(labels) == len(shape_types):
-            for index in layer.selected_data:
-                if shape_types[index] in SCRIBBLE_SHAPE_TYPES:
-                    labels[index] = new_label
-            properties["label"] = labels
-            layer.properties = properties
-
-            # Keep the drawing default on the requested label. Updating the feature table above
-            # may infer a current value from the edited selection.
-            current_properties = layer.current_properties
-            current_properties["label"] = np.array([new_label])
-            layer.current_properties = current_properties
+    _set_current_property(layer, "label", new_label)
+    if relabel_selected and layer.selected_data:
+        selected = list(layer.selected_data)
+        if is_shapes:
+            shape_types = layer.shape_type
+            selected = [index for index in selected if shape_types[index] in SCRIBBLE_SHAPE_TYPES]
+        _set_property_of_prompts(layer, "label", new_label, selected)
 
     layer.refresh()
     if isinstance(layer, napari.layers.Shapes):
@@ -185,7 +242,8 @@ def normalize_prompt_shape_labels(layer_or_event):
     properties = dict(layer.properties)
     properties["label"] = normalized
     layer.properties = properties
-    layer.current_properties = current_properties
+    with layer.block_update_properties():
+        layer.current_properties = current_properties
     layer.refresh_colors()
 
 
@@ -209,45 +267,143 @@ def current_slice(viewer: napari.Viewer, layer) -> int:
 
 def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
     """@private"""
-    point_layer = viewer.layers["point_prompts"]
-    point_layer.selected_data = set(range(len(point_layer.data)))
-    point_layer.remove_selected()
-    point_layer.refresh()
-    if "prompts" in viewer.layers:
-        # Select all prompts and then remove them.
-        # This is how it worked before napari 0.5.
-        # viewer.layers["prompts"].data = []
-        viewer.layers["prompts"].selected_data = set(range(len(viewer.layers["prompts"].data)))
-        viewer.layers["prompts"].remove_selected()
-        viewer.layers["prompts"].refresh()
+    # Do not select the prompts to remove them: the menus follow the selection and can reset it.
+    for name in ("point_prompts", "prompts"):
+        if name in viewer.layers:
+            layer = viewer.layers[name]
+            layer.remove(list(range(len(layer.data))))
+            layer.refresh()
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data = np.zeros(viewer.layers["current_object"].data.shape, dtype="uint32")
     viewer.layers["current_object"].refresh()
 
 
+def remove_prompts_outside_image(viewer: napari.Viewer) -> int:
+    """Remove the prompts that lie completely outside of the image, for example from a click next to it.
+
+    The function keeps a shape that is only partly outside. The conversion to prompts clips it to the image.
+
+    Args:
+        viewer: The napari viewer.
+
+    Returns:
+        The number of removed prompts.
+    """
+    shape = np.array(viewer.layers["current_object"].data.shape)
+    n_removed = 0
+    for name in ("point_prompts", "prompts"):
+        layer = viewer.layers[name]
+        outside = []
+        for index, data in enumerate(layer.data):
+            coordinates = np.round(np.atleast_2d(data))
+            if np.any(coordinates.max(axis=0) < 0) or np.any(coordinates.min(axis=0) >= shape):
+                outside.append(index)
+        if outside:
+            layer.remove(outside)
+            layer.refresh()
+        n_removed += len(outside)
+    return n_removed
+
+
+def parse_label_ids(text: str) -> List[int]:
+    """Parse label ids from text, for example '3, 7 12-15'.
+
+    Args:
+        text: The label ids, separated by commas or spaces. A range 'a-b' includes both ends.
+
+    Returns:
+        The sorted label ids, without the background id 0.
+
+    Raises:
+        ValueError: If the text contains an invalid id or range.
+    """
+    label_ids = set()
+    for token in text.replace(",", " ").split():
+        start, sep, stop = token.partition("-")
+        if not start.isdigit() or (sep and not stop.isdigit()):
+            raise ValueError(f"'{token}' is not a valid id or range.")
+        start, stop = int(start), int(stop) if sep else int(start)
+        if stop < start:
+            raise ValueError(f"The range '{token}' is empty.")
+        label_ids.update(range(start, stop + 1))
+    label_ids.discard(0)
+    return sorted(label_ids)
+
+
+def remove_label_ids(layer: napari.layers.Labels, label_ids: List[int]) -> np.ndarray:
+    """Set all pixels of the given label ids in a label layer to 0.
+
+    The change goes into the edit history of the layer, so napari's undo restores it.
+
+    Args:
+        layer: The label layer.
+        label_ids: The label ids to remove.
+
+    Returns:
+        The label ids that were present in the layer and were removed.
+    """
+    mask = np.isin(layer.data, label_ids)
+    removed_ids = np.unique(layer.data[mask])
+    if removed_ids.size > 0:
+        layer.data_setitem(np.nonzero(mask), 0)
+    return removed_ids
+
+
 def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=True) -> None:
     """@private"""
-    point_layer = viewer.layers["point_prompts"]
-    point_layer.selected_data = set(np.flatnonzero(point_layer.data[:, 0] == i))
-    point_layer.remove_selected()
-    point_layer.refresh()
-    if "prompts" in viewer.layers:
-        prompt_layer = viewer.layers["prompts"]
-        prompt_layer.selected_data = {
-            index for index, prompt in enumerate(prompt_layer.data) if (prompt[:, 0] == i).all()
-        }
-        prompt_layer.remove_selected()
-        prompt_layer.refresh()
+    for name in ("point_prompts", "prompts"):
+        if name in viewer.layers:
+            layer = viewer.layers[name]
+            # Otherwise a later label change would relabel the selected prompts of the other slices.
+            layer.selected_data = set()
+            layer.remove([index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()])
+            layer.refresh()
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data[i] = 0
     viewer.layers["current_object"].refresh()
 
 
+def merge_label_layers(layers: List[napari.layers.Labels], shape: Tuple[int, ...]) -> np.ndarray:
+    """Merge the label layers of the mask inputs into one segmentation.
+
+    The function merges the objects that have the same id in several layers.
+
+    Args:
+        layers: The label layers.
+        shape: The shape of the image.
+
+    Returns:
+        The merged segmentation.
+    """
+    merged = np.zeros(shape, dtype="uint32")
+    for layer in layers:
+        labels = np.asarray(layer.data)
+        if labels.shape != tuple(shape):
+            raise ValueError(
+                f"The layer '{layer.name}' has the shape {labels.shape}, but the image has the shape {tuple(shape)}. "
+                "Use a layer with the shape of the image."
+            )
+        if np.any((merged != 0) & (labels != 0) & (merged != labels)):
+            raise ValueError(
+                f"The layer '{layer.name}' has objects that overlap objects with a different id. "
+                "Remove the overlap, or give the objects the same id."
+            )
+        merged[merged == 0] = labels[merged == 0]
+    return merged
+
+
 #
 # Helper functions to extract prompts from napari layers.
 #
+
+
+def _keep_states(layer, exclude_states) -> np.ndarray:
+    """Return a boolean array that is False for the prompts with an excluded track-state."""
+    if exclude_states is None or "state" not in layer.properties:
+        return np.ones(len(layer.data), dtype=bool)
+    return ~np.isin(np.asarray(layer.properties["state"], dtype=str), list(exclude_states))
 
 
 def point_layer_to_prompts(
@@ -257,7 +413,7 @@ def point_layer_to_prompts(
 
     Args:
         layer: The point layer from which to extract the prompts.
-        i: Index for the data (required for 3d or timeseries data).
+        i: Index for the data (required for 3d or timeseries data). A 3d timeseries takes (t, z).
         track_id: Id of the current track (required for tracking data).
         with_stop_annotation: Whether a single negative point will be interpreted
             as stop annotation or just returned as normal prompt.
@@ -274,17 +430,16 @@ def point_layer_to_prompts(
     assert len(points) == len(labels)
 
     # Drop points tagged with an excluded track-state (division markers are not prompts).
-    keep = np.ones(len(points), dtype=bool)
-    if exclude_states is not None and "state" in layer.properties:
-        keep = ~np.isin(np.asarray(layer.properties["state"]), list(exclude_states))
+    keep = _keep_states(layer, exclude_states)
 
     if i is None:
         assert points.shape[1] == 2, f"{points.shape}"
         this_points, this_labels = points[keep], labels[keep]
     else:
-        assert points.shape[1] == 3, f"{points.shape}"
-        mask = (np.round(points[:, 0]) == i) & keep
-        this_points = points[mask][:, 1:]
+        index = np.atleast_1d(i)
+        assert points.shape[1] == 2 + len(index), f"{points.shape}"
+        mask = (np.round(points[:, :len(index)]) == index).all(axis=1) & keep
+        this_points = points[mask][:, len(index):]
         this_labels = labels[mask]
     assert len(this_points) == len(this_labels)
 
@@ -486,6 +641,7 @@ def scribble_layer_to_prompts(
     max_points: int = 64,
     deduplication_distance: float = 4.0,
     track_id=None,
+    exclude_states=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Convert positive/negative open strokes into sparse SAM point prompts.
 
@@ -509,6 +665,7 @@ def scribble_layer_to_prompts(
             overlapping strokes with the same label are considered duplicates.
         track_id: Id of the current track. Required for tracking data. When given, the function
             converts only the strokes whose ``track_id`` property matches.
+        exclude_states: The track-states to drop. See `point_layer_to_prompts`.
 
     Returns:
         Sampled coordinates in ``(y, x)`` order and SAM labels (positive ``1``, negative ``0``).
@@ -536,10 +693,10 @@ def scribble_layer_to_prompts(
             raise AssertionError("Scribble shapes and track ids must have matching lengths.")
 
     strokes = []
-    for vertices, shape_type, stroke_label, stroke_track_id in zip(
-        shape_data, shape_types, stroke_labels, stroke_track_ids
+    for vertices, shape_type, stroke_label, stroke_track_id, keep in zip(
+        shape_data, shape_types, stroke_labels, stroke_track_ids, _keep_states(layer, exclude_states)
     ):
-        if track_id is not None and stroke_track_id != track_id:
+        if not keep or (track_id is not None and stroke_track_id != track_id):
             continue
         if shape_type in ("rectangle", "ellipse", "polygon"):
             continue
@@ -551,9 +708,7 @@ def scribble_layer_to_prompts(
             )
             continue
         if stroke_label not in ("positive", "negative"):
-            warnings.warn(
-                f"Unknown scribble label {stroke_label!r}; the stroke will be ignored.", stacklevel=2
-            )
+            warnings.warn(f"Unknown scribble label {stroke_label!r}; the stroke will be ignored.", stacklevel=2)
             continue
 
         vertices = np.asarray(vertices)
@@ -562,12 +717,13 @@ def scribble_layer_to_prompts(
                 raise ValueError("2D scribble vertices must have shape (N, 2).")
             vertices_yx = vertices
         else:
-            if vertices.ndim != 2 or vertices.shape[1] != 3:
-                raise ValueError("3D scribble vertices must have shape (N, 3).")
-            stroke_slices = np.round(vertices[:, 0]).astype(int)
-            if not np.all(stroke_slices == i):
+            index = np.atleast_1d(i)
+            if vertices.ndim != 2 or vertices.shape[1] != 2 + len(index):
+                raise ValueError(f"The scribble vertices must have the shape (N, {2 + len(index)}).")
+            stroke_slices = np.round(vertices[:, :len(index)]).astype(int)
+            if not np.all(stroke_slices == index):
                 continue
-            vertices_yx = vertices[:, 1:]
+            vertices_yx = vertices[:, len(index):]
 
         desired_count, length = _scribble_sample_count(vertices_yx, image_shape, spacing)
         if max_points_per_stroke is not None:
@@ -584,9 +740,10 @@ def scribble_layer_to_prompts(
     points, labels = [], []
     previous_model_points = {0: [], 1: []}
     for (vertices_yx, stroke_label, _, _), sample_count in zip(strokes, sample_counts):
-        sampled = _resample_scribble(
-            vertices_yx, image_shape=image_shape, spacing=spacing, n_points=sample_count
-        )
+        sampled = _resample_scribble(vertices_yx, image_shape=image_shape, spacing=spacing, n_points=sample_count)
+        # A stroke can leave the image. Only its samples in the image are valid prompts.
+        rounded = np.round(sampled)
+        sampled = sampled[np.all((rounded >= 0) & (rounded < image_shape_array), axis=1)]
         sam_label = 1 if stroke_label == "positive" else 0
         current_model_points = []
         for point in sampled:
@@ -607,7 +764,7 @@ def scribble_layer_to_prompts(
             labels.append(sam_label)
         previous_model_points[sam_label].extend(current_model_points)
 
-    return np.asarray(points), np.asarray(labels, dtype="int64")
+    return np.asarray(points).reshape(-1, 2), np.asarray(labels, dtype="int64")
 
 
 def get_scribble_slices(layer: napari.layers.Shapes, track_id=None) -> np.ndarray:
@@ -641,6 +798,13 @@ def get_scribble_slices(layer: napari.layers.Shapes, track_id=None) -> np.ndarra
         slices.append(stroke_slices[0])
 
     return np.unique(slices).astype("int64") if slices else np.empty((0,), dtype="int64")
+
+
+def prompted_planes(point_layer: napari.layers.Points, shape_layer: napari.layers.Shapes) -> List[Tuple[int, int]]:
+    """Return the sorted planes (t, z) of a 3d timeseries that hold a point or a shape prompt."""
+    planes = {tuple(plane) for plane in np.round(point_layer.data[:, :2]).astype(int).tolist()}
+    planes.update(tuple(np.round(data[0, :2]).astype(int).tolist()) for data in shape_layer.data)
+    return sorted(planes)
 
 
 def merge_point_prompts(*prompt_sets):
@@ -715,10 +879,10 @@ def collect_frame_prompts(
         The prompts of the frame.
     """
     scribble_points, scribble_labels = scribble_layer_to_prompts(
-        shape_layer, image_shape=shape, i=i, track_id=track_id
+        shape_layer, image_shape=shape, i=i, track_id=track_id, exclude_states=exclude_states,
     )
     have_scribbles = len(scribble_points) > 0
-    boxes, masks = shape_layer_to_prompts(shape_layer, shape, i=i, track_id=track_id)
+    boxes, masks = shape_layer_to_prompts(shape_layer, shape, i=i, track_id=track_id, exclude_states=exclude_states)
 
     prompts = point_layer_to_prompts(
         point_layer, i=i, track_id=track_id, exclude_states=exclude_states,
@@ -738,7 +902,7 @@ def collect_frame_prompts(
 
 
 def shape_layer_to_prompts(
-    layer: napari.layers.Shapes, shape: Tuple[int, int], i=None, track_id=None
+    layer: napari.layers.Shapes, shape: Tuple[int, int], i=None, track_id=None, exclude_states=None,
 ) -> Tuple[List[np.ndarray], List[Optional[np.ndarray]]]:
     """Extract prompts for SAM from a napari shape layer.
 
@@ -750,6 +914,7 @@ def shape_layer_to_prompts(
         shape: The image shape.
         i: Index for the data (required for 3d or timeseries data).
         track_id: Id of the current track (required for tracking data).
+        exclude_states: The track-states to drop. See `point_layer_to_prompts`.
 
     Returns:
         The box prompts.
@@ -788,9 +953,9 @@ def shape_layer_to_prompts(
             else:
                 warnings.warn(f"Shape type {type_} is not supported and will be ignored.")
 
-        # map to correct box format
+        # Map to the correct box format and clip the boxes to the image.
         boxes = [
-            np.array([box[:, 0].min(), box[:, 1].min(), box[:, 0].max(), box[:, 1].max()]) for box in boxes
+            np.concatenate([np.clip(box.min(axis=0), 0, shape), np.clip(box.max(axis=0), 0, shape)]) for box in boxes
         ]
         return boxes, masks
 
@@ -799,21 +964,57 @@ def shape_layer_to_prompts(
     if len(shape_data) == 0:
         return [], []
 
-    if i is not None:
+    keep = _keep_states(layer, exclude_states)
+    if i is None:
+        shape_data = [data for data, this_keep in zip(shape_data, keep) if this_keep]
+        shape_types = [shape_type for shape_type, this_keep in zip(shape_types, keep) if this_keep]
+    else:
+        index = np.atleast_1d(i)
         if track_id is None:
-            prompt_selection = [j for j, data in enumerate(shape_data) if (data[:, 0] == i).all()]
+            prompt_selection = [
+                j for j, data in enumerate(shape_data) if keep[j] and (data[:, :len(index)] == index).all()
+            ]
         else:
             track_ids = np.array(list(map(int, layer.properties["track_id"])))
             prompt_selection = [
                 j for j, (data, this_track_id) in enumerate(zip(shape_data, track_ids))
-                if ((data[:, 0] == i).all() and this_track_id == track_id)
+                if keep[j] and (data[:, :len(index)] == index).all() and this_track_id == track_id
             ]
 
-        shape_data = [shape_data[j][:, 1:] for j in prompt_selection]
+        shape_data = [shape_data[j][:, len(index):] for j in prompt_selection]
         shape_types = [shape_types[j] for j in prompt_selection]
 
     boxes, masks = _to_prompts(shape_data, shape_types)
     return boxes, masks
+
+
+def show_feature_pca(
+    viewer: napari.Viewer, pca: np.ndarray, image_layer: napari.layers.Image, image_shape: Tuple[int, ...]
+) -> None:
+    """Show the feature PCA as an RGB layer directly above the image layer.
+
+    Args:
+        viewer: The napari viewer.
+        pca: The feature PCA, of shape (*grid_shape, 3), see `micro_sam.visualization.compute_feature_pca`.
+        image_layer: The image layer of the embeddings.
+        image_shape: The spatial shape of the image.
+    """
+    # Each grid pixel covers a block of image pixels, so it is scaled up and placed on the block center.
+    ndim = pca.ndim - 1
+    layer_scale, layer_translate = np.asarray(image_layer.scale[-ndim:]), np.asarray(image_layer.translate[-ndim:])
+    grid_scale = np.asarray(image_shape[-ndim:]) / np.asarray(pca.shape[:ndim])
+    scale = layer_scale * grid_scale
+    translate = layer_translate + layer_scale * (grid_scale - 1) / 2
+
+    # The new layer goes directly above the image, below the annotation layers, and the active layer stays.
+    active = viewer.layers.selection.active
+    name = "features"
+    if name in viewer.layers:
+        viewer.layers.remove(name)
+    layer = viewer.add_image(pca, name=name, rgb=True, scale=scale, translate=translate, contrast_limits=(0, 1))
+    viewer.layers.move(viewer.layers.index(layer), viewer.layers.index(image_layer) + 1)
+    if active is not None and active in viewer.layers:
+        viewer.layers.selection.active = active
 
 
 def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, device, tile_shape, halo):
@@ -847,19 +1048,20 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
                     model_family = v
                     break
 
-        index = widget.model_family_dropdown.findText(model_family)
-        if index >= 0:
-            widget.model_family_dropdown.setCurrentIndex(index)
-
         # Update the index for model size, eg. 'base', 'tiny', etc.
         size_map = {"t": "tiny", "s": "small", "b": "base", "l": "large", "h": "huge"}
         size_idx = 5 if model_type.startswith("hvit") else 4
         model_size = size_map.get(model_type[size_idx])
 
-        if model_size is not None:
-            index = widget.model_size_dropdown.findText(model_size)
-            if index >= 0:
-                widget.model_size_dropdown.setCurrentIndex(index)
+        index = widget.model_family_dropdown.findText(model_family)
+        if index >= 0:
+            widget.model_family_dropdown.setCurrentIndex(index)
+            if model_size is not None:
+                index = widget.model_size_dropdown.findText(model_size)
+                if index >= 0:
+                    widget.model_size_dropdown.setCurrentIndex(index)
+        elif hasattr(widget, "set_model_family_size") and model_size is not None:
+            widget.set_model_family_size(model_family, model_size)
 
     if save_path is not None and isinstance(save_path, str):
         widget.embeddings_save_path_param.setText(str(save_path))
@@ -868,9 +1070,11 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
         widget.custom_weights_param.setText(str(checkpoint_path))
 
     if device is not None:
-        widget.device = device
-        index = widget.device_dropdown.findText(device)
-        widget.device_dropdown.setCurrentIndex(index)
+        device_str = str(device)
+        widget.device = device_str
+        index = widget.device_dropdown.findText(device_str)
+        if index >= 0:
+            widget.device_dropdown.setCurrentIndex(index)
 
     # Keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
     # old classifier spec without them), and the widget has already applied its own defaults.
@@ -908,16 +1112,3 @@ def _sync_autosegment_widget(widget, model_type, checkpoint_path, update_decoder
     # here are which model is loaded and whether it can drive the widget at all.
     if update_decoder is not None:
         widget._reset_segmentation_mode(update_decoder, model_type=model_type)
-
-
-def _autoseg_state_descriptor(embedding_path, mode):
-    """Descriptor of the SAM2 automatic-segmentation state cache in the embedding Zarr.
-
-    Returns the embedding path and mode (the annotator only caches the 'ais' decoder predictions);
-    the state itself is loaded on demand by
-    `micro_sam.precompute_state.cache_autoseg_state`. The SAM2 automatic segmentation widget
-    reads/writes the cache directly, so this only records where it lives.
-    """
-    if embedding_path is None or not os.path.exists(embedding_path):
-        return {"embedding_path": None, "mode": mode}
-    return {"embedding_path": embedding_path, "mode": mode}

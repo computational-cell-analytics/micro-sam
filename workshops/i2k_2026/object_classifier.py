@@ -30,7 +30,6 @@ def _segment_images(images, embedding_paths, segmentation_paths, model_type, mod
             segmenter=segmenter,
             input_path=image,
             output_path=segmentation_path,
-            embedding_path=embedding_path,
             ndim=ndim,
             verbose=False,
         )

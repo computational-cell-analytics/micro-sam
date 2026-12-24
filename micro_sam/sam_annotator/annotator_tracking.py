@@ -1,13 +1,15 @@
 import os
+import json
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import imageio.v3 as imageio
 
-import torch
-
 import napari
+from napari.utils.notifications import show_warning
 from magicgui.widgets import ComboBox, Container
+
+import torch
 
 from . import util as vutil
 from . import _widgets as widgets
@@ -16,14 +18,20 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..util import prepare_annotation_image
-from ._batch import BatchAnnotatorTask, run_batch
-from .._io import get_input_name
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ._batch import BatchAnnotatorTask, get_entry_name, run_batch, write_label_image
 
 # Cyan (track) and Magenta (division)
 STATE_COLOR_CYCLE = [
     "#00FFFF",
     "#FF00FF",
+]
+"""@private"""
+
+# Transparent (track) and translucent magenta (division), for the fill of the shape prompts
+STATE_FILL_CYCLE = [
+    "#00000000",
+    "#FF00FF70",
 ]
 """@private"""
 
@@ -44,11 +52,7 @@ def create_tracking_menu(
     if tracking_widget is None:
         # The prompt label menu (positive / negative point prompts) shares this container with the
         # track id / track state menus so that all three dropdowns align in a single label column.
-        label_menu = ComboBox(
-            label="prompt",
-            choices=point_labels,
-            tooltip=get_tooltip("prompt_menu", "labels"),
-        )
+        label_menu = ComboBox(label="prompt", choices=point_labels, tooltip=get_tooltip("prompt_menu", "labels"))
         state_menu = ComboBox(
             label="track_state",
             choices=states,
@@ -60,6 +64,7 @@ def create_tracking_menu(
             tooltip=get_tooltip("annotator_tracking", "track_id"),
         )
         tracking_widget = Container(widgets=[label_menu, state_menu, track_id_menu])
+        state_menu.set_choice("track")
     else:
         label_menu = _get_widget_menu(tracking_widget, "prompt")
         state_menu = _get_widget_menu(tracking_widget, "track_state")
@@ -75,9 +80,7 @@ def create_tracking_menu(
         # Keep both prompt layers on the selected label so the next scribble also uses it. Only the
         # layer in use relabels its selected scribbles, see 'relabels_selection'.
         for layer in (points_layer, box_layer):
-            vutil.set_prompt_label(
-                layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer)
-            )
+            vutil.set_prompt_label(layer, new_label, relabel_selected=vutil.relabels_selection(layer, viewer))
 
     points_layer.events.current_properties.connect(update_label_menu)
     label_menu.changed.connect(label_changed)
@@ -95,64 +98,35 @@ def create_tracking_menu(
                 track_id_menu.value = new_id
                 state.current_track_id = int(new_id)
 
-    # def update_state_boxes(event):
-    #     new_state = str(box_layer.current_properties["state"][0])
-    #     if new_state != state_menu.value:
-    #         state_menu.value = new_state
-
     # napari 0.9 no longer syncs 'current_properties' with the selection on shape layers (napari/napari#9221).
-    def update_track_id_boxes(*args):
-        if "track_id" not in box_layer.properties:
-            return
+    def update_menus_boxes(*args):
         selected = list(box_layer.selected_data)
-        track_ids = set(box_layer.properties["track_id"][selected])
-        if len(track_ids) != 1:  # A mixed selection would relabel every selected box.
-            return
-        new_id = str(track_ids.pop())
-        if new_id != track_id_menu.value:
-            track_id_menu.value = new_id
-            state.current_track_id = int(new_id)
+        for name, menu in (("track_id", track_id_menu), ("state", state_menu)):
+            if name not in box_layer.properties:
+                continue
+            values = set(box_layer.properties[name][selected])
+            if len(values) != 1:  # A mixed selection would relabel every selected box.
+                continue
+            new_value = str(values.pop())
+            if new_value != menu.value:
+                menu.value = new_value
 
     points_layer.events.current_properties.connect(update_state)
     points_layer.events.current_properties.connect(update_track_id)
-    # box_layer.events.current_properties.connect(update_state_boxes)
-    box_layer.selected_data.events.items_changed.connect(update_track_id_boxes)
+    box_layer.selected_data.events.items_changed.connect(update_menus_boxes)
 
     def state_changed(new_state):
-        current_properties = points_layer.current_properties
-        current_properties["state"] = np.array([new_state])
-        points_layer.current_properties = current_properties
-        points_layer.refresh_colors()
+        for layer in (points_layer, box_layer):
+            vutil.set_track_property(layer, "state", new_state, viewer)
 
     def track_id_changed(new_track_id):
-        current_properties = points_layer.current_properties
-        current_properties["track_id"] = np.array([new_track_id])
-        # Note: this fails with a key error after committing a lineage with multiple tracks.
-        # I think this does not cause any further errors, so we just skip this.
-        try:
-            points_layer.current_properties = current_properties
-        except KeyError:
-            pass
-        state.current_track_id = int(new_track_id)
-
-    # def state_changed_boxes(new_state):
-    #     current_properties = box_layer.current_properties
-    #     current_properties["state"] = np.array([new_state])
-    #     box_layer.current_properties = current_properties
-    #     box_layer.refresh_colors()
-
-    def track_id_changed_boxes(new_track_id):
-        current_properties = box_layer.current_properties
-        current_properties["track_id"] = np.array([new_track_id])
-        box_layer.current_properties = current_properties
+        for layer in (points_layer, box_layer):
+            vutil.set_track_property(layer, "track_id", new_track_id, viewer)
         state.current_track_id = int(new_track_id)
 
     state_menu.changed.connect(state_changed)
     track_id_menu.changed.connect(track_id_changed)
-    # state_menu.changed.connect(state_changed_boxes)
-    track_id_menu.changed.connect(track_id_changed_boxes)
 
-    state_menu.set_choice("track")
     return tracking_widget
 
 
@@ -188,9 +162,7 @@ class AnnotatorTracking(_AnnotatorBase):
             if (
                 layer_choices and "auto_segmentation" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "auto_segmentation"
-                )
+                widgets._validation_window_for_missing_layer("auto_segmentation")
             self._viewer.add_labels(data=dummy_data, name="auto_segmentation")
             if image_scale is not None:
                 self._viewer.layers["auto_segmentation"].scale = image_scale
@@ -199,9 +171,7 @@ class AnnotatorTracking(_AnnotatorBase):
             if (
                 layer_choices and "committed_objects" in layer_choices
             ):  # Check at 'commit' call button.
-                widgets._validation_window_for_missing_layer(
-                    "committed_objects"
-                )
+                widgets._validation_window_for_missing_layer("committed_objects")
             self._viewer.add_labels(data=dummy_data, name="committed_objects")
             # Randomize colors so it is easy to see when object committed.
             self._viewer.layers["committed_objects"].new_colormap()
@@ -249,7 +219,9 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # Add the layer for the box and scribble prompts. It carries a positive or negative 'label'
         # (for open scribbles) next to the 'track_id', so one layer supports boxes and scribbles.
-        _box_prompt_property_choices = {"track_id": ["1"], "label": self._point_labels}
+        _box_prompt_property_choices = {
+            "track_id": ["1"], "label": self._point_labels, "state": self._track_state_labels,
+        }
 
         box_layer_mismatch = True
         if "prompts" in self._viewer.layers:
@@ -262,40 +234,63 @@ class AnnotatorTracking(_AnnotatorBase):
             )
 
         if box_layer_mismatch and "prompts" not in self._viewer.layers:
-            # Using the box layer to set divisions currently doesn't work.
-            # That's why some of the code below is commented out.
             # Boxes stay green (positive). The 'label' color cycle shows open scribbles as green or red.
+            # The fill shows the boxes that mark a division.
             self._box_prompt_layer = self._viewer.add_shapes(
                 shape_type="rectangle",
                 edge_width=4,
                 ndim=self._ndim,
-                face_color="transparent",
+                face_color="state",
+                face_color_cycle=STATE_FILL_CYCLE,
                 name="prompts",
                 edge_color="label",
                 edge_color_cycle=vutil.LABEL_COLOR_CYCLE,
                 property_choices=_box_prompt_property_choices,
-                # property_choices={"track_id": ["1"], "state": self._track_state_labels},
-                # edge_color_cycle=STATE_COLOR_CYCLE,
             )
             self._box_prompt_layer.edge_color_mode = "cycle"
+            self._box_prompt_layer.face_color_mode = "cycle"
             _new_box_layer = True
         else:
             self._box_prompt_layer = self._viewer.layers["prompts"]
             _new_box_layer = False
 
-        # A box layer that already exists has no 'label' property, so fill it in. Then connect the
-        # scribble label helpers (green and red coloring, non-scribble normalization), like the
-        # base annotator does.
-        if "label" not in self._box_prompt_layer.properties:
+        # Add missing tracking properties if prompt layers from another annotator are reused.
+        point_defaults = {"label": "positive", "state": "track", "track_id": "1"}
+        point_missing = {
+            name: value for name, value in point_defaults.items()
+            if name not in self._point_prompt_layer.properties
+        }
+        if point_missing:
+            properties = dict(self._point_prompt_layer.properties)
+            current_properties = self._point_prompt_layer.current_properties
+            for name, value in point_missing.items():
+                properties[name] = np.full(len(self._point_prompt_layer.data), value, dtype=object)
+                current_properties[name] = np.array([value])
+            self._point_prompt_layer.properties = properties
+            self._point_prompt_layer.current_properties = current_properties
+        if "state" in point_missing:
+            self._point_prompt_layer.face_color_cycle = STATE_COLOR_CYCLE
+            self._point_prompt_layer.face_color = "state"
+            self._point_prompt_layer.face_color_mode = "cycle"
+
+        defaults = {"label": "positive", "state": "track", "track_id": "1"}
+        missing = {name: value for name, value in defaults.items() if name not in self._box_prompt_layer.properties}
+        if missing:
             properties = dict(self._box_prompt_layer.properties)
-            properties["label"] = np.full(len(self._box_prompt_layer.data), "positive", dtype=object)
-            self._box_prompt_layer.properties = properties
             current_properties = self._box_prompt_layer.current_properties
-            current_properties["label"] = np.array(["positive"])
+            for name, value in missing.items():
+                properties[name] = np.full(len(self._box_prompt_layer.data), value, dtype=object)
+                current_properties[name] = np.array([value])
+            self._box_prompt_layer.properties = properties
             self._box_prompt_layer.current_properties = current_properties
+        if "label" in missing:
             self._box_prompt_layer.edge_color_cycle = vutil.LABEL_COLOR_CYCLE
             self._box_prompt_layer.edge_color = "label"
             self._box_prompt_layer.edge_color_mode = "cycle"
+        if "state" in missing:
+            self._box_prompt_layer.face_color_cycle = STATE_FILL_CYCLE
+            self._box_prompt_layer.face_color = "state"
+            self._box_prompt_layer.face_color_mode = "cycle"
         if not self._box_prompt_layer.metadata.get("micro_sam_prompt_labels_configured", False):
             self._box_prompt_layer.events.data.connect(vutil.normalize_prompt_shape_labels)
             self._box_prompt_layer.events.mode.connect(vutil.sync_prompt_shape_current_color)
@@ -306,13 +301,25 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # Trigger a new connection for the tracking state menu only when a new layer is (re)created.
         if _new_point_layer or _new_box_layer:
+            menu = getattr(self, "_tracking_widget", None)
+            if menu is not None:
+                # Restore drawing defaults before the layer can update the menus.
+                for created, layer in (
+                    (_new_point_layer, self._point_prompt_layer), (_new_box_layer, self._box_prompt_layer)
+                ):
+                    if created:
+                        layer.current_properties = {
+                            "label": np.array([menu[0].value]),
+                            "state": np.array([menu[1].value]),
+                            "track_id": np.array([menu[2].value]),
+                        }
             self._tracking_widget = create_tracking_menu(
                 points_layer=self._point_prompt_layer,
                 box_layer=self._box_prompt_layer,
                 states=self._track_state_labels,
                 track_ids=list(state.lineage.keys()),
                 point_labels=self._point_labels,
-                tracking_widget=getattr(self, "_tracking_widget", None),
+                tracking_widget=menu,
                 viewer=self._viewer,
             )
 
@@ -333,12 +340,8 @@ class AnnotatorTracking(_AnnotatorBase):
 
         # The prompt menu, the track id / track state menus and the segment / clear controls all
         # live in a single merged container, mirroring the segmentation annotator.
-        interactive = widgets.InteractiveTrackingWidget(
-            self._viewer, tracking_widget=self._tracking_widget,
-        )
-        autotrack = widgets.AutoTrackWidget(
-            self._viewer, with_decoder=self._with_decoder, volumetric=True
-        )
+        interactive = widgets.InteractiveTrackingWidget(self._viewer, tracking_widget=self._tracking_widget)
+        autotrack = widgets.AutoTrackWidget(self._viewer, with_decoder=self._with_decoder, volumetric=True)
         return {
             "interactive": interactive,
             "autosegment": autotrack,
@@ -378,7 +381,8 @@ class AnnotatorTracking(_AnnotatorBase):
 
         @self._viewer.bind_key("c", overwrite=True)
         def _commit(viewer):
-            self._widgets["commit"](viewer)
+            if not widgets._job_running():
+                self._widgets["commit"](viewer)
 
         @self._viewer.bind_key("t", overwrite=True)
         def _toggle_label(event=None):
@@ -389,19 +393,18 @@ class AnnotatorTracking(_AnnotatorBase):
             interactive.clear(viewer)
 
     def __init__(
-        self, viewer: "napari.viewer.Viewer", reset_state: bool = True
+        self, viewer: "napari.viewer.Viewer", reset_state: bool = True, ndim: int = 3
     ) -> None:
+        # ndim is 3 for a 2d timeseries, (T, Y, X), and 4 for a 3d timeseries, (T, Z, Y, X).
         # Initialize the state for tracking.
         self._init_track_state()
         # At startup the decoder is not loaded yet. Also treat the default model as decoder-capable
         # when it has a registered decoder, so the default mode is correct before 'Compute Embeddings'.
         from ..v2.util import has_registered_decoder
         self._with_decoder = AnnotatorState().decoder is not None or has_registered_decoder(DEFAULT_MODEL)
-        super().__init__(viewer=viewer, ndim=3)
+        super().__init__(viewer=viewer, ndim=ndim)
         # Go to t=0.
-        self._viewer.dims.current_step = (0, 0, 0) + tuple(
-            sh // 2 for sh in self._shape[1:]
-        )
+        self._viewer.dims.current_step = (0,) + tuple(sh // 2 for sh in self._shape[1:])
 
         # Set the expected annotator class to the state.
         state = AnnotatorState()
@@ -417,8 +420,15 @@ class AnnotatorTracking(_AnnotatorBase):
         state.current_track_id = 1
         state.lineage = {1: []}
         state.committed_lineages = []
+        state.auto_lineages = None
 
     def _update_image(self):
+        # The image can change between a 2d and a 3d timeseries.
+        state = AnnotatorState()
+        if state.image_shape is not None and len(state.image_shape) != self._ndim:
+            # The new prompt layers read the lineage.
+            self._init_track_state()
+            self._rebuild_for_ndim(len(state.image_shape))
         super()._update_image()
         self._init_track_state()
 
@@ -436,11 +446,12 @@ def annotator_tracking(
     checkpoint_path: Optional[str] = None,
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
+    volumetric: Optional[bool] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the tracking annotation tool fora given timeseries.
 
     Args:
-        image: The image data.
+        image: The image data: a 2d timeseries, (T, Y, X), or a 3d timeseries, (T, Z, Y, X).
         embedding_path: Filepath for saving the precomputed embeddings.
         model_type: The Segment Anything model to use. For details on the available models check out
             https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#finetuned-models.
@@ -461,22 +472,37 @@ def annotator_tracking(
         decoder_path: Path to a custom decoder checkpoint from which to load the 'micro-sam` decoder.
         device: The computational device to use for the SAM model.
             By default, automatically chooses the best available device.
+        volumetric: Whether the image is a 3d timeseries, (T, Z, Y, X). By default, a 4d image is a
+            3d timeseries unless its last axis is a channel axis of size 2 to 4. Pass False for a 2d
+            timeseries with a channel axis in another position. Tiling and the automatic tracking
+            are not available for a 3d timeseries.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
     """
     vutil._validate_sam2_model_type(model_type, "tracking")
 
-    # Prepare the image in the same way as the annotator. A timeseries is read as a volume (T, H, W).
-    image, _, rgb = prepare_annotation_image(image, ndim=3)
+    if volumetric is None:
+        volumetric = image.ndim == 4 and image.shape[-1] not in (2, 3, 4)
+    if volumetric and image.ndim != 4:
+        raise ValueError(
+            f"The image has the shape {image.shape}. A 3d timeseries must have the shape (T, Z, Y, X)."
+        )
 
     # Initialize the predictor state.
     state = AnnotatorState()
-    state.image_shape = image.shape[:3]
+    if volumetric:
+        ndim, rgb = 4, False
+        state.image_shape = image.shape
+    else:
+        # Prepare the image in the same way as the annotator. A timeseries is read as a volume (T, H, W).
+        ndim = 3
+        image, _, rgb = prepare_annotation_image(image, ndim=3)
+        state.image_shape = image.shape[:3]
 
-    # The API / CLI computes embeddings before creating the widget, so apply the same size
-    # heuristic here. Reuse these resolved settings when syncing the widget below.
-    tile_shape, halo = resolve_default_tiling(state.image_shape, tile_shape, halo, embedding_path)
+        # The API / CLI computes embeddings before creating the widget, so apply the same size
+        # heuristic here. Reuse these resolved settings when syncing the widget below.
+        tile_shape, halo = resolve_default_tiling(state.image_shape, tile_shape, halo, embedding_path)
 
     state.initialize_predictor(
         image,
@@ -485,19 +511,21 @@ def annotator_tracking(
         halo=halo,
         tile_shape=tile_shape,
         prefer_decoder=True,
-        ndim=3,
+        ndim=ndim,
         checkpoint_path=checkpoint_path,
         decoder_path=decoder_path,
         device=device,
         precompute_autoseg_state=precompute_autoseg_state,
+        slice_wise_autoseg=True,
         use_cli=True,
     )
 
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
-    annotator = AnnotatorTracking(viewer, reset_state=False)
+    image_layer = vutil._add_image_layer(viewer, image, rgb)
+    annotator = AnnotatorTracking(viewer, reset_state=False, ndim=ndim)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
@@ -531,6 +559,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
     # A timeseries is loaded as a volume (T, H, W).
     ndim = 3
+    supports_previous = True
 
     def __init__(
         self, *, model_type, embedding_path=None, tile_shape=None, halo=None,
@@ -551,7 +580,35 @@ class TrackingBatchTask(BatchAnnotatorTask):
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
             return f"tracks_{index:05}.tif"
-        return get_input_name(entry) + "_tracks.tif"
+        return get_entry_name(entry) + "_tracks.tif"
+
+    def _result_paths(self, entry, index):
+        # The tif file contains only the label map. The json file next to it contains the lineages.
+        save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
+        return save_path, os.path.splitext(save_path)[0] + ".json"
+
+    def _restore_result(self, viewer, entry, index):
+        """Load the saved tracks and lineages of a video, from this session or from an earlier one."""
+        save_path, lineage_path = self._result_paths(entry, index)
+        if not os.path.exists(save_path):
+            return
+        tracks = imageio.imread(save_path)
+        layer = viewer.layers["committed_objects"]
+        if tracks.shape != layer.data.shape:
+            raise ValueError(
+                f"The saved tracks in '{save_path}' have the shape {tracks.shape}, but the timeseries has the "
+                f"shape {layer.data.shape}. Use another output folder for this data."
+            )
+        layer.data = tracks.astype("uint32", copy=False)
+        if os.path.exists(lineage_path):
+            with open(lineage_path) as f:
+                lineages = json.load(f)["lineages"]
+            lineages = [{int(parent): children for parent, children in lineage.items()} for lineage in lineages]
+        else:
+            # A result from an older version has no lineage file. Each object becomes a track without division.
+            lineages = [{int(track_id): []} for track_id in np.unique(tracks) if track_id != 0]
+            show_warning(f"There is no lineage file for '{save_path}'. The divisions of its tracks are not available.")
+        AnnotatorState().committed_lineages = lineages
 
     def precompute(self, images):
         # The SAM2 video embeddings are computed lazily per video in start/advance. When an embedding
@@ -561,11 +618,9 @@ class TrackingBatchTask(BatchAnnotatorTask):
         os.makedirs(self.embedding_path, exist_ok=True)
         if self.have_inputs_as_arrays:
             return [os.path.join(self.embedding_path, f"tracking_{i:05}.zarr") for i in range(len(images))]
-        return [
-            os.path.join(self.embedding_path, get_input_name(p) + ".zarr") for p in images
-        ]
+        return [os.path.join(self.embedding_path, get_entry_name(entry) + ".zarr") for entry in images]
 
-    def _init_predictor(self, image, embedding_path, reuse):
+    def _init_predictor(self, image, embedding_path, reuse, pbar_init=None, pbar_update=None):
         state = AnnotatorState()
         # Reuse the loaded model and decoder on subsequent videos (only the embeddings and the
         # interactive segmenter are rebuilt per video).
@@ -581,18 +636,24 @@ class TrackingBatchTask(BatchAnnotatorTask):
             image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, ndim=3, checkpoint_path=self.checkpoint_path,
             decoder_path=self.decoder_path, device=self.device, batch_size=self.batch_size,
-            precompute_autoseg_state=self.precompute_autoseg_state,
-            use_cli=True, **kwargs,
+            precompute_autoseg_state=self.precompute_autoseg_state, slice_wise_autoseg=True,
+            use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         return tile_shape, halo
 
+    def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
+        return self._init_predictor(image, embedding_path, True, pbar_init, pbar_update)
+
     def start(self, viewer, entry, image, embedding_path, index):
         tile_shape, halo = self._init_predictor(image, embedding_path, reuse=False)
-        viewer.add_image(image, name="image", rgb=image.ndim > 3)
-        AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
+        self._add_image_layer(viewer, image)
+        self._set_image_scale(entry)
 
         annotator = AnnotatorTracking(viewer, reset_state=False)
+        annotator._embedding_widget.fix_image_layer(self.image_layer)
         annotator._update_image()
+        self._restore_result(viewer, entry, index)
+        widgets._update_tracks_layer(viewer)
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=get_dock_title("batch_tracking"))
@@ -604,19 +665,28 @@ class TrackingBatchTask(BatchAnnotatorTask):
         )
         return annotator
 
-    def advance(self, viewer, annotator, entry, image, embedding_path, index):
-        viewer.layers["image"].data = image
-        tile_shape, halo = self._init_predictor(image, embedding_path, reuse=True)
+    def advance(self, viewer, annotator, entry, image, index, prepared):
+        tile_shape, halo = prepared
+        self.image_layer.rgb = image.ndim > self.ndim
+        self.image_layer.data = image
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)
-        AnnotatorState().image_scale = tuple(viewer.layers["image"].scale)
+        self._set_image_scale(entry)
         annotator._update_image()
+        self._restore_result(viewer, entry, index)
+        widgets._update_tracks_layer(viewer)
 
     def has_unsaved_content(self, viewer):
         return viewer.layers["committed_objects"].data.sum() != 0
 
     def save_item(self, viewer, entry, index):
-        save_path = os.path.join(self.output_folder, self.result_filename(entry, index))
-        imageio.imwrite(save_path, viewer.layers["committed_objects"].data, compression="zlib")
+        save_path, lineage_path = self._result_paths(entry, index)
+        write_label_image(save_path, viewer.layers["committed_objects"].data)
+        lineages = [
+            {str(int(parent)): [int(child) for child in children] for parent, children in lineage.items()}
+            for lineage in AnnotatorState().committed_lineages
+        ]
+        with open(lineage_path, "w") as f:
+            json.dump({"lineages": lineages}, f)
 
 
 def batch_tracking_annotator(

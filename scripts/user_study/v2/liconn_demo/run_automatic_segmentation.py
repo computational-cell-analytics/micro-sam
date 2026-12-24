@@ -1,3 +1,6 @@
+# NOTE: This script is outdated. It uses the inference interface of micro_sam.v2 from before the Hiera-U
+# segmentation decoder: the 'embedding_path' argument of 'automatic_instance_segmentation'. Update the script before
+# you run it.
 """Automatic segmentation of a LICONN block with micro-sam2, with AIS and APG.
 
 Run it with '--precompute ais' and '--precompute apg' one time on a GPU. Each run adds its segmentation to the file

@@ -75,8 +75,11 @@ def load_data(version):
             "The cell table is from other tracks, rerun 'analyze_huisken_volume_ratio.py'."
         )
     table = table[table["outlier"] == ""]
+    return table, add_generations(lineage.set_index("track_id"))
 
-    lineage = lineage.set_index("track_id")
+
+def add_generations(lineage):
+    """Add the root, the generation and whether its lineage starts at the first time point to each track."""
     roots, generations = {}, {}
     for track_id in lineage.index:
         root, generation = track_id, 0
@@ -86,7 +89,7 @@ def load_data(version):
     lineage["root"], lineage["generation"] = pd.Series(roots), pd.Series(generations)
     first_t = lineage["t_start"].min()
     lineage["from_start"] = lineage["t_start"][lineage["root"]].to_numpy() == first_t
-    return table, lineage
+    return lineage
 
 
 def layout_trees(lineage):
@@ -115,17 +118,26 @@ def layout_trees(lineage):
     return y_pos, roots, separator, next_y[0]
 
 
-def plot_tree(table, lineage, version, path):
+def plot_tree(
+    table, lineage, version, path, to_time=to_hpf, step=STEP_HPF, shaded_timepoints=MITOSIS_TIMEPOINTS,
+    time_label="Time (hpf)", ratio_label="Cell / nucleus volume", title=None,
+):
+    """Plot the lineage trees with the ratio of each cell as color.
+
+    The defaults are the 3-6 hpf time-lapse. For another time-lapse: 'to_time' maps the index of a time point to
+    its time, 'step' is the time between two time points, 'shaded_timepoints' are shaded in the background, and
+    'title' replaces the title with the version.
+    """
     y_pos, roots, separator, n_rows = layout_trees(lineage)
     fig, ax = plt.subplots(figsize=(10, 1.5 + 0.11 * n_rows))
-    for t in MITOSIS_TIMEPOINTS:
-        ax.axvspan(to_hpf(t) - STEP_HPF / 2, to_hpf(t) + STEP_HPF / 2, color=MITOSIS_COLOR, linewidth=0, zorder=0)
+    for t in shaded_timepoints:
+        ax.axvspan(to_time(t) - step / 2, to_time(t) + step / 2, color=MITOSIS_COLOR, linewidth=0, zorder=0)
 
     # The track spans in gray, starting at the division of the parent, and the division connectors.
-    division_x = pd.Series(to_hpf(lineage["t_end"]) + STEP_HPF / 2, index=lineage.index)
+    division_x = pd.Series(to_time(lineage["t_end"]) + step / 2, index=lineage.index)
     segments = []
     for track_id, row in lineage.iterrows():
-        x_start = division_x[row["parent_id"]] if row["parent_id"] > 0 else to_hpf(row["t_start"]) - STEP_HPF / 2
+        x_start = division_x[row["parent_id"]] if row["parent_id"] > 0 else to_time(row["t_start"]) - step / 2
         segments.append([(x_start, y_pos[track_id]), (division_x[track_id], y_pos[track_id])])
     for parent_id, daughters in lineage.groupby("parent_id"):
         if parent_id > 0:
@@ -134,9 +146,9 @@ def plot_tree(table, lineage, version, path):
     ax.add_collection(LineCollection(segments, colors=NO_VALUE_COLOR, linewidths=1, zorder=1))
 
     # The ratio of each kept cell, one segment per time point.
-    x = to_hpf(table["t"].to_numpy())
+    x = to_time(table["t"].to_numpy())
     y = table["nucleus_id"].map(y_pos).to_numpy()
-    ratio_segments = np.stack([np.stack([x - STEP_HPF / 2, y], 1), np.stack([x + STEP_HPF / 2, y], 1)], 1)
+    ratio_segments = np.stack([np.stack([x - step / 2, y], 1), np.stack([x + step / 2, y], 1)], 1)
     vmin, vmax = np.percentile(table["ratio"], [2, 98])
     norm = LogNorm(vmin=vmin, vmax=vmax)
     ratios = LineCollection(ratio_segments, cmap=RATIO_CMAP, norm=norm, linewidths=4, capstyle="butt", zorder=2)
@@ -145,10 +157,10 @@ def plot_tree(table, lineage, version, path):
 
     for root in roots:
         ax.text(
-            to_hpf(lineage.at[root, "t_start"]) - STEP_HPF, y_pos[root], str(root),
+            to_time(lineage.at[root, "t_start"]) - step, y_pos[root], str(root),
             ha="right", va="center", fontsize=5, color=TEXT_COLOR
         )
-    label_x = to_hpf(lineage["t_end"].max()) + 2 * STEP_HPF
+    label_x = to_time(lineage["t_end"].max()) + 2 * step
     ax.text(
         label_x, -0.5, "lineages from the first time point", rotation=-90, ha="left", va="top",
         fontsize=8, color=TEXT_COLOR
@@ -159,17 +171,19 @@ def plot_tree(table, lineage, version, path):
             label_x, separator + 0.5, "broken lineages", rotation=-90, ha="left", va="top", fontsize=8, color=TEXT_COLOR
         )
 
-    ax.set_xlim(START_HPF - 6 * STEP_HPF, label_x + 2 * STEP_HPF)
+    ax.set_xlim(to_time(lineage["t_start"].min()) - 6 * step, label_x + 2 * step)
     ax.set_ylim(n_rows, -1)
     ax.set_yticks([])
     ax.spines[["top", "right", "left"]].set_visible(False)
-    ax.set_xlabel("Time (hpf)")
-    ax.set_title(
-        f"Cell / nucleus volume on the lineage ({version.replace('_', ' ')}); "
-        "gray: no ratio, shaded: first division round", fontsize=9, color=TEXT_COLOR
-    )
+    ax.set_xlabel(time_label)
+    if title is None:
+        title = (
+            f"Cell / nucleus volume on the lineage ({version.replace('_', ' ')}); "
+            "gray: no ratio, shaded: first division round"
+        )
+    ax.set_title(title, fontsize=9, color=TEXT_COLOR)
     colorbar = fig.colorbar(ratios, ax=ax, extend="both", fraction=0.03, pad=0.06)
-    colorbar.set_label("Cell / nucleus volume")
+    colorbar.set_label(ratio_label)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
     print(f"Saved the plot to {path}")
@@ -197,7 +211,8 @@ def get_cycles(table, lineage, min_cycle_length):
     return cycles, cells.sort_values(["nucleus_id", "t"])
 
 
-def plot_cycles(table, lineage, version, min_cycle_length, path):
+def plot_cycles(table, lineage, version, min_cycle_length, path, ratio_label="Cell / nucleus volume", title=None):
+    """Plot the ratio over the cell cycle per generation; 'ratio_label' and 'title' are for another time-lapse."""
     cycles, cells = get_cycles(table, lineage, min_cycle_length)
     generations = sorted(cycles["generation"].unique())
     fig, axes = plt.subplots(1, len(generations) + 1, figsize=(3 * (len(generations) + 1), 3.5), sharey=True)
@@ -214,7 +229,7 @@ def plot_cycles(table, lineage, version, min_cycle_length, path):
         ax.set_xlabel("Cell cycle (birth to division)")
         ax.set_xlim(0, 1)
     axes[0].set_yscale("log")
-    axes[0].set_ylabel("Cell / nucleus volume")
+    axes[0].set_ylabel(ratio_label)
     axes[0].legend(frameon=False, fontsize=8)
 
     # The median ratio in the middle of each cycle, with the sisters connected.
@@ -232,7 +247,9 @@ def plot_cycles(table, lineage, version, min_cycle_length, path):
     ax.set_title(f"Mid-cycle median ({len(mid)} cycles); sisters joined", fontsize=9)
     for ax in axes:
         ax.spines[["top", "right"]].set_visible(False)
-    fig.suptitle(f"Cell / nucleus volume over the cell cycle ({version.replace('_', ' ')})", fontsize=10)
+    if title is None:
+        title = f"Cell / nucleus volume over the cell cycle ({version.replace('_', ' ')})"
+    fig.suptitle(title, fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
     print(f"Saved the plot to {path}")

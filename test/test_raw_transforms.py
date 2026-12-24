@@ -62,9 +62,7 @@ class TestGeneralistNormalizationConfiguration(unittest.TestCase):
         self.assertIsInstance(val_leaf.raw_transform, RawTransform)
         self.assertIsInstance(val_leaf.raw_transform.normalizer, RandomPercentileNormalization)
         self.assertEqual(val_leaf.raw_transform.normalizer.distribution, "uniform")
-        self.assertEqual(
-            val_leaf.raw_transform.normalizer.lower_percentile_bounds, VALIDATION_LOWER_PERCENTILE_BOUNDS
-        )
+        self.assertEqual(val_leaf.raw_transform.normalizer.lower_percentile_bounds, VALIDATION_LOWER_PERCENTILE_BOUNDS)
         self.assertEqual(val_leaf.raw_transform.normalizer.sample_percentiles(), (2.0, 98.0))
 
 

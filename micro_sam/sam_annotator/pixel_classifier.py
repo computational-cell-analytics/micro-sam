@@ -2,22 +2,22 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
-import torch
-
 import napari
+
+import torch
 
 from .. import util
 from . import _widgets as widgets
 from ._state import AnnotatorState
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
 from ..classical_features import PIXEL_FEATURES
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..pixel_classification import (
-    accumulate_pixel_labels, compute_pixel_features, project_prediction_to_image, train_pixel_classifier,
+    accumulate_pixel_labels, compute_pixel_features, predict_pixel_classifier, train_pixel_classifier,
 )
 
 # The SAM and SAM2 image encoders project every model size down to a fixed 256-channel image
@@ -31,29 +31,33 @@ class PixelClassifier(_ClassifierBase):
     rf_attr = "pixel_rf"
     features_attr = "pixel_features"
     aux_attr = "pixel_grid_shape"
-    label_widget_title = "Pixel label names:"
+    label_widget_title = "Pixel Label Names"
     max_components = EMBEDDING_CHANNELS
     tool_key = "pixel"
     classical_feature_choices = PIXEL_FEATURES
 
-    def _compute_features(self):
-        # Returns (features, grid_shape) for the current image, computing and caching them if needed.
+    def _prepare_features(self):
+        # The aux of the pixel features is the shape of their grid.
         state = AnnotatorState()
-        if state.pixel_features is None:
-            if widgets._validate_embeddings(self._viewer):
-                return None, None
-            image, upsampler, classical_features, ok = self._resolve_feature_inputs()
-            if not ok:
-                return None, None
-            features, grid_shape = compute_pixel_features(
-                state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
-                classical_features=classical_features,
-            )
-            state.pixel_features, state.pixel_grid_shape = features, grid_shape
-        return state.pixel_features, state.pixel_grid_shape
+        if state.pixel_features is not None:
+            features, grid_shape = state.pixel_features, state.pixel_grid_shape
+            return lambda: (features, grid_shape)
+        if widgets._validate_embeddings(self._viewer):
+            return None
+        image, upsampler, classical_features, ok = self._resolve_feature_inputs()
+        if not ok:
+            return None
 
-    def _compute_training_labels(self, aux):
-        return accumulate_pixel_labels(self._viewer.layers["annotations"].data, aux)
+        def compute():
+            return compute_pixel_features(
+                state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
+                classical_features=classical_features, verbose=False,
+            )
+        return compute
+
+    def _prepare_training_labels(self):
+        annotations = self._viewer.layers["annotations"].data.copy()
+        return lambda grid_shape: accumulate_pixel_labels(annotations, grid_shape)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return train_pixel_classifier(
@@ -61,8 +65,13 @@ class PixelClassifier(_ClassifierBase):
             n_components=n_components, random_state=random_state,
         )
 
-    def _project_prediction(self, prediction, aux):
-        return project_prediction_to_image(prediction, aux, AnnotatorState().image_shape)
+    def _predict(self, rf, features, aux, z=None):
+        image_shape = AnnotatorState().image_shape
+        if z is not None:
+            # The rows of the features follow the grid, which has one plane per slice.
+            features = features.reshape(aux[0], -1, features.shape[1])[z]
+            aux, image_shape = aux[1:], image_shape[1:]
+        return predict_pixel_classifier(rf, features, aux, image_shape)
 
 
 def pixel_classifier(
@@ -123,9 +132,10 @@ def pixel_classifier(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
+    image_layer = _add_image_layer(viewer, image, rgb)
 
     annotator = PixelClassifier(viewer)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
@@ -157,6 +167,14 @@ class PixelClassificationBatchTask(ClassificationBatchTask):
     aux_attr = "pixel_grid_shape"
     rf_attr = "pixel_rf"
 
+    def _compute_legacy_samples(self, index, image, annotations, embeddings, upsampler, classical_features):
+        use_image = upsampler is not None or classical_features is not None
+        features, grid_shape = compute_pixel_features(
+            embeddings, annotations.shape, image=image if use_image else None, upsampler=upsampler,
+            classical_features=classical_features, verbose=False,
+        )
+        return features, accumulate_pixel_labels(annotations, grid_shape)
+
 
 def batch_pixel_classifier(
     images: List[np.ndarray],
@@ -176,13 +194,13 @@ def batch_pixel_classifier(
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the pixel classifier for a list of images.
 
-    This function saves the per-pixel features and labels across the batch, so a random forest can be
-    trained on multiple images, plus the per-image prediction and the trained classifier.
+    This function saves the features and labels of the annotated pixels of each image, so that a random
+    forest trains on multiple images. It also saves the prediction of each image and the trained classifier.
+    A later session with the same output folder continues to train on the saved features and labels.
 
     Args:
         images: The input images.
-        output_folder: The folder where predictions, the trained random forest and the accumulated
-            features/labels are saved.
+        output_folder: The folder for the predictions, the trained random forest and the training data.
         embedding_paths: Filepaths where to save/load the embeddings, one per image.
         model_type: The Segment Anything model to use. For details on the available models check out
             https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#finetuned-models.
@@ -213,7 +231,7 @@ def batch_pixel_classifier(
     task = PixelClassificationBatchTask(
         ndim=ndim, model_type=model_type, embedding_paths=embedding_paths,
         tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path, device=device,
-        batch_size=batch_size,
+        batch_size=batch_size, image_key=key,
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,

@@ -2,13 +2,14 @@
 """
 
 import os
-import pooch
 import warnings
 import multiprocessing as mp
 from concurrent import futures
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, Callable  # noqa
 
+import pooch
+import requests
 import numpy as np
 
 import torch
@@ -20,11 +21,12 @@ from .._provenance import local_reference, registry_reference
 from ..util import (  # noqa
     ImageEmbeddings, SamPredictor, sam_model_registry, VIT_T_SUPPORT,
     DEFAULT_SAM1_MODEL, SAM1_MODEL_TYPES,
+    MICRO_SAM_URL, PATHO_SAM_URL, MEDICO_SAM_URL,
     get_device, _available_devices, _to_image, _load_checkpoint, _compute_hash,
     _CustomUnpickler, get_cache_directory, get_model_cache_directory,
     _create_dataset_with_data, _create_dataset_without_data, _open_embeddings,
     _compute_data_signature, _get_embedding_signature, _write_embedding_signature,
-    handle_pbar,
+    handle_pbar, get_blocks_in_mask, get_mask_signature,
 )
 
 
@@ -79,38 +81,40 @@ def models():
         "vit_l_histopathology_decoder": "xxh128:46aab7765d4400e039772d5a50b55c04",
         "vit_h_histopathology_decoder": "xxh128:3ed9f87e46ad5e16935bd8d722c8dc47",
         # Medical Imaging models:
-        "vit_b_medical_imaging_decoder": "xxh128:9e498b12f526f119b96c88be76e3b2ed",
+        "vit_b_medical_imaging_decoder": "xxh128:e4991d958cb41afd75fcf4e2c6309186",
     }
     registry = {**encoder_registry, **decoder_registry}
 
+    # The bioimage.io models are hosted on Hypha. The URLs pin artifact version 'v2'.
+    # This version holds the weights that match the hashes in the registry.
     encoder_urls = {
         "vit_l": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth",
         "vit_h": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth",
         "vit_b": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
-        "vit_t": "https://owncloud.gwdg.de/index.php/s/TuDzuwVDHd1ZDnQ/download",
-        "vit_l_lm": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/idealistic-rat/1.2/files/vit_l.pt",
-        "vit_b_lm": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/diplomatic-bug/1.2/files/vit_b.pt",
-        "vit_t_lm": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/faithful-chicken/1.1/files/vit_t.pt",
-        "vit_l_em_organelles": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/humorous-crab/1.2/files/vit_l.pt",  # noqa
-        "vit_b_em_organelles": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/noisy-ox/1.2/files/vit_b.pt",  # noqa
-        "vit_t_em_organelles": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/greedy-whale/1/files/vit_t.pt",  # noqa
-        "vit_b_histopathology": "https://owncloud.gwdg.de/index.php/s/sBB4H8CTmIoBZsQ/download",
-        "vit_l_histopathology": "https://owncloud.gwdg.de/index.php/s/IZgnn1cpBq2PHod/download",
-        "vit_h_histopathology": "https://owncloud.gwdg.de/index.php/s/L7AcvVz7DoWJ2RZ/download",
-        "vit_b_medical_imaging": "https://owncloud.gwdg.de/index.php/s/f5Ol4FrjPQWfjUF/download",
+        "vit_t": "https://raw.githubusercontent.com/ChaoningZhang/MobileSAM/a509aac54fdd7af59f843135f2f7cee307283c88/weights/mobile_sam.pt",  # noqa
+        "vit_l_lm": "https://hypha.aicell.io/bioimage-io/artifacts/idealistic-rat/files/vit_l.pt?version=v2",
+        "vit_b_lm": "https://hypha.aicell.io/bioimage-io/artifacts/diplomatic-bug/files/vit_b.pt?version=v2",
+        "vit_t_lm": "https://hypha.aicell.io/bioimage-io/artifacts/faithful-chicken/files/vit_t.pt?version=v2",
+        "vit_l_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l.pt?version=v2",
+        "vit_b_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b.pt?version=v2",
+        "vit_t_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t.pt?version=v2",
+        "vit_b_histopathology": f"{PATHO_SAM_URL}/vit_b_histopathology.pt",
+        "vit_l_histopathology": f"{PATHO_SAM_URL}/vit_l_histopathology.pt",
+        "vit_h_histopathology": f"{PATHO_SAM_URL}/vit_h_histopathology.pt",
+        "vit_b_medical_imaging": f"{MEDICO_SAM_URL}/vit_b_medical_imaging.pt",
     }
 
     decoder_urls = {
-        "vit_l_lm_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/idealistic-rat/1.2/files/vit_l_decoder.pt",  # noqa
-        "vit_b_lm_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/diplomatic-bug/1.2/files/vit_b_decoder.pt",  # noqa
-        "vit_t_lm_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/faithful-chicken/1.1/files/vit_t_decoder.pt",  # noqa
-        "vit_l_em_organelles_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/humorous-crab/1.2/files/vit_l_decoder.pt",  # noqa
-        "vit_b_em_organelles_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/noisy-ox/1.2/files/vit_b_decoder.pt",  # noqa
-        "vit_t_em_organelles_decoder": "https://uk1s3.embassy.ebi.ac.uk/public-datasets/bioimage.io/greedy-whale/1/files/vit_t_decoder.pt",  # noqa
-        "vit_b_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/KO9AWqynI7SFOBj/download",
-        "vit_l_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/oIs6VSmkOp7XrKF/download",
-        "vit_h_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/1qAKxy5H0jgwZvM/download",
-        "vit_b_medical_imaging_decoder": "https://owncloud.gwdg.de/index.php/s/ahd3ZhZl2e0RIwz/download",
+        "vit_l_lm_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/idealistic-rat/files/vit_l_decoder.pt?version=v2",  # noqa
+        "vit_b_lm_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/diplomatic-bug/files/vit_b_decoder.pt?version=v2",  # noqa
+        "vit_t_lm_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/faithful-chicken/files/vit_t_decoder.pt?version=v2",  # noqa
+        "vit_l_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l_decoder.pt?version=v2",  # noqa
+        "vit_b_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b_decoder.pt?version=v2",  # noqa
+        "vit_t_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t_decoder.pt?version=v2",  # noqa
+        "vit_b_histopathology_decoder": f"{PATHO_SAM_URL}/vit_b_histopathology_decoder.pt",
+        "vit_l_histopathology_decoder": f"{PATHO_SAM_URL}/vit_l_histopathology_decoder.pt",
+        "vit_h_histopathology_decoder": f"{PATHO_SAM_URL}/vit_h_histopathology_decoder.pt",
+        "vit_b_medical_imaging_decoder": f"{MEDICO_SAM_URL}/vit_b_medical_imaging_decoder.pt",
     }
     urls = {**encoder_urls, **decoder_urls}
 
@@ -119,8 +123,39 @@ def models():
         base_url="",
         registry=registry,
         urls=urls,
+        # The model hosts can fail temporarily. pooch waits 1 s to 10 s between the attempts.
+        retry_if_failed=10,
     )
     return models
+
+
+def fetch_model_file(registry, name, progressbar=False):
+    """Download a model file, or get it from the cache.
+
+    If the download from Hypha fails, the function downloads the same file from HuggingFace.
+
+    Args:
+        registry: The model registry, see `models`.
+        name: The name of the file in the registry.
+        progressbar: Whether to show a progress bar, or the progress bar object.
+
+    Returns:
+        The path to the file.
+    """
+    if not registry.urls[name].startswith("https://hypha.aicell.io/"):
+        return registry.fetch(name, progressbar=progressbar)
+
+    retries = registry.retry_if_failed
+    registry.retry_if_failed = 2
+    try:
+        return registry.fetch(name, progressbar=progressbar)
+    except (ValueError, requests.exceptions.RequestException) as e:
+        warnings.warn(f"The download of '{name}' from Hypha failed: {e}. HuggingFace is used instead.")
+    finally:
+        registry.retry_if_failed = retries
+
+    registry.urls[name] = f"{MICRO_SAM_URL}/micro_sam/{name}.pt"
+    return registry.fetch(name, progressbar=progressbar)
 
 
 def _download_sam_model(model_type, progress_bar_factory=None):
@@ -132,7 +167,7 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     if not os.path.exists(get_model_cache_directory() / model_type) and progress_bar_factory is not None:
         progress_bar = progress_bar_factory(model_type)
 
-    checkpoint_path = model_registry.fetch(model_type, progressbar=progress_bar)
+    checkpoint_path = fetch_model_file(model_registry, model_type, progressbar=progress_bar)
     if not isinstance(progress_bar, bool):  # Close the progress bar when the task finishes.
         progress_bar.close()
 
@@ -141,8 +176,8 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     # If we have a custom model then we can also have a decoder checkpoint.
     # Download it here, so that we can add it to the state.
     decoder_name = f"{model_type}_decoder"
-    decoder_path = model_registry.fetch(
-        decoder_name, progressbar=True
+    decoder_path = fetch_model_file(
+        model_registry, decoder_name, progressbar=True
     ) if decoder_name in model_registry.registry else None
 
     return checkpoint_path, model_hash, decoder_path
@@ -410,9 +445,7 @@ def export_custom_qlora_model(
         save_path: Where to save the exported model.
     """
     # Step 1: Get the base SAM model: used to start finetuning from.
-    _, sam = get_sam_model(
-        model_type=model_type, checkpoint_path=checkpoint_path, return_sam=True,
-    )
+    _, sam = get_sam_model(model_type=model_type, checkpoint_path=checkpoint_path, return_sam=True)
 
     # Step 2: Load the QLoRA-style finetuned model.
     ft_state, ft_model_state = _load_checkpoint(finetuned_path)
@@ -530,21 +563,6 @@ def _write_batch(features, tile_ids, batched_embeddings, original_sizes, input_s
         list(tp.map(_write_embed, range(n_tiles)))
 
 
-def _get_tiles_in_mask(mask, tiling, halo, z=None):
-    def _check_mask(tile_id):
-        tile = tiling.get_block_with_halo(tile_id, list(halo))
-        outer_tile = tuple(slice(beg, end) for beg, end in zip(tile.outer_block.begin, tile.outer_block.end))
-        if z is not None:
-            outer_tile = (z,) + outer_tile
-        tile_mask = mask[outer_tile].astype("bool")
-        return None if tile_mask.sum() == 0 else tile_id
-
-    n_threads = mp.cpu_count()
-    with futures.ThreadPoolExecutor(n_threads) as tp:
-        tiles_in_mask = tp.map(_check_mask, range(tiling.number_of_blocks))
-    return sorted([tile_id for tile_id in tiles_in_mask if tile_id is not None])
-
-
 def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init, pbar_update, batch_size, mask):
     tiling = Blocking([0, 0], input_.shape[:2], tile_shape)
     n_tiles = tiling.number_of_blocks
@@ -554,20 +572,22 @@ def _compute_tiled_features_2d(predictor, input_, tile_shape, halo, f, pbar_init
     features.attrs["tile_shape"] = tile_shape
     features.attrs["halo"] = halo
 
-    n_batches = int(np.ceil(n_tiles / batch_size))
     if mask is None:
+        n_batches = int(np.ceil(n_tiles / batch_size))
         tile_ids_for_batches = [
             range(batch_id * batch_size, min((batch_id + 1) * batch_size, n_tiles))
             for batch_id in range(n_batches)
         ]
         pbar_init(n_tiles, "Compute Image Embeddings 2D tiled")
     else:
-        tiles_in_mask = _get_tiles_in_mask(mask, tiling, halo)
+        tiles_in_mask = get_blocks_in_mask(mask, tiling, halo)
         pbar_init(len(tiles_in_mask), "Compute Image Embeddings 2D tiled with mask")
-        tile_ids_for_batches = np.array_split(tiles_in_mask, n_batches)
-        assert len(tile_ids_for_batches) == n_batches
+        n_batches = int(np.ceil(len(tiles_in_mask) / batch_size))
+        tile_ids_for_batches = np.array_split(tiles_in_mask, n_batches) if n_batches > 0 else []
 
     for tile_ids in tile_ids_for_batches:
+        if len(tile_ids) == 0:
+            continue
         batched_images = []
         for tile_id in tile_ids:
             tile = tiling.get_block_with_halo(tile_id, list(halo))
@@ -653,7 +673,7 @@ def _compute_tiled_features_3d(predictor, input_, tile_shape, halo, f, pbar_init
     else:
         tiles_in_mask_per_slice = {}
         for z in range(n_slices):
-            tiles_in_mask_per_slice[z] = _get_tiles_in_mask(mask, tiling, halo, z=z)
+            tiles_in_mask_per_slice[z] = get_blocks_in_mask(mask, tiling, halo, prefix=(z,))
         n_tiles_total = sum(len(val) for val in tiles_in_mask_per_slice.values())
         msg += " masked"
     pbar_init(n_tiles_total, msg)
@@ -764,6 +784,8 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
     n_slices = input_.shape[0]
     pbar_init(n_slices, "Compute Image Embeddings 3D")
     n_batches = int(np.ceil(n_slices / batch_size))
+    original_sizes = None
+    input_sizes = None
 
     for batch_id in range(n_batches):
         z_start = batch_id * batch_size
@@ -778,6 +800,9 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
             batched_images.append(tile_input)
             batched_z.append(z)
 
+        if not batched_images:
+            continue
+
         batched_embeddings, original_sizes, input_sizes = _compute_embeddings_batched(predictor, batched_images)
 
         for z, embedding in zip(batched_z, batched_embeddings):
@@ -788,16 +813,25 @@ def _compute_3d(input_, predictor, f, save_path, lazy_loading, pbar_init, pbar_u
                 features.append(embedding.unsqueeze(0))
             pbar_update(1)
 
+    if original_sizes is None or input_sizes is None:
+        original_size = list(input_.shape[1:3])
+        input_size = list(predictor.transform.get_preprocess_shape(
+            original_size[0], original_size[1], predictor.transform.target_length
+        ))
+    else:
+        original_size = original_sizes[-1]
+        input_size = input_sizes[-1]
+
     if save_features:
         _write_embedding_signature(
             f, input_, predictor, tile_shape=None, halo=None,
-            input_size=input_sizes[-1], original_size=original_sizes[-1],
+            input_size=input_size, original_size=original_size,
         )
     else:
         # Concatenate across the z axis.
         features = torch.cat(features).cpu().numpy()
 
-    image_embeddings = {"features": features, "input_size": input_sizes[-1], "original_size": original_sizes[-1]}
+    image_embeddings = {"features": features, "input_size": input_size, "original_size": original_size}
     return image_embeddings
 
 
@@ -818,11 +852,11 @@ def _compute_tiled_3d(input_, predictor, tile_shape, halo, f, pbar_init, pbar_up
     return image_embeddings
 
 
-def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
+def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, mask_signature=None):
     """Validate saved embeddings against the requested configuration.
 
-    Returns True if the saved embeddings are stale and should be recomputed (the model or tiling
-    configuration changed), False if they can be loaded. Raises if they belong to different image
+    Returns True if the saved embeddings are stale and should be recomputed (the model, tiling
+    configuration or mask changed), False if they can be loaded. Raises if they belong to different image
     data (data signature mismatch).
     """
     # We can have an empty zarr file that was already created to save the embeddings in.
@@ -837,7 +871,7 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
         if key not in f.attrs or f.attrs[key] == val:
             continue
         # Different image data: surface as an error rather than silently overwriting it.
-        if key == "data_signature":
+        if key in ("data_signature", "data_shape", "data_dtype"):
             raise RuntimeError(
                 f"Embeddings file {save_path} is invalid due to mismatch in {key}: "
                 f"{f.attrs.get(key)} != {val}. Please recompute embeddings in a new file."
@@ -852,7 +886,10 @@ def _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
             continue
         # Model or tiling changed: the saved embeddings are stale and must be recomputed.
         stale = True
-    return stale
+    # Tiled embeddings with a mask leave out the tiles outside of it, so they are only valid for the same mask.
+    # Embeddings from older versions with a mask have 'tiles_in_mask' but no mask signature.
+    is_old_masked = "mask_signature" not in f.attrs and "features" in f and "tiles_in_mask" in f["features"].attrs
+    return stale or is_old_masked or f.attrs.get("mask_signature") != mask_signature
 
 
 def precompute_image_embeddings(
@@ -888,9 +925,8 @@ def precompute_image_embeddings(
         verbose: Whether to be verbose in the computation. By default, set to 'True'.
         batch_size: The batch size for precomputing image embeddings over tiles (or planes). By default, set to '1'.
             Pass None to leave the choice to the backend, which is a single tile / plane for SAM1.
-        mask: An optional mask to define areas that are ignored in the computation.
-            The mask will be used within tiled embedding computation and tiles that don't contain any foreground
-            in the mask will be excluded from the computation. It does not have any effect for non-tiled embeddings.
+        mask: An optional foreground mask. Tiled embeddings are not computed for tiles that have no mask
+            foreground in the tile or its halo. The mask has no effect for non-tiled embeddings.
         pbar_init: Callback to initialize an external progress bar. Must accept number of steps and description.
             Can be used together with pbar_update to handle napari progress bar in other thread.
             To enable using this function within a threadworker.
@@ -902,6 +938,8 @@ def precompute_image_embeddings(
     ndim = input_.ndim if ndim is None else ndim
     # SAM1 has no per-device batch-size lookup, so the automatic choice is the single tile / slice.
     batch_size = 1 if batch_size is None else batch_size
+    # Only tiled embeddings depend on the mask.
+    mask_signature = None if (mask is None or tile_shape is None) else get_mask_signature(mask)
 
     # Handle the embedding save_path.
     # We don't have a save path, open in memory zarr file to hold tiled embeddings.
@@ -912,7 +950,7 @@ def precompute_image_embeddings(
     # check that the saved embeddings in there match the parameters of the function call.
     elif os.path.exists(save_path):
         f = _open_embeddings(save_path, mode="a")
-        if _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo):
+        if _check_saved_embeddings(input_, predictor, f, save_path, tile_shape, halo, mask_signature):
             # Stale embeddings (model or tiling changed): truncate and recompute, overwriting them.
             f = _open_embeddings(save_path, mode="w")
 
@@ -937,6 +975,8 @@ def precompute_image_embeddings(
         )
     else:
         raise ValueError(f"Invalid dimesionality {input_.ndim}, expect 2 or 3 dim data.")
+    if mask_signature is not None:
+        f.attrs["mask_signature"] = mask_signature
 
     pbar_close()
     return embeddings
