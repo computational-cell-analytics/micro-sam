@@ -1,5 +1,9 @@
 # Release Overview
 
+**New in version 1.9.2**
+
+Download the histopathology models, the medical imaging models and our sample data from Hugging Face. If Hypha is not available, the light microscopy and electron microscopy models are also downloaded from Hugging Face. The whole-slide sample is now a larger image.
+
 **New in version 1.9.1**
 
 Download the finetuned light microscopy and electron microscopy models from a new location. The previous download location is not available anymore, so earlier versions cannot download these models.
