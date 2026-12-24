@@ -66,6 +66,8 @@ DEFAULT_LABEL_NAME = "segmentation"
 ROOT_SCALE_KEY = "s0"
 REMOTE_PROTOCOLS = ("s3://", "http://", "https://")
 WSI_EXTENSIONS = (".svs", ".ndpi", ".scn")
+# The TIFF compression of Aperio slides with JPEG 2000 data in YCbCr. tifffile does not convert it to RGB.
+APERIO_JP2000_YCBCR = 33003
 # The time in seconds to wait for a connection to an http server, and for data from it.
 REMOTE_TIMEOUT = 300
 # The parts of a label image that are stored, see `write_segmentation`. A label image without this attribute
@@ -612,6 +614,9 @@ def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool 
 
     Returns:
         The image data, with the axes (y, x, channel).
+
+    Raises:
+        ValueError: If the slide stores JPEG 2000 data in the YCbCr color space.
     """
     with tifffile.TiffFile(path) as f:
         series, level = _get_wsi_level(f, path, key)
@@ -620,6 +625,11 @@ def load_wsi_data(path: PathLike, key: Optional[str] = None, lazy_loading: bool 
             warnings.warn(
                 f"'{path}' has the shape {shape}. Only RGB whole slide images with the shape (Y, X, 3) are "
                 "supported. Any other data can be read with wrong axes, or be loaded into memory in full."
+            )
+        if series.levels[level].keyframe.compression == APERIO_JP2000_YCBCR:
+            raise ValueError(
+                f"'{path}' stores JPEG 2000 data in the YCbCr color space (TIFF compression {APERIO_JP2000_YCBCR}), "
+                "which is not supported. Convert the slide to RGB first."
             )
         if not lazy_loading:
             return series.asarray(level=level)

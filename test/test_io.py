@@ -301,6 +301,18 @@ def test_whole_slide_image(tmp_path):
         load_image_data(path)
 
 
+@pytest.mark.parametrize("lazy_loading", [False, True])
+def test_whole_slide_image_ycbcr(tmp_path, lazy_loading):
+    # The tile is not decoded, so its content does not matter.
+    path = str(tmp_path / "ycbcr.svs")
+    with tifffile.TiffWriter(path) as f:
+        f.write(
+            iter([b"tile"]), shape=(16, 16, 3), dtype="uint8", tile=(16, 16), photometric="rgb", compression=33003
+        )
+    with pytest.raises(ValueError, match="YCbCr"):
+        load_image_data(path, lazy_loading=lazy_loading)
+
+
 # Input paths and names.
 
 

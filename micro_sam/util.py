@@ -548,6 +548,8 @@ def _load_checkpoint(checkpoint_path):
 
 def _ensure_rgb(image):
     """Map a 2D or channel-last image to a 3-channel (H, W, 3) array without normalizing."""
+    # A lazy array, e.g. a zarr or h5py dataset, does not support indexing with None.
+    image = np.asarray(image)
     ndim = image.ndim
     n_channels = 1 if ndim == 2 else image.shape[-1]
 
