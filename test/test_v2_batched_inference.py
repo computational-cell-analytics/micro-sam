@@ -147,6 +147,33 @@ class TestVolumeNormalization(unittest.TestCase):
         np.testing.assert_array_equal(cached, first)
         self.assertFalse(np.array_equal(changed, first))
 
+    def test_the_input_is_not_hashed_with_a_given_or_a_temporary_data_signature(self):
+        from micro_sam.util import TEMPORARY_DATA_SIGNATURE, _open_embeddings
+        from micro_sam.v2.util import precompute_image_embeddings
+
+        def stored_signature(embeddings):
+            return _open_embeddings(embeddings.path, mode="r").attrs["data_signature"]
+
+        predictor = FakeVideoBackbone()
+        predictor.image_size = 8
+        predictor.model_type = predictor.model_name = "hvit_t"
+        predictor.device = "cpu"
+        volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
+        kwargs = dict(ndim=3, tile_shape=(2, 8, 8), halo=(0, 0, 0), batch_size=2, verbose=False)
+
+        with mock.patch("micro_sam.util._compute_data_signature", side_effect=AssertionError("The input was hashed.")):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                save_path = os.path.join(tmpdir, "embeddings.zarr")
+                for _ in range(2):  # The second call checks the stored signature.
+                    with precompute_image_embeddings(
+                        predictor, volume, save_path=save_path, data_signature="given", **kwargs
+                    ) as embeddings:
+                        self.assertEqual(stored_signature(embeddings), "given")
+
+            # Without a save path, lazy embeddings are in a temporary store.
+            with precompute_image_embeddings(predictor, volume, lazy_loading=True, **kwargs) as embeddings:
+                self.assertEqual(stored_signature(embeddings), TEMPORARY_DATA_SIGNATURE)
+
     def test_tiled_embeddings_skip_the_tiles_outside_of_the_mask(self):
         from micro_sam.v2.util import precompute_image_embeddings
 

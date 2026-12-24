@@ -564,7 +564,8 @@ def get_decoder_predictions(
             halo=halo if halo is None or ndim == 2 else (0, *halo),
             decoder=decoder if single_pass else None, prediction=create_in_store if single_pass else None,
             z_block=z_block if single_pass else None, z_halo=z_halo if single_pass else None,
-            slice_wise=slice_wise and single_pass, decode_cached=decode_cached, **inference_kwargs,
+            slice_wise=slice_wise and single_pass, decode_cached=decode_cached, data_signature=data_signature,
+            **inference_kwargs,
         )
         finish(created)
         predictions.update(created)

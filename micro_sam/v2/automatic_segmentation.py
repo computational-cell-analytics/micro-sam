@@ -450,7 +450,7 @@ def automatic_instance_segmentation(
         resolve_selection, skip_existing_output, write_segmentation,
     )
     from .._provenance import timestamp
-    from ..util import load_input, load_mask, make_temp_embedding_path
+    from ..util import TEMPORARY_DATA_SIGNATURE, load_input, load_mask, make_temp_embedding_path
     from .instance_segmentation import amg_3d_segmentation, retile_instance_segmentation_generator
 
     check_output(input_path, output_path)
@@ -540,6 +540,8 @@ def automatic_instance_segmentation(
                 devices=devices if devices is not None else device,
                 num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers,
                 verbose=verbose, save_path=store, mask=mask,
+                # A temporary store is removed below. The input is not hashed for it.
+                data_signature=None if temporary_store is None else TEMPORARY_DATA_SIGNATURE,
             )
             if takes_mode:
                 segmentation = postprocess_prediction(
@@ -646,7 +648,7 @@ def automatic_tracking(
 
     from .._io import check_output
     from ..precompute_state import get_decoder_predictions
-    from ..util import load_timeseries, make_temp_embedding_path
+    from ..util import TEMPORARY_DATA_SIGNATURE, load_timeseries, make_temp_embedding_path
     from ..v1.multi_dimensional_segmentation import _require_trackastra, track_across_frames
     from .instance_segmentation import retile_instance_segmentation_generator
 
@@ -674,6 +676,7 @@ def automatic_tracking(
                 segmenter._encoder_predictor(3), segmenter._decoder, timeseries, 3, store,
                 state_index=range(n_frames), tile_shape=tile_shape, halo=halo, batch_size=1,
                 devices=segmenter._inference_devices(device), verbose=verbose,
+                data_signature=TEMPORARY_DATA_SIGNATURE,
             )
             for t in trange(n_frames, desc="Segment frames", disable=not verbose):
                 yield segment_from_prediction(

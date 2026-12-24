@@ -14,6 +14,7 @@ import shutil
 import hashlib
 import warnings
 from pathlib import Path
+from numbers import Integral
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -160,6 +161,11 @@ def make_temp_embedding_path() -> str:
     path = str(parent / f"{uuid.uuid4().hex}.zarr")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
     return path
+
+
+# The data signature for a store from `make_temp_embedding_path`. Nothing reads such a store after the call
+# that creates it, so the input is not hashed for it.
+TEMPORARY_DATA_SIGNATURE = "temporary"
 
 
 #
@@ -661,6 +667,10 @@ def _compute_data_signature(input_, update_progress=None):
 
     bytes_per_slice = itemsize * int(np.prod(shape[1:], dtype="int64"))
     block = max(1, DATA_SIGNATURE_BLOCK_SIZE // max(bytes_per_slice, 1))
+    # A chunked input decodes each chunk that a block touches. Blocks of full chunks decode each chunk once.
+    chunks = getattr(input_, "chunks", None)
+    if chunks and isinstance(chunks[0], Integral) and chunks[0] > 0:
+        block = max(block - block % chunks[0], chunks[0])
     for start in range(0, shape[0], block):
         data = np.asarray(input_[start:start + block])
         signature.update(data.tobytes())
@@ -951,8 +961,10 @@ def read_cached_tiling(embedding_path: Optional[Union[str, os.PathLike]]) -> Opt
 # Note: the input size and orginal size are different if embeddings are tiled or not.
 # That's why we do not include them in the main signature that is being checked
 # (_get_embedding_signature), but just add it for serialization here.
-def _write_embedding_signature(f, input_, predictor, tile_shape, halo, input_size, original_size):
-    signature = _get_embedding_signature(input_, predictor, tile_shape, halo)
+def _write_embedding_signature(
+    f, input_, predictor, tile_shape, halo, input_size, original_size, data_signature=None,
+):
+    signature = _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature=data_signature)
     signature.update({"input_size": input_size, "original_size": original_size})
     for key, val in signature.items():
         f.attrs[key] = val

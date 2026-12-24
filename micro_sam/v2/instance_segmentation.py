@@ -39,7 +39,8 @@ from micro_sam.v2.postprocessing import (
     check_postprocessing_mode, create_intermediates, flow_instance_segmentation, multicut_segmentation,
 )
 from micro_sam.util import (
-    AutoSegBase, apply_mask, get_blocks_in_mask, load_checkpoint, make_temp_embedding_path,
+    TEMPORARY_DATA_SIGNATURE, AutoSegBase, apply_mask, get_blocks_in_mask, load_checkpoint,
+    make_temp_embedding_path,
     mask_data_to_segmentation,
 )
 from micro_sam.v2.batched_inference import padded_tile
@@ -450,6 +451,7 @@ class TiledAutomaticMaskGenerationSegmenter(AutomaticMaskGenerationSegmenter):
                 image_embeddings = precompute_image_embeddings(
                     predictor, image, save_path=effective_save_path, ndim=2, tile_shape=tile_shape, halo=halo,
                     verbose=verbose, lazy_loading=True, mask=mask,
+                    data_signature=None if temporary_embedding_path is None else TEMPORARY_DATA_SIGNATURE,
                 )
 
             self._initialize_from_tiled_embeddings(predictor, image_embeddings, verbose, pbar_init, pbar_update)
@@ -875,6 +877,7 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
         save_path: Optional[Union[str, os.PathLike]] = None,
         mask: Optional[np.ndarray] = None,
         normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+        data_signature: Optional[str] = None,
     ) -> None:
         """Run the image encoder and the decoder, and keep the prediction of the decoder.
 
@@ -912,6 +915,9 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
                 or of its tiles, with the data as it is read from the input, (Y, X) or (Y, X, C). It returns the
                 data with the same shape in the range from 0 to 1. 'norm_bounds' is not used with it.
                 You cannot use it together with 'save_path': a stored prediction does not record it.
+            data_signature: The signature of the input for the store at `save_path`, see
+                `micro_sam.util._compute_data_signature`. By default it is computed from the input.
+                Pass `micro_sam.util.TEMPORARY_DATA_SIGNATURE` for a store that is removed after the run.
         """
         from micro_sam.precompute_state import get_decoder_predictions
         from micro_sam.v2.batched_inference import encode_and_decode
@@ -937,7 +943,8 @@ class InstanceSegmentationWithDecoder(AutoSegBase):
             )
         else:
             self._prediction, _ = get_decoder_predictions(
-                predictor, self._decoder, image, ndim, save_path, **inference_kwargs,
+                predictor, self._decoder, image, ndim, save_path, data_signature=data_signature,
+                **inference_kwargs,
             )
         self._is_initialized = True
 

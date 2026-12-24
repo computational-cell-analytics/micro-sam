@@ -24,6 +24,7 @@ from micro_sam.util import (
     MICRO_SAM_URL,
     get_device, get_model_cache_directory, _open_embeddings,
     _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY, get_mask_signature,
+    TEMPORARY_DATA_SIGNATURE,
 )
 
 # 'SAM2Transforms' calls 'torch.jit.script', which torch 2.16 removed.
@@ -1100,6 +1101,7 @@ def load_normalization_bounds(
 
 def _check_saved_embeddings(
     input_, predictor, f, save_path, tile_shape, halo, preprocessing, norm_bounds=None, mask_signature=None,
+    data_signature=None,
 ):
     """Validate saved embeddings against the requested configuration.
 
@@ -1126,7 +1128,7 @@ def _check_saved_embeddings(
     # Creates all the metadata that is stored along with the embeddings.
     # TODO: This is currently paired with `micro_sam`-level metadata. Should we get separate for `micro_sam.v2`?
     from micro_sam.util import _get_embedding_signature
-    signature = _get_embedding_signature(input_, predictor, tile_shape, halo)
+    signature = _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature=data_signature)
     signature["normalization"] = preprocessing
     if bounds_digest is not None:
         signature["normalization_bounds_digest"] = bounds_digest
@@ -1166,11 +1168,14 @@ def _check_saved_embeddings(
 
 def _write_embedding_signature(
     f, input_, predictor, tile_shape, halo, input_size, original_size, preprocessing, norm_bounds=None,
+    data_signature=None,
 ):
     """Write the common embedding metadata plus the SAM2 preprocessing policy, bounds and precision."""
     from micro_sam.util import _write_embedding_signature as _write_common_signature
 
-    _write_common_signature(f, input_, predictor, tile_shape, halo, input_size, original_size)
+    _write_common_signature(
+        f, input_, predictor, tile_shape, halo, input_size, original_size, data_signature=data_signature,
+    )
     f.attrs["normalization"] = preprocessing_tag(preprocessing, model_norm_percentiles(predictor))
     if preprocessing == VIDEO_PREPROCESSING and norm_bounds is not None:
         _write_normalization_bounds(f, norm_bounds)
@@ -1178,7 +1183,9 @@ def _write_embedding_signature(
     f.attrs["precision"] = precision_name(_predictor_device(predictor))
 
 
-def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=None, normalization=None):
+def _compute_2d(
+    input_, predictor, f, save_path, pbar_init, pbar_update, target=None, normalization=None, data_signature=None,
+):
     """Compute the embeddings of an image.
 
     With a `target`, the segmentation decoder runs in the same pass as the encoder and its prediction
@@ -1240,7 +1247,7 @@ def _compute_2d(input_, predictor, f, save_path, pbar_init, pbar_update, target=
             _create_dataset_with_data(high_res_group, str(i), data=feat.cpu().numpy())
         _write_embedding_signature(
             f, input_, predictor, tile_shape=None, halo=None, input_size=input_size,
-            original_size=original_size, preprocessing=IMAGE_PREPROCESSING,
+            original_size=original_size, preprocessing=IMAGE_PREPROCESSING, data_signature=data_signature,
         )
 
     image_embeddings = {
@@ -1289,6 +1296,7 @@ def precompute_image_embeddings(
     slice_wise: bool = False,
     decode_cached: bool = True,
     mask: Optional[np.ndarray] = None,
+    data_signature: Optional[str] = None,
 ):
     """Compute the image embeddings (output of the encoder) for the input.
 
@@ -1343,6 +1351,8 @@ def precompute_image_embeddings(
             computed for the tiles without mask foreground in the tile or its halo (for a volume: in any slice).
             The foreground of the decoder prediction is zero outside of the mask.
             Stored embeddings that were computed with another mask are computed again.
+        data_signature: The signature of the input, see `micro_sam.util._compute_data_signature`.
+            By default it is computed from the input.
 
     Returns:
         An `ImageEmbeddings` resource. Call `close()` when finished or use it as a context manager.
@@ -1375,6 +1385,8 @@ def precompute_image_embeddings(
         # Without a save path the zarr is held in memory, which defeats lazy loading. Back it by an
         # ephemeral on-disk store so the tiles / slices are streamed from disk instead.
         temporary_path = save_path = make_temp_embedding_path()
+        if data_signature is None:
+            data_signature = TEMPORARY_DATA_SIGNATURE
 
     # Handle the embedding save_path.
     # We don't have a save path, open in memory zarr file to hold tiled embeddings.
@@ -1387,7 +1399,7 @@ def precompute_image_embeddings(
         f = _open_embeddings(save_path, mode="a")
         if _check_saved_embeddings(
             input_, predictor, f, save_path, in_plane_tile_shape, in_plane_halo, preprocessing, norm_bounds,
-            mask_signature,
+            mask_signature, data_signature=data_signature,
         ):
             warnings.warn(
                 f"The saved embeddings at '{save_path}' do not match the current model, tiling, normalization "
@@ -1435,6 +1447,7 @@ def precompute_image_embeddings(
         input_, predictor, ndim, in_plane_tile_shape, in_plane_halo, f, save_path, lazy_loading,
         pbar_init, pbar_update, target=target, norm_bounds=norm_bounds, batch_size=batch_size, devices=devices,
         num_prefetch_workers=num_prefetch_workers, num_write_workers=num_write_workers, mask=mask,
+        data_signature=data_signature,
     )
 
     pbar_close()
