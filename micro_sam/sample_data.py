@@ -25,6 +25,10 @@ from bioimage_cpp.segmentation import label
 from .util import get_cache_directory
 
 
+# The README of this repository lists the source and the license of each file.
+MICRO_SAMPLES_URL = "https://huggingface.co/datasets/computational-cell-analytics/micro-samples/resolve/2026.12.1"
+
+
 def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> str:
     """Download the sample images for the image series annotator.
 
@@ -44,7 +48,7 @@ def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> 
     unpack_filenames = [os.path.join("series", f"im{i}.tif") for i in range(3)]
     unpack = pooch.Unzip(members=unpack_filenames)
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/M1zGnfkulWoAhUG/download",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
         known_hash="92346ca9770bcaf55248efee590718d54c7135b6ebca15d669f3b77b6afc8706",
         fname=fname,
         path=save_directory,
@@ -79,7 +83,8 @@ def sample_data_image_series():
 def fetch_wholeslide_example_data(save_directory: Union[str, os.PathLike]) -> str:
     """Download the sample data for the 2d annotator.
 
-    This downloads part of a whole-slide image from the NeurIPS Cell Segmentation Challenge.
+    This downloads a whole-slide image of adenoid tissue from the NeurIPS Cell Segmentation Challenge.
+    The license is CC BY-NC-ND 4.0, and the download size is about 250 MB.
     See https://neurips22-cellseg.grand-challenge.org/ for details on the data.
 
     Args:
@@ -91,10 +96,10 @@ def fetch_wholeslide_example_data(save_directory: Union[str, os.PathLike]) -> st
     save_directory = Path(save_directory)
     os.makedirs(save_directory, exist_ok=True)
     print("Example data directory is:", save_directory.resolve())
-    fname = "whole-slide-example-image.tif"
+    fname = "whole-slide-adenoid-image.tif"
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/6ozPtgBmAAJC1di/download",
-        known_hash="3ddb9c9dcc844429932ab951eb0743d5a1af83ee9b0ab54f06ceb2090a606d36",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
+        known_hash="cb11202ab61519f8aa87a7166a6c05110f2cd22c79831a20956a5f4bf6ee8ae2",
         fname=fname,
         path=save_directory,
         progressbar=True,
@@ -132,7 +137,7 @@ def fetch_livecell_example_data(save_directory: Union[str, os.PathLike]) -> str:
     os.makedirs(save_directory, exist_ok=True)
     fname = "livecell-2d-image.png"
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/fSaOJIOYjmFBjPM/download",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
         known_hash="4f190983ea672fc333ac26d735d9625d5abb6e4a02bd4d32523127977a31e8fe",
         fname=fname,
         path=save_directory,
@@ -171,7 +176,7 @@ def fetch_hela_2d_example_data(save_directory: Union[str, os.PathLike]) -> Union
     print("Example data directory is:", save_directory.resolve())
     fname = "hela-2d-image.png"
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/2sr1DHQ34tV7WEb/download",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
         known_hash="908fa00e4b273610aa4e0a9c0f22dfa64a524970852f387908f3fa65238259c7",
         fname=fname,
         path=save_directory,
@@ -310,7 +315,7 @@ def fetch_tracking_segmentation_data(save_directory: Union[str, os.PathLike]) ->
     unpack = pooch.Unzip(members=unpack_filenames)
     fname = "hela-ctc-01-gt.zip"
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/AWxQMblxwR99OjC/download",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
         known_hash="c0644d8ebe1390fb60125560ba15aa2342caf44f50ff0667a0318ea0ac6c958b",
         fname=fname,
         path=save_directory,
@@ -375,7 +380,7 @@ def fetch_nucleus_3d_example_data(save_directory: Union[str, os.PathLike]) -> st
     print("Example data directory is:", save_directory.resolve())
     fname = "3d-nucleus-data.tif"
     pooch.retrieve(
-        url="https://owncloud.gwdg.de/index.php/s/eW0uNCo8gedzWU4/download",
+        url=f"{MICRO_SAMPLES_URL}/light_microscopy/{fname}",
         known_hash="4946896f747dc1c3fc82fb2e1320226d92f99d22be88ea5f9c37e3ba4e281205",
         fname=fname,
         path=save_directory,

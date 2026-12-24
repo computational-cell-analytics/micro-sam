@@ -89,9 +89,9 @@ pip install -e .
 
 ## From installer
 
-**Note: The installers are not yet up-to-date with the latest version of micro-sam (v1.4.0 onwards). We recommend installing micro-sam via pip or conda instead.**
+**Warning: The installers are very outdated (version 1.0.0) and do not work anymore. Do not use them. Install `micro_sam` via [pip](#from-pip) or [conda](#from-conda) instead.**
 
-We also provide installers for Linux and Windows:
+These are the old installers for Linux and Windows:
 - [Linux](https://owncloud.gwdg.de/index.php/s/Fyf57WZuiX1NyXs)
 - [Windows](https://owncloud.gwdg.de/index.php/s/ZWrY68hl7xE3kGP)
 <!---

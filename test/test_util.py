@@ -1,6 +1,7 @@
 import os
 import unittest
 from shutil import rmtree
+from unittest import mock
 
 import numpy as np
 import requests
@@ -44,6 +45,40 @@ class TestUtil(unittest.TestCase):
             except requests.RequestException as e:
                 self.fail(f"The URL for '{name}' is not reachable: {url} ({type(e).__name__}: {e})")
             self.assertLess(status_code, 400, f"The URL for '{name}' returned HTTP {status_code}: {url}")
+
+    def test_fetch_model_file_fallback(self):
+        from micro_sam.util import MICRO_SAM_URL, fetch_model_file, models
+
+        name = "vit_t_lm_decoder"
+        hypha_url = models().urls[name]
+        self.assertTrue(hypha_url.startswith("https://hypha.aicell.io/"))
+        content = b"weights"
+        known_hash = "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c"
+
+        def make_download(hypha_result):
+            def download(url, output_file, pooch):
+                urls.append(url)
+                result = hypha_result if url == hypha_url else content
+                if isinstance(result, Exception):
+                    raise result
+                with open(output_file, "wb") as f:
+                    f.write(result)
+            return download
+
+        # The fallback runs only if Hypha is not available or serves a wrong file.
+        failure = requests.exceptions.ConnectionError("not available")
+        for i, (hypha_result, n_hypha) in enumerate(((content, 1), (failure, 3), (b"wrong", 3))):
+            urls, registry = [], models()
+            registry.path = os.path.join(self.tmp_folder, f"models_{i}")
+            registry.registry[name] = known_hash
+            download = make_download(hypha_result)
+            with mock.patch("pooch.core.choose_downloader", return_value=download), mock.patch("time.sleep"):
+                path = fetch_model_file(registry, name)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), content)
+            self.assertEqual(urls[:n_hypha], [hypha_url] * n_hypha)
+            expected = [] if n_hypha == 1 else [f"{MICRO_SAM_URL}/micro_sam/{name}.pt"]
+            self.assertEqual(urls[n_hypha:], expected)
 
     def test_get_sam_model(self):
         from micro_sam.util import get_sam_model
