@@ -13,7 +13,7 @@ from sklearn.ensemble import RandomForestClassifier
 from napari.utils.key_bindings import coerce_keybinding
 
 from micro_sam import util
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator import _widgets as widgets
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.object_classifier import ObjectClassifier
@@ -286,7 +286,7 @@ def test_classifier_predicts_without_annotations(make_napari_viewer_proxy, wait_
 
     with tempfile.TemporaryDirectory() as tmpdir:
         viewer = make_napari_viewer_proxy()
-        viewer = pixel_classifier(image, model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True)
+        viewer = pixel_classifier(image, model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True)
         annotator = AnnotatorState().annotator
         button = annotator._train_button
         assert button.text == TRAIN_TEXT

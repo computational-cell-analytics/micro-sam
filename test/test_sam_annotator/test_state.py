@@ -7,11 +7,11 @@ from skimage.data import binary_blobs
 
 from magicgui.widgets import Container
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 
 
 class TestState(unittest.TestCase):
-    model_type = DEFAULT_MODEL
+    model_type = DEFAULT_TEST_MODEL
 
     def test_state_for_interactive_segmentation(self):
         from micro_sam.sam_annotator._state import AnnotatorState

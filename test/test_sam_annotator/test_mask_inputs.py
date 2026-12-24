@@ -8,7 +8,7 @@ import numpy as np
 
 from napari.layers import Labels
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator.annotator import annotator
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator import _widgets, util as vutil
@@ -144,7 +144,7 @@ def iou(a, b):
 def test_mask_inputs_2d(make_napari_viewer_proxy, wait_for_job):
     image, labels = squares_image()
     viewer = annotator(
-        image, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
+        image, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
     )
     viewer.add_labels(labels, name="cellpose")
     widget = AnnotatorState().widgets["interactive"]
@@ -182,7 +182,7 @@ def test_mask_inputs_3d(make_napari_viewer_proxy, wait_for_job):
     masks = np.zeros(volume.shape, dtype="uint32")
     masks[1:3] = labels
     viewer = annotator(
-        volume, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3,
+        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3,
         return_viewer=True,
     )
     viewer.add_labels(masks, name="cellpose")
@@ -213,7 +213,7 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     image[48:88, 96:124] = 1.0
     labels[44:92, 44:128] = 7
     viewer = annotator(
-        image, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
+        image, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
     )
     viewer.add_labels(labels, name="cellpose")
     widget = AnnotatorState().widgets["interactive"]

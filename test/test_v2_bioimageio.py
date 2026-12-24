@@ -7,9 +7,11 @@ import imageio.v3 as imageio
 
 import torch
 
+from micro_sam._test_util import DEFAULT_TEST_MODEL
+
 pytestmark = pytest.mark.skipif(platform.system() == "Windows", reason="The model export does not work on Windows.")
 
-MODEL_TYPE = "hvit_t_cells"
+MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
 @pytest.fixture(scope="module")

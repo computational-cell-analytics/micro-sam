@@ -918,9 +918,10 @@ def test_video_predictor_correction_flags_and_propagation():
     # Guards the fork fix shared with the tracking predictor: the interactive-correction flags are
     # enabled and the per-object memory-clear helper (which the fork calls but does not define) is
     # restored, so 'clear_non_cond_mem_around_input' runs during propagation instead of raising.
-    from micro_sam.v2.util import get_sam2_model, precompute_image_embeddings, DEFAULT_MODEL
+    from micro_sam._test_util import DEFAULT_TEST_MODEL
+    from micro_sam.v2.util import get_sam2_model, precompute_image_embeddings
 
-    predictor = get_sam2_model(model_type=DEFAULT_MODEL, input_type="videos", device="cpu")
+    predictor = get_sam2_model(model_type=DEFAULT_TEST_MODEL, input_type="videos", device="cpu")
     assert predictor.add_all_frames_to_correct_as_cond is True
     assert predictor.clear_non_cond_mem_around_input is True
     assert callable(getattr(predictor, "_clear_obj_non_cond_mem_around_input", None))

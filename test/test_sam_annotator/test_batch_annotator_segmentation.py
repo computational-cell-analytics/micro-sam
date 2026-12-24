@@ -9,9 +9,8 @@ from skimage.data import binary_blobs
 
 from qtpy import QtWidgets
 
-from micro_sam.v2.util import DEFAULT_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
-from micro_sam._test_util import check_layer_initialization
+from micro_sam._test_util import DEFAULT_TEST_MODEL, check_layer_initialization
 from micro_sam.sam_annotator._batch import _maximize_dock_vertically, _precompute_embeddings
 from micro_sam.sam_annotator import batch_annotator, image_folder_annotator
 
@@ -89,7 +88,7 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
     Each step saves the current image and loads the next or the previous image.
     """
     n_images = 3
-    model_type = DEFAULT_MODEL
+    model_type = DEFAULT_TEST_MODEL
 
     with tempfile.TemporaryDirectory() as tmpdir:
         image_paths = _create_images(tmpdir, n_images)
@@ -202,7 +201,7 @@ def test_image_folder_annotator(make_napari_viewer_proxy):
     """Integration test for `image_folder_annotator`.
     """
     n_images = 3
-    model_type = DEFAULT_MODEL
+    model_type = DEFAULT_TEST_MODEL
 
     with tempfile.TemporaryDirectory() as tmpdir:
         _create_images(tmpdir, n_images)
@@ -238,7 +237,7 @@ def test_batch_annotator_continue_or_restart(make_napari_viewer_proxy):
         # Continue mode skips the completed first image and starts at the first missing output.
         viewer = make_napari_viewer_proxy()
         viewer = batch_annotator(
-            image_paths, output_folder, model_type=DEFAULT_MODEL,
+            image_paths, output_folder, model_type=DEFAULT_TEST_MODEL,
             viewer=viewer, return_viewer=True, skip_segmented=True,
         )
         np.testing.assert_array_equal(viewer.layers["image"].data, imageio.imread(image_paths[1]))
@@ -248,7 +247,7 @@ def test_batch_annotator_continue_or_restart(make_napari_viewer_proxy):
         # Restart mode begins at image 0 and loads its saved segmentation for review or editing.
         viewer = make_napari_viewer_proxy()
         viewer = batch_annotator(
-            image_paths, output_folder, model_type=DEFAULT_MODEL,
+            image_paths, output_folder, model_type=DEFAULT_TEST_MODEL,
             viewer=viewer, return_viewer=True, skip_segmented=False,
         )
         np.testing.assert_array_equal(viewer.layers["image"].data, imageio.imread(image_paths[0]))
@@ -270,7 +269,7 @@ def test_batch_annotator_all_images_done(make_napari_viewer_proxy, capsys):
 
         viewer = make_napari_viewer_proxy()
         result = batch_annotator(
-            image_paths, output_folder, model_type=DEFAULT_MODEL,
+            image_paths, output_folder, model_type=DEFAULT_TEST_MODEL,
             viewer=viewer, return_viewer=True, skip_segmented=True,
         )
 

@@ -4,7 +4,7 @@ import pytest
 import numpy as np
 from skimage.data import binary_blobs
 
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.annotator_tracking import batch_tracking_annotator
 from micro_sam.sam_annotator import annotator, annotator_tracking, batch_annotator
@@ -13,7 +13,7 @@ from micro_sam.sam_annotator.object_classifier import batch_object_classifier, o
 
 
 def _start_batch(task, images, output_folder, viewer):
-    kwargs = dict(model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True)
+    kwargs = dict(model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True)
     if task == "segmentation":
         batch_annotator(images, output_folder, **kwargs)
     elif task == "tracking":
@@ -81,7 +81,7 @@ def test_tool_selects_its_own_layers(make_napari_viewer_proxy, tool, name, shape
     viewer = make_napari_viewer_proxy()
     viewer.add_image(np.zeros(shape, dtype="float32"), name=name)
     viewer.add_labels(np.full(shape, 7, dtype="uint32"), name="segmentation")
-    tool(*inputs, model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True)
+    tool(*inputs, model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True)
 
     state = AnnotatorState()
     assert state.image_embeddings is not None
@@ -106,7 +106,7 @@ def test_object_classification_batch_keeps_segmentation_layer(make_napari_viewer
     viewer = make_napari_viewer_proxy()
     user_layer = viewer.add_labels(np.full((256, 256), 7, dtype="uint32"), name="segmentation")
     batch_object_classifier(
-        images, segmentations, str(tmp_path), model_type=DEFAULT_MODEL, viewer=viewer, return_viewer=True,
+        images, segmentations, str(tmp_path), model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True,
     )
 
     state = AnnotatorState()

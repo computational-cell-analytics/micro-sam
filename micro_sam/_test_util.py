@@ -1,5 +1,8 @@
 import numpy as np
 
+# The tests load this model. `micro_sam.v2.util.DEFAULT_MODEL` is too large for the tests.
+DEFAULT_TEST_MODEL = "hvit_t_cells"
+
 
 def check_layer_initialization(viewer, expected_shape):
     """Utility function to check the initial layer setup is correct."""

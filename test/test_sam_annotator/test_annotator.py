@@ -7,7 +7,7 @@ from skimage.data import binary_blobs
 
 
 from micro_sam.sam_annotator._tooltips import get_tooltip
-from micro_sam._test_util import check_layer_initialization
+from micro_sam._test_util import DEFAULT_TEST_MODEL, check_layer_initialization
 from micro_sam.sam_annotator.annotator import annotator, Annotator
 from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
 
@@ -229,7 +229,7 @@ class TestAnnotatorClass:
 
     def test_annotator_2d(self, make_napari_viewer_proxy):
         image = binary_blobs(512)
-        model_type = DEFAULT_MODEL
+        model_type = DEFAULT_TEST_MODEL
 
         viewer = make_napari_viewer_proxy()
         # test generating image embedding, then adding micro-sam dock widgets to the GUI
@@ -321,7 +321,7 @@ class TestAnnotatorClass:
 
     def test_annotator_3d(self, make_napari_viewer_proxy):
         image = np.stack(2 * [binary_blobs(512)])
-        model_type = DEFAULT_MODEL
+        model_type = DEFAULT_TEST_MODEL
 
         viewer = make_napari_viewer_proxy()
         # test generating image embedding, then adding micro-sam dock widgets to the GUI
@@ -644,7 +644,8 @@ def test_commit_keeps_edits_outside_the_segmented_slices(make_napari_viewer_prox
     volume = np.zeros((8, 256, 256), dtype="float32")
     volume[:, 48:88, 48:88] = 1.0
     viewer = annotator(
-        volume, model_type=DEFAULT_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3, return_viewer=True,
+        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3,
+        return_viewer=True,
     )
     widgets = AnnotatorState().widgets
     interactive = widgets["interactive"]
@@ -898,15 +899,15 @@ class TestAutoSegDefaultMode:
 
         viewer = make_napari_viewer_proxy()
         autoseg = AutoSegmentWidget(viewer, with_decoder=True, volumetric=False)
-        autoseg._reset_segmentation_mode(True, model_type="hvit_l_cells")
+        autoseg._reset_segmentation_mode(True, model_type=DEFAULT_TEST_MODEL)
         assert autoseg.mode == "sparse"
-        defaults = default_postprocessing("hvit_l_cells", "sparse")
+        defaults = default_postprocessing(DEFAULT_TEST_MODEL, "sparse")
         assert autoseg.min_object_size == defaults["min_size"]
         for name in ("foreground_threshold", "density_threshold", "sigma", "n_iter", "dt"):
             assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
 
         autoseg.mode_dropdown.setCurrentText("dense")
-        defaults = default_postprocessing("hvit_l_cells", "dense")
+        defaults = default_postprocessing(DEFAULT_TEST_MODEL, "dense")
         for name in ("beta", "density_threshold", "sigma", "n_iter", "dt"):
             assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
         viewer.close()
