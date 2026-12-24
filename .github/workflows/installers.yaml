@@ -1,0 +1,122 @@
+name: installers
+
+# Build the μSAM2 installers, install μSAM2 with them on all supported systems, and add them to the release.
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - deployment/**
+      - environment.yaml
+      - .github/workflows/installers.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: uSAM2-Windows.exe
+          - os: ubuntu-latest
+            artifact: uSAM2-Linux.sh
+          - os: ubuntu-24.04-arm
+          - os: macos-latest
+            artifact: uSAM2-macOS.dmg
+          - os: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build the installer
+        run: |
+          python -m pip install pyyaml pillow
+          python deployment/build.py
+
+      - name: Lint the installer script
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck deployment/unix/install.sh
+
+      # Qt needs the OpenGL libraries of the system, which every Linux desktop has.
+      - name: Install the OpenGL libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libopengl0
+
+      # The Windows runners have no GPU driver, so napari needs a software version of OpenGL.
+      - name: Install a software version of OpenGL
+        if: runner.os == 'Windows'
+        uses: pyvista/setup-headless-display-action@v4
+
+      - name: Install, start and uninstall μSAM2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = "$env:LOCALAPPDATA\uSAM2"
+          $icon = "$([Environment]::GetFolderPath('DesktopDirectory'))\μSAM2.lnk"
+          $process = Start-Process dist\uSAM2-Windows.exe -ArgumentList "/S" -PassThru -Wait
+          Get-Content "$root\install.log" -Tail 30
+          if ($process.ExitCode -ne 0) { exit 1 }
+          if (-not (Test-Path $icon)) { Write-Error "There is no desktop icon."; exit 1 }
+          Start-Process "$root\uninstall.exe" -ArgumentList "/uninstall", "/S" -Wait
+          if ((Test-Path $root) -or (Test-Path $icon)) { Write-Error "μSAM2 was not removed."; exit 1 }
+
+      - name: Install, start and uninstall μSAM2 (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "$HOME/Desktop"
+          installer=dist/uSAM2-Linux.sh
+          root="$HOME/.local/share/uSAM2"
+          icon="$HOME/Desktop/uSAM2.desktop"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            hdiutil attach -quiet -mountpoint /tmp/usam2 dist/uSAM2-macOS.dmg
+            installer="/tmp/usam2/Install μSAM2.command"
+            root="$HOME/Library/uSAM2"
+            icon="$HOME/Desktop/μSAM2"
+          fi
+          bash "$installer" || { tail -n 50 "$root/install.log"; exit 1; }
+          test -e "$icon"
+          bash "$installer" --uninstall
+          test ! -e "$root" && test ! -e "$icon"
+
+      - name: Upload the installer
+        if: matrix.artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  release:
+    name: add to the release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the installers
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Add the installers to the release
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --repo "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,65 @@
+# The environment that the μSAM2 installers set up. The installers use the versions in 'pixi.lock'.
+# Keep the dependencies in sync with '../environment.yaml' and run 'pixi lock' after a change.
+[workspace]
+name = "usam2"
+channels = ["conda-forge"]
+platforms = [
+    { name = "win-64-cpu", subdir = "win-64" },
+    { name = "linux-64-cpu", subdir = "linux-64", glibc = "2.28" },
+    { name = "linux-aarch64-cpu", subdir = "linux-aarch64", glibc = "2.28" },
+    { name = "osx-64-cpu", subdir = "osx-64", macos = "13.0" },
+    { name = "osx-arm64-cpu", subdir = "osx-arm64", macos = "13.0" },
+    { name = "win-64-gpu", subdir = "win-64", cuda = "12" },
+    { name = "linux-64-gpu", subdir = "linux-64", glibc = "2.28", cuda = "12" },
+    { name = "linux-aarch64-gpu", subdir = "linux-aarch64", glibc = "2.28", cuda = "12" },
+]
+
+[dependencies]
+aiohttp = "*"
+bioimage-cpp = ">=0.10.1"
+bioimage-py = ">=0.4.0"
+"bioimageio.core" = ">=0.11,<0.12"
+clearscale = ">=0.9,<0.10"
+click = "*"
+fsspec = "*"
+huggingface_hub = "*"
+imagecodecs = "*"
+magicgui = "*"
+napari = ">=0.7.1,<0.11"
+natsort = "*"
+pip = "*"
+pooch = "*"
+pydantic = "<2.14"
+pyqt6 = "*"
+python = "3.12.*"
+python-elf = ">=0.9"
+python-xxhash = "*"
+pytorch = ">=2.5"
+s3fs = "*"
+sam-2 = ">=1.0.0.20241215"
+segment-anything = ">=1.0.1"
+tensordict = "*"
+timm = "*"
+torch_em = ">=0.11.2"
+torchvision = "*"
+tqdm = "*"
+trackastra = ">=0.5.3"
+transformers = ">=4.56"
+xarray = "*"
+z5py = ">=3"
+zarr = ">=3"
+
+[feature.cpu]
+platforms = ["win-64-cpu", "linux-64-cpu", "linux-aarch64-cpu", "osx-64-cpu", "osx-arm64-cpu"]
+
+[feature.gpu]
+platforms = ["win-64-gpu", "linux-64-gpu", "linux-aarch64-gpu"]
+
+# CUDA 12 supports all NVIDIA drivers for CUDA 12 or newer, and older GPUs such as the V100.
+[feature.gpu.dependencies]
+cuda-version = "12.*"
+pytorch = { version = ">=2.5", build = "cuda*" }
+
+[environments]
+default = ["cpu"]
+gpu = ["gpu"]
