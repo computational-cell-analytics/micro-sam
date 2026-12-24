@@ -16,6 +16,7 @@ import elf.parallel as parallel_impl
 import imageio.v3 as imageio
 import numpy as np
 import pooch
+import requests
 import segment_anything.utils.amg as amg_utils
 import torch
 import xxhash
@@ -54,6 +55,11 @@ _DEFAULT_MODEL = "vit_b_lm"
 # The valid model types. Each type corresponds to the architecture of the
 # vision transformer used within SAM.
 _MODEL_TYPES = ("vit_l", "vit_b", "vit_h", "vit_t")
+
+# The tag pins the files on HuggingFace, so that they always match the registered hashes.
+MICRO_SAM_URL = "https://huggingface.co/computational-cell-analytics/micro-sam/resolve/2026.12.1"
+PATHO_SAM_URL = "https://huggingface.co/computational-cell-analytics/patho-sam/resolve/2026.12"
+MEDICO_SAM_URL = "https://huggingface.co/computational-cell-analytics/medico-sam/resolve/2026.12"
 
 
 ImageEmbeddings = Dict[str, Any]
@@ -138,7 +144,7 @@ def models():
         "vit_l_histopathology_decoder": "xxh128:46aab7765d4400e039772d5a50b55c04",
         "vit_h_histopathology_decoder": "xxh128:3ed9f87e46ad5e16935bd8d722c8dc47",
         # Medical Imaging models:
-        "vit_b_medical_imaging_decoder": "xxh128:9e498b12f526f119b96c88be76e3b2ed",
+        "vit_b_medical_imaging_decoder": "xxh128:e4991d958cb41afd75fcf4e2c6309186",
     }
     registry = {**encoder_registry, **decoder_registry}
 
@@ -148,17 +154,17 @@ def models():
         "vit_l": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth",
         "vit_h": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth",
         "vit_b": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
-        "vit_t": "https://owncloud.gwdg.de/index.php/s/TuDzuwVDHd1ZDnQ/download",
+        "vit_t": "https://raw.githubusercontent.com/ChaoningZhang/MobileSAM/a509aac54fdd7af59f843135f2f7cee307283c88/weights/mobile_sam.pt",  # noqa
         "vit_l_lm": "https://hypha.aicell.io/bioimage-io/artifacts/idealistic-rat/files/vit_l.pt?version=v2",
         "vit_b_lm": "https://hypha.aicell.io/bioimage-io/artifacts/diplomatic-bug/files/vit_b.pt?version=v2",
         "vit_t_lm": "https://hypha.aicell.io/bioimage-io/artifacts/faithful-chicken/files/vit_t.pt?version=v2",
         "vit_l_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l.pt?version=v2",
         "vit_b_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b.pt?version=v2",
         "vit_t_em_organelles": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t.pt?version=v2",
-        "vit_b_histopathology": "https://owncloud.gwdg.de/index.php/s/sBB4H8CTmIoBZsQ/download",
-        "vit_l_histopathology": "https://owncloud.gwdg.de/index.php/s/IZgnn1cpBq2PHod/download",
-        "vit_h_histopathology": "https://owncloud.gwdg.de/index.php/s/L7AcvVz7DoWJ2RZ/download",
-        "vit_b_medical_imaging": "https://owncloud.gwdg.de/index.php/s/f5Ol4FrjPQWfjUF/download",
+        "vit_b_histopathology": f"{PATHO_SAM_URL}/vit_b_histopathology.pt",
+        "vit_l_histopathology": f"{PATHO_SAM_URL}/vit_l_histopathology.pt",
+        "vit_h_histopathology": f"{PATHO_SAM_URL}/vit_h_histopathology.pt",
+        "vit_b_medical_imaging": f"{MEDICO_SAM_URL}/vit_b_medical_imaging.pt",
     }
 
     decoder_urls = {
@@ -168,10 +174,10 @@ def models():
         "vit_l_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/humorous-crab/files/vit_l_decoder.pt?version=v2",  # noqa
         "vit_b_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/noisy-ox/files/vit_b_decoder.pt?version=v2",  # noqa
         "vit_t_em_organelles_decoder": "https://hypha.aicell.io/bioimage-io/artifacts/greedy-whale/files/vit_t_decoder.pt?version=v2",  # noqa
-        "vit_b_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/KO9AWqynI7SFOBj/download",
-        "vit_l_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/oIs6VSmkOp7XrKF/download",
-        "vit_h_histopathology_decoder": "https://owncloud.gwdg.de/index.php/s/1qAKxy5H0jgwZvM/download",
-        "vit_b_medical_imaging_decoder": "https://owncloud.gwdg.de/index.php/s/ahd3ZhZl2e0RIwz/download",
+        "vit_b_histopathology_decoder": f"{PATHO_SAM_URL}/vit_b_histopathology_decoder.pt",
+        "vit_l_histopathology_decoder": f"{PATHO_SAM_URL}/vit_l_histopathology_decoder.pt",
+        "vit_h_histopathology_decoder": f"{PATHO_SAM_URL}/vit_h_histopathology_decoder.pt",
+        "vit_b_medical_imaging_decoder": f"{MEDICO_SAM_URL}/vit_b_medical_imaging_decoder.pt",
     }
     urls = {**encoder_urls, **decoder_urls}
 
@@ -182,6 +188,35 @@ def models():
         urls=urls,
     )
     return models
+
+
+def fetch_model_file(registry, name, progressbar=False):
+    """Download a model file, or get it from the cache.
+
+    If the download from Hypha fails, the function downloads the same file from HuggingFace.
+
+    Args:
+        registry: The model registry, see `models`.
+        name: The name of the file in the registry.
+        progressbar: Whether to show a progress bar, or the progress bar object.
+
+    Returns:
+        The path to the file.
+    """
+    if not registry.urls[name].startswith("https://hypha.aicell.io/"):
+        return registry.fetch(name, progressbar=progressbar)
+
+    retries = registry.retry_if_failed
+    registry.retry_if_failed = 2
+    try:
+        return registry.fetch(name, progressbar=progressbar)
+    except (ValueError, requests.exceptions.RequestException) as e:
+        warnings.warn(f"The download of '{name}' from Hypha failed: {e}. HuggingFace is used instead.")
+    finally:
+        registry.retry_if_failed = retries
+
+    registry.urls[name] = f"{MICRO_SAM_URL}/micro_sam/{name}.pt"
+    return registry.fetch(name, progressbar=progressbar)
 
 
 def _get_default_device():
@@ -301,7 +336,7 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     if not os.path.exists(os.path.join(get_cache_directory(), model_type)) and progress_bar_factory is not None:
         progress_bar = progress_bar_factory(model_type)
 
-    checkpoint_path = model_registry.fetch(model_type, progressbar=progress_bar)
+    checkpoint_path = fetch_model_file(model_registry, model_type, progressbar=progress_bar)
     if not isinstance(progress_bar, bool):  # Close the progress bar when the task finishes.
         progress_bar.close()
 
@@ -310,8 +345,8 @@ def _download_sam_model(model_type, progress_bar_factory=None):
     # If we have a custom model then we may also have a decoder checkpoint.
     # Download it here, so that we can add it to the state.
     decoder_name = f"{model_type}_decoder"
-    decoder_path = model_registry.fetch(
-        decoder_name, progressbar=True
+    decoder_path = fetch_model_file(
+        model_registry, decoder_name, progressbar=True
     ) if decoder_name in model_registry.registry else None
 
     return checkpoint_path, model_hash, decoder_path
@@ -1493,11 +1528,11 @@ def micro_sam_info() -> None:
         if "https://dl.fbaipublicfiles.com/segment_anything/" in model_path:  # Valid v1 SAM models.
             available_models.append(model_name)
 
-        if "https://owncloud.gwdg.de/" in model_path:  # Our own hosted models (in their v1 mode quite often)
-            if model_name == "vit_t":  # MobileSAM model.
-                available_models.append(model_name)
-            else:
-                available_models.append(f"{model_name} (v1)")
+        if model_name == "vit_t":  # MobileSAM model.
+            available_models.append(model_name)
+
+        if model_path.startswith((PATHO_SAM_URL, MEDICO_SAM_URL)):  # Our own hosted models.
+            available_models.append(f"{model_name} (v1)")
 
         # The models hosted on BioImageIO. The URL does not encode the upload version.
         if model_name in bioimageio_versions:

@@ -224,7 +224,7 @@ class TrainingWidget(widgets._WidgetBase):
         self._get_model_type()
         if not self.custom_weights:
             model_registry = util.models()
-            checkpoint_path = model_registry.fetch(self.model_type)
+            checkpoint_path = util.fetch_model_file(model_registry, self.model_type)
         else:
             checkpoint_path = self.custom_weights
 

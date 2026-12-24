@@ -152,9 +152,10 @@ def _get_checkpoint(model_type, checkpoint_path, tmp_dir):
     # If we don't have a checkpoint we get the corresponding model from the registry.
     if checkpoint_path is None:
         model_registry = util.models()
-        checkpoint_path = model_registry.fetch(model_type)
+        checkpoint_path = util.fetch_model_file(model_registry, model_type)
         decoder_name = f"{model_type}_decoder"
-        decoder_path = model_registry.fetch(decoder_name) if decoder_name in model_registry.registry else None
+        has_decoder = decoder_name in model_registry.registry
+        decoder_path = util.fetch_model_file(model_registry, decoder_name) if has_decoder else None
         return checkpoint_path, decoder_path
 
     # Otherwise we have to load the checkpoint to see if it is the state dict of an encoder,
