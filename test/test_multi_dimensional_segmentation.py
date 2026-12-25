@@ -2,8 +2,9 @@ import unittest
 
 import pytest
 import numpy as np
-from bioimage_cpp.segmentation import label
 from skimage.data import binary_blobs
+
+from bioimage_cpp.segmentation import label
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
@@ -68,6 +69,41 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         for z in range(1, n_slices):
             self.assertTrue(np.array_equal(ids0, np.unique(merged_seg[z])))
 
+    def test_merge_instance_segmentation_3d_with_closing_and_empty_outer_slice(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        # An empty slice among the first or last 'gap_closing' slices must not lead to reused ids.
+        for name, slices_b in (("first", range(2, 6)), ("last", range(7, 8))):
+            with self.subTest(empty_slice=name):
+                seg = np.zeros((8, 64, 64), dtype="uint32")
+                seg[0, 5:15, 5:15] = 1
+                for seg_id, z in enumerate(slices_b, 2):
+                    seg[z, 40:50, 40:50] = seg_id
+
+                merged_seg = merge_instance_segmentation_3d(seg, gap_closing=2, verbose=False)
+
+                ids_a, ids_b = np.unique(merged_seg[seg == 1]), np.unique(merged_seg[seg > 1])
+                self.assertEqual(len(ids_a), 1)
+                self.assertEqual(len(ids_b), 1)
+                self.assertNotIn(0, (ids_a[0], ids_b[0]))
+                self.assertNotEqual(ids_a[0], ids_b[0])
+
+    def test_merge_instance_segmentation_3d_without_background(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        # No slice has label 0. The object with the smallest id of a slice must be merged like the other object.
+        n_slices = 4
+        seg = np.zeros((n_slices, 32, 32), dtype="uint32")
+        for z in range(n_slices):
+            seg[z, :, :16] = 2 * z + 1
+            seg[z, :, 16:] = 2 * z + 2
+
+        merged_seg = merge_instance_segmentation_3d(seg, verbose=False)
+
+        self.assertEqual(len(np.unique(merged_seg[:, :, :16])), 1)
+        self.assertEqual(len(np.unique(merged_seg[:, :, 16:])), 1)
+        self.assertEqual(len(np.unique(merged_seg)), 2)
+
     @unittest.skipIf(Trackastra is None, "Requires trackastra")
     def test_track_across_frames(self):
         from micro_sam.v1.multi_dimensional_segmentation import track_across_frames, get_napari_track_data
@@ -104,9 +140,7 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         from micro_sam.v1.multi_dimensional_segmentation import _extract_tracks_and_lineages
 
         # track_data columns: track_id, timepoint, y, x.
-        track_data = np.array([
-            [1, 0, 2, 2], [1, 1, 2, 2], [2, 2, 1, 4], [3, 2, 4, 4],
-        ], dtype="float64")
+        track_data = np.array([[1, 0, 2, 2], [1, 1, 2, 2], [2, 2, 1, 4], [3, 2, 4, 4]], dtype="float64")
 
         seg = np.zeros((3, 8, 8), dtype="uint16")
         seg[0, 2, 2] = 1
@@ -122,6 +156,31 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         division = [lineage for lineage in lineages if any(children for children in lineage.values())]
         self.assertEqual(len(division), 1)
         self.assertEqual(sorted(division[0][1]), [2, 3])
+
+    def test_track_data_with_erased_tracks(self):
+        import os
+        import tempfile
+
+        from napari.layers import Tracks
+        from micro_sam.v1.multi_dimensional_segmentation import export_tracking_result_to_ctc, get_napari_track_data
+
+        # Track 1 divides into 2 and 3. The user erased daughter 3 and mother 4 of the division into 5 and 6.
+        seg = np.zeros((3, 8, 8), dtype="uint16")
+        seg[0, 2, 2] = 1
+        seg[1, 2, 2] = 1
+        seg[2, 1, 4] = 2
+        seg[2, 6, 6] = 5
+        lineages = [{1: [2, 3], 2: [], 3: []}, {4: [5, 6], 5: [], 6: []}]
+
+        track_data, parent_graph = get_napari_track_data(seg, lineages)
+        self.assertEqual(parent_graph, {2: [1]})
+        Tracks(track_data, graph=parent_graph)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            export_tracking_result_to_ctc(seg, lineages, tmp_dir)
+            with open(os.path.join(tmp_dir, "TRA", "man_track.txt")) as f:
+                rows = [line.split() for line in f.read().splitlines()]
+        self.assertEqual(rows, [["1", "0", "1", "0"], ["2", "2", "2", "1"], ["5", "2", "2", "0"]])
 
 
 if __name__ == "__main__":

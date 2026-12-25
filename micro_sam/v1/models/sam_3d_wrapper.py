@@ -1,11 +1,11 @@
 import os
 from typing import Any, List, Dict, Type, Union, Optional
 
-from segment_anything.modeling import Sam
-from segment_anything.modeling.image_encoder import window_partition, window_unpartition
-
 import torch
 import torch.nn as nn
+
+from segment_anything.modeling import Sam
+from segment_anything.modeling.image_encoder import window_partition, window_unpartition
 
 from ..util import get_sam_model
 from .peft_sam import LoRASurgery
@@ -108,9 +108,7 @@ class Sam3DWrapper(nn.Module):
 
         input_images = self.sam_model.preprocess(batched_images)
         image_embeddings = self.sam_model.image_encoder(input_images, d_size)
-        sparse_embeddings, dense_embeddings = self.sam_model.prompt_encoder(
-            points=None, boxes=None, masks=None
-        )
+        sparse_embeddings, dense_embeddings = self.sam_model.prompt_encoder(points=None, boxes=None, masks=None)
         low_res_masks, iou_predictions = self.sam_model.mask_decoder(
             image_embeddings=image_embeddings,
             image_pe=self.sam_model.prompt_encoder.get_dense_pe(),
@@ -136,6 +134,7 @@ class Sam3DWrapper(nn.Module):
 
         masks = masks.transpose(1, 2)
         low_res_masks = low_res_masks.transpose(1, 2)
+        iou_predictions = iou_predictions.view(batch_size, d_size, n_channels).transpose(1, 2)
 
         # Make the output compatable with the SAM output.
         outputs = [{

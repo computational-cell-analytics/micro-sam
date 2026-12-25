@@ -12,8 +12,8 @@ import numpy as np
 
 from bioimage_cpp.utils import Blocking
 
-from micro_sam.pixel_classification import compute_pixel_features
 from micro_sam.object_classification import compute_object_features
+from micro_sam.pixel_classification import compute_pixel_features, project_prediction_to_image
 
 IMAGE_SHAPE = (48, 64)  # Non-square, so a quarter of the square embedding is padding.
 EMBEDDING_SIZE = 16
@@ -81,15 +81,36 @@ class _TileGroup(dict):
     """A dict that replaces the zarr group of the tiled embeddings. It keeps the tiling in 'attrs'."""
 
 
-def _tiled_embeddings(shape, tile_shape, halo):
-    n_tiles = Blocking([0, 0], list(shape), list(tile_shape)).number_of_blocks
-    embedding = np.ones((1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
-    features = _TileGroup({str(tile_id): embedding for tile_id in range(n_tiles)})
+class _Tile(np.ndarray):
+    """An array that replaces the dataset of a tile. It keeps the size and the padding of the tile in 'attrs'."""
+
+    def __array_finalize__(self, obj):
+        self.attrs = getattr(obj, "attrs", None)
+
+
+def _tiled_embeddings(shape, tile_shape, halo, n_slices=None):
+    from micro_sam.v2.batched_inference import padded_tile
+
+    tiling = Blocking([0, 0], list(shape), list(tile_shape))
+    if n_slices is None:
+        embedding = np.ones((1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+    else:  # The embeddings of a volume have a slice axis and SAM2 stores the shape of the volume with its z axis.
+        embedding = np.ones((n_slices, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+
+    features = _TileGroup()
+    for tile_id in range(tiling.number_of_blocks):
+        # The embeddings of a tile come from the tile padded to its full size, as SAM2 computes them.
+        outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
+        tile = embedding.copy().view(_Tile)
+        size = [bb.stop - bb.start for bb in outer]
+        tile.attrs = {"original_size": size, "padding": [list(axis) for axis in padding]}
+        features[str(tile_id)] = tile
+    shape = shape if n_slices is None else (n_slices, *shape)
     features.attrs = {"shape": shape, "tile_shape": tile_shape, "halo": halo}
     return {"features": features, "input_size": None, "original_size": None}
 
 
-@pytest.mark.parametrize("mode", ["2d", "2d_tiled", "3d"])
+@pytest.mark.parametrize("mode", ["2d", "2d_tiled", "3d", "3d_tiled"])
 def test_object_area_is_pixel_count(mode):
     # The objects are identical. The tiles overlap and are larger than the feature grid.
     shape = (600, 600)
@@ -105,10 +126,107 @@ def test_object_area_is_pixel_count(mode):
         embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=(32, 32))
     else:  # Each object spans both slices.
         segmentation = np.stack([segmentation, segmentation])
-        features = np.ones((2, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
-        embeddings = {"features": features, "input_size": 1024, "original_size": shape}
+        if mode == "3d_tiled":
+            embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=(32, 32), n_slices=2)
+        else:
+            features = np.ones((2, 1, N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE), dtype="float32")
+            embeddings = {"features": features, "input_size": 1024, "original_size": shape}
         expected_size *= 2
     seg_ids, features = compute_object_features(embeddings, segmentation, verbose=False)
 
     assert seg_ids.tolist() == list(range(1, segmentation.max() + 1))
     assert np.array_equal(features[:, 0], np.full(len(seg_ids), expected_size))
+
+
+@pytest.mark.parametrize("shape,halo", [((1000, 1300), (32, 32)), ((1000, 1300), (0, 0)), ((520, 770), (64, 64))])
+def test_tiled_pixel_features_cover_the_image(shape, halo):
+    # Includes thin edge tiles (520 = 2 * 256 + 8) and tiling without overlap.
+    embeddings = _tiled_embeddings(shape, tile_shape=(256, 256), halo=halo)
+    features, grid_shape = compute_pixel_features(embeddings, shape, max_grid_size=128, verbose=False)
+    assert features.shape == (grid_shape[0] * grid_shape[1], N_CHANNELS)
+    assert np.allclose(features, 1.0), f"tiled features have gaps or wrong weights: {features.min()}, {features.max()}"
+
+
+def test_tiled_pixel_features_blend_over_the_overlap():
+    # Each tile has a different constant embedding: the features must change gradually across the
+    # overlap of two tiles, without a jump at the tile border (issue #219).
+    shape, tile_shape, halo = (256, 512), (256, 256), (64, 64)
+    embeddings = _tiled_embeddings(shape, tile_shape=tile_shape, halo=halo)
+    embeddings["features"]["1"] = embeddings["features"]["1"] * 2.0
+    features, grid_shape = compute_pixel_features(embeddings, shape, max_grid_size=512, verbose=False)
+    row = features.reshape(grid_shape + (N_CHANNELS,))[grid_shape[0] // 2, :, 0]
+
+    assert np.isclose(row[0], 1.0) and np.isclose(row[-1], 2.0)
+    assert np.all(np.diff(row) >= -1e-6), "the blended features must increase monotonically"
+    # The transition spans the full overlap (2 * halo cells), so no step between neighbour cells is large.
+    assert np.abs(np.diff(row)).max() < 2.0 / (2 * halo[1])
+
+
+def test_project_prediction_to_image_is_smooth():
+    # Class 5 on the left half of the grid and class 9 on the right half.
+    grid_shape, image_shape = (4, 8), (40, 80)
+    probabilities = np.zeros(grid_shape + (2,), dtype="float32")
+    probabilities[:, :4, 0], probabilities[:, 4:, 1] = 1.0, 1.0
+    classes = np.array([5, 9], dtype="uint8")
+
+    prediction = project_prediction_to_image(probabilities.reshape(-1, 2), classes, grid_shape, image_shape)
+    assert prediction.shape == image_shape and prediction.dtype == classes.dtype
+    assert (prediction[:, :40] == 5).all() and (prediction[:, 40:] == 9).all()
+
+
+def _interpolate_all_pixels(probabilities, classes, grid_shape, image_shape):
+    probabilities = probabilities.reshape(grid_shape + (-1,))
+
+    def interpolate(values, n_out, axis):
+        n_in = values.shape[axis]
+        coords = np.clip((np.arange(n_out) + 0.5) * n_in / n_out - 0.5, 0, n_in - 1)
+        low = np.floor(coords).astype("int64")
+        high = np.minimum(low + 1, n_in - 1)
+        frac = np.expand_dims((coords - low).astype("float32"), tuple(range(axis + 1, 0)))
+        return np.take(values, low, axis=axis) * (1 - frac) + np.take(values, high, axis=axis) * frac
+
+    full = interpolate(interpolate(probabilities, image_shape[-2], axis=-3), image_shape[-1], axis=-2)
+    return classes[full.argmax(axis=-1)]
+
+
+@pytest.mark.parametrize("grid_shape,image_shape", [
+    ((16, 24), (200, 301)), ((32, 32), (20, 27)), ((3, 16, 16), (3, 70, 64)), ((1, 5), (9, 40)),
+])
+@pytest.mark.parametrize("smooth", [True, False])
+def test_project_prediction_to_image_matches_interpolation_of_all_pixels(grid_shape, image_shape, smooth):
+    # The projection interpolates only at the class borders. The result must be the same as for the
+    # interpolation of all pixels, for large class regions (smooth) and for noise.
+    rng = np.random.default_rng(0)
+    n_classes = 4
+    probabilities = rng.random(grid_shape + (n_classes,)).astype("float32")
+    if smooth:
+        for axis in (-3, -2):
+            probabilities = sum(np.roll(probabilities, shift, axis=axis) for shift in range(-3, 4))
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    classes = np.array([3, 1, 7, 2], dtype="uint8")
+
+    prediction = project_prediction_to_image(probabilities.reshape(-1, n_classes), classes, grid_shape, image_shape)
+    expected = _interpolate_all_pixels(probabilities, classes, grid_shape, image_shape)
+    assert np.array_equal(prediction, expected)
+
+
+def test_project_prediction_to_image_3d():
+    grid_shape, image_shape = (2, 4, 4), (2, 16, 16)
+    probabilities = np.zeros(grid_shape + (2,), dtype="float32")
+    probabilities[0, ..., 0], probabilities[1, ..., 1] = 1.0, 1.0
+    prediction = project_prediction_to_image(probabilities.reshape(-1, 2), np.array([1, 2]), grid_shape, image_shape)
+    assert prediction.shape == image_shape
+    assert (prediction[0] == 1).all() and (prediction[1] == 2).all()
+
+
+def test_tile_size_without_padding():
+    """Tiles of SAM1 and of the other feature models have no 'padding' attribute, so they have no padding."""
+    from types import SimpleNamespace
+    from micro_sam.v2.util import tile_size
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [48, 64]}))
+    assert tuple(size) == (48, 64)
+    assert size.padding == ((0, 0), (0, 0)) and size.padded == (48, 64)
+
+    size = tile_size(SimpleNamespace(attrs={"original_size": [[48, 64]], "padding": [[0, 16], [8, 0]]}))
+    assert tuple(size) == (48, 64) and size.padded == (64, 72)

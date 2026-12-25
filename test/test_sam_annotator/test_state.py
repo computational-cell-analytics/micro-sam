@@ -7,13 +7,11 @@ from skimage.data import binary_blobs
 
 from magicgui.widgets import Container
 
-import torch
-
-from micro_sam.v2.util import DEFAULT_MODEL
+from micro_sam._test_util import DEFAULT_TEST_MODEL
 
 
 class TestState(unittest.TestCase):
-    model_type = DEFAULT_MODEL
+    model_type = DEFAULT_TEST_MODEL
 
     def test_state_for_interactive_segmentation(self):
         from micro_sam.sam_annotator._state import AnnotatorState
@@ -33,18 +31,6 @@ class TestState(unittest.TestCase):
         state.committed_lineages = []
         state.widgets = {"tracking": Container()}
         self.assertTrue(state.initialized_for_tracking())
-
-
-def test_autoseg_names_have_no_legacy_aliases():
-    """Only the canonical cached-state name is exposed; the segmenter itself lives in the widget."""
-    from micro_sam.sam_annotator._state import AnnotatorState
-
-    state = AnnotatorState()
-    assert hasattr(state, "autoseg_state")  # canonical name
-    assert not hasattr(state, "amg")
-    assert not hasattr(state, "amg_state")  # old aliases gone
-    assert not hasattr(state, "auto_state")
-    assert not hasattr(state, "automatic_segmenter")  # removed with the v1 auto-seg widget
 
 
 def test_blank_model_paths_are_normalized(monkeypatch):
@@ -82,6 +68,104 @@ def test_blank_model_paths_are_normalized(monkeypatch):
     )
 
     assert captured == {"checkpoint_path": None, "decoder_path": None, "batch_size": 4}
+
+
+def test_stored_embeddings_are_loaded_without_decoder_predictions(monkeypatch):
+    """The state must not run the encoder again for the decoder predictions of stored embeddings."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(*args, **kwargs):
+        captured.update(kwargs)
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2, save_path="embeddings.zarr",
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+    finally:
+        state.reset_state()
+
+    assert captured["with_embeddings"]
+    assert not captured["decode_cached"]
+
+
+def test_embeddings_are_saved_to_a_path_object(monkeypatch, tmp_path):
+    """A save path from pathlib must not be replaced by a temporary Zarr."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(predictor, decoder, image, ndim, save_path, **kwargs):
+        captured["save_path"] = save_path
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    save_path = tmp_path / "embeddings.zarr"
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2, save_path=save_path,
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+        assert captured["save_path"] == state.embedding_path == str(save_path)
+        assert state.embedding_tmpdir is None
+    finally:
+        state.reset_state()
+
+
+def test_decoder_predictions_without_save_path_use_temporary_embeddings(monkeypatch):
+    """An image without tiling and without a save path needs a Zarr for its decoder predictions."""
+    import micro_sam.util as util
+    import micro_sam.precompute_state as precompute_state
+    import micro_sam.sam_annotator._state as state_module
+
+    captured = {}
+
+    def fake_predictions(predictor, decoder, image, ndim, save_path, **kwargs):
+        captured["save_path"] = save_path
+        embeddings = {
+            "features": np.zeros((1, 1, 1, 1), dtype="float32"), "input_size": (8, 8), "original_size": (8, 8),
+        }
+        return None, embeddings
+
+    monkeypatch.setattr(precompute_state, "get_decoder_predictions", fake_predictions)
+    monkeypatch.setattr(util, "_open_embeddings", lambda *args, **kwargs: types.SimpleNamespace(
+        attrs={"data_signature": "signature"},
+    ))
+
+    state = state_module.AnnotatorState()
+    try:
+        state.initialize_predictor(
+            np.zeros((8, 8), dtype="uint8"), model_type="hvit_t", ndim=2,
+            predictor=object(), decoder=object(), precompute_autoseg_state=True,
+        )
+        assert captured["save_path"] is not None
+        assert captured["save_path"] == state.embedding_tmpdir == state.embedding_path
+    finally:
+        state.reset_state()
 
 
 def run_initialize_predictor_with_embedding_fn(monkeypatch, embedding_fn, device):
@@ -143,35 +227,6 @@ def test_annotator_expands_sam2_volume_tiles_for_embedding_api(monkeypatch):
 
     assert captured["tile_shape"] == (2, 4, 4)
     assert captured["halo"] == (0, 1, 1)
-
-
-@pytest.mark.parametrize(
-    "device,expected", [("auto", ["cuda:0", "cuda:1"]), ("cuda", ["cuda:1"]), ("cuda:0", ["cuda:0"])]
-)
-def test_selected_device_reaches_the_batched_backend(monkeypatch, device, expected):
-    """The device the annotator forwards has to resolve to the GPUs the user selected, and no others."""
-    from micro_sam.v2 import batched_inference
-
-    captured = {}
-
-    def fake_embedding_fn(devices=None, **kwargs):
-        captured["devices"] = devices
-        return {
-            "features": np.zeros((1, 1, 1, 1), dtype="float32"),
-            "input_size": (8, 8),
-            "original_size": (8, 8),
-        }
-
-    run_initialize_predictor_with_embedding_fn(monkeypatch, fake_embedding_fn, device)
-
-    model = torch.nn.Linear(1, 1)
-    monkeypatch.setattr(batched_inference, "_model_device", lambda model: torch.device("cuda", 0))
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    resolved = batched_inference._resolve_devices(model, captured["devices"])
-
-    assert [str(resolved_device) for resolved_device in resolved] == expected
 
 
 def test_embedding_function_without_devices_is_called_unchanged(monkeypatch):

@@ -6,10 +6,10 @@ from typing import Optional, Dict, Union
 import numpy as np
 from tqdm import tqdm
 
+import torch
+
 from sam2.build_sam import _load_checkpoint
 from sam2.sam2_video_predictor import SAM2VideoPredictor
-
-import torch
 
 
 # Number of recent frames whose precomputed features stay cached on the device during inference. >1
@@ -21,7 +21,7 @@ IMG_MEAN = (0.485, 0.456, 0.406)
 IMG_STD = (0.229, 0.224, 0.225)
 
 
-def _load_frame_as_tensor(raw, image_size, bounds=None):
+def _load_frame_as_tensor(raw, image_size, bounds=None, normalization=None):
     """Load a single frame as a float32 [0, 1] tensor of shape (3, image_size, image_size).
 
     The frame is percentile-normalized per channel, so that any input dtype is mapped to the range
@@ -35,29 +35,35 @@ def _load_frame_as_tensor(raw, image_size, bounds=None):
         bounds: Precomputed (lower, upper) percentile bounds to normalize with (see
             `normalization.compute_percentile_bounds`), typically computed once over the whole volume
             this frame belongs to. The frame's own percentiles are used when None.
+        normalization: A function that normalizes the frame instead of the percentiles, see
+            `normalization.apply_normalization`.
     """
-    from micro_sam.v2.normalization import normalize_raw
+    from micro_sam.v2.normalization import apply_normalization, normalize_raw
     from micro_sam.v2.transforms.resize import resize_longest_side_and_pad_tensor
 
+    if normalization is not None:
+        raw = apply_normalization(normalization, raw)
     img_np = np.stack([raw] * 3, axis=-1) if raw.ndim == 2 else raw
-    img_np = normalize_raw(img_np, axis=(0, 1), bounds=bounds)
+    if normalization is None:
+        img_np = normalize_raw(img_np, axis=(0, 1), bounds=bounds)
     img = torch.from_numpy(img_np.astype(np.float32)).permute(2, 0, 1)
     img, _ = resize_longest_side_and_pad_tensor(img[None], image_size)
     return img[0]
 
 
-def _prepare_frame(raw, image_size, bounds=None):
+def _prepare_frame(raw, image_size, bounds=None, normalization=None):
     """Resize and ImageNet-normalize one frame, exactly as the video predictor loads its frames.
 
     Args:
         raw: The frame as a numpy array.
         image_size: The size the longest side is resized to.
         bounds: Precomputed (lower, upper) percentile bounds, see `_load_frame_as_tensor`.
+        normalization: A function that normalizes the frame instead of the percentiles.
 
     Returns:
         The frame as a (3, image_size, image_size) float32 tensor on the CPU.
     """
-    image = _load_frame_as_tensor(raw, image_size, bounds=bounds)
+    image = _load_frame_as_tensor(raw, image_size, bounds=bounds, normalization=normalization)
     mean = torch.tensor(IMG_MEAN, dtype=torch.float32)[:, None, None]
     std = torch.tensor(IMG_STD, dtype=torch.float32)[:, None, None]
     return (image - mean) / std
@@ -483,7 +489,7 @@ class CustomVideoPredictor(SAM2VideoPredictor):
     @torch.inference_mode()
     def propagate_in_video(
         self, inference_state, start_frame_idx=None, max_frame_num_to_track=None, reverse=False,
-        release_stale_mask_memory=False,
+        release_stale_mask_memory=False, verbose=True,
     ):
         """Propagate the prompts through the volume, tracking a frame's objects in one forward pass.
 
@@ -501,6 +507,8 @@ class CustomVideoPredictor(SAM2VideoPredictor):
         'release_stale_mask_memory' frees the memory of the frames behind the attention window. Only a
         caller that resets the state after the pass may set it: a prompt added later reads the memory
         of the frames behind its slice.
+
+        'verbose' shows a terminal progress bar over the frames.
         """
         self.propagate_in_video_preflight(inference_state)
 
@@ -524,7 +532,7 @@ class CustomVideoPredictor(SAM2VideoPredictor):
             end_frame_idx = min(start_frame_idx + max_frame_num_to_track, num_frames - 1)
             processing_order = range(start_frame_idx, end_frame_idx + 1)
 
-        for frame_idx in tqdm(processing_order, desc="propagate in video"):
+        for frame_idx in tqdm(processing_order, desc="propagate in video", disable=not verbose):
             pred_masks_per_obj = [None] * batch_size
             to_track = []
             for obj_idx in range(batch_size):
@@ -551,9 +559,7 @@ class CustomVideoPredictor(SAM2VideoPredictor):
                     inference_state["frames_tracked_per_obj"][obj_idx][frame_idx] = {"reverse": reverse}
 
             if release_stale_mask_memory:
-                self._release_stale_mask_memory(
-                    inference_state, batch_size, frame_idx, reverse, start_frame_idx,
-                )
+                self._release_stale_mask_memory(inference_state, batch_size, frame_idx, reverse, start_frame_idx)
             if len(pred_masks_per_obj) > 1:
                 all_pred_masks = torch.cat(pred_masks_per_obj, dim=0)
             else:

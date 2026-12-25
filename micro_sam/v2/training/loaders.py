@@ -23,6 +23,8 @@ from torch.utils.data import DataLoader, Dataset
 
 from elf.io import open_file
 
+from ..._io import is_container, is_remote, resolve_container_key
+
 FilePath = Union[str, os.PathLike]
 
 TRAINING_MODES = ("interactive", "automatic", "joint", "semantic")
@@ -36,55 +38,42 @@ def _is_pattern(key: Optional[str]) -> bool:
     return key is not None and any(character in key for character in GLOB_CHARACTERS)
 
 
-def _ome_zarr_scale_key(path, key):
-    """The key of the first (full resolution) scale, if the key points to an ome-zarr image or label group."""
-    import zarr
-
-    if not os.path.isdir(path) or not str(path).rstrip("/").endswith(".zarr"):
-        return key
-    try:
-        node = zarr.open(path, mode="r") if not key else zarr.open(path, mode="r", path=key)
-    except Exception:
-        return key
-    if not isinstance(node, zarr.Group):
-        return key
-    attrs = node.attrs.asdict()
-    multiscales = attrs.get("ome", attrs).get("multiscales")
-    if not multiscales:
-        return key
-    scale = multiscales[0]["datasets"][0]["path"]
-    return scale if not key else f"{key.rstrip('/')}/{scale}"
-
-
 def resolve_data_paths(
-    paths: Union[FilePath, Sequence[FilePath], Sequence[np.ndarray]], key: Optional[str],
+    paths: Union[FilePath, Sequence[FilePath], Sequence[np.ndarray]], key: Optional[str], is_segmentation: bool = False,
 ) -> Tuple[list, Optional[str]]:
     """Resolve the image or label paths and key that a user passes to a list of inputs and a key.
 
     A folder with a glob pattern as key, e.g. ('images/', '*.tif'), is expanded to the sorted list of matching
     files, and the key becomes None. Each file is then one image (2d) or one volume (3d). A container file
-    (e.g. h5, zarr or n5) keeps its key, which selects the data inside the file. For an ome-zarr file, the
-    key can also be the image or label group, e.g. None for the image and 'labels/cells' for the labels:
-    it then selects the full resolution scale of that group.
+    (e.g. h5, zarr or n5) keeps its key, which selects the data inside the file. For zarr, ome-zarr and n5
+    files, the key is resolved with the first file, see `micro_sam.util.load_image_data`: e.g. an ome-zarr
+    image or label group selects its full resolution scale, and without a key the image (or the label image,
+    for `is_segmentation`) of an ome-zarr file or the single array of a zarr or n5 file is selected.
 
     Args:
         paths: A file path, a folder, or a list of either. A list of numpy arrays is returned as it is.
         key: The key of the data inside a container file, a glob pattern for a folder, or None for image files.
+        is_segmentation: Whether the paths point to segmentations (labels).
 
     Returns:
         The list of inputs, and the key for them.
 
     Raises:
-        ValueError: If a folder with a glob pattern contains no matching file.
+        ValueError: If a folder with a glob pattern contains no matching file, or if a path is a remote URL.
     """
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]
     paths = list(paths)
     if len(paths) > 0 and isinstance(paths[0], (np.ndarray, torch.Tensor)):
         return paths, None
+    remote_paths = [path for path in paths if is_remote(path)]
+    if remote_paths:
+        raise ValueError(f"The training does not support remote data: '{remote_paths[0]}'. Use local data.")
     if not _is_pattern(key):
         paths = [str(path) for path in paths]
-        return paths, _ome_zarr_scale_key(paths[0], key) if paths else key
+        if paths and is_container(paths[0]):
+            key = resolve_container_key(paths[0], key, is_segmentation=is_segmentation)
+        return paths, key
 
     files = []
     for folder in paths:
@@ -114,7 +103,7 @@ def _is_image_with_channels(shape):
     return len(shape) == 3 and (shape[-1] <= 4 or shape[0] <= 4)
 
 
-def _label_settings(mode, with_boundaries, num_classes):
+def _label_settings(mode, num_classes):
     """The label transform, the label dtype and the default sampler for a training mode."""
     from torch_em.data.sampler import MinInstanceSampler
     from ..transforms.labels import _instance_labels, _JointGeodesicLabelTransform, GeodesicHybridDistanceTransform
@@ -123,11 +112,11 @@ def _label_settings(mode, with_boundaries, num_classes):
         # Each connected region becomes one object, for prompting with points, boxes and masks.
         return _instance_labels, torch.int64, MinInstanceSampler(min_num_instances=2)
     if mode == "automatic":
-        transform = GeodesicHybridDistanceTransform(with_boundaries=with_boundaries)
+        transform = GeodesicHybridDistanceTransform(with_boundaries=True)
         return transform, torch.float32, MinInstanceSampler(min_num_instances=2)
     if mode == "joint":
         # The instance ids for the interactive branch, followed by the targets of the automatic branch.
-        transform = _JointGeodesicLabelTransform(with_boundaries=with_boundaries)
+        transform = _JointGeodesicLabelTransform(with_boundaries=True)
         return transform, torch.float32, MinInstanceSampler(min_num_instances=2)
     if num_classes is None:
         raise ValueError("Pass 'num_classes' for the 'semantic' training mode.")
@@ -143,7 +132,6 @@ def default_sam2_dataset(
     patch_shape: Tuple[int, ...],
     mode: str,
     ndim: Optional[int] = None,
-    with_boundaries: bool = True,
     num_classes: Optional[int] = None,
     n_samples: Optional[int] = None,
     is_train: bool = True,
@@ -155,8 +143,10 @@ def default_sam2_dataset(
 ) -> Dataset:
     """Create a dataset for training a micro-sam2 model on images and their labels.
 
-    The images are normalized to [0, 1] with `micro_sam.v2.normalization.normalize_raw`. Grayscale images
-    are copied to three channels. The labels are converted to the targets of the training mode.
+    The images are normalized to [0, 1] with `micro_sam.v2.normalization.normalize_raw`, each channel on its own.
+    The channels are mapped to three channels as in the inference: grayscale images are copied to three channels,
+    two channels get an empty third channel, and only the first three of more channels are used.
+    The labels are converted to the targets of the training mode.
 
     Args:
         raw_paths: The images. Either a file path, a folder (with a glob pattern in `raw_key`), a list of file
@@ -174,9 +164,6 @@ def default_sam2_dataset(
             the 2d slices of volumes, and (z, y, x) to train on 3d patches of volumes.
         mode: The training mode: 'interactive', 'automatic', 'joint' or 'semantic'.
         ndim: The number of spatial dimensions to train in (2 or 3). By default, it is derived from `patch_shape`.
-        with_boundaries: Whether the targets of the automatic decoder include the object boundaries.
-            The decoders of the micro-sam2 models, e.g. 'hvit_t_cells', have them, so this must be True to
-            finetune them. Only used for the 'automatic' and the 'joint' training mode.
         num_classes: The number of classes, the background included. Only used for 'semantic' training.
         n_samples: The number of samples per epoch. By default, the number of images, or of patches that fit
             into the volumes, and at least 100 for training and 5 for validation.
@@ -200,7 +187,7 @@ def default_sam2_dataset(
         ValueError: If the training mode, the patch shape or the data is not valid.
     """
     import torch_em
-    from ..normalization import normalize_raw
+    from ..normalization import normalize_raw, normalize_raw_per_channel
     from ..datasets.wrapper import UniDataWrapper
 
     if mode not in TRAINING_MODES:
@@ -216,7 +203,7 @@ def default_sam2_dataset(
         raise ValueError(f"Training in 3d needs a (z, y, x) patch shape, got {patch_shape}.")
 
     raw_paths, raw_key = resolve_data_paths(raw_paths, raw_key)
-    label_paths, label_key = resolve_data_paths(label_paths, label_key)
+    label_paths, label_key = resolve_data_paths(label_paths, label_key, is_segmentation=True)
     if len(raw_paths) != len(label_paths):
         raise ValueError(f"There are {len(raw_paths)} images, but {len(label_paths)} label images.")
     if len(raw_paths) == 0:
@@ -243,10 +230,12 @@ def default_sam2_dataset(
         else:  # The 2d slices of a volume.
             data_patch_shape = (1,) + patch_shape[-2:]
 
-    label_transform2, label_dtype, default_sampler = _label_settings(mode, with_boundaries, num_classes)
+    label_transform2, label_dtype, default_sampler = _label_settings(mode, num_classes)
+    # An image collection can mix images with and without channels.
+    raw_transform = normalize_raw_per_channel if is_image or with_channels else normalize_raw
     dataset_kwargs = dict(
         raw_paths=raw_paths, raw_key=raw_key, label_paths=label_paths, label_key=label_key,
-        patch_shape=data_patch_shape, raw_transform=normalize_raw, label_transform=label_transform,
+        patch_shape=data_patch_shape, raw_transform=raw_transform, label_transform=label_transform,
         label_transform2=label_transform2, label_dtype=label_dtype, rois=rois,
         sampler=default_sampler if sampler is None else sampler,
         ndim=ndim, is_seg_dataset=is_seg_dataset, with_channels=with_channels, **kwargs,

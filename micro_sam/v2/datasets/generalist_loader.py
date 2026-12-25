@@ -153,12 +153,8 @@ def _reject_blank_slices(dataset):
 
 def _configure_training_normalization(train_datasets, val_datasets):
     """Enable random percentile augmentation for training and deterministic 2nd/98th validation."""
-    _set_percentile_normalization(
-        train_datasets, lower_percentile_bounds=TRAIN_LOWER_PERCENTILE_BOUNDS,
-    )
-    _set_percentile_normalization(
-        val_datasets, lower_percentile_bounds=VALIDATION_LOWER_PERCENTILE_BOUNDS,
-    )
+    _set_percentile_normalization(train_datasets, lower_percentile_bounds=TRAIN_LOWER_PERCENTILE_BOUNDS)
+    _set_percentile_normalization(val_datasets, lower_percentile_bounds=VALIDATION_LOWER_PERCENTILE_BOUNDS)
     _set_max_sampling_attempts([train_datasets, val_datasets], MAX_SAMPLING_ATTEMPTS)
     _reject_blank_slices([train_datasets, val_datasets])
 
@@ -194,7 +190,7 @@ def _prepare_data_loader(dataset, batch_size, shuffle, batch_size_per_group=None
 def _resize_then_em_label_trafo(y, em_trafo_fn):
     """Resize small label patch to 512×512 then apply the EM label transform."""
     y = _resize_to_512(y, is_label=True)
-    return em_trafo_fn(y)
+    return y if em_trafo_fn is None else em_trafo_fn(y)
 
 
 def _compute_platy_rois(root, sample_ids, ignore_label, file_template, label_key, cache_prefix="_roi_cache"):
@@ -883,9 +879,7 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         ),
         **{k: v for k, v in kwargs.items() if k != "label_transform2"},
     }
-    train_ds.append(
-        UniDataWrapper(datasets.get_epicure_dataset(n_samples=500, **epicure_kwargs), source_ndim=2)
-    )
+    train_ds.append(UniDataWrapper(datasets.get_epicure_dataset(n_samples=500, **epicure_kwargs), source_ndim=2))
 
     # 32. CartoCell (3D cell segmentation in confocal epithelial cysts)
     # NOTE: The on-disk layout is 'CartoCell/{train_M1,train_M2,validation,test}/{x,y}', which the torch-em loader
@@ -907,9 +901,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         cartocell_kwargs = {
             "patch_shape": (z, 80, 80),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "sampler": MinInstanceSampler(min_num_instances=1, exclude_ids=[0]),
             "n_samples": max(1, 400 // n_z),
@@ -931,9 +925,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "path": os.path.join(input_path, "celegans_atlas"),
             "patch_shape": (z, 128, 128),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 300 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1252,9 +1246,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "label_key": "labels",
             "is_seg_dataset": True,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 300 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1281,9 +1275,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
             "path": os.path.join(input_path, "phmamm"),
             "patch_shape": (z, 256, 256),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "n_samples": max(1, 400 // n_z),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2"]},
@@ -1374,9 +1368,9 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
         sgn_kwargs = {
             "patch_shape": (z, 256, 256),
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True))
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
             ),
             "sampler": MinInstanceSampler(min_num_instances=4, exclude_ids=[0]),
             "n_samples": max(1, 300 // n_z),
@@ -1411,11 +1405,11 @@ def _get_lm_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo):
                     "is_seg_dataset": True,
                     "raw_transform": _resize_raw_to_512 if resize else kwargs["raw_transform"],
                     "label_transform2": (
-                        (
-                            partial(_resize_then_em_label_trafo, em_trafo_fn=label_trafo(instances=True)) if resize
-                            else label_trafo()
+                        partial(
+                            _resize_then_em_label_trafo,
+                            em_trafo_fn=label_trafo() if label_trafo is not None else kwargs.get("label_transform2"),
                         )
-                        if label_trafo is not None else kwargs.get("label_transform2")
+                        if resize else (label_trafo() if label_trafo is not None else kwargs.get("label_transform2"))
                     ),
                     "sampler": MinInstanceSampler(min_num_instances=3, exclude_ids=[0]),
                     "n_samples": max(1, (200 // n_z) * len(group_paths) // len(paths)),
@@ -2181,12 +2175,12 @@ def _get_em_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo, _em
             "download": True,
             "ndim": 3,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(
-                    _resize_then_em_label_trafo,
-                    em_trafo_fn=partial(_em_label_trafo, label_trafo=label_trafo(instances=True)),
-                )
-                if label_trafo is not None else kwargs.get("label_transform2")
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=(
+                    partial(_em_label_trafo, label_trafo=label_trafo(instances=True))
+                    if label_trafo is not None else kwargs.get("label_transform2")
+                ),
             ),
             "sampler": MinInstanceSampler(min_num_instances=3, exclude_ids=[0]),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2", "sampler"]},
@@ -2219,14 +2213,14 @@ def _get_em_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo, _em
             "is_seg_dataset": True,
             "ndim": 3,
             "raw_transform": _resize_raw_to_512,
-            "label_transform2": (
-                partial(
-                    _resize_then_em_label_trafo,
-                    em_trafo_fn=partial(
+            "label_transform2": partial(
+                _resize_then_em_label_trafo,
+                em_trafo_fn=(
+                    partial(
                         _em_label_trafo, label_trafo=label_trafo(instances=True, min_size=200), ignore_label=0
-                    ),
-                )
-                if label_trafo is not None else kwargs.get("label_transform2")
+                    )
+                    if label_trafo is not None else kwargs.get("label_transform2")
+                ),
             ),
             "sampler": MinInstanceSampler(min_num_instances=1, exclude_ids=[0]),
             **{k: v for k, v in kwargs.items() if k not in ["raw_transform", "label_transform2", "sampler"]},
@@ -3916,9 +3910,7 @@ def _get_em_mito_datasets(input_path, patch_shape, z_slices, kwargs, label_trafo
                 n_crops = sum(len(paths) for paths in cellmap_groups[split].values())
                 for side, paths in cellmap_groups[split].items():
                     resize = side < 512
-                    em_trafo_fn = mito_label_trafo(
-                        EM_MITO_MIN_SIZE_3D, sampling=(512 / side, 1, 1) if resize else None
-                    )
+                    em_trafo_fn = mito_label_trafo(EM_MITO_MIN_SIZE_3D, sampling=(512 / side, 1, 1) if resize else None)
                     excluded = ["raw_transform", "label_transform2", "sampler"]
                     cellmap_kwargs = {
                         "raw_key": "raw", "label_key": "labels", "patch_shape": (z, side, side), "ndim": 3,
@@ -4705,13 +4697,14 @@ def get_dataloaders(
     z_slices=None,
     dataset_choice="all",
     n_workers=32,
-    with_boundaries=False,
 ):
-    """Get generalist dataloaders for training UniSAM2.
+    """Get generalist dataloaders for training the Hiera-U model.
+
+    The targets are the five channels foreground, three directed distances and boundaries.
 
     Args:
         input_path: Root path to the data.
-        label_trafo: Label transform class (instantiated internally).
+        label_trafo: Label transform class (instantiated internally, with `with_boundaries=True`).
         batch_size: Default batch size (used for 3D groups).
         batch_size_2d: Optional larger batch size for 2D groups.
             Falls back to *batch_size* when not provided.
@@ -4725,7 +4718,6 @@ def get_dataloaders(
             - ``"em_mito"``: Mitochondria EM datasets only (not part of ``"all"``).
             - ``"em_nucleus"``: Nucleus EM datasets only (not part of ``"all"``).
             - ``"all"``: LM, EM and HP datasets (default).
-        with_boundaries: The flag to append the full object-boundary channel to the automatic targets.
     """
     if dataset_choice not in DATASET_CHOICES:
         raise ValueError(f"Invalid dataset_choice: {dataset_choice!r}. Expected one of {DATASET_CHOICES}.")
@@ -4733,8 +4725,7 @@ def get_dataloaders(
     if label_trafo is None:
         from micro_sam.v2.transforms.labels import GeodesicHybridDistanceTransform
         label_trafo = GeodesicHybridDistanceTransform
-    if with_boundaries:
-        label_trafo = partial(label_trafo, with_boundaries=True)
+    label_trafo = partial(label_trafo, with_boundaries=True)
 
     if z_slices is None:
         z_slices = [8]
@@ -4856,8 +4847,8 @@ def get_interactive_dataloaders(
     return train_loader, val_loader
 
 
-def _build_automatic_datasets(input_path, z_slices, dataset_choice, with_boundaries=False):
-    """Build train/val ConcatDatasets for automatic UniSAM2 training.
+def _build_automatic_datasets(input_path, z_slices, dataset_choice):
+    """Build train/val ConcatDatasets for automatic training.
 
     Separated from :func:`get_dataloaders` so that each DDP rank can
     independently construct its own dataset (required by
@@ -4869,9 +4860,7 @@ def _build_automatic_datasets(input_path, z_slices, dataset_choice, with_boundar
     from micro_sam.v2.transforms.labels import GeodesicHybridDistanceTransform
 
     patch_shape = (512, 512)
-    label_trafo = GeodesicHybridDistanceTransform
-    if with_boundaries:
-        label_trafo = partial(label_trafo, with_boundaries=True)
+    label_trafo = partial(GeodesicHybridDistanceTransform, with_boundaries=True)
 
     kwargs = {
         "raw_transform": _identity,
@@ -4967,15 +4956,13 @@ def _build_interactive_datasets(input_path, z_slices, dataset_choice):
     return ConcatDataset(*train_ds), ConcatDataset(*val_ds)
 
 
-def _build_joint_datasets(
-    input_path, z_slices, dataset_choice, distance_type="geodesic", with_boundaries=False, label_trafo_threads=1,
-):
+def _build_joint_datasets(input_path, z_slices, dataset_choice, distance_type="geodesic", label_trafo_threads=1):
     """Build train/val datasets for joint interactive + automatic SAM2 training.
 
-    Labels have ``[instance_ids, fg, d_z, d_y, d_x, boundaries?]`` channels.
+    Labels have ``[instance_ids, fg, d_z, d_y, d_x, boundaries]`` channels.
 
     - Channel 0 (int64): instance IDs -> interactive branch via ``ConvertToSam2VideoBatch``.
-    - Channels 1 onward (float32): foreground + directed distances and optional boundary -> automatic branch via
+    - Channels 1 onward (float32): foreground, directed distances and boundaries -> automatic branch via
       ``DirectedDistanceLoss``.
 
     Unlike building two separate datasets, this shares a single data pipeline so both
@@ -4988,7 +4975,6 @@ def _build_joint_datasets(
         distance_type: Which directed distance target the automatic branch regresses.
             ``"geodesic"`` uses :class:`_JointGeodesicLabelTransform`, ``"directed"`` uses
             :class:`_JointLabelTransform`.
-        with_boundaries: The flag to append the full object-boundary target for the automatic branch.
         label_trafo_threads: Threads per loader worker that process the objects of one patch in parallel
             in the distance transform. Only pays off when the node has more cores than loader workers.
 
@@ -5002,7 +4988,7 @@ def _build_joint_datasets(
     # The boundary target adds a sixth channel after the instance IDs, foreground, and distances.
     label_trafo = partial(
         _JointGeodesicLabelTransform if distance_type == "geodesic" else _JointLabelTransform,
-        with_boundaries=with_boundaries,
+        with_boundaries=True,
         n_threads=label_trafo_threads,
     )
 

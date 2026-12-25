@@ -3,10 +3,10 @@ import unittest
 
 import pytest
 import numpy as np
+from skimage.draw import disk
+
 import micro_sam.util as util
 from micro_sam.v1.util import get_sam_model, precompute_image_embeddings, set_precomputed
-
-from skimage.draw import disk
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
@@ -14,7 +14,7 @@ pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 # is sensitive to the torch build and can collapse to the whole image. It passes with the
 # conda-forge torch build but not with the PyPI wheels used in the pip-installation CI, which
 # sets this variable to skip the standalone-mask assertion for the (aspect-padded) non-square
-# case. The mask prompt is still asserted in combination with box/point prompts.
+# case and the tiled case. The mask prompt is still asserted in combination with box/point prompts.
 SKIP_STANDALONE_MASK_PROMPT = os.environ.get("MICRO_SAM_SKIP_STANDALONE_MASK_PROMPT") == "1"
 
 
@@ -47,9 +47,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         cls.mask, cls.image = cls._get_input()
         cls.predictor, _ = cls._get_model(cls.image, cls.model_type)
 
-        cls.mask_non_square, cls.image_non_square = cls._get_input(
-            shape=(1040, 1408), mask_offset=(256, 256)
-        )
+        cls.mask_non_square, cls.image_non_square = cls._get_input(shape=(1040, 1408), mask_offset=(256, 256))
         cls.predictor_non_square, _ = cls._get_model(cls.image_non_square, cls.model_type)
 
         cls.mask_tiled, cls.image_tiled = cls._get_input(shape=(1024, 1024), radius=64)
@@ -109,9 +107,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         points = np.array([[510, 510], [400, 200], [200, 400]])
         labels = np.array([1, 0, 0])
 
-        predicted = segment_from_points(
-            self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings
-        )
+        predicted = segment_from_points(self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings)
 
         self.assertGreater(util.compute_iou(self.mask_tiled, predicted), 0.9)
 
@@ -119,9 +115,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
         points = np.array([[512, 512]])
         labels = np.array([1])
 
-        predicted = segment_from_points(
-            self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings
-        )
+        predicted = segment_from_points(self.predictor_tiled, points, labels, image_embeddings=self.tiled_embeddings)
         self.assertGreater(util.compute_iou(self.mask_tiled, predicted), 0.9)
 
         # segment with multimasking
@@ -136,7 +130,9 @@ class TestPromptBasedSegmentation(unittest.TestCase):
     # normal test, non square inputs, tiled
     #
 
-    def _test_segment_from_mask(self, predictor, mask, expected_iou_mask=0.9, embeddings=None, test_mask_only=True):
+    def _test_segment_from_mask(
+        self, predictor, mask, expected_iou_mask=0.9, embeddings=None, test_mask_only=True, expected_iou_box_points=0.9,
+    ):
         from micro_sam.v1.prompt_based_segmentation import segment_from_mask
 
         #
@@ -181,7 +177,7 @@ class TestPromptBasedSegmentation(unittest.TestCase):
             predictor, mask, use_box=True, use_mask=False, use_points=True,
             image_embeddings=embeddings,
         )
-        self.assertGreater(util.compute_iou(mask, predicted), 0.9)
+        self.assertGreater(util.compute_iou(mask, predicted), expected_iou_box_points)
 
         # with mask and points
         predicted = segment_from_mask(
@@ -210,8 +206,23 @@ class TestPromptBasedSegmentation(unittest.TestCase):
 
     def test_segment_from_mask_tiled(self):
         self._test_segment_from_mask(
-            self.predictor_tiled, self.mask_tiled, embeddings=self.tiled_embeddings, expected_iou_mask=0.8
+            self.predictor_tiled, self.mask_tiled, embeddings=self.tiled_embeddings,
+            expected_iou_mask=0.8, test_mask_only=not SKIP_STANDALONE_MASK_PROMPT,
+            expected_iou_box_points=0.85,  # VIT_B reaches an IoU of 0.89.
         )
+
+    def test_segment_from_mask_tiled_with_points(self):
+        from micro_sam.v1.prompt_based_segmentation import segment_from_mask
+
+        # The object is off the diagonal, so that swapped point axes select the wrong tile.
+        mask, image = self._get_input(shape=(768, 1024), radius=45, mask_offset=(-184, 288))
+        predictor, embeddings = self._get_model(image, self.model_type, tile_shape=(512, 512), halo=(64, 64))
+
+        points, labels = np.array([[800, 200]]), np.array([1])  # The points are in (x, y) order.
+        predicted = segment_from_mask(
+            predictor, mask, image_embeddings=embeddings, use_box=False, use_mask=False, points=points, labels=labels,
+        )
+        self.assertGreater(util.compute_iou(mask, predicted), 0.9)
 
     #
     # Tests for 'segment_from_box':

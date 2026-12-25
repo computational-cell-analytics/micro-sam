@@ -1,3 +1,4 @@
+# NOTE: This workshop is over and its files are outdated. The links below are not maintained anymore.
 import os
 from glob import glob
 from natsort import natsorted

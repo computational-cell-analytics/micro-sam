@@ -197,9 +197,7 @@ def run_livecell_iterative_prompting(
     predictor = get_sam_model(model_type=model_type, checkpoint_path=checkpoint)
 
     # where the predictions are saved
-    prediction_folder = os.path.join(
-        experiment_folder, "start_with_box" if start_with_box else "start_with_point"
-    )
+    prediction_folder = os.path.join(experiment_folder, "start_with_box" if start_with_box else "start_with_point")
 
     image_paths, gt_paths = _get_livecell_paths(input_folder, "test")
 
@@ -267,7 +265,8 @@ def run_livecell_amg(
 
     instance_segmentation.run_instance_segmentation_grid_search_and_inference(
         amg, grid_search_values, val_image_paths, val_gt_paths, test_image_paths,
-        embedding_folder, prediction_folder, gs_result_folder, verbose_gs=verbose_gs
+        embedding_dir=embedding_folder, prediction_dir=prediction_folder,
+        experiment_folder=experiment_folder, result_dir=gs_result_folder, verbose_gs=verbose_gs
     )
     return prediction_folder
 
@@ -332,7 +331,8 @@ def run_livecell_instance_segmentation_with_decoder(
 
     instance_segmentation.run_instance_segmentation_grid_search_and_inference(
         segmenter, grid_search_values, val_image_paths, val_gt_paths, test_image_paths, embedding_dir=embedding_folder,
-        prediction_dir=prediction_folder, result_dir=gs_result_folder, verbose_gs=verbose_gs
+        prediction_dir=prediction_folder, experiment_folder=experiment_folder, result_dir=gs_result_folder,
+        verbose_gs=verbose_gs
     )
     return prediction_folder
 
@@ -466,9 +466,5 @@ def run_livecell_evaluation() -> None:
             if args.force and os.path.exists(save_path):
                 os.remove(save_path)
 
-            results = evaluation.run_evaluation(
-                gt_paths=gt_paths,
-                prediction_paths=pred_paths,
-                save_path=save_path,
-            )
+            results = evaluation.run_evaluation(gt_paths=gt_paths, prediction_paths=pred_paths, save_path=save_path)
             print(results)

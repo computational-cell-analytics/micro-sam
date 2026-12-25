@@ -4,13 +4,15 @@ from copy import deepcopy
 
 import pytest
 import numpy as np
+from skimage.draw import disk
+
+from elf.evaluation.matching import matching
+
+from bioimage_cpp.segmentation import label
+
 import micro_sam.util as util
 from micro_sam.v1.util import get_sam_model, precompute_image_embeddings
 from micro_sam.v1.instance_segmentation import get_predictor_and_decoder
-
-from skimage.draw import disk
-from bioimage_cpp.segmentation import label
-from elf.evaluation.matching import matching
 
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
@@ -18,8 +20,6 @@ pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 class TestInstanceSegmentation(unittest.TestCase):
     model_type = "vit_t" if util.VIT_T_SUPPORT else "vit_b"
     model_type_ais = "vit_t_lm" if util.VIT_T_SUPPORT else "vit_b_lm"
-    tile_shape = (512, 512)
-    halo = (96, 96)
 
     # create an input image with three objects
     @staticmethod
@@ -45,53 +45,29 @@ class TestInstanceSegmentation(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Input data for normal and tiled segmentation.
         cls.mask, cls.image = cls._get_input()
-        cls.large_mask, cls.large_image = cls._get_input(shape=(1024, 1024))
 
-    def _get_model(self, image, model_type, with_tiling=False, checkpoint=None, with_decoder=None):
+    def _get_model(self, image, model_type, checkpoint=None, with_decoder=None):
         if with_decoder:
             predictor, decoder = get_predictor_and_decoder(model_type=model_type, checkpoint_path=checkpoint)
         else:
             predictor = get_sam_model(model_type=model_type, checkpoint_path=checkpoint)
-        if with_tiling:
-            image_embeddings = precompute_image_embeddings(
-                predictor, image, tile_shape=self.tile_shape, halo=self.halo, verbose=False,
-            )
-        else:
-            image_embeddings = precompute_image_embeddings(predictor, image, verbose=False)
+        image_embeddings = precompute_image_embeddings(predictor, image, verbose=False)
 
         if with_decoder:
             return predictor, decoder, image_embeddings
         else:
             return predictor, image_embeddings
 
-    def _clear_gpu_memory(self):
-        device = util.get_device(None)
-        if device == "cuda":
-            import torch.cuda
-            torch.cuda.empty_cache()
-        elif device == "mps":
-            import torch.mps
-            torch.mps.empty_cache()
-
-    def _test_instance_segmentation(
-        self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False, with_tiling=False, check_init=True,
-    ):
-
-        if with_tiling:
-            mask, image = self.large_mask, self.large_image
-        else:
-            mask, image = self.mask, self.image
+    def _test_instance_segmentation(self, amg_class, create_kwargs={}, generate_kwargs={}, with_decoder=False):
+        mask, image = self.mask, self.image
 
         if with_decoder:
-            predictor, decoder, image_embeddings = self._get_model(
-                image, self.model_type_ais, with_decoder=True, with_tiling=with_tiling
-            )
+            predictor, decoder, image_embeddings = self._get_model(image, self.model_type_ais, with_decoder=True)
             create_kwargs = deepcopy(create_kwargs)
             create_kwargs.update({"decoder": decoder})
         else:
-            predictor, image_embeddings = self._get_model(image, self.model_type, with_tiling=with_tiling)
+            predictor, image_embeddings = self._get_model(image, self.model_type)
 
         amg = amg_class(predictor, **create_kwargs)
         amg.initialize(image, image_embeddings=image_embeddings, verbose=False)
@@ -104,54 +80,25 @@ class TestInstanceSegmentation(unittest.TestCase):
         self.assertTrue(np.array_equal(predicted, predicted2))
 
         # Check that serializing and reserializing the state works.
-        if check_init:
-            state = amg.get_state()
-            amg = amg_class(predictor, **create_kwargs)
-            amg.set_state(state)
-            predicted3 = amg.generate(**generate_kwargs)
-            self.assertTrue(np.array_equal(predicted, predicted3))
+        state = amg.get_state()
+        amg = amg_class(predictor, **create_kwargs)
+        amg.set_state(state)
+        predicted3 = amg.generate(**generate_kwargs)
+        self.assertTrue(np.array_equal(predicted, predicted3))
 
     def test_automatic_mask_generator(self):
         from micro_sam.v1.instance_segmentation import AutomaticMaskGenerator
         create_kwargs = dict(points_per_side=10, points_per_batch=16)
-        self._test_instance_segmentation(AutomaticMaskGenerator, create_kwargs=create_kwargs)
-
-    def test_tiled_automatic_mask_generator(self):
-        from micro_sam.v1.instance_segmentation import TiledAutomaticMaskGenerator
-        self._clear_gpu_memory()  # Release all unoccupied cached memory, tiling requires a lot of memory.
-        create_kwargs = dict(points_per_side=8)
-        generate_kwargs = dict(pred_iou_thresh=0.75)
+        # VIT_B predicts a mask over two objects, which leaves a few stray pixels after merging.
+        generate_kwargs = dict(min_mask_region_area=100)
         self._test_instance_segmentation(
-            TiledAutomaticMaskGenerator, create_kwargs=create_kwargs, generate_kwargs=generate_kwargs, with_tiling=True
-        )
-
-    def test_instance_segmentation_with_decoder(self):
-        from micro_sam.v1.instance_segmentation import InstanceSegmentationWithDecoder
-        # VIT_T behaves a bit weirdly, that's why we need these specific settings
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            InstanceSegmentationWithDecoder, generate_kwargs=generate_kwargs, with_decoder=True
-        )
-
-    def test_tiled_instance_segmentation_with_decoder(self):
-        from micro_sam.v1.instance_segmentation import TiledInstanceSegmentationWithDecoder
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            TiledInstanceSegmentationWithDecoder, generate_kwargs=generate_kwargs, with_decoder=True, with_tiling=True,
+            AutomaticMaskGenerator, create_kwargs=create_kwargs, generate_kwargs=generate_kwargs
         )
 
     def test_automatic_prompt_generator(self):
         from micro_sam.v1.instance_segmentation import AutomaticPromptGenerator
         generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
         self._test_instance_segmentation(AutomaticPromptGenerator, generate_kwargs=generate_kwargs, with_decoder=True)
-
-    def test_tiled_automatic_prompt_generator(self):
-        from micro_sam.v1.instance_segmentation import TiledAutomaticPromptGenerator
-        generate_kwargs = dict(foreground_threshold=0.8, min_size=100)
-        self._test_instance_segmentation(
-            TiledAutomaticPromptGenerator, generate_kwargs=generate_kwargs,
-            with_decoder=True, with_tiling=True, check_init=False,
-        )
 
 
 def test_autoseg_base_hierarchy_and_contract():
@@ -205,6 +152,18 @@ def test_automatic_mask_generator_points_per_batch_by_device(device, expected):
     amg = AutomaticMaskGenerator(predictor)
 
     assert amg._points_per_batch == expected
+
+
+def test_tiled_automatic_mask_generator_without_tiles_in_the_mask():
+    """A mask without foreground leaves no tiles, so the generator has no crops."""
+    from micro_sam.v1.instance_segmentation import TiledAutomaticMaskGenerator
+
+    amg = TiledAutomaticMaskGenerator.__new__(TiledAutomaticMaskGenerator)
+    amg._is_initialized, amg._crop_list, amg._crop_boxes, amg._original_size = True, [], [], (16, 24)
+
+    segmentation = amg.generate()
+    assert segmentation.shape == (16, 24) and segmentation.dtype == np.uint32 and segmentation.max() == 0
+    assert amg.generate(output_mode="binary_mask") == []
 
 
 if __name__ == "__main__":

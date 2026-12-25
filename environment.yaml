@@ -2,10 +2,15 @@ name: sam2
 channels:
     - conda-forge
 dependencies:
-    - bioimage-cpp >=0.7
-    - bioimage-py >=0.2.2
-    - bioimageio.core >=0.11
+    # aiohttp, fsspec and s3fs are optional. They read remote OME-Zarr files.
+    - aiohttp
+    - bioimage-cpp >=0.10.1
+    - bioimage-py >=0.4.0
+    # bioimageio.core 0.12 cannot test or run models with omitted optional inputs or data-dependent output sizes.
+    - bioimageio.core >=0.11,<0.12
+    - clearscale >=0.9,<0.10
     - click
+    - fsspec
     - imagecodecs
     - magicgui
     - napari >=0.7.1,<0.11
@@ -25,13 +30,16 @@ dependencies:
     # To enforce a CPU installation, change to
     # - "pytorch=*=cpu*"
     - pytorch >=2.5
+    - s3fs
     # conda-forge's sam-2 registers as 'SAM-2', not 'sam2' as setup.cfg requires.
     # Install micro_sam with 'pip install --no-deps -e .', otherwise pip adds the PyPI sam2 on top.
     - sam-2 >=1.0.0.20241215
     - segment-anything >=1.0.1
     - tensordict
+    # The lazy loading of whole slide images needs the zarr 3 store of tifffile, which needs zarr >= 3.2.
+    - tifffile >=2026.5.2
     - torchvision
-    - torch_em >=0.10.8
+    - torch_em >=0.11.2
     - tqdm
     - timm
     - transformers >=4.56
@@ -39,7 +47,7 @@ dependencies:
     - trackastra >=0.5.3
     - xarray
     - z5py >=3
-    - zarr >=3
+    - zarr >=3.2
     - pip:
         - git+https://github.com/ChaoningZhang/MobileSAM.git
         - git+https://github.com/wimmerth/anyup

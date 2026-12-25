@@ -148,30 +148,6 @@ class TestPEFTSam2(unittest.TestCase):
         self.assertTrue(all("down_proj" in n or "up_proj" in n or "alpha" in n for n in names))
         self._check_no_frozen_gradients(sam)
 
-    @unittest.skip("Training tests are not run in CI.")
-    def test_get_sam2_train_model_lora(self):
-        from micro_sam.v2.models.peft_sam2 import LoRASurgery
-        from micro_sam.v2.training.util import get_sam2_train_model
-
-        model = get_sam2_train_model(
-            model_type=self.model_type, device="cpu", peft_kwargs={"rank": 2, "peft_module": LoRASurgery},
-        )
-        names = self._trainable_encoder_params(model)
-        self.assertTrue(len(names) > 0)
-        self.assertTrue(all("w_a_linear" in n or "w_b_linear" in n for n in names))
-        self.assertEqual(model.peft_config, {"rank": 2, "peft_module": "LoRASurgery"})
-
-    @unittest.skip("Training tests are not run in CI.")
-    def test_peft_freeze_conflict_guard(self):
-        from micro_sam.v2.models.peft_sam2 import LoRASurgery
-        from micro_sam.v2.training.util import get_sam2_train_model
-
-        with self.assertRaises(ValueError):
-            get_sam2_train_model(
-                model_type=self.model_type, device="cpu", freeze=["image_encoder"],
-                peft_kwargs={"rank": 2, "peft_module": LoRASurgery},
-            )
-
     def _make_lora_checkpoint(self, tmpdir, include_config):
         """Build a LoRA model with random weights and save its checkpoint."""
         from micro_sam.models.peft import serialize_peft_kwargs

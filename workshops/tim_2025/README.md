@@ -1,5 +1,7 @@
 # TIM 2025 Workshop: Segment Anything for Microscopy
 
+> **Note:** This workshop is over and its material is outdated. We do not maintain it anymore, so the links and scripts can stop working.
+
 This document walks you through the preparation for the upcoming TIM 2025 workshop on "Segment Anything for Microscopy".
 
 ## Workshop Overview

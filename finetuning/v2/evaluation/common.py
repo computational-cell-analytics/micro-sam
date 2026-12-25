@@ -2,6 +2,7 @@ import os
 import ast
 import csv
 import json
+import zlib
 import warnings
 from glob import glob
 from pathlib import Path
@@ -15,7 +16,6 @@ import imageio.v3 as imageio
 from sklearn.model_selection import train_test_split
 from skimage.measure import label as connected_components
 
-import torch
 
 from elf.io import open_file
 
@@ -115,6 +115,13 @@ LIVECELL_TRAIN_VAL_OVERLAP = frozenset({
     "SKOV3_Phase_H4_1_00d16h00m_1.tif",
 })
 
+
+# CartoCell ships only two small validation volumes (44 and 51 slices of about 100 x 100 px), so six of its 60 test
+# volumes tune instead, one per culture condition and two of the 10 day cysts, drawn with a fixed seed. They are
+# dropped from the scored test split, which keeps 54 volumes.
+CARTOCELL_TUNING_TEST_VOLUMES = (
+    "10d.1B.23.2.tif", "10d.1B.41.2.tif", "4d.3B.3_2.tif", "4d.5C.3_1.tif", "7d.1.B.10_3.tif", "7d.4C.11_2.tif",
+)
 
 # Test images with a verified copy in the training data (byte-identical, or the same field re-imaged with a
 # normalized cross-correlation above 0.95), dropped from the scored test split. Found by the 2026-09-21 data audit,
@@ -359,15 +366,44 @@ TNBC_MITO_EXCLUDED_TEST_IMAGES = ("R20_72_G01_2913_03.tif", "R20_72_G01_2913_05.
 # The tuning crops are not adjacent in z.
 U2OS_FIBSEM_NUCLEUS_ROOT = "u2os_fibsem_nucleus"
 U2OS_FIBSEM_NUCLEUS_TUNING_CROPS = ("05", "11", "17")
-# Mock 2d slices of the in-domain 3d nucleus sets, see 'parameter_search.py prepare'.
+# Mock 2d slices of the in-domain 3d nucleus sets, see 'preprocess_data_for_evaluation.py --mock_2d'.
 EM_NUCLEUS_MOCK_2D_ROOT = "em_nucleus_mock_2d"
 DATASETS_2D_EM_NUCLEUS_MOCK = [
     f"{name}_2d" for name in ("cellmap_nucleus", "fafb_nuclei", "microns_nuclei", "platynereis_nuclei")
 ]
 DATASETS_2D_EM_NUCLEUS = ["u2os_fibsem_nucleus"] + DATASETS_2D_EM_NUCLEUS_MOCK
 DATASETS_2D_EM = ["astih", "tumor_spheroid"] + DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS
+# Mock 2d slices of the 3d volumes that the mitochondria model and the cells model (neurites) tune on, so that the 2d
+# parameter searches cover these data, see 'preprocess_data_for_evaluation.py --mock_2d'. They are tuning data only:
+# they have no test slices and are in no test list. The sources are the in-domain 3d sets of the searches
+# (`parameter_search.FAMILY_IN_DOMAIN`), without the ones that are not fully annotated in 2d: mitoemv2_mossy is
+# annotated only inside the boutons, and less than 95 % of a section of zebrafinch_j0126, liconn and xpress is
+# labelled. A correct object in a part without labels would count as a false positive there.
+EM_MITO_MOCK_2D_ROOT = "em_mito_mock_2d"
+DATASETS_2D_EM_MITO_MOCK = [
+    f"{name}_2d" for name in (
+        "densecell_mito", "lucchi", "mitoem_human", "mitoem_rat", "mitoemv2_beta", "mitoemv2_jurkat",
+        "mitoemv2_macro", "mitoemv2_podo", "mitoemv2_sperm", "mitoemv2_stem", "asem_mito", "mitonet_kidney",
+        "snemi_mito",
+    )
+]
+EM_NEURITE_MOCK_2D_ROOT = "em_neurite_mock_2d"
+DATASETS_2D_EM_NEURITE_MOCK = [f"{name}_2d" for name in ("cremi", "fafb", "hemibrain")]
+DATASETS_2D_TUNING_ONLY = DATASETS_2D_EM_MITO_MOCK + DATASETS_2D_EM_NEURITE_MOCK
+# The folder of every mock 2d dataset in the data root.
+MOCK_2D_ROOTS = {
+    **{name: EM_NUCLEUS_MOCK_2D_ROOT for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: EM_MITO_MOCK_2D_ROOT for name in DATASETS_2D_EM_MITO_MOCK},
+    **{name: EM_NEURITE_MOCK_2D_ROOT for name in DATASETS_2D_EM_NEURITE_MOCK},
+}
 
-DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM
+DATASETS_2D = DATASETS_2D_LM + DATASETS_HP + DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY
+
+# The smallest object of the 2d ground truth in pixels of the stored image. The labels of many datasets hold stray
+# pixels next to an object, and a crop border leaves pieces of a few pixels of an object. Relabelling makes each of
+# them an object that no method can find (14 % of the fusionx objects, 11 % of the hpa objects). Smaller objects are
+# removed from the ground truth and from the segmentations, see `drop_small_objects`.
+MIN_OBJECT_SIZE_2D = 10
 
 # Ground-truth size floor that drops the crop-severed slivers relabelling promotes to objects. It
 # defines the ground truth, so it is measured, never tuned.
@@ -376,7 +412,7 @@ GT_MIN_SIZE_2D = {
     "deepbacs_label_free": 50, "deepbacs_fluorescence": 50, "dynamicnuclearnet": 50, "tissuenet": 10,
     "u20s": 10, "vicar": 25, "yeaz": 10, "probtem": 25, "tnbc_mito": 25, "elmi_mito": 25, "lewy_mito": 25,
     "perez_mito": 25, "cardiomyocyte_tem_mito": 25, "u2os_fibsem_nucleus": 25,
-    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK},
+    **{name: 25 for name in DATASETS_2D_EM_NUCLEUS_MOCK + DATASETS_2D_EM_MITO_MOCK},
 }
 
 # Light microscopy, 3d, grouped as the 2d datasets. nis3d is the Drosophila pair the loader trains on. Of MorphoNet
@@ -525,8 +561,42 @@ DATASETS_EM_MITO = (
 DATASETS_3D = DATASETS_3D_LM + DATASETS_3D_EM
 
 # The neurite datasets need the dense (multicut) pipeline and are ranked by the CREMI score. The EM cell datasets
-# segment separable objects, so they stay on the sparse (flow) pipeline and mSA ranking.
-DATASETS_DENSE = DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
+# segment separable objects, so they stay on the sparse (flow) pipeline and mSA ranking. The exceptions are
+# platynereis_cells and synapsenet_compartments: their objects fill the volume like neurites, and their labels hold
+# many small objects next to the large ones, which mSA counts like the large ones and the voxel-weighted CREMI score
+# hardly sees.
+DATASETS_DENSE = (
+    DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
+    + ["platynereis_cells", "synapsenet_compartments"]
+)
+# Sparse datasets that are ranked and reported by SA50, the segmentation accuracy at an IoU of 0.5, instead of mSA.
+# The cartocell cells are thin (about 12 x 17 x 17 voxels): shrinking the ground truth by one voxel already scores
+# mSA 0.01, so the higher IoU thresholds of mSA measure the voxel grid, not the segmentation.
+# The result tables hold both columns; this set selects the one that is tuned for and compared.
+DATASETS_SA50 = {"cartocell"}
+# The volumetric datasets that are scored without slivers, in the parameter search and in the test, see
+# `exclude_slivers`. Their volumes are scored on crops of 32 slices, which cut almost every object (99 % of the
+# plantseg_root cells), and a part of the pieces is a sliver of a cell that lies outside the crop: a quarter of the
+# plantseg_root test objects has fewer than 500 voxels, the smallest whole cell of its tuning volumes has 31000.
+# These are the light microscopy volumes, densecell and the EM organelle volumes, i.e. all volumes that are scored
+# per object. In the EM organelle volumes up to 12 % of the objects are such pieces (malecns_nuclei, zheng_ca3_nuclei).
+SLIVER_DATASETS = frozenset(
+    DATASETS_3D_LM + ["densecell"] + DATASETS_3D_EM_MITO + DATASETS_3D_EM_MITO_SUPPLEMENTARY + DATASETS_3D_EM_NUCLEUS
+)
+# An object that a crop face cuts is a sliver if it is smaller than this fraction of the median object of its
+# dataset: the median over the ground-truth objects in all crops of the split, measured by
+# 'preprocess_data_for_evaluation.py --sliver_sizes' and stored in sliver_sizes.json (SLIVER_SIZES). The bound
+# defines the ground truth, so it is measured and never tuned. It is one size per dataset and split, since the
+# median of a single crop is no measure: a plantseg_root crop with a few elongated cells has a median of 450000
+# voxels, and a tenth of that is more than the smallest whole cell.
+SLIVER_FRACTION = 0.1
+# The label that the CREMI score does not score, for every dense dataset, see `cremi_metrics`.
+# Zero marks voxels without annotation: the unlabelled parts of a partially annotated volume (up to half of the
+# liconn and xpress crops, a fifth of the zebrafinch_j0126 and snemi crops), the neuropil and the left-out cells of
+# platynereis_cells, the padding around a volume. The dense segmentation has no background, so its segments in
+# these voxels would count as splits of one large object if zero were scored like a segment. Ignoring zero changes
+# nothing for a volume without it.
+CREMI_IGNORE_LABEL = 0
 
 # Everything outside the main in-domain and OOD panels: supplementary, held-out platform and reserve sets.
 # The submission script skips them unless asked for them.
@@ -559,8 +629,7 @@ VAL_SPLITS.update({
     "dic_hepg2": "val", "bac_mother": "val", "plantseg_ovules": "val", "cshaper": "train", "mouse_embryo": "train",
     "mouse_embryo_membrane": "train", "mucic_mda231": "val", "blastospim": "val", "bbbc010": "val", "bbbc050": "train",
     "wing_disc": None, "embedseg_mouse_skull": None, "embedseg_platy_ish": None, "nis3d": None,
-    "humanneurons": None, "bbbc032": None, "bbbc033": None, "morphonet_patiria": None, "nus_organoids": None,
-    "microns_basil": None, "ionsem": None, "cortex_human_stg": None,
+    "bbbc032": None, "bbbc033": None,
 })
 
 # Volumes whose tuning data is a z-slab of the test volume, as (file name, z-slab), following the loader; the
@@ -573,24 +642,24 @@ LM_VAL_Z_SLABS = {
     "embedseg_platy_ish": {"X02_test.tif": EMBEDSEG_VAL_Z["Platynereis-ISH-Nuclei-CBG"]},
     "nis3d": {"data.tif": NIS3D_VAL_Z},
     "nucverse3d": {NUCVERSE_GLIA_VAL_VOLUME: NUCVERSE_GLIA_VAL_Z},
-    "bbbc032": {"BMP4blastocystC3.tif": slice(0, 20)},
+    "bbbc032": {"BMP4blastocystC3.h5": slice(0, 20)},
     "bbbc033": {"BBBC033.h5": slice(0, 6)},
 }
 
 # EM: None means the tuning data is a different region (EM_ROIS, EM_VOLUME_ROIS) or different files (see
 # _get_3d_em_data_paths) of the same dataset, both disjoint from the blind test region. fib25 has no validation data
-# and is not listed.
+# and is not listed. placenta_nucleus is not listed either: it has no annotated volume apart from its test volumes.
 VAL_SPLITS.update({
     name: None for name in (
         "cremi", "snemi", "axonem", "fafb", "hemibrain", "manc", "malecns", "wafer4", "minnie65",
         "zebrafinch_j0126", "zebrafinch_j0251", "wildenberg", "liconn", "xpress", "nisb", "platynereis_cells",
         "densecell", "synapsenet_compartments", *DATASETS_3D_EM_MITO, *DATASETS_3D_EM_MITO_SUPPLEMENTARY,
-        *DATASETS_3D_EM_NUCLEUS,
+        *(name for name in DATASETS_3D_EM_NUCLEUS if name != "placenta_nucleus"),
     )
 })
 # The 2d EM resolvers return their tuning images for any split other than 'test', and a None split resolves to
 # 'test', so they need 'val' here.
-VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM})
+VAL_SPLITS.update({name: "val" for name in DATASETS_2D_EM + DATASETS_2D_TUNING_ONLY})
 
 # Histopathology tuning splits. The 'val' splits are the loader's validation data, 'train' is used where a
 # dataset has no val split (cpm17, monuseg, glysac); both are disjoint from the scored test split. pannuke
@@ -604,9 +673,8 @@ VAL_SPLITS.update({
 
 # The tuning slab for volumes with no splits, disjoint from the slab the evaluation scores. Indices
 # count from what load_volume keeps, so snemi starts at slice 70, and gonuclear skips its sparse start.
-VAL_Z_RANGE = {
-    "humanneurons": (0, 16),
-}
+# humanneurons has no tuning slab: it is out of domain and its whole volume is scored.
+VAL_Z_RANGE = {}
 
 # The regions of the EM volumes the evaluation scores ('test', blind for training) and the parameter search tunes on
 # ('val', the loader's validation region), as (z, y, x) slices in the cached volume. Datasets whose test and tuning
@@ -621,7 +689,8 @@ EM_ROIS = {
     "liconn": {"test": (slice(576, 640), *LICONN_ROI[1:]), "val": (slice(512, 576), *LICONN_ROI[1:])},
     "xpress": {"test": (slice(308, 328), *XPRESS_CORE[1:]), "val": (slice(288, 308), *XPRESS_CORE[1:])},
     "cremi": {"test": np.s_[:, :, :], "val": np.s_[100:, :, :]},
-    # Volume 9 (test) and volumes 7-8 (val) are read inside the bounding boxes of their labelled cells.
+    # Volume 9 (test) is read inside the bounding box of its labelled cells. The tuning volumes 7-8 have their
+    # own boxes, see PLATYNEREIS_CELLS_VAL_ROIS.
     "platynereis_cells": {"test": np.s_[10:110, 128:1152, 128:1152], "val": np.s_[:, :, :]},
     "densecell": {"test": np.s_[:, :, :], "val": np.s_[35:, :, :]},
     # The CEM-Mito-Benchmark volumes are annotated throughout (salivary_gland from z 76). The tuning slab is the
@@ -680,6 +749,13 @@ def asem_crop_name(volume_id):
 
 # The test and tuning regions of datasets with several volumes, per volume file name. The tuning slab is the start of
 # the annotated stack of each volume, about a fifth of it, and the rest is scored.
+# The bounding boxes of the non-zero labels of the platynereis_cells tuning volumes (at scale s1). The rest of a
+# volume is an unlabelled halo: it shows cells, but its labels are zero.
+PLATYNEREIS_CELLS_VAL_ROIS = {
+    "train_data_membrane_07.n5": np.s_[15:115, 36:564, 50:567],
+    "train_data_membrane_08.n5": np.s_[15:115, 64:564, 64:581],
+}
+
 EM_VOLUME_ROIS = {
     "asem_mito": {
         asem_crop_name("61"): {"test": np.s_[140:, :, :], "val": np.s_[:140, :, :]},
@@ -730,9 +806,14 @@ def em_roi(dataset_name: str, label_path: str, split: str):
             return tuple(slice(a, b) for a, b in json.load(f)["roi"])
     if dataset_name == "synapseweb":
         region = os.path.basename(label_path).replace("synapseweb_hippocampus_", "").replace(".h5", "")
-        return SYNAPSEWEB_CORE_ROIS[region]
+        # The boxes are in pixels of the original volumes; the shrunk copy stores its factor.
+        factor = int(open_file(label_path, mode="r").attrs.get("xy_factor", 1))
+        z, y, x = SYNAPSEWEB_CORE_ROIS[region]
+        return np.s_[z, y.start // factor:y.stop // factor, x.start // factor:x.stop // factor]
     if dataset_name in EM_VOLUME_ROIS:
         return EM_VOLUME_ROIS[dataset_name][os.path.basename(label_path)][split]
+    if dataset_name == "platynereis_cells" and split == "val":
+        return PLATYNEREIS_CELLS_VAL_ROIS[os.path.basename(label_path)]
     if dataset_name == "platynereis_nuclei":
         # The annotated box of the volume (its valid ROI), as in training; the halo around it is unlabeled.
         sample_id = int(os.path.basename(label_path).replace("train_data_nuclei_", "").replace(".h5", ""))
@@ -1320,9 +1401,16 @@ def _get_2d_data_paths(
         ]
         return sorted(tiles), sorted(tiles), "raw", "labels"
 
-    if dataset_name in DATASETS_2D_EM_NUCLEUS_MOCK:
+    if dataset_name in MOCK_2D_ROOTS:
+        if split == "test" and dataset_name in DATASETS_2D_TUNING_ONLY:
+            raise ValueError(f"'{dataset_name}' has tuning data only, see DATASETS_2D_TUNING_ONLY.")
         prefix = "test" if split == "test" else "val"
-        paths = sorted(glob(os.path.join(p, EM_NUCLEUS_MOCK_2D_ROOT, dataset_name, f"{prefix}_*.h5")))
+        paths = sorted(glob(os.path.join(p, MOCK_2D_ROOTS[dataset_name], dataset_name, f"{prefix}_*.h5")))
+        if not paths:
+            raise RuntimeError(
+                f"'{dataset_name}' has no slices. Write them with 'python preprocess_data_for_evaluation.py "
+                f"--mock_2d -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     if dataset_name == "u2os_fibsem_nucleus":
@@ -1907,8 +1995,12 @@ def _get_3d_lm_data_paths(
         return sorted(paths), sorted(paths), "raw", "labels"
 
     if dataset_name == "cartocell":
-        folder = CARTOCELL_TEST_FOLDER if split == "test" else CARTOCELL_VAL_FOLDER
-        img = sorted(glob(os.path.join(p, "cartocell", "CartoCell", folder, "x", "*.tif")))
+        test = sorted(glob(os.path.join(p, "cartocell", "CartoCell", CARTOCELL_TEST_FOLDER, "x", "*.tif")))
+        moved = [path for path in test if os.path.basename(path) in CARTOCELL_TUNING_TEST_VOLUMES]
+        if split == "test":
+            img = [path for path in test if path not in moved]
+        else:
+            img = sorted(glob(os.path.join(p, "cartocell", "CartoCell", CARTOCELL_VAL_FOLDER, "x", "*.tif"))) + moved
         gt = [path.replace(os.sep + "x" + os.sep, os.sep + "y" + os.sep) for path in img]
         return img, gt, None, None
 
@@ -2072,8 +2164,14 @@ def _get_3d_lm_data_paths(
 
     if dataset_name == "bbbc032":
         # Out of domain: single sparsely-instanced volume (56 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
-        img, gt = lm.bbbc032.get_bbbc032_paths(path=os.path.join(p, "bbbc032"), channel=3, download=download)
-        return img, gt, None, None
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        path = downscaled_path(dataset_name, original_data_paths(dataset_name, p, download)[0][0])
+        if not os.path.exists(path):
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {path}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
+        return [path], [path], "raw", "labels"
 
     if dataset_name == "bbbc033":
         # Out of domain: single densely-instanced volume (15 nuclei), tuning uses a z-slab, see LM_VAL_Z_SLABS.
@@ -2215,8 +2313,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels/compartments"
 
     if dataset_name == "lucchi":
-        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS);
-        # 'load_volume' turns the binary labels into instances.
+        # Mitochondria. The test volume is scored, the training volume tunes on its validation slab (EM_ROIS).
+        # Binary labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         path = em.lucchi.get_lucchi_paths(
             path=os.path.join(p, "lucchi"), split="train" if is_val else "test", download=download,
         )
@@ -2279,8 +2377,8 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "human_liver_em":
-        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255), which
-        # 'load_volume' turns into instances.
+        # The cached human liver boxes: three are scored, a separate one tunes. Semantic labels (0 / 255):
+        # 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = [
             em.human_liver_em.get_human_liver_em_data(os.path.join(p, "human_liver_em_boxes"), bbox, download=download)
             for bbox in HUMAN_LIVER_EM_BOXES["val" if is_val else "test"]
@@ -2303,8 +2401,8 @@ def _get_3d_em_data_paths(
         return [os.path.join(root, "microns1_im.h5")], [os.path.join(root, "microns1_mito.h5")], "main", "main"
 
     if dataset_name == "macrophage_a431_mito":
-        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels, which 'load_volume'
-        # turns into instances.
+        # The fib_control block, scored and tuned in the regions of EM_ROIS. Semantic labels: 'load_volume' reads
+        # their instances, see NECK_WATERSHED_DATASETS.
         path = os.path.join(p, MACROPHAGE_A431_MITO_PATH)
         return [path], [path], "raw", "labels/mitochondria"
 
@@ -2386,7 +2484,7 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "placenta_nucleus":
-        # Both volumes are scored and also tune: the dataset has no other annotated volume.
+        # Both volumes are scored. The dataset has no other annotated volume, so it has no tuning data.
         paths = sorted(glob(os.path.join(p, PLACENTA_NUCLEUS_ROOT, "placenta*.h5")))
         return paths, paths, "raw", "labels/nuclei"
 
@@ -2416,7 +2514,7 @@ def _get_3d_em_data_paths(
 
     if dataset_name == "asem_mito":
         # The ASEM evaluation crops (64 and the 61 hold-out block), scored and tuned in the regions of
-        # EM_VOLUME_ROIS. Semantic labels, which 'load_volume' turns into instances.
+        # EM_VOLUME_ROIS. Semantic labels: 'load_volume' reads their instances, see NECK_WATERSHED_DATASETS.
         paths = datasets.asem.get_asem_paths(
             os.path.join(p, "asem"), list(ASEM_MITO_EVAL_VOLUMES), download=download, organelles="mito",
             bounding_boxes={volume: ASEM_MITO_BOXES[volume] for volume in ASEM_MITO_EVAL_VOLUMES},
@@ -2444,7 +2542,14 @@ def _get_3d_em_data_paths(
         return paths, paths, "raw", "labels"
 
     if dataset_name == "synapseweb":
-        paths = sorted(glob(os.path.join(p, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        # The evaluation reads the copy that is shrunk in y and x, see DOWNSCALED_DATASETS.
+        paths = [downscaled_path(dataset_name, path) for path in original_data_paths(dataset_name, p)[0]]
+        missing = [path for path in paths if not os.path.exists(path)]
+        if missing:
+            raise RuntimeError(
+                f"'{dataset_name}' has no shrunk copy at {missing}. Write it with "
+                f"'python preprocess_data_for_evaluation.py --downscale -d {dataset_name}'."
+            )
         return paths, paths, "raw", "labels"
 
     raise ValueError(f"Unknown 3D EM dataset: {dataset_name!r}")
@@ -2525,22 +2630,27 @@ def load_volume(
     z_range: Optional[Tuple[int, int]] = None,
     split: str = "test",
     crop_start: Optional[Tuple[int, ...]] = None,
+    trim_z: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Load a 3D volume, apply dataset-specific preprocessing, and center-crop.
 
     valid_roi is a boolean mask that is True where the data is annotated. It is None except for the datasets
-    that are annotated only in part (platynereis_cells, synapseweb, plantseg_root, plantseg_ovules, kasthuri,
-    mouse_embryo_membrane) and for donglai_wei_mito, whose blank raw strips are excluded.
+    that are annotated only in part (platynereis_cells, synapsenet_compartments, synapseweb, plantseg_root,
+    plantseg_ovules, kasthuri, mouse_embryo_membrane) and for donglai_wei_mito, whose blank raw strips are excluded.
 
     'split' selects the test or the tuning region of the EM volumes, see EM_ROIS. 'z_range' restricts the
     volume to a z-slab before the center crop, which is how a dataset without splits holds tuning data out
     of the evaluated slab. See VAL_Z_RANGE. 'crop_start' places the crop at these stored array coordinates
-    instead of the center. See EVAL_CROPS.
+    instead of the center. See EVAL_CROPS. Without 'trim_z' the window keeps its slices without labels, so that
+    its z axis maps to the stored volume (preprocess_data_for_evaluation.py).
     """
     # Only the scored region is read: the dataset roi, the z-slab and the center crop are composed into one
     # window first, so the multi-gigavoxel connectome volumes are never loaded whole.
     raw_source = load_image(raw_path) if raw_key is None else open_file(raw_path, mode="r")[raw_key]
     label_source = load_image(label_path) if label_key is None else open_file(label_path, mode="r")[label_key]
+    if dataset_name in NECK_WATERSHED_DATASETS:
+        # The instances of the semantic labels. They exist only in the region of the split.
+        label_source = instance_label_source(dataset_name, label_path, split, label_source.shape)
     roi = em_roi(dataset_name, label_path, split)
     if crop_start is None:
         window = _read_window(label_source.shape, roi, z_range, crop_shape)
@@ -2558,12 +2668,20 @@ def load_volume(
 
     valid_roi = None
     if dataset_name == "platynereis_cells":
-        # The neuropil is not resolved into cells and carries the ignore label; it is excluded from scoring.
-        ignore = labels == datasets.electron_microscopy.platynereis.CELL_IGNORE_LABEL
+        # The neuropil is not resolved into cells and carries the ignore label. Zero is unlabelled as well: the
+        # cells are labelled without a background, so zero marks cells that were left out (it occurs only in the
+        # tuning volumes; the test region has no zero label). Both are excluded from scoring: the segmentation is
+        # cleared there, and the CREMI score ignores label zero (CREMI_IGNORE_LABEL).
+        ignore = (labels == datasets.electron_microscopy.platynereis.CELL_IGNORE_LABEL) | (labels == 0)
         valid_roi = ~ignore
         labels[ignore] = 0
     elif dataset_name == "synapseweb":
-        # Annotation covers only part of the core, so the unlabelled voxels are excluded from scoring.
+        # Annotation covers only part of the core, so the unlabelled voxels are excluded from scoring: the
+        # segmentation is cleared there, and the CREMI score ignores label zero (CREMI_IGNORE_LABEL).
+        valid_roi = labels != 0
+    elif dataset_name == "synapsenet_compartments":
+        # The compartments are labelled without a background: zero marks the parts of the tomogram that were not
+        # annotated. They are excluded from scoring, also by the CREMI score (CREMI_IGNORE_LABEL).
         valid_roi = labels != 0
     elif dataset_name == "plantseg_root":
         # Label 1 is the background, label 0 the unannotated deeper tissue.
@@ -2601,7 +2719,7 @@ def load_volume(
 
     # Restrict to the annotated z-range. Interior empty slices stay, or the volume is not contiguous.
     annotated = np.any(labels != 0, axis=tuple(range(1, labels.ndim)))
-    if annotated.any():
+    if trim_z and annotated.any():
         z_start = int(np.argmax(annotated))
         z_stop = len(annotated) - int(np.argmax(annotated[::-1]))
         raw, labels = raw[z_start:z_stop], labels[z_start:z_stop]
@@ -2613,10 +2731,6 @@ def load_volume(
 
     assert raw.shape == labels.shape, f"Shape mismatch: raw {raw.shape} vs labels {labels.shape}"
     return raw.astype("float32"), labels.astype("uint32"), valid_roi
-
-
-UNISAM2_ROOT = "/mnt/vast-nhr/projects/cidas/cca/models/micro_sam2/automatic/v1"
-UNISAM2_CHECKPOINT = os.path.join(UNISAM2_ROOT, "checkpoints", "unisam2-both", "best.pt")
 
 
 def get_joint_checkpoint(model_type: str, checkpoint: str = "best") -> str:
@@ -2655,17 +2769,6 @@ def registered_model_types(family: str) -> List[str]:
     return [model_type for model_type in MODEL_TYPES if has_registered_decoder(f"{model_type}_{family}")]
 
 
-def _save_atomic(obj, path: str) -> None:
-    """Save to a process-unique temporary file first, so concurrent jobs never read a partial file."""
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    torch.save(obj, tmp_path)
-    os.replace(tmp_path, path)
-
-
-def _strip_ddp_prefix(state_dict):
-    return {(k[len("module."):] if k.startswith("module.") else k): v for k, v in state_dict.items()}
-
-
 def checkpoint_checksum(path: str) -> str:
     """Return the xxh128 checksum of a checkpoint without loading it into memory."""
     checksum = xxhash.xxh128()
@@ -2692,10 +2795,10 @@ def export_joint_checkpoint(
 ) -> Tuple[str, str]:
     """Split a joint checkpoint into an interactive and an automatic weight file.
 
-    The joint trainer bundles the SAM2 weights ('model_state'), the UniSAM2 decoder weights
-    ('decoder_state', 'unetr_state' before v6) and pickled trainer state in a single file. That file cannot be loaded by
+    The joint trainer bundles the SAM2 weights ('model_state'), the Hiera-U decoder
+    ('decoder_state', with its config) and pickled trainer state in a single file. That file cannot be loaded by
     `sam2.build_sam`, which reads `torch.load(...)['model']` with `weights_only=True`. Both
-    exported files are plain tensor dicts, mirroring `scripts/model_export/export_sam2_cells_model.py`.
+    exported files hold no trainer state, mirroring `scripts/model_export/export_sam2_cells_model.py`.
 
     The checksum in the name records which checkpoint an export came from, so an export is reused
     only for that content. Every training version has a 'best' checkpoint, so a plain
@@ -2709,9 +2812,8 @@ def export_joint_checkpoint(
         source_checksum: A previously computed checksum, to avoid reading the checkpoint twice.
 
     Returns:
-        The paths to the interactive (SAM2) and the automatic (UniSAM2 decoder) weight files.
+        The paths to the interactive (SAM2) and the automatic (Hiera-U decoder) weight files.
     """
-    from micro_sam.v2.models.util import joint_unetr_state
     export_root = export_root or _joint_export_root()
     checkpoint_path = get_joint_checkpoint(model_type, checkpoint)
     source_checksum = source_checksum or checkpoint_checksum(checkpoint_path)
@@ -2721,13 +2823,9 @@ def export_joint_checkpoint(
     if os.path.exists(interactive_path) and os.path.exists(decoder_path):
         return interactive_path, decoder_path
 
-    state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if "model_state" not in state or not ("decoder_state" in state or "unetr_state" in state):
-        raise RuntimeError(f"'{checkpoint_path}' is not a joint checkpoint.")
+    from micro_sam.v2.training import split_joint_checkpoint
 
-    os.makedirs(export_root, exist_ok=True)
-    _save_atomic({"model": _strip_ddp_prefix(state["model_state"]), "model_type": model_type}, interactive_path)
-    _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
+    split_joint_checkpoint(checkpoint_path, interactive_path, decoder_path, model_type)
     print(f"Exported '{checkpoint_path}' to '{interactive_path}' and '{decoder_path}'.")
     return interactive_path, decoder_path
 
@@ -2782,6 +2880,50 @@ DATASET_SPACING: dict = {
     "synapsenet_compartments": (1, 1, 1),  # electron tomography, isotropic
     "nisb": (2.2, 1, 1),  # synthetic: 20 nm sections, 9 nm pixels
 }
+
+
+# The inference scales of micro-sam2 that are compared per dataset on its tuning crops (user, 2026-12-16), like the
+# inference scale of MitoNet and NucleoNet ('tune_empanada_scale' of evaluate_automatic_baselines.py): a volume is
+# resized in y and x by the scale, segmented, and the segmentation is resized back to the grid of the volume, where
+# it is scored. The mitochondria of the out-of-domain volumes are up to several times smaller or larger in pixels
+# than the ones of the training data, and the decoder then finds no foreground for most of them. Scale 1 stays
+# unless another scale gains more than INFERENCE_SCALE_MIN_GAIN in the mean score of the tuning crops, the rule of
+# the baselines (EMPANADA_MIN_GAIN). See `parameter_search.tune_inference_scale`.
+INFERENCE_SCALES = (0.5, 1.0, 2.0)
+INFERENCE_SCALE_MIN_GAIN = 0.02
+
+
+def resize_to_scale(volume, inference_scale):
+    """Resize a volume (Z, Y, X) in y and x by an inference scale, with linear interpolation. The z axis stays."""
+    from scipy import ndimage
+
+    if volume.ndim != 3:
+        raise ValueError(f"The inference scale is for volumes (Z, Y, X) without channels, got shape {volume.shape}.")
+    return ndimage.zoom(volume, (1, inference_scale, inference_scale), order=1)
+
+
+def resize_segmentation_back(seg, shape):
+    """Resize the segmentation of a resized volume back to the y and x shape of the volume (nearest neighbor)."""
+    index = [
+        np.minimum(((np.arange(n) + 0.5) * m / n).astype(int), m - 1) for n, m in zip(shape[1:], seg.shape[1:])
+    ]
+    return np.ascontiguousarray(seg[:, index[0]][:, :, index[1]])
+
+
+def scaled_spacing(spacing, inference_scale):
+    """The voxel spacing (z, y, x) of a volume that was resized in y and x by an inference scale.
+
+    The spacing is given in units of the pixel size in y and x, so the z spacing grows by the scale.
+    """
+    if inference_scale == 1:
+        return spacing
+    return ((spacing[0] if spacing else 1.0) * inference_scale, 1, 1)
+
+
+def read_inference_scale(path):
+    """The inference scale that `parameter_search.tune_inference_scale` stored for a dataset."""
+    with open(path) as f:
+        return float(json.load(f)["inference_scale"])
 
 
 # The parameters `AutomaticPromptGenerator.generate` accepts, so a run can be described by one dict.
@@ -2888,26 +3030,71 @@ def _alias_micro_sam2_modules():
     setattr(transforms, "raw", transforms_raw)
 
 
-def load_unisam2_model(checkpoint_path, device, encoder="hvit_t", encoder_model_type=None):
-    """Load a UniSAM2 model for automatic segmentation.
-
-    Handles the standalone UniSAM2 checkpoints ('model_state'), the joint checkpoints
-    ('decoder_state' next to 'model_state', 'unetr_state' before v6) and exported decoder weights.
+def load_segmentation_decoder(checkpoint_path, device, model_type="hvit_t"):
+    """Load the Hiera-U segmentation decoder of a checkpoint.
 
     Args:
-        checkpoint_path: The filepath to the checkpoint.
+        checkpoint_path: The filepath of the decoder checkpoint, with the entries 'decoder_state', 'decoder_config'
+            and 'encoder_model_type' (see `micro_sam.v2.training.decoder_training.DecoderTrainer`).
+            A training checkpoint also holds the datasets of the training, so pass a staged copy
+            (`finetuning/v2/decoders/evaluate_decoder.stage_checkpoint`) to load it fast.
         device: The torch device.
-        encoder: The SAM2 backbone the decoder was trained on, e.g. 'hvit_b', or a prebuilt encoder
-            module to reuse.
-        encoder_model_type: The SAM2 backbone, when 'encoder' is a prebuilt module rather than a
-            name. Sets 'model.model_type', which the postprocessing defaults are looked up by.
+        model_type: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'.
+            Its backbone must be the backbone of the decoder.
 
     Returns:
-        The UniSAM2 model in eval mode.
+        The decoder in eval mode. Its 'encoder_model_type' names the SAM2 model that it was trained with.
     """
-    from micro_sam.v2.instance_segmentation import get_unisam2_model
-    _alias_micro_sam2_modules()
-    return get_unisam2_model(checkpoint_path, device=device, encoder=encoder, encoder_model_type=encoder_model_type)
+    from micro_sam.v2.instance_segmentation import get_decoder
+
+    with warnings.catch_warnings():
+        # The evaluation names the model by its backbone, so the name differs from the name in the checkpoint.
+        warnings.filterwarnings("ignore", message="Using .* with a decoder trained for", category=UserWarning)
+        return get_decoder(model_type, checkpoint=checkpoint_path, device=device)
+
+
+def load_ais_model(checkpoint_path, device, encoder=None, devices=None, interactive_checkpoint_path=None):
+    """Load the model for automatic instance segmentation (AIS) with the Hiera-U decoder of a checkpoint.
+
+    The decoder runs on the features of the SAM2 image encoder that it was trained with. The joint and the automatic
+    training also train this encoder, so it comes from `interactive_checkpoint_path`, or from `checkpoint_path` if
+    this file holds it. The training of the decoder alone keeps the encoder, so it comes from the model registry
+    ('encoder_model_type' in the checkpoint).
+
+    Args:
+        checkpoint_path: The filepath of the decoder checkpoint, see `load_segmentation_decoder`.
+        device: The torch device.
+        encoder: The model that selects the default parameters, e.g. 'hvit_t' or 'hvit_s_em_mito'. By default the
+            model that the decoder was trained with.
+        devices: The devices inference spreads over. By default the device of the model.
+        interactive_checkpoint_path: The interactive half of a joint checkpoint, see `export_joint_checkpoint`.
+
+    Returns:
+        The segmenter (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`) with the SAM2 model
+        and the decoder. `predict_ais` runs it. Its attribute 'model_type' is `encoder`.
+    """
+    from micro_sam.v2.util import get_sam2_model
+    from micro_sam.v2.instance_segmentation import InstanceSegmentationWithDecoder
+
+    if encoder is None or interactive_checkpoint_path is None:
+        # Read the checkpoint once for the name of its model and for whether it also holds the image encoder.
+        from micro_sam.v2.training import load_training_checkpoint
+
+        state = load_training_checkpoint(checkpoint_path)
+        if encoder is None:
+            encoder = state["encoder_model_type"]
+        model_state = state.get("model_state", {})
+        if interactive_checkpoint_path is None and any(
+            key.startswith(("image_encoder.", "encoder.inner.")) for key in model_state
+        ):
+            interactive_checkpoint_path = checkpoint_path
+        del state, model_state
+    decoder = load_segmentation_decoder(checkpoint_path, device, model_type=encoder)
+    model = get_sam2_model(decoder.encoder_model_type, device=device, checkpoint_path=interactive_checkpoint_path)
+    kwargs = {} if devices is None else {"inference_device": devices}
+    segmenter = InstanceSegmentationWithDecoder(decoder, model, device=device, **kwargs)
+    segmenter.model_type = encoder
+    return segmenter
 
 
 def build_apg_segmenter(
@@ -2948,14 +3135,12 @@ def build_apg_segmenter(
         interactive_path, exported_decoder = export_joint_checkpoint(
             model_type[:6], joint_checkpoint, source_checksum=joint_checksum, **export_kwargs
         )
+    # The model keeps its full name, so that the library normalizes the input with the percentiles of its family.
     model = get_sam2_model(
-        model_type=model_type[:6], device=device, checkpoint_path=interactive_path,
+        model_type=model_type, device=device, checkpoint_path=interactive_path,
         **({"input_type": "videos"} if ndim == 3 else {}),
     )
-    decoder = load_unisam2_model(
-        decoder_path or exported_decoder, device, encoder=model.image_encoder, encoder_model_type=model_type[:6],
-    )
-    decoder.model_type = model_type
+    decoder = load_segmentation_decoder(decoder_path or exported_decoder, device, model_type=model_type)
     return get_instance_segmentation_generator(
         model=model, decoder=decoder, segmentation_mode="apg", device=device, ndim=ndim,
         inference_device=devices,
@@ -3006,7 +3191,7 @@ def build_model(
         devices: The devices inference spreads over. All visible GPUs by default.
 
     Returns:
-        The UniSAM2 decoder for 'ais', or the prompt generator for 'apg'.
+        The segmenter for 'ais' (see `load_ais_model`), or the prompt generator for 'apg'.
     """
     if mode == "apg":
         return build_apg_segmenter(
@@ -3015,167 +3200,180 @@ def build_model(
             devices=devices,
         )
 
-    decoder_path = checkpoint_path or export_joint_checkpoint(
+    if checkpoint_path is not None:
+        return load_ais_model(checkpoint_path, device, encoder=model_type, devices=devices)
+    interactive_path, decoder_path = export_joint_checkpoint(
         model_type[:6], joint_checkpoint, source_checksum=joint_checksum
-    )[1]
-    decoder = load_unisam2_model(decoder_path, device, encoder=model_type[:6])
-    decoder.model_type = model_type
-    return decoder
+    )
+    return load_ais_model(
+        decoder_path, device, encoder=model_type, devices=devices, interactive_checkpoint_path=interactive_path,
+    )
 
 
-def build_ais_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", ndim=2, cache_dir=None):
-    """Build the AIS (UniSAM2) model from a specific joint-trainer checkpoint file, by explicit path.
+def _split_to_cache(joint_checkpoint_path, model_type, cache_dir=None):
+    """Split a joint checkpoint into its two weight files in a cache folder.
 
-    Unlike `build_model`, which resolves a checkpoint through `_joint_checkpoint_root()` /
-    `_joint_export_root()` and the `joint_sam2_{model_type}_multi_gpu` naming convention, this loads
-    `joint_checkpoint_path` directly - handy for a one-off checkpoint that lives outside that
-    directory layout (e.g. a checkpoint from an ad hoc experiment).
+    The size and the time of the checkpoint are part of the file names, so a newer 'latest.pt' is split again.
+    """
+    cache_dir = "/tmp/micro_sam2_checkpoint_cache" if cache_dir is None else cache_dir
+    stat = os.stat(joint_checkpoint_path)
+    key = xxhash.xxh64(f"{joint_checkpoint_path}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()
+    interactive_path = os.path.join(cache_dir, f"{model_type}_{key}_interactive.pt")
+    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
+    if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
+        from micro_sam.v2.training import split_joint_checkpoint
+
+        split_joint_checkpoint(joint_checkpoint_path, interactive_path, decoder_path, model_type)
+    return interactive_path, decoder_path
+
+
+def build_ais_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", cache_dir=None):
+    """Build the AIS model from a joint checkpoint, by explicit path.
+
+    Unlike `build_model`, which finds a checkpoint through `_joint_checkpoint_root()` and the
+    `joint_sam2_{model_type}_multi_gpu` naming convention, this loads `joint_checkpoint_path` directly.
 
     Args:
-        joint_checkpoint_path: Absolute path to a joint checkpoint (has 'model_state' and 'decoder_state').
+        joint_checkpoint_path: The path to a joint checkpoint with a Hiera-U decoder.
         model_type: The SAM2 backbone, e.g. 'hvit_t'.
         device: The torch device.
-        ndim: The number of spatial dimensions, 2 or 3.
-        cache_dir: Where to write the extracted decoder-only file. Defaults to a shared tmp dir.
+        cache_dir: Where to write the split weight files. Defaults to a shared tmp dir.
 
     Returns:
-        The UniSAM2 decoder in eval mode, loaded from exactly this checkpoint.
+        The segmenter, see `load_ais_model`.
     """
-    from micro_sam.v2.models.util import joint_unetr_state
-    if cache_dir is None:
-        cache_dir = "/tmp/micro_sam2_checkpoint_cache"
-    os.makedirs(cache_dir, exist_ok=True)
-
-    key = xxhash.xxh64(joint_checkpoint_path.encode()).hexdigest()
-    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
-
-    if not os.path.exists(decoder_path):
-        state = torch.load(joint_checkpoint_path, map_location="cpu", weights_only=False)
-        _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
-
-    return build_model(mode="ais", model_type=model_type, device=device, ndim=ndim, checkpoint_path=decoder_path)
+    interactive_path, decoder_path = _split_to_cache(joint_checkpoint_path, model_type, cache_dir)
+    return load_ais_model(decoder_path, device, encoder=model_type, interactive_checkpoint_path=interactive_path)
 
 
 def build_apg_model_from_checkpoint(joint_checkpoint_path, model_type="hvit_t", device="cuda", ndim=2, cache_dir=None):
-    """Build the APG (prompt generator) from a specific joint-trainer checkpoint file, by explicit path.
+    """Build the APG (prompt generator) from a joint checkpoint, by explicit path.
 
-    Mirrors `build_apg_segmenter`, but loads both halves (interactive model_state and decoder
-    unetr_state) directly from `joint_checkpoint_path` instead of through `_joint_checkpoint_root()` /
-    `_joint_export_root()` and the `joint_sam2_{model_type}_multi_gpu` naming convention - handy for a
-    one-off checkpoint that lives outside that directory layout.
+    The counterpart of `build_ais_model_from_checkpoint` for `build_apg_segmenter`.
 
     Args:
-        joint_checkpoint_path: Absolute path to a joint checkpoint (has 'model_state' and 'decoder_state').
+        joint_checkpoint_path: The path to a joint checkpoint with a Hiera-U decoder.
         model_type: The SAM2 backbone, e.g. 'hvit_t'.
         device: The torch device.
         ndim: The number of spatial dimensions, 2 or 3.
-        cache_dir: Where to write the extracted interactive/decoder files. Defaults to a shared tmp dir.
+        cache_dir: Where to write the split weight files. Defaults to a shared tmp dir.
 
     Returns:
-        The automatic prompt generator, built through the same library factory `build_apg_segmenter` uses.
+        The automatic prompt generator.
     """
-    from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.models.util import joint_unetr_state
-    from micro_sam.v2.instance_segmentation import get_instance_segmentation_generator
-
-    if cache_dir is None:
-        cache_dir = "/tmp/micro_sam2_checkpoint_cache"
-    os.makedirs(cache_dir, exist_ok=True)
-
-    key = xxhash.xxh64(joint_checkpoint_path.encode()).hexdigest()
-    interactive_path = os.path.join(cache_dir, f"{model_type}_{key}_interactive.pt")
-    decoder_path = os.path.join(cache_dir, f"{model_type}_{key}_decoder.pt")
-
-    if not (os.path.exists(interactive_path) and os.path.exists(decoder_path)):
-        state = torch.load(joint_checkpoint_path, map_location="cpu", weights_only=False)
-        _save_atomic({"model": _strip_ddp_prefix(state["model_state"]), "model_type": model_type}, interactive_path)
-        _save_atomic(_strip_ddp_prefix(joint_unetr_state(state)), decoder_path)
-
-    model = get_sam2_model(
-        model_type=model_type, device=device, checkpoint_path=interactive_path,
-        **({"input_type": "videos"} if ndim == 3 else {}),
-    )
-    decoder = load_unisam2_model(decoder_path, device, encoder=model.image_encoder, encoder_model_type=model_type)
-    return get_instance_segmentation_generator(
-        model=model, decoder=decoder, segmentation_mode="apg", device=device, ndim=ndim,
+    interactive_path, decoder_path = _split_to_cache(joint_checkpoint_path, model_type, cache_dir)
+    return build_apg_segmenter(
+        model_type, ndim, device, decoder_path=decoder_path, interactive_checkpoint_path=interactive_path,
     )
 
 
-def predict_unisam2(model, raw, ndim, device, normalization=None, devices=None):
-    from micro_sam.v2.instance_segmentation import get_unisam2_segmentation_generator
+# The tiles and halos of the AIS inference for large images and for volumes. A 3d block sees 4 + 2 * 2 = 8 slices.
+AIS_TILE_SHAPE_2D, AIS_HALO_2D = (384, 384), (64, 64)
+AIS_TILE_SHAPE_3D, AIS_HALO_3D = (4, 384, 384), (2, 64, 64)
 
+
+def predict_ais(model, raw, ndim, device, devices=None, tile_shape_3d=None, halo_3d=None, batch_size=None):
+    """Predict the five AIS channels for an image or a volume.
+
+    The function runs the image encoder and the decoder through the library
+    (`micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder.initialize`), with the tiling of the
+    evaluation: an image with a side above TRAINING_PATCH_SHAPE is tiled with AIS_TILE_SHAPE_2D and AIS_HALO_2D,
+    and a volume is always tiled. This differs from the defaults of the library
+    (`micro_sam.v2.util.DEFAULT_TILE_SHAPE`).
+
+    Args:
+        model: The segmenter with the SAM2 model and the decoder, from `load_ais_model`.
+        raw: The image or volume, with an optional trailing channel axis.
+        ndim: The number of spatial dimensions, 2 or 3.
+        device: The torch device. The models of the segmenter are already on it.
+        devices: The devices inference spreads over. By default the device intent of the segmenter.
+        tile_shape_3d: The tile shape (z, y, x) of volumes. The z entry is the Z block of the decoder.
+            Defaults to AIS_TILE_SHAPE_3D.
+        halo_3d: The halo (z, y, x) of volumes. Defaults to AIS_HALO_3D.
+        batch_size: The number of tiles or slices per encoder call. By default selected from the free VRAM.
+
+    Returns:
+        The prediction with shape (5, *spatial).
+    """
     is_3d = (ndim == 3)
-    has_channels = raw.ndim > ndim
+    # The library takes a trailing axis of three channels for volumes, and of one to three channels for images.
+    # Other channel numbers are averaged.
+    if raw.ndim > ndim:
+        n_channels = raw.shape[-1]
+        if n_channels == 1:
+            raw = raw[..., 0]
+        elif n_channels > 3 or (is_3d and n_channels != 3):
+            raw = raw.mean(axis=-1)
     # Tiling an image that fits the training patch changes the encoder's scale and the normalization.
     is_tiled = is_3d or any(size > TRAINING_PATCH_SHAPE[-1] for size in raw.shape[:2])
 
-    if has_channels and raw.shape[-1] > 1 and not is_tiled:
-        # Real multi-channel data (e.g. RGB histopathology): keep the distinct channels, matching
-        # training's raw_transform. `_run_full_inference`'s tiling machinery is single-channel only
-        # (it averages a trailing channel axis to grayscale, then triplicates that single value into
-        # 3 identical channels), which discards exactly the color signal H&E staining encodes and the
-        # model was trained on. A non-tiled image is small enough to run directly instead, bypassing
-        # that machinery. Tiled (large or 3d) multi-channel inputs still take the grayscale path below.
-        from micro_sam.v2.util import to_float32
-        from micro_sam.v2.instance_segmentation import ResizeLongestSideWrapper
-
-        chw = np.moveaxis(raw, -1, 0).astype("float32")  # (H, W, C) -> (C, H, W)
-        norm = normalize_raw(chw, axis=(-2, -1)) if normalization is None else normalization(chw)
-        inp = torch.from_numpy(norm)[None, :, None].to(device)  # (1, C, 1, H, W)
-        img_size = getattr(getattr(model, "encoder", None), "img_size", 1024)
-        resize_model = ResizeLongestSideWrapper(model, img_size).to(device)
-        with torch.no_grad():
-            out = to_float32(resize_model(inp))
-        return out[0, :, 0].cpu().numpy()
-
-    # UniSAM2 takes single-channel input, so a trailing channel axis is averaged away.
-    if has_channels:
-        raw = raw.mean(axis=-1)
-
-    segmenter = get_unisam2_segmentation_generator(
-        model, is_tiled=is_tiled, device=device, inference_device=devices
-    )
-    if is_tiled:
-        tile_shape = (4, 384, 384) if is_3d else (384, 384)
-        halo = (2, 64, 64) if is_3d else (64, 64)
-        segmenter.initialize(raw, ndim=ndim, tile_shape=tile_shape, halo=halo, normalization=normalization)
-    else:
-        segmenter.initialize(raw, ndim=ndim, normalization=normalization)
-    return segmenter.get_state()["prediction"]
+    kwargs = {"batch_size": batch_size}
+    if devices is not None:
+        kwargs["devices"] = devices
+    if is_3d:
+        tile_shape = AIS_TILE_SHAPE_3D if tile_shape_3d is None else tuple(tile_shape_3d)
+        halo = AIS_HALO_3D if halo_3d is None else tuple(halo_3d)
+        kwargs.update(tile_shape=tile_shape[1:], halo=halo[1:], z_block=tile_shape[0], z_halo=halo[0])
+    elif is_tiled:
+        kwargs.update(tile_shape=AIS_TILE_SHAPE_2D, halo=AIS_HALO_2D)
+    model.initialize(raw, ndim=ndim, **kwargs)
+    prediction = np.asarray(model.get_state()["prediction"])
+    model.clear_state()
+    return prediction
 
 
-def postprocess_unisam2(out, dataset_name, model_type, params=None):
+def postprocess_ais(out, dataset_name, model_type, params=None, inference_scale=1.0):
     """Turn a (5, *spatial) prediction into an instance segmentation.
 
     EM datasets use the dense (multicut) mode, all others the sparse (flow) mode. 'params' overrides
     the postprocessing defaults, e.g. with the best combination found by grid_search_automatic_cells.
     Without 'params', 'model_type' selects the per-model library default. The boundary channel 4 is
-    forwarded to the sparse mode as 'boundary'.
+    used only if a boundary parameter is set. In the dense mode the parameter 'boundary_weight' mixes it into
+    the boundary map of the multicut, see `micro_sam.v2.postprocessing.multicut_boundary_map`.
+    'inference_scale' is the scale of the predicted volume in y and x (see INFERENCE_SCALES), which the z spacing of
+    the sparse mode is corrected for (`scaled_spacing`).
     """
-    from micro_sam.v2.util import UNISAM2_OUTPUT_CHANNELS
-    from micro_sam.v2.postprocessing import flow_instance_segmentation, run_multicut
-    if out.shape[0] != UNISAM2_OUTPUT_CHANNELS:
-        raise ValueError(f"Expected a {UNISAM2_OUTPUT_CHANNELS}-channel UniSAM2 prediction, got {out.shape[0]}.")
-    params = {} if params is None else params
-    fg = out[0]
+    from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
+    params = {} if params is None else dict(params)
     if dataset_name in DATASETS_DENSE:
-        boundary_map = fg.max() - fg
-        boundary_map /= boundary_map.max()
-        distances = np.stack([out[2], out[3]])
-        seg = run_multicut(boundary_map, distances, model_type=model_type, **params)
-    else:
-        spacing = DATASET_SPACING.get(dataset_name, None)
-        seg = flow_instance_segmentation(
-            fg, out[1:4], boundary=out[4], model_type=model_type, spacing=spacing, **params
-        )
-    return seg.astype("uint32")
+        return multicut_segmentation(out, model_type=model_type, **params)
+    spacing = scaled_spacing(DATASET_SPACING.get(dataset_name, None), inference_scale)
+    return flow_instance_segmentation(out, model_type=model_type, spacing=spacing, **params)
+
+
+def cremi_metrics(seg, labels):
+    """Compute the CREMI score of a dense segmentation and its components, without the voxels of label zero.
+
+    Label zero of the ground truth is the ignore label of every dense dataset (CREMI_IGNORE_LABEL): its voxels are
+    left out of the ground truth and of the segmentation. The parameter search and the test both score with this
+    function.
+
+    Args:
+        seg: The segmentation.
+        labels: The ground truth.
+
+    Returns:
+        The metrics 'cremi', 'vi_split', 'vi_merge' and 'adapted_rand', and 'ignored_fraction', the share of the
+        voxels that are not scored.
+    """
+    from elf.evaluation import cremi_score
+
+    vi_split, vi_merge, adapted_rand, cremi = cremi_score(seg, labels, ignore_gt=[CREMI_IGNORE_LABEL])
+    return {
+        "cremi": float(cremi),
+        "vi_split": float(vi_split),
+        "vi_merge": float(vi_merge),
+        "adapted_rand": float(adapted_rand),
+        "ignored_fraction": float(np.mean(np.asarray(labels) == CREMI_IGNORE_LABEL)),
+    }
 
 
 def run_dataset_evaluation(gt_paths, prediction_paths, dataset_name: str, save_path: str):
     """Score a dataset and write the results to 'save_path'.
 
     The instance segmentations report the symmetric best Dice (SBD) next to mSA. Neuron segmentation in EM is
-    ranked by the CREMI score instead of mSA. Those datasets report the VI and adapted-Rand components instead.
+    ranked by the CREMI score instead of mSA. Those datasets report the VI and adapted-Rand components instead, and
+    the share of voxels with the ignore label zero ('ignored_fraction'), see `cremi_metrics`.
 
     Args:
         gt_paths: The ground-truth label arrays, or the paths to them.
@@ -3203,18 +3401,8 @@ def run_dataset_evaluation(gt_paths, prediction_paths, dataset_name: str, save_p
         return results
 
     import pandas as pd
-    from elf.evaluation import cremi_score
 
-    rows = []
-    for gt, seg in zip(gt_paths, prediction_paths):
-        vi_split, vi_merge, adapted_rand, cremi = cremi_score(seg, gt)
-        rows.append({
-            "cremi": float(cremi),
-            "vi_split": float(vi_split),
-            "vi_merge": float(vi_merge),
-            "adapted_rand": float(adapted_rand),
-        })
-
+    rows = [cremi_metrics(seg, gt) for gt, seg in zip(gt_paths, prediction_paths)]
     results = pd.DataFrame(rows).mean().to_frame().T
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     results.to_csv(save_path, index=False)
@@ -3229,7 +3417,8 @@ def sample_row_path(save_path: str, sample_index: int) -> str:
 # The datasets that label only some of their nuclei (e.g. the central cell of a ROI). Their predicted objects that do
 # not touch a labelled object are removed before scoring, so that unlabelled nuclei do not count as false positives.
 # Splits and merges of the labelled objects still count (user, 2026-11-05).
-LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus"}
+# mito_anf labels only the mitochondria of traced nerve fibers, so it is scored the same way (user, 2026-12-16).
+LABELLED_ONLY_DATASETS = {"etchacell_nucleus", "placenta_nucleus", "mito_anf"}
 
 
 def keep_labelled_objects(seg, labels):
@@ -3247,6 +3436,10 @@ def evaluate_samples(
     With 'sample_index', the function scores only that sample and stores its row next to 'save_path'. A task that
     finds the rows of all samples writes the dataset result, so the array tasks of one dataset need no merge step.
     Every metric is a mean over the samples, so the mean of the rows equals the score of one run over all samples.
+
+    The volumes of the datasets in SLIVER_DATASETS are scored without the slivers of cut objects, see
+    `exclude_slivers`. Their results also hold the number of ground-truth slivers left out ('gt_slivers'). A stored
+    result or sample row without it is computed again, see `result_is_current`.
 
     Args:
         segment_fn: The function that maps one image or volume to its instance segmentation.
@@ -3275,7 +3468,7 @@ def evaluate_samples(
         # Read only the samples of this shard that have no stored row yet.
         shard_ids = [
             index for index in range(shard[0], total, shard[1])
-            if not os.path.exists(sample_row_path(save_path, index))
+            if not result_is_current(sample_row_path(save_path, index), dataset_name)
         ]
     samples = load_data(
         dataset_name, data_root, ndim, crop_shape=crop_shape, normalize=normalize,
@@ -3292,7 +3485,7 @@ def evaluate_samples(
     elif sample_index is not None:
         if limit is not None:
             raise ValueError("Got both 'sample_index' and 'limit'. Pass only one of them.")
-        if os.path.exists(sample_row_path(save_path, sample_index)):
+        if result_is_current(sample_row_path(save_path, sample_index), dataset_name):
             samples, total = [], 0
         else:
             samples, total, first = islice(samples, sample_index, sample_index + 1), 1, sample_index
@@ -3301,9 +3494,10 @@ def evaluate_samples(
 
     if shard is None:
         samples = enumerate(samples, start=first)
-    all_gt, all_seg, misses = [], [], []
+    all_gt, all_seg, misses, slivers = [], [], [], []
     for index, (raw, labels, valid_roi) in tqdm(samples, total=total, desc=desc):
-        if labels.max() == 0:  # The sample has no ground truth to score.
+        sample_slivers = dataset_slivers(dataset_name, labels)
+        if not has_scored_objects(labels, sample_slivers):  # The sample has no ground truth to score.
             if per_row:
                 row_path = sample_row_path(save_path, index)
                 os.makedirs(os.path.dirname(row_path), exist_ok=True)
@@ -3317,9 +3511,18 @@ def evaluate_samples(
         if dataset_name in LABELLED_ONLY_DATASETS:
             seg = keep_labelled_objects(seg, labels)
         if ndim == 2:
-            # The ground truth has no severed objects either, so predicting one is not a false positive.
+            # The ground truth has no small or severed objects either, so predicting one is not a false positive.
+            seg = drop_small_objects(seg, min_object_size_2d(dataset_name))
             seg = drop_severed_objects(seg, GT_MIN_SIZE_2D.get(dataset_name, 0))
         else:
+            if dataset_name not in DATASETS_DENSE:
+                # The ground truth has no objects below this size either. The dense datasets keep every segment:
+                # a removed segment would become label zero, which the CREMI score counts as one segment.
+                seg = drop_small_objects(seg, MIN_OBJECT_SIZE_3D)
+            if sample_slivers is not None:
+                # The slivers of cut objects are scored neither in the ground truth nor in the segmentation.
+                labels, seg, n_slivers = exclude_slivers(labels, seg, sample_slivers)
+                slivers.append(n_slivers)
             misses.append(genuine_misses(labels, seg))
 
         if per_row:
@@ -3329,7 +3532,9 @@ def evaluate_samples(
             tmp_path = f"{row_path}.{os.getpid()}.tmp"
             row = run_dataset_evaluation([labels], [seg], dataset_name, tmp_path)
             if misses:
-                row["unmatched"], row["genuine_misses"] = misses[-1]
+                row["unmatched"], row["genuine_misses"] = misses.pop()
+            if slivers:
+                row["gt_slivers"] = slivers.pop()
             row.to_csv(tmp_path, index=False)
             os.replace(tmp_path, row_path)
         else:
@@ -3343,9 +3548,11 @@ def evaluate_samples(
             # The aggregate metric hides which objects went missing.
             results["unmatched"] = sum(count[0] for count in misses)
             results["genuine_misses"] = sum(count[1] for count in misses)
+        if dataset_name in SLIVER_DATASETS and ndim == 3:
+            results["gt_slivers"] = sum(slivers)
     else:
         row_paths = [sample_row_path(save_path, index) for index in range(n_samples(dataset_name, data_root))]
-        missing = [path for path in row_paths if not os.path.exists(path)]
+        missing = [path for path in row_paths if not result_is_current(path, dataset_name)]
         if missing:
             scored = f"sample {sample_index}" if shard is None else f"shard {shard[0]} of {shard[1]}"
             print(f"Scored {scored}. {len(missing)} of {len(row_paths)} rows are still missing.")
@@ -3355,7 +3562,7 @@ def evaluate_samples(
         if len({tuple(frame.columns) for frame in frames if "skipped" not in frame}) > 1:
             raise RuntimeError(f"The sample rows of '{save_path}' hold different metrics. Re-score the older rows.")
         rows = pd.concat(frames, ignore_index=True).drop(columns="skipped", errors="ignore")
-        counts = [column for column in ("unmatched", "genuine_misses") if column in rows]
+        counts = [column for column in ("unmatched", "genuine_misses", "gt_slivers") if column in rows]
         results = rows.drop(columns=counts).mean().to_frame().T
         for column in counts:
             results[column] = int(rows[column].sum())
@@ -3555,7 +3762,14 @@ upscale_override = os.environ.get("EVAL_UPSCALE_2D")
 
 # The 2d datasets scored on the whole stored image instead of the center crop, e.g. the TEM benchmark images (most of
 # them 1024 x 1024, whose center crop drops half of the mitochondria).
-FULL_IMAGE_2D = frozenset(DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + list(GRID_TILE_SHAPE_2D) + ["hpa"])
+FULL_IMAGE_2D = frozenset(
+    DATASETS_2D_EM_MITO + DATASETS_2D_EM_NUCLEUS + DATASETS_2D_TUNING_ONLY + list(GRID_TILE_SHAPE_2D) + ["hpa"]
+)
+
+# The smallest object of the 3d ground truth in voxels, for the datasets without a larger floor in GT_MIN_SIZE_3D.
+# It removes the pieces of a few voxels that the labels hold next to the objects, like MIN_OBJECT_SIZE_2D. The
+# segmentations of the datasets with instance metrics are filtered with it as well, see `drop_small_objects`.
+MIN_OBJECT_SIZE_3D = 10
 
 # Ground-truth size floor of 3d datasets whose instances come from semantic labels: the connected components of
 # a semantic mask include specks of a few voxels that are no objects.
@@ -3571,7 +3785,64 @@ GT_MIN_SIZE_3D = {
     "morphonet_patiria": 500,
     # The nuclei have at least 500 voxels; some labels are specks of a few voxels.
     "nus_organoids": 100,
+    # Specks of a few voxels next to the objects, which have thousands of voxels: 60 % of the labels of
+    # mitolab_salivary_gland, 28 % of embedseg_organoid, 22 % of wing_disc, 12 % of nucverse3d, 4 % of blastospim.
+    **{name: 100 for name in [
+        "mitolab_c_elegans", "mitolab_fly_brain", "mitolab_glycolytic_muscle", "mitolab_hela_cell",
+        "mitolab_salivary_gland", "embedseg_organoid", "wing_disc", "nucverse3d", "blastospim",
+    ]},
 }
+
+
+# The 3d mitochondria datasets with semantic labels whose instances come from the neck watershed. It separates
+# mitochondria that touch, which connected components would merge into one object. The instance labels are written
+# by 'preprocess_data_for_evaluation.py --instance_labels'. snemi_mito also has semantic labels and stays on
+# connected components: the watershed changes only two of its objects, and one of the two splits is doubtful.
+NECK_WATERSHED_DATASETS = ("lucchi", "asem_mito", "human_liver_em", "macrophage_a431_mito")
+INSTANCE_LABELS_ROOT = os.path.join(EVAL_CACHE_ROOT, "instance_labels")
+
+
+# The datasets whose evaluation data is a copy shrunk in y and x, because their objects are much larger than the
+# objects of the training data. The copy is written by 'preprocess_data_for_evaluation.py --downscale', which holds
+# the factors (XY_DOWNSCALE). Every method is evaluated on the copy.
+# synapseweb: 2 x 2 x 50 nm against 4 to 9 nm pixels of the training data (user, 2026-12-16).
+DOWNSCALED_DATASETS = ("bbbc032", "synapseweb")
+DOWNSCALED_ROOT = os.path.join(EVAL_CACHE_ROOT, "downscaled")
+
+
+def original_data_paths(dataset_name, data_root, download=False):
+    """Return the raw and label files of the original data of one of DOWNSCALED_DATASETS, each in a list."""
+    if dataset_name == "bbbc032":
+        img, gt = datasets.light_microscopy.bbbc032.get_bbbc032_paths(
+            path=os.path.join(data_root, "bbbc032"), channel=3, download=download,
+        )
+        return img, gt
+    if dataset_name == "synapseweb":
+        paths = sorted(glob(os.path.join(data_root, "synapseweb_hippocampus", "synapseweb_hippocampus_*.h5")))
+        return paths, paths
+    raise ValueError(f"'{dataset_name}' is not one of DOWNSCALED_DATASETS.")
+
+
+def downscaled_path(dataset_name, raw_path):
+    """Return the file with the shrunk raw data ('raw') and labels ('labels') of one volume of DOWNSCALED_DATASETS."""
+    return os.path.join(DOWNSCALED_ROOT, dataset_name, f"{Path(raw_path).stem}.h5")
+
+
+def instance_labels_path(dataset_name, label_path):
+    """Return the file with the instance labels of one volume of NECK_WATERSHED_DATASETS."""
+    return os.path.join(INSTANCE_LABELS_ROOT, dataset_name, f"{os.path.basename(label_path)}.h5")
+
+
+def instance_label_source(dataset_name, label_path, split, shape):
+    """Open the instance labels of the region of a split, as an array with the shape of the stored labels."""
+    path = instance_labels_path(dataset_name, label_path)
+    command = f"'python preprocess_data_for_evaluation.py --instance_labels -d {dataset_name}'"
+    if not os.path.exists(path):
+        raise RuntimeError(f"'{dataset_name}' has no instance labels at {path}. Write them with {command}.")
+    source = open_file(path, mode="r")
+    if split not in source or tuple(source[split].shape) != tuple(shape):
+        raise RuntimeError(f"The instance labels at {path} do not match the {split} labels. Rewrite them: {command}.")
+    return source[split]
 
 
 # The fixed crops per dataset: the crop shape of the dataset and the (crop start, crop shape) pairs per sample, in
@@ -3593,8 +3864,17 @@ def _read_crops(file_name):
 
 # The test crops replace the center crop, and also hold the rule that placed them and a note per dataset.
 EVAL_CROPS = _read_crops("eval_crops.json")
-# The tuning crops, see 'parameter_search.py prepare'.
+# The tuning crops, see 'preprocess_data_for_evaluation.py'.
 TUNING_CROPS = _read_crops("tuning_crops.json")
+
+
+def _read_sliver_sizes():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sliver_sizes.json")) as f:
+        return json.load(f)["datasets"]
+
+
+# The size bound of the slivers per dataset and split ('test', 'val'), see SLIVER_FRACTION and `exclude_slivers`.
+SLIVER_SIZES = _read_sliver_sizes()
 
 
 def crops_2d(dataset_name, raw_path, split):
@@ -3690,6 +3970,125 @@ def interactive_run_tag(ndim=2, use_masks=True, mask_threshold=0.0, min_size=0, 
     return tag
 
 
+# Interactive segmentation is scored per object (issue #1460): each predicted mask is compared with its own
+# ground-truth object, from the counts that the inference saves next to each prediction
+# ('micro_sam.util.object_overlaps'). A segmentation that merges all masks would hide a mask where it overlaps with
+# another one. The mean over all objects of a dataset is reported for each iteration: IoU (mIoU), Dice, pixel
+# precision and recall, and the share of objects with an IoU of at least each of OBJECT_IOU_THRESHOLDS
+# ('IoU50' ... 'IoU95', and their mean 'IoU_over_thresholds'). The number of clicks (iterations) until an object
+# reaches an IoU of t, or the number of iterations if it never does, is 'NoC<t>'; the share of objects that never
+# reach it is 'Failure<t>', for t in NOC_THRESHOLDS. Both are the same in the files of all iterations of a run.
+OBJECT_IOU_THRESHOLDS = tuple(round(0.5 + 0.05 * i, 2) for i in range(10))
+NOC_THRESHOLDS = (0.85, 0.9)
+
+
+def object_ious(overlaps):
+    """Return the IoU of each object, from counts with the last axis (ground-truth size, predicted size, overlap)."""
+    overlaps = np.asarray(overlaps, dtype="float64")
+    gt, pred, overlap = overlaps[..., 0], overlaps[..., 1], overlaps[..., 2]
+    return overlap / np.maximum(gt + pred - overlap, 1)
+
+
+def object_metrics(overlaps):
+    """Return the per-object metrics of one iteration, averaged over the objects, from counts of shape (n, 3)."""
+    overlaps = np.asarray(overlaps, dtype="float64").reshape(-1, 3)
+    gt, pred, overlap = overlaps[:, 0], overlaps[:, 1], overlaps[:, 2]
+    if len(overlaps) == 0:
+        return {"mIoU": np.nan, "n_objects": 0}
+    iou = object_ious(overlaps)
+    row = {
+        "mIoU": iou.mean(),
+        "Dice": (2 * overlap / np.maximum(gt + pred, 1)).mean(),
+        "Precision": np.where(pred > 0, overlap / np.maximum(pred, 1), 0.0).mean(),
+        "Recall": (overlap / np.maximum(gt, 1)).mean(),
+    }
+    shares = [(iou >= threshold).mean() for threshold in OBJECT_IOU_THRESHOLDS]
+    row.update({f"IoU{round(100 * t)}": share for t, share in zip(OBJECT_IOU_THRESHOLDS, shares)})
+    row["IoU_over_thresholds"] = float(np.mean(shares))
+    row["n_objects"] = len(overlaps)
+    return row
+
+
+def clicks_to_iou(ious):
+    """Return 'NoC<t>' and 'Failure<t>' for each of NOC_THRESHOLDS, from the IoUs of shape (n_objects, n_iterations)."""
+    ious = np.asarray(ious, dtype="float64")
+    row = {}
+    for threshold in NOC_THRESHOLDS:
+        reached = ious >= threshold
+        clicks = np.where(reached.any(axis=1), reached.argmax(axis=1) + 1, ious.shape[1])
+        name = round(100 * threshold)
+        row[f"NoC{name}"] = clicks.mean() if len(ious) else np.nan
+        row[f"Failure{name}"] = (~reached.any(axis=1)).mean() if len(ious) else np.nan
+    return row
+
+
+def object_scores_path(save_paths):
+    """Return the file with the rows of all objects and iterations of an interactive run, next to its results."""
+    folder, name = os.path.split(save_paths[0])
+    return os.path.join(folder, "per_object", name.replace(".csv", "_all_iterations.csv"))
+
+
+def object_scores_done(save_paths):
+    """Return whether an interactive run is scored per object: its per-object file is written last."""
+    return all(os.path.exists(path) for path in save_paths) and os.path.exists(object_scores_path(save_paths))
+
+
+def load_object_overlaps(prediction_paths):
+    """Load the counts that the inference saved next to the prediction of each iteration of one sample.
+
+    Returns:
+        The counts, with the shape (n_iterations, n_objects, 3).
+    """
+    from micro_sam.util import object_overlaps_path
+    overlaps = [np.load(object_overlaps_path(path)).reshape(-1, 3) for path in prediction_paths]
+    if len({len(o) for o in overlaps}) != 1:
+        raise RuntimeError(f"The iterations of '{prediction_paths[0]}' have different numbers of objects.")
+    return np.stack(overlaps)
+
+
+def write_object_scores(overlaps_per_sample, save_paths, sample_ids=None):
+    """Score an interactive run per object and write one result CSV per iteration and one file with all objects.
+
+    Args:
+        overlaps_per_sample: The counts of each sample, with the shape (n_iterations, n_objects, 3).
+        save_paths: The result CSV of each iteration.
+        sample_ids: The id of each sample, for the per-object file. By default the position.
+
+    Returns:
+        The results of the last iteration.
+    """
+    import pandas as pd
+    n_iterations = len(save_paths)
+    sample_ids = list(range(len(overlaps_per_sample))) if sample_ids is None else list(sample_ids)
+    per_iteration = [
+        np.concatenate([o[iteration] for o in overlaps_per_sample]) if overlaps_per_sample
+        else np.zeros((0, 3), dtype="int64")
+        for iteration in range(n_iterations)
+    ]
+    clicks = clicks_to_iou(object_ious(np.stack(per_iteration, axis=1)))
+    os.makedirs(os.path.dirname(save_paths[0]), exist_ok=True)
+    results = None
+    for iteration, save_path in enumerate(save_paths):
+        results = pd.DataFrame([{**object_metrics(per_iteration[iteration]), **clicks}])
+        tmp_path = f"{save_path}.{os.getpid()}.tmp"
+        results.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, save_path)
+        print(f"Iteration {iteration:02d}: {results.to_dict('records')[0]}")
+
+    rows = []
+    for sample_id, overlaps in zip(sample_ids, overlaps_per_sample):
+        for iteration in range(n_iterations):
+            for index, (gt, pred, overlap) in enumerate(np.asarray(overlaps[iteration]).reshape(-1, 3)):
+                rows.append((sample_id, index, iteration, gt, pred, overlap))
+    table = pd.DataFrame(rows, columns=["sample", "object", "iteration", "gt_size", "pred_size", "overlap"])
+    table["iou"] = object_ious(table[["gt_size", "pred_size", "overlap"]].to_numpy())
+    path = object_scores_path(save_paths)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    table.to_csv(f"{path}.{os.getpid()}.tmp", index=False)
+    os.replace(f"{path}.{os.getpid()}.tmp", path)
+    return results
+
+
 def apply_min_size(labels, min_size, dataset_name):
     """Drop ground-truth objects below 'min_size' pixels, and warn if that removes too many.
 
@@ -3708,6 +4107,23 @@ def apply_min_size(labels, min_size, dataset_name):
             f"for this dataset and is discarding real annotations."
         )
     return filtered
+
+
+def drop_small_objects(labels, min_size):
+    """Remove the objects with fewer than 'min_size' pixels, in a ground truth or a prediction."""
+    ids, sizes = object_sizes(labels)
+    small = ids[sizes < min_size]
+    if small.size == 0:
+        return labels
+    labels = labels.copy()
+    labels[np.isin(labels, small)] = 0
+    return labels
+
+
+def min_object_size_2d(dataset_name):
+    """The smallest scored object of a 2d dataset, in pixels of the image the methods segment (see UPSCALE_2D)."""
+    factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
+    return MIN_OBJECT_SIZE_2D * factor ** 2
 
 
 def drop_severed_objects(labels, min_size):
@@ -3734,6 +4150,147 @@ def drop_severed_objects(labels, min_size):
     if severed.size == 0:
         return labels
     return np.where(np.isin(labels, severed), 0, labels).astype(labels.dtype)
+
+
+def object_sizes(labels):
+    """Return the ids of the objects of a label array, without zero, and their sizes."""
+    if labels.size == 0:
+        return np.array([], dtype="int64"), np.array([], dtype="int64")
+    if np.issubdtype(labels.dtype, np.integer) and labels.min() >= 0 and labels.max() <= 4 * labels.size:
+        # Counting is linear in the size of the array, sorting it (np.unique) is not.
+        sizes = np.bincount(labels.ravel().astype(np.intp, copy=False))
+        ids = np.nonzero(sizes)[0]
+        ids = ids[ids != 0]
+        return ids, sizes[ids]
+    return np.unique(labels[labels != 0], return_counts=True)
+
+
+def cut_objects(labels):
+    """Return the ids of the objects that touch a face of a volume."""
+    faces = (labels[0], labels[-1], labels[:, 0], labels[:, -1], labels[:, :, 0], labels[:, :, -1])
+    cut = np.unique(np.concatenate([np.unique(face) for face in faces]))
+    return cut[cut != 0]
+
+
+def _small_cut_objects(labels, min_size):
+    """Return the ids of the objects that touch a face of the volume and have fewer than 'min_size' voxels."""
+    cut = cut_objects(labels)
+    if cut.size == 0 or min_size <= 0:
+        return cut[:0]
+    ids, sizes = object_sizes(labels)
+    return np.intersect1d(cut, ids[sizes < min_size])
+
+
+def sliver_min_size(dataset_name, split="test"):
+    """Return the size in voxels below which a cut object of a dataset is a sliver, see SLIVER_SIZES."""
+    try:
+        return SLIVER_SIZES[dataset_name][split]["min_size"]
+    except KeyError:
+        raise RuntimeError(
+            f"sliver_sizes.json has no size for the {split} split of '{dataset_name}'. "
+            f"Measure it with 'preprocess_data_for_evaluation.py --sliver_sizes -d {dataset_name}'."
+        )
+
+
+def find_slivers(labels, min_size):
+    """Find the slivers in the ground truth of a volume: the pieces a crop face left of an object outside the crop.
+
+    A sliver touches a face of the volume and has fewer than 'min_size' voxels. Both conditions are needed, like
+    in `drop_severed_objects`: small objects inside the volume are whole, and large cut objects are scored.
+
+    Args:
+        labels: The ground-truth labels of a volume, shape (Z, Y, X).
+        min_size: The size bound of the slivers in voxels, see `sliver_min_size`.
+
+    Returns:
+        The size bound, the mask of the slivers and their number.
+    """
+    slivers = _small_cut_objects(labels, min_size)
+    mask = np.isin(labels, slivers) if slivers.size else np.zeros(labels.shape, dtype="bool")
+    return min_size, mask, int(slivers.size)
+
+
+def dataset_slivers(dataset_name, labels, split="test"):
+    """Return the slivers of a ground truth (see `find_slivers`), or None if the dataset is scored with them."""
+    if dataset_name not in SLIVER_DATASETS or labels.ndim != 3:
+        return None
+    return find_slivers(labels, sliver_min_size(dataset_name, split))
+
+
+def without_slivers(dataset_name, labels, split="test"):
+    """Return the ground truth of a volume without its slivers (see `find_slivers`), for the interactive evaluation.
+
+    The interactive evaluation prompts every object of the ground truth. A sliver is no object to prompt, like it
+    is no object to score in the automatic evaluation.
+    """
+    slivers = dataset_slivers(dataset_name, labels, split)
+    if slivers is None or slivers[2] == 0:
+        return labels
+    return np.where(slivers[1], 0, labels).astype(labels.dtype, copy=False)
+
+
+def has_scored_objects(labels, slivers=None):
+    """Return whether a ground truth holds an object that is scored, i.e. one that is no sliver."""
+    if slivers is None or slivers[2] == 0:
+        return bool(labels.max() > 0)
+    return bool(np.any(labels[~slivers[1]] > 0))
+
+
+def exclude_slivers(labels, seg, slivers):
+    """Leave the slivers of a volume out of its ground truth and of a segmentation of it.
+
+    The slivers of the ground truth are not scored: they are cleared in the ground truth, and so is the
+    segmentation in their place, so that neither the piece predicted there nor a neighbour that reaches into it
+    counts. The segmentation is then filtered like the ground truth: its objects that touch a face of the volume
+    and are smaller than the bound of the slivers are dropped, so that a predicted sliver is no false positive.
+
+    Args:
+        labels: The ground-truth labels of the volume, shape (Z, Y, X).
+        seg: The segmentation of the volume.
+        slivers: The result of `find_slivers` for 'labels'. A caller that scores many segmentations against the
+            same ground truth computes it once.
+
+    Returns:
+        The ground truth and the segmentation without slivers, and the number of ground-truth slivers.
+    """
+    min_size, mask, n_slivers = slivers
+    if n_slivers:
+        labels = np.where(mask, 0, labels).astype(labels.dtype, copy=False)
+        seg = np.where(mask, 0, seg).astype(seg.dtype, copy=False)
+    small = _small_cut_objects(seg, min_size)
+    if small.size:
+        seg = np.where(np.isin(seg, small), 0, seg).astype(seg.dtype, copy=False)
+    return labels, seg, n_slivers
+
+
+def scoring_marker(dataset_name):
+    """Return the result column that only the current scoring of a dataset writes, or None.
+
+    The datasets in SLIVER_DATASETS are scored without slivers and report the number of ground-truth slivers left out
+    ('gt_slivers'). The CREMI score of the datasets in DATASETS_DENSE ignores label zero and reports the share of
+    ignored voxels ('ignored_fraction', see `cremi_metrics`). A stored result or sweep without the column was scored
+    with the slivers, or with label zero as an object, and is computed again.
+    """
+    if dataset_name in SLIVER_DATASETS:
+        return "gt_slivers"
+    if dataset_name in DATASETS_DENSE:
+        return "ignored_fraction"
+    return None
+
+
+def result_is_current(path, dataset_name):
+    """Return whether a result CSV, of a dataset or of one of its samples, is stored and scored like the dataset is now.
+
+    See `scoring_marker` for the results that are computed again.
+    """
+    if not os.path.exists(path):
+        return False
+    marker = scoring_marker(dataset_name)
+    if marker is None:
+        return True
+    with open(path) as f:
+        columns = f.readline().strip().split(",")
+    return marker in columns or "skipped" in columns
 
 
 def severed_objects(gt, max_span=2):
@@ -3842,6 +4399,7 @@ def load_evaluation_sample_2d(
     elif dataset_name == "lewy_mito":
         labels = _lewy_mito_instances(labels)
     gt = connected_components(labels).astype("uint32")
+    gt = drop_small_objects(gt, MIN_OBJECT_SIZE_2D)
     gt = drop_severed_objects(gt, GT_MIN_SIZE_2D.get(dataset_name, 0))
     image = image[roi]
     factor = UPSCALE_2D.get(dataset_name, 1) if upscale_override is None else int(upscale_override)
@@ -3861,13 +4419,13 @@ def load_evaluation_sample_3d(
         raw_path, label_path, raw_key, label_key, dataset_name, crop_shape, z_range=z_range, split=split,
         crop_start=crop_start,
     )
-    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, 0))
+    min_size = max(min_size, GT_MIN_SIZE_3D.get(dataset_name, MIN_OBJECT_SIZE_3D))
     return raw, apply_min_size(labels, min_size, dataset_name), valid_roi
 
 
 def load_data(
     dataset_name, data_root, ndim, min_size=0, split="test", crop_shape=None, z_range=None, normalize=True,
-    sample_ids=None,
+    sample_ids=None, drop_slivers=False, max_objects=None,
 ):
     """Yield (image_or_volume, labels, valid_roi) triples for the given dataset.
 
@@ -3890,6 +4448,11 @@ def load_data(
         normalize: Percentile-normalize the image, 2d only. See `load_evaluation_sample_2d`.
         sample_ids: Load and yield only the samples at these positions of the full sequence. The other
             samples are skipped without being read.
+        drop_slivers: Remove the slivers of cut objects from the labels of a volume, see `without_slivers`. The
+            automatic evaluation keeps them and leaves them out when it scores (`exclude_slivers`).
+        max_objects: Keep at most this many objects of a volume, chosen at random or, for the EM neurites
+            (LARGEST_OBJECTS_DATASETS), the largest ones, see `select_objects` (3d only).
+            The interactive evaluation uses INTERACTIVE_MAX_OBJECTS_3D.
 
     Yields:
         One (image_or_volume, labels, valid_roi) triple per sample.
@@ -3903,10 +4466,18 @@ def load_data(
                 sample_id += 1
                 if sample_ids is not None and sample_id not in sample_ids:
                     continue
-                yield load_evaluation_sample_3d(
+                raw, labels, valid_roi = load_evaluation_sample_3d(
                     raw_path, label_path, raw_key, label_key, dataset_name, crop_shape=sample_crop_shape,
                     z_range=sample_z_range, min_size=min_size, split=split, crop_start=crop_start,
                 )
+                if drop_slivers:
+                    labels = without_slivers(dataset_name, labels, split)
+                if max_objects is not None:
+                    labels = select_objects(
+                        labels, max_objects, f"{dataset_name}:{split}:{sample_id}",
+                        largest=dataset_name in LARGEST_OBJECTS_DATASETS,
+                    )
+                yield raw, labels, valid_roi
         else:
             for crop_start, crop_shape_2d in crops_2d(dataset_name, raw_path, split):
                 sample_id += 1
@@ -3933,6 +4504,50 @@ def n_samples(dataset_name, data_root, split="test"):
 # one by one over all iterations, so the datasets with many crops would take most of the compute. The automatic
 # evaluation scores all crops.
 INTERACTIVE_MAX_CROPS_3D = 8
+
+
+# The interactive evaluation scores at most this many objects of a 3d crop (user, 2026-12-11). Every object is
+# prompted and corrected on its own over all iterations, so the dense crops (plant tissue, EM neurites, dense nuclei)
+# with hundreds of objects would take most of the compute and dominate the panel means. 25 objects per crop and at
+# most INTERACTIVE_MAX_CROPS_3D crops give at most 200 objects per dataset. The 2d evaluation scores all objects.
+INTERACTIVE_MAX_OBJECTS_3D = 25
+
+
+# The EM neurite datasets keep the largest objects of a crop instead of a random choice (user, 2026-12-11). Their crops
+# hold hundreds to thousands of segments, most of them small pieces of neurites that pass through the crop. A random
+# choice scores mostly these pieces; the largest objects are the neurites that the crop shows.
+LARGEST_OBJECTS_DATASETS = set(
+    DATASETS_3D_EM_NEURITE_ID + DATASETS_3D_EM_NEURITE_SUPPLEMENTARY + DATASETS_3D_EM_NEURITE_OOD
+)
+
+
+def select_objects(labels, max_objects, key, largest=False):
+    """Keep at most 'max_objects' objects of the labels and set the others to background.
+
+    The objects are chosen at random, or, with 'largest', the objects with the most voxels are kept (ties go to
+    the smaller id). The choice depends only on the labels and on 'key', so every method and every rerun scores
+    the same objects. Each object is prompted and scored on its own, so the other objects do not change its result.
+
+    Args:
+        labels: The label volume.
+        max_objects: The number of objects to keep.
+        key: The text that seeds the random choice, e.g. '<dataset>:<split>:<sample id>'.
+        largest: Keep the largest objects instead of a random choice.
+
+    Returns:
+        The labels with the kept objects only.
+    """
+    ids, counts = np.unique(labels, return_counts=True)
+    counts, ids = counts[ids != 0], ids[ids != 0]
+    if len(ids) <= max_objects:
+        return labels
+    if largest:
+        # Sort by size, descending, and by id for equal sizes.
+        keep = np.sort(ids[np.lexsort((ids, -counts))[:max_objects]])
+    else:
+        rng = np.random.default_rng(zlib.crc32(key.encode()))
+        keep = np.sort(rng.choice(ids, size=max_objects, replace=False))
+    return np.where(np.isin(labels, keep), labels, 0).astype(labels.dtype)
 
 
 def interactive_sample_ids_3d(dataset_name, data_root, limit=None):

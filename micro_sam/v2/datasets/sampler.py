@@ -120,9 +120,7 @@ class DistributedUniBatchSampler(Sampler[List[int]]):
         rank: int = 0,
         world_size: int = 1,
     ):
-        self._base = UniBatchSampler(
-            group_per_index, batch_size, batch_size_per_group, shuffle, drop_last
-        )
+        self._base = UniBatchSampler(group_per_index, batch_size, batch_size_per_group, shuffle, drop_last)
         self.rank = rank
         self.world_size = world_size
 

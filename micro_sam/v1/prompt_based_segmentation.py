@@ -9,10 +9,10 @@ import numpy as np
 from skimage.feature import peak_local_max
 from skimage.segmentation import find_boundaries
 
+import torch
+
 from segment_anything.predictor import SamPredictor
 from segment_anything.utils.transforms import ResizeLongestSide
-
-import torch
 
 from bioimage_cpp.utils import Blocking
 from bioimage_cpp.filters import gaussian_smoothing
@@ -55,7 +55,12 @@ def _compute_points_from_mask(mask, original_size, box_extension, use_single_poi
     if use_single_point:
         center = inner_distances.argmax()
         center = np.unravel_index(center, inner_distances.shape)
-        point_coords = (center + offset)[None]
+        point_coords = (center + offset)[None].astype("float64")
+        if original_size is not None:
+            scale_factor = np.array([
+                original_size[0] / float(mask.shape[0]), original_size[1] / float(mask.shape[1])
+            ])[None]
+            point_coords *= scale_factor
         point_labels = np.ones(1, dtype="uint8")
         return point_coords[:, ::-1], point_labels
 
@@ -173,9 +178,7 @@ def _points_to_tile(prompts, shape, tile_shape, halo):
     if not valid_point_mask.all():
         points_in_tile = points_in_tile[valid_point_mask]
         labels_in_tile = labels_in_tile[valid_point_mask]
-        warnings.warn(
-            f"{(~valid_point_mask).sum()} points were not in the tile and are dropped"
-        )
+        warnings.warn(f"{(~valid_point_mask).sum()} points were not in the tile and are dropped")
 
     return tile_id, tile, (points_in_tile, labels_in_tile)
 
@@ -358,10 +361,10 @@ def segment_from_mask(
         mask, box, points, labels = prompts
         tile_id, tile, mask = _mask_to_tile(mask, shape, tile_shape, halo)
         if points is not None:
-            tile_id_points, tile, point_prompts = _points_to_tile((points, labels), shape, tile_shape, halo)
+            tile_id_points, tile, point_prompts = _points_to_tile((points[:, ::-1], labels), shape, tile_shape, halo)
             if tile_id_points != tile_id:
                 raise RuntimeError(f"Inconsistent tile ids for mask and point prompts: {tile_id_points} != {tile_id}.")
-            points, labels = point_prompts
+            points, labels = point_prompts[0][:, ::-1], point_prompts[1]
         if box is not None:
             tile_id_box, tile, box = _box_to_tile(box, shape, tile_shape, halo)
             if tile_id_box != tile_id:
@@ -435,9 +438,7 @@ def segment_from_box(
     Returns:
         The binary segmentation mask.
     """
-    predictor, tile, box, shape = _initialize_predictor(
-        predictor, image_embeddings, i, box, _box_to_tile
-    )
+    predictor, tile, box, shape = _initialize_predictor(predictor, image_embeddings, i, box, _box_to_tile)
     mask, scores, logits = predictor.predict(
         box=_process_box(box, shape, box_extension=box_extension), multimask_output=multimask_output
     )

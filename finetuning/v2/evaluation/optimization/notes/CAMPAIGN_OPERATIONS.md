@@ -230,7 +230,7 @@ Output root `R=/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/apg_optim
 - v4 geodesic: stage `<root>/v4_geodesic_checkpoints/joint_sam2_hvit_t_multi_gpu/best.pt -> joint/v4/…/best.pt`,
   export `MICRO_SAM2_JOINT_CHECKPOINT_ROOT` before calling the submitter (it pins the variable into `job.sh`), keep
   the same output root (run directories, caches and reports are keyed by the checkpoint checksum). The v4 decoders
-  are half-width (`initial_features=32`); `UniSAM2` rebuilds its decoder at that width since session 3, because the
+  are half-width (`initial_features=32`); the library rebuilds the decoder at that width since session 3, because the
   installed `torch_em` 0.10.1 ignores the argument.
 
 ## Session 3, refinement campaign (2026-09-03, 21:45-23:05)

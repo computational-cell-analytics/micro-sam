@@ -10,9 +10,9 @@ import imageio.v3 as imageio
 
 import torch
 
-from bioimage_cpp.distance import distance_transform
-
 from elf.evaluation import mean_segmentation_accuracy, dice_score
+
+from bioimage_cpp.distance import distance_transform
 
 from ... import util
 from ..inference import batched_inference
@@ -459,7 +459,9 @@ def evaluate_interactive_volume_segmentation(
     box_extension: float = 0.025,
     seed: Optional[int] = None,
     verbose: bool = False,
-) -> List[np.ndarray]:
+    return_object_overlaps: bool = False,
+    valid_roi: Optional[np.ndarray] = None,
+) -> Union[List[np.ndarray], Tuple[List[np.ndarray], List[np.ndarray]]]:
     """Segment every object of a volume with iterative prompts, as a user of the 3d annotator does.
 
     The function prompts each object on one slice and projects the result through the volume.
@@ -482,9 +484,13 @@ def evaluate_interactive_volume_segmentation(
         box_extension: The extension of the projected box, see `segment_mask_in_volume`.
         seed: The seed for the 'random' start slice.
         verbose: Whether to show the progress.
+        return_object_overlaps: Whether to also return the counts of each object, to score each mask against
+            its own object, see `util.object_overlaps`.
+        valid_roi: Optional mask of the annotated region. The counts count the predicted masks only inside it.
 
     Returns:
-        The instance segmentation after each iteration.
+        The instance segmentation after each iteration. With `return_object_overlaps` also the counts of the
+        objects after each iteration, each with the shape (n_objects, 3).
     """
     if start_prompt not in PROMPT_CHOICES or correction not in PROMPT_CHOICES:
         raise ValueError(f"The prompts '{start_prompt}' and '{correction}' must be one of {PROMPT_CHOICES}.")
@@ -497,6 +503,7 @@ def evaluate_interactive_volume_segmentation(
     z_index = np.arange(volume.shape[0])
 
     segmentations = [np.zeros(ground_truth.shape, dtype="uint32") for _ in range(n_iterations)]
+    overlaps = [[] for _ in range(n_iterations)]
     for label_id in tqdm(np.setdiff1d(np.unique(ground_truth), [0]), desc="Segment objects", disable=not verbose):
         gt = ground_truth == label_id
         z_values = np.where(gt.any(axis=(1, 2)))[0]
@@ -508,7 +515,7 @@ def evaluate_interactive_volume_segmentation(
         anchors, stops, pred = {}, {"lower": None, "upper": None}, None
         _add_prompts(anchors.setdefault(z, _new_anchor()), gt[z], np.zeros_like(gt[z]), start_prompt)
 
-        for segmentation in segmentations:
+        for iteration, segmentation in enumerate(segmentations):
             if pred is not None:
                 # A stop works only beyond the outermost prompts, so skip the empty slices between them.
                 errors = (gt != pred).sum(axis=(1, 2))
@@ -516,6 +523,7 @@ def evaluate_interactive_volume_segmentation(
                 z = int(np.argmax(errors))
                 if errors[z] == 0:
                     segmentation[pred] = label_id
+                    overlaps[iteration].append(util.object_overlaps(pred[None], gt[None], valid_roi))
                     continue
 
                 if gt[z].any():
@@ -544,5 +552,9 @@ def evaluate_interactive_volume_segmentation(
             )
             pred = seg == 1
             segmentation[pred] = label_id
+            overlaps[iteration].append(util.object_overlaps(pred[None], gt[None], valid_roi))
 
+    if return_object_overlaps:
+        overlaps = [np.concatenate(o) if o else np.zeros((0, 3), dtype="int64") for o in overlaps]
+        return segmentations, overlaps
     return segmentations

@@ -1,9 +1,10 @@
 import contextlib
 from types import SimpleNamespace
 
-import torch
 import pytest
 import numpy as np
+
+import torch
 
 from micro_sam.v2.models._video_predictor import _volume_geometry
 
@@ -131,6 +132,36 @@ def test_propagation_waits_before_batching_offloaded_memory(monkeypatch):
     assert events == ["wait", "batch"]
 
 
+@pytest.mark.parametrize("verbose", [True, False])
+def test_propagation_progress_bar_follows_verbose(monkeypatch, capsys, verbose):
+    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
+
+    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
+    torch.nn.Module.__init__(predictor)
+    predictor.clear_non_cond_mem_around_input = False
+    predictor.num_maskmem = 3
+    predictor.memory_temporal_stride_for_eval = 1
+    monkeypatch.setattr(predictor, "propagate_in_video_preflight", lambda state: None)
+    monkeypatch.setattr(predictor, "_get_obj_num", lambda state: 1)
+    monkeypatch.setattr(
+        predictor, "_track_frame_batch", lambda state, group, frame_idx, reverse: torch.zeros(1, 1, 2, 2),
+    )
+    monkeypatch.setattr(predictor, "_get_orig_video_res_output", lambda state, masks: (masks, masks))
+    inference_state = {
+        "num_frames": 2,
+        "obj_ids": [1],
+        "device": "cpu",
+        "offload_state_to_cpu": False,
+        "output_dict_per_obj": {
+            0: {"cond_frame_outputs": {0: frame_output(1.0)}, "non_cond_frame_outputs": {}}
+        },
+        "frames_tracked_per_obj": {0: {}},
+    }
+
+    list(predictor.propagate_in_video(inference_state, start_frame_idx=1, max_frame_num_to_track=1, verbose=verbose))
+    assert ("propagate in video" in capsys.readouterr().err) == verbose
+
+
 def test_mask_memory_release_keeps_the_window_for_a_direction_switch():
     from micro_sam.v2.models._video_predictor import CustomVideoPredictor
 
@@ -154,9 +185,7 @@ def test_mask_memory_release_keeps_the_window_for_a_direction_switch():
     assert outputs[7]["maskmem_features"] is not None
     assert outputs[8]["maskmem_features"] is None
 
-    predictor._release_stale_mask_memory(
-        inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4,
-    )
+    predictor._release_stale_mask_memory(inference_state, batch_size=1, frame_idx=4, reverse=True, start_frame_idx=4)
 
     assert outputs[7]["maskmem_features"] is None
 
@@ -207,9 +236,7 @@ def test_state_kept_on_the_device_is_not_awaited(monkeypatch):
 
 def test_without_autocast_the_memory_dtype_is_restored_after_the_wait(monkeypatch):
     """The CPU runs in fp32, where SAM2's bfloat16 mask memory has to be cast back before it is used."""
-    events = run_single_frame_inference(
-        monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False
-    )
+    events = run_single_frame_inference(monkeypatch, {"offload_state_to_cpu": True, "device": "cpu"}, autocasts=False)
 
     # No CUDA wait on the CPU, and the restore reads the memory on the host.
     assert events == [f"cast to {torch.float32}"]
@@ -245,18 +272,6 @@ def test_consolidation_waits_for_the_offloaded_masks(monkeypatch):
 
     assert out == "consolidated"
     assert events == ["stream", "consolidate"]
-
-
-def test_autocast_is_used_on_cuda_and_mps(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
-
-    assert predictor._autocasts({"device": "cuda:0"})
-    assert not predictor._autocasts({"device": "cpu"})
-    assert predictor._autocasts({"device": "mps"})
 
 
 @pytest.mark.parametrize(
@@ -295,6 +310,7 @@ def test_a_cuda_request_without_cuda_keeps_fp32(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert not predictor._autocasts({"device": "cuda:0"})
+    assert not predictor._autocasts({"device": "cpu"})
 
 
 def test_mps_propagates_in_fp16():
@@ -316,9 +332,7 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     monkeypatch.setattr(
         SAM2VideoPredictor, "_run_memory_encoder", lambda self, state, *args, **kwargs: (features, "pos_enc")
     )
-    monkeypatch.setattr(
-        CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu"
-    )
+    monkeypatch.setattr(CustomVideoPredictor, "_autocasts", lambda self, state: state["device"] != "cpu")
     monkeypatch.setattr(CustomVideoPredictor, "_autocast", lambda self, state: contextlib.nullcontext())
     predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
     predictor.parameters = lambda: iter([torch.zeros(1, dtype=torch.float32)])
@@ -330,14 +344,6 @@ def test_memory_encoder_restores_the_model_dtype_without_autocast(monkeypatch):
     # On CUDA autocast makes SAM2's own bfloat16 storage self-consistent, so it is left alone.
     kept, _ = predictor._run_memory_encoder({"offload_state_to_cpu": False, "device": "cuda:0"})
     assert kept.dtype == torch.bfloat16
-
-
-def test_missing_memory_features_are_passed_through(monkeypatch):
-    from micro_sam.v2.models._video_predictor import CustomVideoPredictor
-
-    predictor = CustomVideoPredictor.__new__(CustomVideoPredictor)
-
-    assert predictor._restore_memory_dtype(None) is None
 
 
 def frame_output(value, n_objects=1, mem_dim=2, size=2):
@@ -458,3 +464,49 @@ def test_the_cache_falls_back_to_the_fixed_cap(monkeypatch):
     # Off the accelerator there is nothing to size against.
     assert _cache_capacity("cpu", 100 * 10**6, 40) == MAX_CACHED_FRAMES
     assert _cache_capacity("cuda:0", None, 40) == MAX_CACHED_FRAMES
+
+
+def _tiny_image_encoder():
+    from sam2.modeling.backbones.hieradet import Hiera
+    from sam2.modeling.backbones.image_encoder import FpnNeck, ImageEncoder
+    from sam2.modeling.position_encoding import PositionEmbeddingSine
+
+    trunk = Hiera(embed_dim=16, num_heads=1, stages=(1, 1, 2, 1), global_att_blocks=(3,))
+    neck = FpnNeck(PositionEmbeddingSine(num_pos_feats=16), d_model=16, backbone_channel_list=trunk.channel_list)
+    return ImageEncoder(trunk=trunk, neck=neck, scalp=1).eval()
+
+
+def test_the_encoder_stays_in_fp32_outside_mps():
+    from sam2.modeling.backbones.image_encoder import ImageEncoder
+    from micro_sam.v2.util import _use_half_precision_encoder
+
+    model = SimpleNamespace(image_encoder=_tiny_image_encoder())
+    _use_half_precision_encoder(model)
+
+    assert type(model.image_encoder) is ImageEncoder
+    assert all(param.dtype == torch.float32 for param in model.image_encoder.parameters())
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Needs Apple silicon.")
+def test_the_encoder_runs_in_fp16_on_mps():
+    """The encoder is converted in place, because the segmentation decoder shares it."""
+    from micro_sam.v2.util import _use_half_precision_encoder, autocast
+
+    encoder = _tiny_image_encoder().to("mps")
+    image = torch.rand(1, 3, 128, 128, device="mps")
+    with torch.inference_mode():
+        expected = encoder(image)
+    keys = list(encoder.state_dict())
+
+    model = SimpleNamespace(image_encoder=encoder)
+    for _ in range(2):  # A second predictor on the same model must not change it again.
+        _use_half_precision_encoder(model)
+    with torch.inference_mode(), autocast("mps"):
+        output = encoder(image)
+
+    assert model.image_encoder is encoder
+    assert list(encoder.state_dict()) == keys
+    assert all(param.dtype == torch.float16 for param in encoder.parameters())
+    assert all(feature.dtype == torch.float32 for feature in output["backbone_fpn"])
+    for feature, reference in zip(output["backbone_fpn"], expected["backbone_fpn"]):
+        torch.testing.assert_close(feature, reference, rtol=0.05, atol=0.02)

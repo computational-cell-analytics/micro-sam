@@ -1,18 +1,24 @@
 """Runtime benchmark of micro-sam2 and its references on CPU, GPU and Apple silicon (Extended Data Figure 2).
 
-The benchmark times the evaluation pipelines of 'evaluate_automatic_segmentation.py' (AIS and APG with the library
-defaults) and of 'evaluate_interactive_segmentation.py' (first prompt only) for the four '_cells' models of
-micro-sam2, and the automatic references CellposeSAM (LIVECell, GoNuclear) and SegNeuron (CREMI).
+The benchmark times the automatic segmentation of the library (AIS and APG with the Hiera-U decoder, through
+'micro_sam.v2.automatic_segmentation' with its defaults) for the '_cells' models that have a decoder (T, S, L), the
+first prompt of 'evaluate_interactive_segmentation.py' for all four sizes, the automatic segmentation of micro-sam (v1)
+with AIS and APG for the 'vit_*_lm' models (LIVECell, GoNuclear), and the automatic references CellposeSAM (LIVECell,
+GoNuclear) and SegNeuron (CREMI).
 
 Each sample is timed once, after one untimed warm-up run per loaded model. The parts are:
-- automatic: 'encoder' (image embeddings), 'decoder' (UniSAM2 decoder), 'postprocessing' (instances from the
-  decoder output; for APG also the prompting of SAM2 with the decoder seeds). The references have 'network'
-  instead of 'encoder' and 'decoder'. 'total' is the time of the whole call, so 'total' minus the parts is the
-  time spent outside of them.
+- automatic: 'total' is the time of the whole call. For AIS it is the sum of 'encoder' (reading and normalizing the
+  input, the image encoder and writing the prediction), 'decoder' (the segmentation decoder, with the copy of its
+  prediction to the CPU) and 'postprocessing' (instances from the prediction). 'encoder_network' is the part of
+  'encoder' in the image encoder itself. APG has the same parts: its 'encoder' also has the writing of the image
+  embeddings and the set-up of the video predictor (3d), and its 'postprocessing' the prompting, in 3d with the
+  propagation of the objects through the volume. For micro-sam (v1), 'encoder' is the computation of the image
+  embeddings, 'decoder' the UNETR decoder and 'postprocessing' the rest of the call, with the prompting for APG
+  and the merging of the slices in 3d. The other references have 'network' instead of 'encoder' and 'decoder'.
 - interactive: 'encoder' once per sample ('other' in 3d: the set-up of the video predictor state on the
   embeddings), and the 'prompting' time of each object from its first prompt (a point or a box): one mask in 2d,
   the propagation through all slices in 3d. The objects of a sample are capped at MAX_OBJECTS,
-  chosen at random with a fixed seed.
+  chosen at random with a fixed seed. MAX_OBJECTS_3D_DEVICE caps them further for a device in 3d.
 
 Every sample is written to its own JSON file, with the device, the host and the per-object times, so that the
 numbers can be regrouped later without a rerun ('collect' writes them into CSV tables).
@@ -22,9 +28,9 @@ Usage:
     # Once, on the cluster: write the samples, so that every device times the same inputs.
     python runtime_benchmarking_script.py export
     # One group (dataset, method, model, prompt) on one device:
-    python runtime_benchmarking_script.py run --device_tag a100 -d livecell --method apg -m hvit_t
+    python runtime_benchmarking_script.py run --device_tag a100 -d livecell --method ais -m hvit_t
     # All groups of a device in turn (e.g. on a Mac):
-    python runtime_benchmarking_script.py run --device_tag m2 --device mps --all
+    python runtime_benchmarking_script.py run --device_tag m2 --device mps --all --precision fp16
     python runtime_benchmarking_script.py collect
 """
 
@@ -43,26 +49,46 @@ import torch
 import numpy as np
 
 ROOT = os.environ.get(
-    "RUNTIME_BENCHMARK_ROOT", "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments/runtime_benchmark"
+    "RUNTIME_BENCHMARK_ROOT",
+    "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments/runtime_benchmark_hiera_u"
 )
 MODEL_DIR = os.environ.get("MICRO_SAM2_MODEL_DIR", os.path.expanduser("~/.cache/micro_sam/models"))
 DATASETS = {"livecell": 2, "gonuclear": 3, "cremi": 3}
 MAX_SAMPLES = 50
 MAX_OBJECTS = 50
+# Devices that propagate fewer objects per volume, a random subset of the MAX_OBJECTS of the other devices. On the
+# M2, the propagation of one object takes about 25 s, most of it in the memory attention.
+MAX_OBJECTS_3D_DEVICE = {"m2": 10}
 # The number of slices of the 3d warm-up, per device type. The CPU needs few, so that a volume fits a 1 h job.
 WARMUP_SLICES = {"cuda": 8, "cpu": 2}
 SIZES = ["hvit_t", "hvit_s", "hvit_b", "hvit_l"]
+# The automatic segmentation of micro-sam2.
+MICROSAM_V2 = ["ais", "apg"]
+# The slices per encoder call of micro-sam2 AIS and APG on CUDA. Other devices use 1, the default of the library.
+AIS_GPU_BATCH_SIZE = 8
+# The sizes with a segmentation decoder, for the automatic segmentation.
+DECODER_SIZES = ["hvit_t", "hvit_s", "hvit_l"]
 REFERENCES = {"livecell": "cellposesam", "gonuclear": "cellposesam", "cremi": "segneuron"}
 INTERACTIVE = ["interactive_point", "interactive_box"]
+# The automatic segmentation of micro-sam (v1), as in 'evaluate_automatic_baselines.py', and its LM models.
+MICROSAM_V1 = {"microsam_ais": "ais", "microsam_apg": "apg"}
+MICROSAM_V1_MODELS = ["vit_l_lm", "vit_b_lm", "vit_t_lm"]
+# The precisions of --precision. 'default' keeps the precision of each method: the device choice of micro-sam2, fp32
+# for micro-sam (v1) and SegNeuron, bf16 for CellposeSAM.
+PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}
 
 
 def groups():
     """All (dataset, method, model) groups of one device, the GPU-heavy ones first."""
     result = []
     for dataset in DATASETS:
+        # APG does not apply to neurites in EM.
+        automatic = ["ais"] if dataset == "cremi" else MICROSAM_V2
         for size in reversed(SIZES):
-            for method in ["apg", "ais"] + INTERACTIVE:
+            for method in (automatic if size in DECODER_SIZES else []) + INTERACTIVE:
                 result.append((dataset, method, size))
+        if dataset != "cremi":  # The LM models do not apply to neurites in EM.
+            result.extend((dataset, method, model) for model in MICROSAM_V1_MODELS for method in MICROSAM_V1)
         result.append((dataset, REFERENCES[dataset], "default"))
     return result
 
@@ -140,35 +166,27 @@ def sample_paths(dataset):
     return sorted(glob.glob(os.path.join(ROOT, "data", dataset, "sample_*.h5")))
 
 
-# In 3d, all methods are timed on the same three volumes on every device: APG takes up to 4 h per volume on the
-# CPU. The volumes are those with the A100 APG time closest to the mean over all volumes (averaged over the sizes):
-# their mean is within 13% of the mean over all volumes for every size.
+# In 3d, all methods are timed on the same three volumes on every device, to limit the time on the CPU. The volumes
+# were chosen in November 2026 as those with a prompt-based segmentation time closest to the mean over all volumes.
 VOLUMES_3D = {
     "gonuclear": ["sample_0009.h5", "sample_0012.h5", "sample_0014.h5"],
     "cremi": ["sample_0001.h5", "sample_0003.h5", "sample_0004.h5"],
 }
-# Groups that are timed on fewer volumes. CREMI APG L needs more than 12 h per volume on CPU, so only one volume.
-VOLUMES_3D_GROUP = {
-    ("cpu", "cremi", "apg", "hvit_l"): ["sample_0001.h5"],
-    # CREMI is not in the figure; its CPU APG B runs are not completed.
-    ("cpu", "cremi", "apg", "hvit_b"): ["sample_0001.h5", "sample_0003.h5"],
-}
-# Devices that are timed on fewer volumes. The M2 takes about 1 h per volume for APG, so only the volume with the
-# object count closest to the mean of the three.
+# Devices that are timed on fewer volumes. The M2 takes about 1 h per volume for CellposeSAM and 25 s per object for the
+# propagation, so only the volume with the object count closest to the mean of the three.
 VOLUMES_3D_DEVICE = {
     ("m2", "gonuclear"): ["sample_0014.h5"],
+    ("m2", "cremi"): ["sample_0003.h5"],
 }
 
 
 def group_paths(device_tag, dataset, method, model=None):
     """The samples that are timed for a group: all in 2d, the volumes of VOLUMES_3D in 3d.
 
-    VOLUMES_3D_GROUP and then VOLUMES_3D_DEVICE replace the volumes of VOLUMES_3D for a group or for a device.
+    VOLUMES_3D_DEVICE replaces the volumes of VOLUMES_3D for a device.
     """
     paths = sample_paths(dataset)
-    volumes = VOLUMES_3D_GROUP.get(
-        (device_tag, dataset, method, model), VOLUMES_3D_DEVICE.get((device_tag, dataset), VOLUMES_3D.get(dataset))
-    )
+    volumes = VOLUMES_3D_DEVICE.get((device_tag, dataset), VOLUMES_3D.get(dataset))
     if volumes is not None:
         paths = [p for p in paths if os.path.basename(p) in volumes]
     return paths
@@ -219,92 +237,94 @@ def _common():
 
 
 def automatic_runner(method, size, dataset, device, timer):
-    """AIS or APG of micro-sam2, in the pipeline of 'evaluate_automatic_segmentation.py' with the defaults."""
+    """AIS or APG of micro-sam2 with the library function and its defaults, on CUDA with AIS_GPU_BATCH_SIZE slices."""
+    batch_size = AIS_GPU_BATCH_SIZE if str(device).startswith("cuda") else 1
     common = _common()
+    import micro_sam.v2.batched_inference as batched_inference
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+    from sam2.modeling.sam2_base import SAM2Base
+
     ndim = DATASETS[dataset]
-    decoder = os.path.join(MODEL_DIR, f"{size}_cells_decoder")
-    import micro_sam.v2.automatic_prompt_generation as apg_module
-    from micro_sam.v2.instance_segmentation import UniSAM2InstanceSegmentation
-    if method == "apg":
-        model = common.build_model(
-            "apg", size, device, ndim, checkpoint_path=decoder,
-            interactive_checkpoint_path=os.path.join(MODEL_DIR, f"{size}_cells"), devices=[device],
-        )
-        spacing = common.DATASET_SPACING.get(dataset)
-
-        def run(raw):
-            times = {}
-            # The encoder is the embedding of the image or of the volume, the decoder the UniSAM2 decoder on it.
-            originals = [
-                (model, "_encode", timed_method(model, "_encode", timer, times, "encoder")),
-                (
-                    apg_module, "precompute_image_embeddings",
-                    timed_method(apg_module, "precompute_image_embeddings", timer, times, "encoder")
-                ),
-                (
-                    UniSAM2InstanceSegmentation, "initialize",
-                    timed_method(UniSAM2InstanceSegmentation, "initialize", timer, times, "decoder")
-                ),
-            ]
-            try:
-                model.clear_state()
-                with timer(times, "total"), timer(times, "initialize"):
-                    model.initialize(raw, ndim=ndim, **(common.VOLUME_SPEED_OPTIONS if ndim == 3 else {}))
-                with timer(times, "total"), timer(times, "generate"):
-                    seg = model.generate(**({"spacing": spacing} if ndim == 3 else {}))
-            finally:
-                for owner, name, original in originals:
-                    if owner is model:
-                        del model._encode  # The instance attribute hid the bound method.
-                    else:
-                        setattr(owner, name, original)
-            # The rest of 'initialize' builds the video predictor that 'generate' prompts, so it goes with it.
-            times["postprocessing"] = times["generate"] + times["initialize"] - times["encoder"] - times["decoder"]
-            model.clear_state()
-            return times, int(len(np.unique(seg)) - 1)
-        return run
-
-    # AIS runs like the first stage of APG: the embeddings of the image or of the volume (once per slice, untiled),
-    # then the UniSAM2 decoder on them, then the AIS postprocessing.
-    from micro_sam.util import make_temp_embedding_path
-    model = common.build_model(
-        "apg", size, device, ndim, checkpoint_path=decoder,
-        interactive_checkpoint_path=os.path.join(MODEL_DIR, f"{size}_cells"), devices=[device],
+    predictor, segmenter = get_predictor_and_segmenter(
+        model_type=f"{size}_cells", device=device, segmentation_mode=method, ndim=ndim,
     )
+    spacing = common.DATASET_SPACING.get(dataset)
+    generate_kwargs = {"spacing": spacing} if ndim == 3 and spacing is not None else {}
+    # The library runs the encoder and the decoder in one pass, so both are timed inside of 'initialize'.
+    timed = [
+        (SAM2Base, "forward_image", "encoder_network"),
+        (batched_inference._PredictionTarget, "decode", "decoder"),
+        (type(segmenter), "initialize", "initialize"),
+    ]
 
     def run(raw):
         times = {}
-        path = make_temp_embedding_path() if ndim == 3 else None
+        originals = [(owner, name, timed_method(owner, name, timer, times, key)) for owner, name, key in timed]
         try:
-            model.clear_state()
             with timer(times, "total"):
-                with timer(times, "encoder"):
-                    if ndim == 3:
-                        # As in 'AutomaticPromptGenerator._initialize_volume'.
-                        embeddings = apg_module.precompute_image_embeddings(
-                            model._video_predictor, raw, save_path=path, ndim=3, verbose=False,
-                            lazy_loading=True, devices=model._inference_devices(None),
-                        )
-                    else:
-                        embeddings = model._encode(raw)
-                with timer(times, "decoder"):
-                    UniSAM2InstanceSegmentation.initialize(model, raw, ndim=ndim, image_embeddings=embeddings)
-                with timer(times, "postprocessing"):
-                    seg = common.postprocess_unisam2(model.get_state()["prediction"], dataset, model_type=size)
+                seg = automatic_instance_segmentation(
+                    predictor, segmenter, raw, ndim=ndim, device=device, verbose=False, batch_size=batch_size,
+                    **generate_kwargs,
+                )
         finally:
-            model.clear_state()
-            if path is not None:
-                import shutil
-                shutil.rmtree(path, ignore_errors=True)
+            for owner, name, original in originals:
+                setattr(owner, name, original)
+        initialize = times.pop("initialize")
+        times["encoder"] = initialize - times["decoder"]
+        times["postprocessing"] = times["total"] - initialize
+        segmenter.clear_state()
         return times, int(len(np.unique(seg)) - 1)
     return run
 
 
-def cellposesam_runner(dataset, device, timer):
-    """CellposeSAM as in 'evaluate_automatic_baselines.py': 2d, or 'do_3D' for a volume."""
+def microsam_v1_runner(method, model_type, dataset, device, timer, precision="fp32"):
+    """AIS or APG of micro-sam (v1) with the library function and its defaults, under autocast for bf16 or fp16."""
+    import micro_sam.v1.automatic_segmentation as automatic_segmentation
+    import micro_sam.v1.multi_dimensional_segmentation as multi_dimensional_segmentation
+    from micro_sam.v1.instance_segmentation import DecoderAdapter
+
+    ndim = DATASETS[dataset]
+    predictor, segmenter = automatic_segmentation.get_predictor_and_segmenter(
+        model_type=model_type, device=device, segmentation_mode=MICROSAM_V1[method],
+    )
+    # An image and a volume get their embeddings through different modules.
+    timed = [
+        (automatic_segmentation, "precompute_image_embeddings", "encoder"),
+        (multi_dimensional_segmentation, "precompute_image_embeddings", "encoder"),
+        (DecoderAdapter, "forward", "decoder"),
+    ]
+
+    dtype = PRECISIONS[precision]
+
+    def run(raw):
+        times = {}
+        originals = [(owner, name, timed_method(owner, name, timer, times, key)) for owner, name, key in timed]
+        autocast = contextlib.nullcontext() if dtype is None else torch.autocast(torch.device(device).type, dtype)
+        try:
+            with timer(times, "total"), autocast:
+                seg = automatic_segmentation.automatic_instance_segmentation(
+                    predictor=predictor, segmenter=segmenter, input_path=raw, ndim=ndim, verbose=False,
+                )
+        finally:
+            for owner, name, original in originals:
+                setattr(owner, name, original)
+        times["postprocessing"] = times["total"] - times["encoder"] - times["decoder"]
+        segmenter.clear_state()
+        return times, 0 if seg is None else int(len(np.unique(seg)) - 1)
+    return run
+
+
+def cellposesam_runner(dataset, device, timer, precision="bf16"):
+    """CellposeSAM as in 'evaluate_automatic_baselines.py': 2d, or 'do_3D' for a volume, in bf16, fp16 or fp32."""
     from cellpose import models
     gpu = not str(device).startswith("cpu")
-    model = models.CellposeModel(gpu=gpu, pretrained_model="cpsam", device=torch.device(device) if gpu else None)
+    model = models.CellposeModel(
+        gpu=gpu, pretrained_model="cpsam", device=torch.device(device) if gpu else None,
+        use_bfloat16=precision == "bf16",
+    )
+    if precision == "fp16":
+        # Cellpose offers only bf16 and fp32, so the fp32 weights are converted.
+        model.net.dtype = torch.float16
     ndim = DATASETS[dataset]
 
     def run(raw):
@@ -324,6 +344,28 @@ def cellposesam_runner(dataset, device, timer):
                 delattr(model, name)
         return times, int(len(np.unique(masks)) - 1)
     return run
+
+
+def override_sam2_precision(precision):
+    """Run micro-sam2 in 'precision' on every device, in place of the choice of the library."""
+    import micro_sam.v2.util as sam2_util
+    dtype = PRECISIONS[precision]
+    sam2_util.autocast_dtype = lambda device=None: dtype
+    if dtype is None:
+        # The library converts the image encoder to half precision weights on MPS.
+        sam2_util._use_half_precision_encoder = lambda model: None
+
+
+def method_precision(method, device, precision):
+    """The precision that a method runs in: the requested one, or the default of the method."""
+    if method == "segneuron" or (precision == "default" and method in MICROSAM_V1):
+        return "fp32"
+    if precision != "default":
+        return precision
+    if method == "cellposesam":
+        return "bf16"
+    from micro_sam.v2.util import precision_name
+    return precision_name(device)
 
 
 def segneuron_runner(dataset, device, timer):
@@ -348,16 +390,21 @@ def segneuron_runner(dataset, device, timer):
     return run
 
 
-def pick_objects(ids, seed=0):
-    """At most MAX_OBJECTS of the object ids, chosen at random with a fixed seed, in increasing order."""
+def pick_objects(ids, seed=0, max_objects=None):
+    """At most MAX_OBJECTS of the object ids, chosen at random with a fixed seed, in increasing order.
+
+    With 'max_objects', a random subset of these of at most this size.
+    """
     ids = np.asarray(ids)
-    if len(ids) <= MAX_OBJECTS:
-        return ids
-    return np.sort(np.random.default_rng(seed).choice(ids, MAX_OBJECTS, replace=False))
+    if len(ids) > MAX_OBJECTS:
+        ids = np.sort(np.random.default_rng(seed).choice(ids, MAX_OBJECTS, replace=False))
+    if max_objects is not None and len(ids) > max_objects:
+        ids = np.sort(np.random.default_rng(seed).choice(ids, max_objects, replace=False))
+    return ids
 
 
-def interactive_runner(method, size, dataset, device, timer):
-    """The first prompt of 'evaluate_interactive_segmentation.py', one object at a time."""
+def interactive_runner(method, size, dataset, device, timer, max_3d_objects=None):
+    """The first prompt of 'evaluate_interactive_segmentation.py' per object, at most 'max_3d_objects' in 3d."""
     from micro_sam.v1.evaluation.inference import _get_batched_prompts
     from micro_sam.v2.normalization import normalize_raw
     from micro_sam.v2.util import encode_image, get_sam2_image_predictor, get_sam2_model, precompute_image_embeddings
@@ -410,7 +457,7 @@ def interactive_runner(method, size, dataset, device, timer):
         times = {}
         volume = np.stack([to_uint8(frame) for frame in raw])
         labels = connected_components(labels).astype(labels.dtype)
-        gt_ids = [int(i) for i in pick_objects(np.setdiff1d(np.unique(labels), [0]))]
+        gt_ids = [int(i) for i in pick_objects(np.setdiff1d(np.unique(labels), [0]), max_objects=max_3d_objects)]
         with timer(times, "encoder"):
             embeddings = precompute_image_embeddings(predictor=predictor, input_=volume, ndim=3)
             embeddings = _embedding_tensors_to_numpy(embeddings)
@@ -460,7 +507,9 @@ def release_memory(device):
         torch.mps.empty_cache()
 
 
-def run_group(device_tag, device, dataset, method, model, deadline, threads, max_samples=None):
+def run_group(
+    device_tag, device, dataset, method, model, deadline, threads, max_samples=None, precision="default"
+):
     """Time all samples of one group that have no result yet. Stops before 'deadline' (time.time())."""
     paths = group_paths(device_tag, dataset, method, model)[:max_samples]
     paths = [p for p in paths if open_sample(result_path(device_tag, dataset, method, model, p))]
@@ -472,15 +521,21 @@ def run_group(device_tag, device, dataset, method, model, deadline, threads, max
         print(f"Skipping the group: one sample takes about {shortest / 60:.0f} min.", flush=True)
         return True
     timer = Timer(device)
-    if method in ("ais", "apg"):
+    precision = method_precision(method, device, precision)
+    if method in MICROSAM_V2:
         runner, interactive = automatic_runner(method, model, dataset, device, timer), False
+    elif method in MICROSAM_V1:
+        runner, interactive = microsam_v1_runner(method, model, dataset, device, timer, precision), False
     elif method == "cellposesam":
-        runner, interactive = cellposesam_runner(dataset, device, timer), False
+        runner, interactive = cellposesam_runner(dataset, device, timer, precision), False
     elif method == "segneuron":
         runner, interactive = segneuron_runner(dataset, device, timer), False
     else:
-        runner, interactive = interactive_runner(method, model, dataset, device, timer), True
-    info = environment(device, threads)
+        runner = interactive_runner(
+            method, model, dataset, device, timer, MAX_OBJECTS_3D_DEVICE.get(device_tag)
+        )
+        interactive = True
+    info = {**environment(device, threads), "precision": precision}
 
     def call(raw, labels):
         return runner(raw, labels) if interactive else runner(raw)
@@ -577,8 +632,7 @@ def claim_sample(out):
     return True
 
 
-# For a group without results on the CPU yet, the time of a sample is estimated from the A100 times. APG measured a
-# CPU / A100 ratio of 41 to 50 for T to B on GoNuclear, and the ratio grows with the model size.
+# For a group without results on the CPU yet, the time of a sample is estimated from the A100 times.
 CPU_SLOWDOWN = 70
 # A job starts a sample only if this multiple of its expected time is left.
 FIT_MARGIN = 1.15
@@ -660,6 +714,8 @@ def run(args):
     torch.set_num_threads(threads)
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     deadline = time.time() + args.seconds if args.seconds else float("inf")
+    if args.precision != "default":
+        override_sam2_precision(args.precision)
     if not args.all:
         todo = [(args.dataset_name, args.method, args.model_type)]
     else:
@@ -675,7 +731,9 @@ def run(args):
             continue
         print(f"Group {group} on {device} ({args.device_tag}).", flush=True)
         try:
-            finished = run_group(args.device_tag, device, *group, deadline, threads, args.max_samples)
+            finished = run_group(
+                args.device_tag, device, *group, deadline, threads, args.max_samples, args.precision
+            )
         except Exception:
             # One failing group must not end the job: the error is logged, and the next group runs.
             import traceback
@@ -702,7 +760,9 @@ def collect():
         # All timed samples are kept; 'selected' marks the samples of the figure (see VOLUMES_3D).
         selected = [os.path.basename(p) for p in group_paths(
             record["device_tag"], record["dataset"], record["method"], record["model"])]
-        keys = ["device_tag", "dataset", "method", "model", "sample", "host", "cpu_model", "gpu", "threads"]
+        keys = [
+            "device_tag", "dataset", "method", "model", "sample", "host", "cpu_model", "gpu", "threads", "precision"
+        ]
         base = {key: record.get(key) for key in keys}
         base["selected"] = record["sample"] in selected
         for part, seconds in record["times"].items():
@@ -726,13 +786,17 @@ def main():
     parser.add_argument("--device_tag", help="The name of the device in the results, e.g. 'cpu', 'a100', 'm2'.")
     parser.add_argument("--device", default=None, help="The torch device. Default: cuda if available, else cpu.")
     parser.add_argument("-d", "--dataset_name", choices=list(DATASETS))
-    parser.add_argument("--method", choices=["ais", "apg", "cellposesam", "segneuron"] + INTERACTIVE)
+    parser.add_argument("--method", choices=[*MICROSAM_V2, "cellposesam", "segneuron", *MICROSAM_V1] + INTERACTIVE)
     parser.add_argument("-m", "--model_type", default="default")
     parser.add_argument("--all", action="store_true", help="Run all open groups, claiming each with a lock.")
     parser.add_argument("--only", nargs="*", help="With --all: only the groups of these methods or datasets.")
     parser.add_argument("--threads", type=int, default=None, help="The torch threads. Default: the Slurm CPUs.")
     parser.add_argument("--max_samples", type=int, default=None, help="Time only the first samples, for a check.")
     parser.add_argument("--seconds", type=float, default=None, help="Stop starting new samples after this time.")
+    parser.add_argument(
+        "--precision", choices=["default", *PRECISIONS], default="default",
+        help="The precision of micro-sam2, micro-sam (v1) and CellposeSAM. 'default' keeps the one of each method."
+    )
     args = parser.parse_args()
     if args.command == "export":
         export()

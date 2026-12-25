@@ -7,24 +7,23 @@ from . import _triton_guard  # noqa
 import os
 import json
 import uuid
-import pooch
 import types
 import atexit
 import pickle
 import shutil
-import xxhash
 import hashlib
 import warnings
 from pathlib import Path
+from numbers import Integral
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import z5py
 import zarr
+import pooch
+import xxhash
 import numpy as np
-import imageio.v3 as imageio
-import segment_anything.utils.amg as amg_utils
 
 from skimage.measure import regionprops
 from skimage.segmentation import find_boundaries
@@ -32,13 +31,16 @@ from skimage.segmentation import find_boundaries
 import torch
 from torchvision.ops.boxes import batched_nms
 
-from elf.io import open_file
-import elf.parallel as parallel_impl
+import segment_anything.utils.amg as amg_utils
 
 from bioimage_cpp.distance import distance_transform
 from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .__version__ import __version__
+from ._io import (
+    get_input_paths, is_container, is_wsi, load_container_data, load_selection, load_wsi_data, resolve_selection,
+)
+from ._selection import SCALE_AXIS, ResolvedSelection, Selection
 
 try:
     # Avoid import warnigns from mobile_sam
@@ -107,6 +109,12 @@ class AutoSegBase(ABC):
         """Clear the cached state."""
 
 
+# The tag pins the files on HuggingFace, so that they always match the registered hashes.
+MICRO_SAM_URL = "https://huggingface.co/computational-cell-analytics/micro-sam/resolve/2026.12.1"
+PATHO_SAM_URL = "https://huggingface.co/computational-cell-analytics/patho-sam/resolve/2026.12"
+MEDICO_SAM_URL = "https://huggingface.co/computational-cell-analytics/medico-sam/resolve/2026.12"
+
+
 def get_cache_directory() -> Path:
     """Get the micro-sam cache directory location.
 
@@ -153,6 +161,11 @@ def make_temp_embedding_path() -> str:
     path = str(parent / f"{uuid.uuid4().hex}.zarr")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
     return path
+
+
+# The data signature for a store from `make_temp_embedding_path`. Nothing reads such a store after the call
+# that creates it, so the input is not hashed for it.
+TEMPORARY_DATA_SIGNATURE = "temporary"
 
 
 #
@@ -217,6 +230,27 @@ def get_gpu_setup_warning() -> Optional[str]:
         "install a PyTorch build for an older CUDA version, e.g. by adding \"cuda-version=12\" to the conda / mamba "
         "command."
     )
+
+
+def get_cpu_warning(
+    device: Optional[Union[str, torch.device]] = None, model_type: Optional[str] = None
+) -> Optional[str]:
+    """Get a warning for users who run micro_sam on the CPU.
+
+    Args:
+        device: The device that runs the model. By default, the function uses the best available device.
+        model_type: The name of the model. For a large SAM2 model, the warning names the faster small model.
+
+    Returns:
+        The warning, or None if the device is not a CPU.
+    """
+    if device_type(get_device(device)) != "cpu":
+        return None
+    warning = get_gpu_setup_warning() or "micro_sam runs on the CPU, which can be slow. Use a GPU if you have one."
+    if model_type is not None and model_type.startswith("hvit_l"):
+        small_model = model_type.replace("hvit_l", "hvit_s", 1)
+        warning += f" The model '{small_model}' is about 5 times faster on a CPU."
+    return warning
 
 
 def device_type(device: Union[str, torch.device]) -> str:
@@ -347,6 +381,39 @@ def get_embedding_function(model_type: str) -> callable:
         "Finetuned models keep their backbone prefix, e.g. 'vit_b_lm' or 'hvit_t_cells'. "
         "Run 'micro_sam info' to list all available models."
     )
+
+
+def compute_embeddings_with_default_tiling(
+    predictor,
+    image: np.ndarray,
+    ndim: int,
+    model_type: str,
+    tile_shape: Optional[Tuple[int, int]] = None,
+    halo: Optional[Tuple[int, int]] = None,
+) -> ImageEmbeddings:
+    """Compute the embeddings of an image with the tiling of the annotation tools.
+
+    The headless classifier functions use this function, so that their features match those of the GUI.
+
+    Args:
+        predictor: The predictor used to compute the embeddings.
+        image: The image, prepared with `prepare_annotation_image`.
+        ndim: The number of spatial dimensions of the image.
+        model_type: The model name of `predictor`, see `get_embedding_function`.
+        tile_shape: The in-plane tile shape, see `v2.util.resolve_default_tiling`.
+        halo: The in-plane overlap of the tiles, see `v2.util.resolve_default_tiling`.
+
+    Returns:
+        The image embeddings.
+    """
+    from .v2.util import resolve_default_tiling, SUPPORTED_MODELS as sam2_backbones
+
+    tile_shape, halo = resolve_default_tiling(image.shape[:ndim], tile_shape, halo)
+    if ndim == 3 and tile_shape is not None and isinstance(model_type, str) and model_type[:6] in sam2_backbones:
+        tile_shape = (image.shape[0], *tile_shape)
+        halo = (0, *halo)
+    compute_embeddings = get_embedding_function(model_type)
+    return compute_embeddings(predictor, image, verbose=False, ndim=ndim, tile_shape=tile_shape, halo=halo)
 
 
 # TODO: refactor this once we decide which models to support.
@@ -502,6 +569,8 @@ def _load_checkpoint(checkpoint_path):
 
 def _ensure_rgb(image):
     """Map a 2D or channel-last image to a 3-channel (H, W, 3) array without normalizing."""
+    # A lazy array, e.g. a zarr or h5py dataset, does not support indexing with None.
+    image = np.asarray(image)
     ndim = image.ndim
     n_channels = 1 if ndim == 2 else image.shape[-1]
 
@@ -545,8 +614,10 @@ EMBEDDING_ZARR_FORMAT = 3
 # Compression codec for on-disk embeddings. blosc (byte-shuffle + lz4) is the fastest to read and write
 # and the smallest for float32 features. It is also z5py's default, so this just pins it explicitly.
 EMBEDDING_COMPRESSION = "blosc"
-# Upper bound on how much of the input is materialized at once when hashing it for the data signature.
+# The size of the blocks that are read from the input to hash it for the data signature.
 DATA_SIGNATURE_BLOCK_SIZE = 64 * 1024**2
+# A chunked input is read in blocks of full chunks, which can be larger. This is the upper bound for them.
+DATA_SIGNATURE_MAX_BLOCK_SIZE = 1024**3
 
 
 def _open_embeddings(save_path, mode="a"):
@@ -597,9 +668,7 @@ def _create_dataset_with_data(group, name, data, chunks=None):
 
 def _create_dataset_without_data(group, name, shape, dtype, chunks):
     if isinstance(group, z5py.Group):
-        return group.create_dataset(
-            name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION
-        )
+        return group.create_dataset(name, shape=shape, dtype=dtype, chunks=chunks, compression=EMBEDDING_COMPRESSION)
     # In-memory zarr group (only used when no save_path is given).
     zarr_major_version = int(zarr.__version__.split(".")[0])
     if zarr_major_version == 2:
@@ -611,7 +680,7 @@ def _create_dataset_without_data(group, name, shape, dtype, chunks):
     return ds
 
 
-def _compute_data_signature(input_):
+def _compute_data_signature(input_, update_progress=None):
     # Hash the input in blocks along the leading axis, so a lazy input (dask / zarr / h5py) is never
     # materialized as a whole. The digest is unchanged: it is the same byte stream, fed in parts.
     shape = tuple(getattr(input_, "shape", ()))
@@ -623,9 +692,23 @@ def _compute_data_signature(input_):
 
     bytes_per_slice = itemsize * int(np.prod(shape[1:], dtype="int64"))
     block = max(1, DATA_SIGNATURE_BLOCK_SIZE // max(bytes_per_slice, 1))
+    # A chunked input decodes each chunk that a block touches. Blocks of full chunks decode each chunk once.
+    chunks = getattr(input_, "chunks", None)
+    if chunks and isinstance(chunks[0], Integral) and chunks[0] > 0:
+        aligned_block = max(block - block % chunks[0], chunks[0])
+        if aligned_block * bytes_per_slice <= DATA_SIGNATURE_MAX_BLOCK_SIZE:
+            block = aligned_block
     for start in range(0, shape[0], block):
-        signature.update(np.asarray(input_[start:start + block]).tobytes())
+        data = np.ascontiguousarray(input_[start:start + block])
+        signature.update(data)
+        if update_progress is not None:
+            update_progress(len(data))
     return signature.hexdigest()
+
+
+def _get_model_weights_id(predictor):
+    """Identify the weights loaded by a predictor or encoder."""
+    return getattr(predictor, "_hash", None) or getattr(predictor, "checkpoint_path", None)
 
 
 # Create all metadata that is stored along with the embeddings.
@@ -642,6 +725,11 @@ def _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature
         "micro_sam_version": __version__,
         "model_hash": getattr(predictor, "_hash", None),
     }
+    # The data signature is the digest of the bytes, so it does not change with the shape or the dtype.
+    # Axes of size one are left out: an image with the shape (Y, X, 1) has the same embeddings as (Y, X).
+    if input_ is not None:
+        signature["data_shape"] = [int(size) for size in input_.shape if size != 1]
+        signature["data_dtype"] = str(input_.dtype)
     return signature
 
 
@@ -688,6 +776,87 @@ def match_image_shape(labels: np.ndarray, image_shape: Tuple[int, ...]) -> np.nd
     return labels.reshape(image_shape)
 
 
+def load_mask(
+    mask_path: Optional[Union[str, os.PathLike, np.ndarray]],
+    spatial_shape: Tuple[int, ...],
+    mask_key: Optional[str] = None,
+    selection: Optional[ResolvedSelection] = None,
+) -> Optional[np.ndarray]:
+    """Load a foreground mask for automatic segmentation and bring it to the shape of the image.
+
+    Args:
+        mask_path: The filepath to the mask, or the mask as an array. Non-zero values are foreground.
+        spatial_shape: The spatial shape of the prepared image, see `prepare_annotation_image`.
+        mask_key: The key for opening the mask with `elf.io.open_file`.
+        selection: The resolved selection of the image, see `load_aligned_data`.
+
+    Returns:
+        The mask as a boolean array with the spatial shape, or None if `mask_path` is None.
+
+    Raises:
+        ValueError: If the shape of the mask differs from the spatial shape in more than singleton axes.
+    """
+    if mask_path is None:
+        return None
+    if isinstance(mask_path, (str, os.PathLike)):
+        mask = load_aligned_data(mask_path, mask_key, selection)
+    else:
+        mask = mask_path
+    try:
+        mask = match_image_shape(mask, spatial_shape)
+    except ValueError:
+        raise ValueError(
+            f"The mask of shape {np.shape(mask)} does not match the image of shape {tuple(spatial_shape)}."
+        ) from None
+    return mask.astype(bool, copy=False)
+
+
+def get_mask_signature(mask: Optional[np.ndarray]) -> Optional[str]:
+    """The signature of a foreground mask for the embedding and prediction caches. None without a mask."""
+    return None if mask is None else _compute_data_signature(np.asarray(mask, dtype=bool))
+
+
+def get_blocks_in_mask(mask: np.ndarray, blocking, halo: Tuple[int, ...], prefix: Tuple = ()) -> List[int]:
+    """Get the ids of the blocks whose outer block, i.e. the block with its halo, contains mask foreground.
+
+    Args:
+        mask: The foreground mask.
+        blocking: The blocking, a `bioimage_cpp.utils.Blocking`. It covers the trailing axes of the mask.
+        halo: The halo of the blocks.
+        prefix: The index for the leading mask axes that the blocking does not cover,
+            for example `(z,)` for one slice of a volume or `(slice(None),)` for all slices.
+
+    Returns:
+        The sorted block ids.
+    """
+    def in_mask(block_id):
+        outer = blocking.get_block_with_halo(block_id, list(halo)).outer_block
+        bb = tuple(prefix) + tuple(slice(begin, end) for begin, end in zip(outer.begin, outer.end))
+        return bool(np.any(mask[bb]))
+
+    return [block_id for block_id in range(blocking.number_of_blocks) if in_mask(block_id)]
+
+
+def apply_mask(segmentation: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """Set the segmentation to zero outside of the mask, in place. The segmentation is unchanged without a mask."""
+    if mask is not None:
+        segmentation[~mask] = 0
+    return segmentation
+
+
+def _get_mask_paths(input_paths: List[str], mask_paths, mask_pattern: Optional[str] = None) -> List[Optional[str]]:
+    """Get one mask path per input, see `micro_sam._io.get_input_paths`. The masks are paired with the inputs in order.
+
+    Returns None for each input if no mask paths are given. Raises a ValueError if the numbers do not match.
+    """
+    if not mask_paths:
+        return [None] * len(input_paths)
+    mask_paths = get_input_paths(mask_paths, mask_pattern)
+    if len(mask_paths) != len(input_paths):
+        raise ValueError(f"The number of inputs ({len(input_paths)}) and masks ({len(mask_paths)}) must match.")
+    return mask_paths
+
+
 def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> Tuple[np.ndarray, int, bool]:
     """Normalize an image for annotation: squeeze singletons and map 2D channels to RGB.
 
@@ -710,7 +879,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
 
     Returns:
         A tuple of the normalized image, its spatial dimensionality (2 or 3), and whether
-        it has a trailing RGB channel axis.
+        it has a trailing RGB channel axis. An image that needs no change is returned as it is,
+        so a lazy array, e.g. a zarr array, is not loaded into memory.
 
     Raises:
         ValueError: If the (overridden) dimensionality cannot be applied to the image shape, or the
@@ -720,7 +890,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
         raise ValueError(f"Invalid ndim override: {ndim}. Expected None, 2 or 3.")
 
     input_ndim = image.ndim
-    image = np.squeeze(image)
+    if 1 in image.shape:
+        image = np.squeeze(image)
 
     # Forced 2D: read a 3D array as a 2D multi-channel image. The channel axis is taken to be the
     # smallest axis (so both channels-first (C, H, W) and channels-last (H, W, C) work); it is moved
@@ -730,7 +901,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             return image, 2, False
         if image.ndim == 3:
             channel_axis = int(np.argmin(image.shape))
-            image = np.moveaxis(image, channel_axis, -1)
+            if channel_axis != image.ndim - 1:
+                image = np.moveaxis(image, channel_axis, -1)
             return _channels_to_rgb(image), 2, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 2D image.")
 
@@ -746,7 +918,8 @@ def prepare_annotation_image(image: np.ndarray, ndim: Optional[int] = None) -> T
             # Channels-last (Z, H, W, C), channels-second (Z, C, H, W) or channels-first (C, Z, H, W).
             channel_axis = next((axis for axis in (3, 1, 0) if image.shape[axis] in (2, 3, 4)), None)
             if channel_axis is not None:
-                image = np.moveaxis(image, channel_axis, -1)
+                if channel_axis != image.ndim - 1:
+                    image = np.moveaxis(image, channel_axis, -1)
                 return _channels_to_rgb(image), 3, True
         raise ValueError(f"Cannot interpret shape {image.shape} as a 3D volume.")
 
@@ -817,8 +990,10 @@ def read_cached_tiling(embedding_path: Optional[Union[str, os.PathLike]]) -> Opt
 # Note: the input size and orginal size are different if embeddings are tiled or not.
 # That's why we do not include them in the main signature that is being checked
 # (_get_embedding_signature), but just add it for serialization here.
-def _write_embedding_signature(f, input_, predictor, tile_shape, halo, input_size, original_size):
-    signature = _get_embedding_signature(input_, predictor, tile_shape, halo)
+def _write_embedding_signature(
+    f, input_, predictor, tile_shape, halo, input_size, original_size, data_signature=None,
+):
+    signature = _get_embedding_signature(input_, predictor, tile_shape, halo, data_signature=data_signature)
     signature.update({"input_size": input_size, "original_size": original_size})
     for key, val in signature.items():
         f.attrs[key] = val
@@ -832,6 +1007,25 @@ def _progress_bar(*args, disable=False, **kwargs):
     return tqdm(*args, **kwargs)
 
 
+def _aligned_chunk(block: int, size: int, limit: int) -> int:
+    """Get the chunk length for an axis that parallel writers fill in blocks of the length `block`.
+
+    Each block must cover full chunks, so that two writers never share a chunk. The chunk is thus a divisor of
+    the block. It is also not larger than the axis: a container clips a larger chunk, and the block is then
+    no multiple of the clipped chunk. The functions `check_tile_shape` and `check_block_shape` in
+    `micro_sam.v2.util` ensure that a divisor of a suitable size exists.
+
+    Args:
+        block: The length of the blocks along the axis. It can be larger than the axis.
+        size: The length of the axis.
+        limit: The maximal chunk length.
+
+    Returns:
+        The largest divisor of the block that is not larger than the axis and the limit.
+    """
+    return max(divisor for divisor in range(1, min(block, size, limit) + 1) if block % divisor == 0)
+
+
 # Helper function for optional external progress bars.
 def handle_pbar(verbose, pbar_init, pbar_update):
     """@private"""
@@ -840,7 +1034,15 @@ def handle_pbar(verbose, pbar_init, pbar_update):
     def noop(*args):
         pass
 
-    if verbose and pbar_init is None:  # we are verbose and don't have an external progress bar.
+    # External callbacks are used whenever they are given. 'verbose' only decides whether the function
+    # creates its own progress bar. A caller that passes callbacks wants the progress, and the callbacks of
+    # the annotation tools also check for a cancelled job.
+    if pbar_init is not None:
+        assert pbar_update is not None
+        pbar = None
+        pbar_close = noop
+
+    elif verbose:  # we are verbose and don't have an external progress bar.
         assert pbar_update is None  # avoid inconsistent state of callbacks
 
         # Create our own progress bar and callbacks
@@ -855,11 +1057,6 @@ def handle_pbar(verbose, pbar_init, pbar_update):
 
         def pbar_close():
             pbar.close()
-
-    elif verbose and pbar_init is not None:  # external pbar -> we don't have to do anything
-        assert pbar_update is not None
-        pbar = None
-        pbar_close = noop
 
     else:  # we are not verbose, do nothing
         pbar = None
@@ -941,26 +1138,246 @@ def get_centers_and_bounding_boxes(
     return center_coordinates, bbox_coordinates
 
 
-def load_image_data(path: str, key: Optional[str] = None, lazy_loading: bool = False) -> np.ndarray:
+def load_input(
+    input_path: Union[str, os.PathLike, np.ndarray],
+    key: Optional[str] = None,
+    selection: Optional[Union[Selection, ResolvedSelection]] = None,
+    ndim: Optional[int] = None,
+    allow_time: bool = False,
+    lazy_loading: bool = False,
+) -> Tuple[np.ndarray, int, bool, Optional[ResolvedSelection]]:
+    """Load an image and prepare it for a segmentation or annotation, see `prepare_annotation_image`.
+
+    An ome-zarr image gives its axes: the dimensionality and the channel axis are not derived from the shape.
+
+    Args:
+        input_path: The filepath to the image data, see `load_image_data`, or the image data.
+        key: The key of the image data, see `load_image_data`.
+        selection: The part of an ome-zarr image to load, see `load_image_data`.
+        ndim: The number of spatial dimensions (2 or 3). By default it is the number of space axes with more than
+            one pixel for an ome-zarr image. For any other input it is derived from the shape.
+        allow_time: Whether the data can have several time points. The dimensionality of a time series
+            is derived from the shape.
+        lazy_loading: Whether to lazily load the data, see `load_image_data`.
+            The data of an ome-zarr image is always loaded into memory.
+
+    Returns:
+        The prepared image.
+        Its spatial dimensionality (2 or 3).
+        Whether it has a trailing RGB channel axis.
+        The resolved selection of an ome-zarr image, see `micro_sam._io.resolve_selection`, otherwise None.
+
+    Raises:
+        ValueError: If the selection is not valid for the input, or if the selected data is not one image or volume.
+    """
+    resolved = resolve_selection(input_path, key, selection)
+    if resolved is None:
+        if not isinstance(input_path, (str, os.PathLike)):
+            return (*prepare_annotation_image(input_path, ndim=ndim), None)
+        image = load_image_data(input_path, key=key, lazy_loading=lazy_loading)
+        return (*prepare_annotation_image(image, ndim=ndim), None)
+
+    is_timeseries = resolved.time_extent > 1
+    if is_timeseries and not allow_time:
+        raise ValueError(
+            f"The selected data of '{input_path}' has {resolved.time_extent} time points. "
+            "Select one time point, for example with the selection 't=0'."
+        )
+    if resolved.n_channels > 4:
+        raise ValueError(
+            f"The selected data of '{input_path}' has {resolved.n_channels} channels. "
+            "Select one or three channels, for example with the selection 'c=0'."
+        )
+    if ndim is None and not is_timeseries:
+        ndim = resolved.ndim
+        if ndim not in (2, 3):
+            raise ValueError(
+                f"The selected data of '{input_path}' has {ndim} space axes with more than one pixel. "
+                "It must be a 2d image or a 3d volume."
+            )
+    return (*prepare_annotation_image(load_selection(resolved), ndim=ndim), resolved)
+
+
+def load_aligned_data(
+    path: Union[str, os.PathLike],
+    key: Optional[str] = None,
+    selection: Optional[ResolvedSelection] = None,
+    is_segmentation: bool = False,
+) -> np.ndarray:
+    """Load a mask or segmentation that belongs to an image.
+
+    Args:
+        path: The filepath to the mask or segmentation.
+        key: The key of the data, see `load_image_data`.
+        selection: The resolved selection of the image, see `load_input`. Data in an ome-zarr file is loaded
+            with the same selection, without the channel axis. Any other data is loaded in full:
+            it must have the shape of the selected image.
+        is_segmentation: Whether the data is a segmentation, see `load_image_data`.
+
+    Returns:
+        The mask or segmentation.
+    """
+    label_selection = None if selection is None else selection.label_selection()
+    if label_selection:
+        resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation, strict=False)
+        # The key of the image can give its scale level. The data is then loaded at this level,
+        # unless its own key gives the level or its highest resolution has the size of the image.
+        if resolved is not None and selection.scale_index is None and resolved.scale_index is not None and any(
+            resolved.size(axis) != selection.size(axis) for axis in resolved.axes if axis in selection.axes
+        ):
+            label_selection[SCALE_AXIS] = selection.scale_level
+            resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation)
+        if resolved is not None:
+            return load_selection(resolved)
+    return load_image_data(path, key=key, is_segmentation=is_segmentation)
+
+
+def load_timeseries(
+    input_path: Union[str, os.PathLike, np.ndarray],
+    key: Optional[str] = None,
+    selection: Optional[Selection] = None,
+) -> np.ndarray:
+    """Load a 2d timeseries.
+
+    Args:
+        input_path: The filepath to the timeseries, see `load_image_data`, or the timeseries.
+        key: The key of the timeseries, see `load_image_data`.
+        selection: The part of an ome-zarr image to load, see `load_image_data`. It can select a range
+            of time points. It must select one channel and one plane of an image with several of them.
+
+    Returns:
+        The timeseries with the axes (T, Y, X).
+
+    Raises:
+        ValueError: If the selection is not valid for the input, or if the data is not a 2d timeseries.
+    """
+    resolved = resolve_selection(input_path, key, selection)
+    hint = ""
+    if resolved is None:
+        is_path = isinstance(input_path, (str, os.PathLike))
+        timeseries = load_image_data(input_path, key=key) if is_path else input_path
+    else:
+        time_axes = [axis for axis, axis_type in zip(resolved.axes, resolved.axis_types) if axis_type == "time"]
+        if time_axes and time_axes[0] not in resolved.kept_axes:
+            raise ValueError(
+                f"The selection of '{input_path}' has one time point. "
+                "Select a range of time points, for example with the selection 't=0:10'."
+            )
+        timeseries = load_selection(resolved)
+        # 'load_selection' moves the channel axis to the last position.
+        axes = [axis for axis in resolved.kept_axes if axis in resolved.label_axes]
+        axes += [axis for axis in resolved.kept_axes if axis not in resolved.label_axes]
+        # The singleton axes are removed, except for the time axis.
+        timeseries = np.squeeze(timeseries, axis=tuple(
+            position for position, (axis, size) in enumerate(zip(axes, timeseries.shape))
+            if size == 1 and axis not in time_axes
+        ))
+        hint = " Select one channel and one plane, for example with the selection 'c=0' and 'z=0'."
+    if timeseries.ndim != 3:
+        raise ValueError(f"Expected a (T, Y, X) timeseries, but the data has the shape {timeseries.shape}.{hint}")
+    return timeseries
+
+
+def load_image_data(
+    path: str, key: Optional[str] = None, lazy_loading: bool = False, is_segmentation: bool = False,
+    selection: Optional[Selection] = None,
+) -> np.ndarray:
     """Helper function to load image data from file.
 
     Args:
-        path: The filepath to the image data.
-        key: The internal filepath for complex data formats like hdf5.
-        lazy_loading: Whether to lazyly load data. Only supported for n5 and zarr data.
+        path: The filepath to the image data. This can be an image file, e.g. a tif or png, a container file,
+            e.g. hdf5, zarr, ome-zarr or n5, or a folder of images that is loaded as a stack.
+            It can also be the URL of a remote ome-zarr file, with the protocol 's3', 'http' or 'https'.
+            A whole slide image (svs, ndpi or scn) is read by pyramid level. Only RGB slides are supported.
+        key: The internal filepath for container files, or a wildcard like '*.tif' for a folder of images.
+            It is optional for zarr, ome-zarr and n5 data: without a key, the highest resolution of the image of an
+            ome-zarr file, or the single array of a zarr or n5 file is loaded.
+            For a whole slide image, it is the pyramid level: '0', the default, is the full resolution.
+        lazy_loading: Whether to lazyly load data. Only supported for n5, zarr and whole slide image data.
+            Without it, the full pyramid level of a whole slide image is loaded into memory.
+        is_segmentation: Whether the data is a segmentation. Without a key, the single label image of an ome-zarr
+            file is then loaded instead of the image, if the file has a 'labels' group.
+        selection: The part of an ome-zarr image to load, see `micro_sam._selection`. It maps the name of an axis
+            to an index, a slice or, for the channel axis, a list of indices. The entry 's' is the index of the
+            scale level. The selected data is loaded into memory, with the channel axis at the last position.
 
     Returns:
         The image data.
     """
+    if selection:
+        if lazy_loading:
+            raise ValueError("A selection loads the data into memory. It does not support lazy loading.")
+        return load_selection(resolve_selection(path, key, selection, is_segmentation=is_segmentation))
+
+    if is_container(path):
+        return load_container_data(path, key, lazy_loading=lazy_loading, is_segmentation=is_segmentation)
+    if is_wsi(path):
+        return load_wsi_data(path, key, lazy_loading=lazy_loading)
+
     if key is None:
+        import imageio.v3 as imageio
+
         image_data = imageio.imread(path)
     else:
+        from elf.io import open_file
+
         with open_file(path, mode="r") as f:
             image_data = f[key]
             if not lazy_loading:
                 image_data = image_data[:]
 
     return image_data
+
+
+def object_overlaps(
+    pred_masks: Union[np.ndarray, torch.Tensor],
+    gt_masks: Union[np.ndarray, torch.Tensor],
+    valid_roi: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Count the size of each ground-truth object, of its predicted mask, and of the overlap of the two.
+
+    Interactive segmentation predicts one mask per prompted object. These counts score each mask against its own
+    object, see `save_object_overlaps`. A segmentation that merges all masks would hide a mask where it overlaps
+    with another one.
+
+    Args:
+        pred_masks: The predicted masks, one per object, with the shape (n_objects, ...).
+        gt_masks: The ground-truth masks of the same objects, with the same shape.
+        valid_roi: Optional mask of the annotated region, with the spatial shape of the masks.
+            The predicted masks are counted only inside it.
+
+    Returns:
+        The counts, with the shape (n_objects, 3): the ground-truth size, the predicted size and the overlap.
+    """
+    def _flat(masks):
+        masks = masks.detach() if isinstance(masks, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(masks))
+        return masks.reshape(masks.shape[0], -1) > 0
+
+    gt = _flat(gt_masks)
+    pred = _flat(pred_masks).to(gt.device)
+    if pred.shape != gt.shape:
+        raise ValueError(f"The predicted masks {tuple(pred.shape)} and the ground truth {tuple(gt.shape)} differ.")
+    if valid_roi is not None:
+        pred = pred & torch.from_numpy(np.ascontiguousarray(valid_roi)).reshape(1, -1).to(gt.device)
+    counts = torch.stack([gt.sum(dim=1), pred.sum(dim=1), (gt & pred).sum(dim=1)], dim=1)
+    return counts.cpu().numpy().astype("int64")
+
+
+def object_overlaps_path(prediction_path: Union[str, os.PathLike]) -> str:
+    """Return the file with the object counts of a prediction file, see `save_object_overlaps`."""
+    return f"{os.path.splitext(str(prediction_path))[0]}.objects.npy"
+
+
+def save_object_overlaps(overlaps: np.ndarray, prediction_path: Union[str, os.PathLike]) -> None:
+    """Save the object counts of a prediction, from `object_overlaps`, next to the prediction file.
+
+    The file is written under a temporary name and then renamed, so that no reader sees a partial file.
+    """
+    path = object_overlaps_path(prediction_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.npy"
+    np.save(partial_path, np.asarray(overlaps, dtype="int64").reshape(-1, 3))
+    os.replace(partial_path, path)
 
 
 def segmentation_to_one_hot(segmentation: np.ndarray, segmentation_ids: Optional[np.ndarray] = None) -> torch.Tensor:
@@ -1022,8 +1439,10 @@ def get_block_shape(shape: Tuple[int]) -> Tuple[int]:
         block_shape = tuple(min(bs, sh) for bs, sh in zip((1024, 1024), shape))
     elif ndim == 3:
         block_shape = tuple(min(bs, sh) for bs, sh in zip((32, 256, 256), shape))
+    elif ndim == 4:  # A 3d timeseries, (T, Z, Y, X).
+        block_shape = tuple(min(bs, sh) for bs, sh in zip((1, 32, 256, 256), shape))
     else:
-        raise ValueError(f"Only 2 or 3 dimensional shapes are supported, got {ndim}D.")
+        raise ValueError(f"Only 2, 3 or 4 dimensional shapes are supported, got {ndim}D.")
 
     return block_shape
 
@@ -1081,9 +1500,7 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
     os.makedirs(cache_dir, exist_ok=True)
 
     # The cache directory panel.
-    console.print(
-        Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory")
-    )
+    console.print(Panel(f"[bold #009E73]Cache Directory:[/bold #009E73]\n{cache_dir}", title="Cache Directory"))
 
     # SAM1 models. 'sam1_display' holds the labeled names shown in the panel (the '(v2/v3/v4)' suffixes
     # refer to the BioImageIO ModelZoo upload version, not the SAM version); 'sam1_names' holds the bare
@@ -1100,16 +1517,13 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
         if "https://dl.fbaipublicfiles.com/segment_anything/" in model_path:  # Valid v1 SAM models.
             sam1_display.append(model_name)
-
-        if "https://owncloud.gwdg.de/" in model_path:  # Our own hosted models (in their v1 mode quite often)
-            if model_name == "vit_t":  # MobileSAM model.
-                sam1_display.append(model_name)
-            else:
-                sam1_display.append(f"{model_name} (v1)")
-
         # The models hosted on BioImageIO. The URL does not encode the upload version.
-        if model_name in bioimageio_versions:
+        elif model_name in bioimageio_versions:
             sam1_display.append(f"{model_name} ({bioimageio_versions[model_name]})")
+        elif model_name == "vit_t":  # MobileSAM model.
+            sam1_display.append(model_name)
+        else:  # Our own hosted models (in their v1 mode quite often).
+            sam1_display.append(f"{model_name} (v1)")
 
     # SAM2 models: the base backbones plus the finetuned micro-sam models (with a registered decoder).
     sam2_base = list(SUPPORTED_MODELS)
@@ -1119,12 +1533,8 @@ def micro_sam_info(download: Optional[List[str]] = None) -> None:
 
     # The available models panels (SAM1 and SAM2 shown separately to avoid confusing the BioImageIO
     # version suffixes above with the SAM version).
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models")
-    )
-    console.print(
-        Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models")
-    )
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam1_display)}[/bold #D55E00]", title="SAM1 Models"))
+    console.print(Panel(f"[bold #D55E00]{chr(10).join(sam2_display)}[/bold #D55E00]", title="SAM2 Models"))
 
     # The system information table.
     total_memory = psutil.virtual_memory().total / (1024 ** 3)
@@ -1297,15 +1707,9 @@ def _calculate_iomin_between_pred_masks(masks, boxes, eps=1e-6):
 
 
 def _batched_mask_nms(masks, boxes, scores, nms_thresh, intersection_over_min):
-    boxes = (
-        boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)
-    ).cpu()
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
-    masks = (
-        masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)
-    ).cpu()
+    boxes = (boxes.detach() if isinstance(boxes, torch.Tensor) else torch.tensor(boxes)).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
+    masks = (masks.detach() if isinstance(masks, torch.Tensor) else torch.tensor(masks)).cpu()
 
     if intersection_over_min:
         iou_matrix = _calculate_iomin_between_pred_masks(masks, boxes)
@@ -1400,9 +1804,7 @@ def _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersectio
 
 
 def _batched_tiled_mask_nms(masks, boxes, global_boxes, scores, nms_thresh, intersection_over_min):
-    scores = (
-        scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)
-    ).cpu()
+    scores = (scores.detach() if isinstance(scores, torch.Tensor) else torch.tensor(scores)).cpu()
 
     iou_matrix = _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersection_over_min)
     sorted_indices = torch.argsort(scores, descending=True)
@@ -1467,6 +1869,8 @@ def mask_data_to_segmentation(
     Returns:
         The instance segmentation.
     """
+    import elf.parallel as parallel_impl
+
     masks = sorted(masks, key=(lambda x: x["area"]), reverse=True)
     if shape is None:
         shape = next(iter(masks))["segmentation"].shape
@@ -1569,15 +1973,13 @@ def apply_nms(
         data["global_boxes"] = torch.tensor(np.array([pred["global_bbox"] for pred in predictions]))
 
     if min_size > 0:
-        keep_by_size = torch.tensor(
-            [i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long,
-        )
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area > min_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]
 
     if max_size is not None:
-        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size])
+        keep_by_size = torch.tensor([i for i, area in enumerate(data["area"]) if area < max_size], dtype=torch.long)
         data.filter(keep_by_size)
         if nms_masks is not None:
             nms_masks = nms_masks[keep_by_size]

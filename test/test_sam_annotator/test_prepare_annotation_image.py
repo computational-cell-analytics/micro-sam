@@ -2,9 +2,11 @@
 
 import warnings
 
+import zarr
 import pytest
 import numpy as np
 
+from micro_sam.v2.normalization import to_image
 from micro_sam.sam_annotator.util import prepare_annotation_image
 
 
@@ -149,3 +151,29 @@ def test_forced_3d_on_4d_without_channel_axis_raises():
 def test_invalid_ndim_override(bad):
     with pytest.raises(ValueError, match="Invalid ndim override"):
         prepare_annotation_image(_make((256, 256)), ndim=bad)
+
+
+# An image that needs no change is returned as it is, so a lazy array is not loaded.
+@pytest.mark.parametrize(
+    "shape, ndim, exp_ndim, exp_rgb",
+    [
+        ((64, 64), None, 2, False),
+        ((64, 64, 3), None, 2, True),
+        ((64, 64, 3), 2, 2, True),
+        ((4, 64, 64), None, 3, False),
+        ((4, 64, 64), 3, 3, False),
+        ((4, 64, 64, 3), 3, 3, True),
+    ],
+)
+def test_lazy_array_stays_lazy(shape, ndim, exp_ndim, exp_rgb):
+    image = zarr.zeros(shape, dtype="uint8")
+    data, out_ndim, rgb = prepare_annotation_image(image, ndim=ndim)
+    assert data is image and out_ndim == exp_ndim and rgb is exp_rgb
+
+
+@pytest.mark.parametrize("shape", [(64, 64), (64, 64, 3)])
+def test_lazy_array_to_image(shape):
+    image = np.random.default_rng(0).integers(0, 255, shape, dtype="uint8")
+    lazy = zarr.array(image)
+    data, _, _ = prepare_annotation_image(lazy)
+    np.testing.assert_array_equal(to_image(data), to_image(image))

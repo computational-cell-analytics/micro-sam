@@ -9,9 +9,10 @@ from typing import Any, Dict, List, Optional, Union, Tuple
 import numpy as np
 from tqdm import tqdm
 import imageio.v3 as imageio
-from segment_anything import SamPredictor
 
 import torch
+
+from segment_anything import SamPredictor
 
 from bioimage_cpp.segmentation import label as connected_components, relabel_sequential
 
@@ -53,12 +54,12 @@ def _load_prompts(
         return None, cached_point_prompts, cached_box_prompts
 
     if point_prompts is None:
-        input_point, input_label = [], []
+        input_point, input_label = None, None
     else:
         input_point, input_label = point_prompts
 
     if box_prompts is None:
-        input_box = []
+        input_box = None
     else:
         input_box = box_prompts
 
@@ -81,9 +82,7 @@ def _get_batched_prompts(gt, gt_ids, use_points, use_boxes, n_positives, n_negat
     bbox_coordinates = [bbox_coordinates[gt_id] for gt_id in gt_ids]
     masks = util.segmentation_to_one_hot(gt.astype("int64"), gt_ids)
 
-    points, point_labels, boxes, _ = prompt_generator(
-        masks, bbox_coordinates, center_coordinates
-    )
+    points, point_labels, boxes, _ = prompt_generator(masks, bbox_coordinates, center_coordinates)
 
     def to_numpy(x):
         if x is None:
@@ -244,9 +243,7 @@ def _get_prompt_caching(prompt_save_dir, use_points, use_boxes, n_positives, n_n
         cached_point_prompts, save_point_prompts, point_prompt_save_path = get_prompt_type_caching(
             use_points, f"points-p{n_positives}-n{n_negatives}.pkl"
         )
-        cached_box_prompts, save_box_prompts, box_prompt_save_path = get_prompt_type_caching(
-            use_boxes, "boxes.pkl"
-        )
+        cached_box_prompts, save_box_prompts, box_prompt_save_path = get_prompt_type_caching(use_boxes, "boxes.pkl")
 
     return (
         cached_point_prompts, save_point_prompts, point_prompt_save_path,
@@ -467,6 +464,8 @@ def _run_inference_with_iterative_prompting_for_image(
             logits_masks = torch.stack([m["logits"] for m in batched_outputs])
 
         _save_segmentation(masks, prediction_paths[iteration])
+        # Each mask is scored against its own object, see 'util.object_overlaps'.
+        util.save_object_overlaps(util.object_overlaps(masks, sampled_binary_gt), prediction_paths[iteration])
 
 
 def run_inference_with_iterative_prompting(
@@ -519,7 +518,9 @@ def run_inference_with_iterative_prompting(
 
         # We skip the images that already have been segmented
         prediction_paths = [os.path.join(prediction_dir, f"iteration{i:02}", image_name) for i in range(n_iterations)]
-        if all(os.path.exists(prediction_path) for prediction_path in prediction_paths):
+        if all(
+            os.path.exists(path) and os.path.exists(util.object_overlaps_path(path)) for path in prediction_paths
+        ):
             continue
 
         assert os.path.exists(image_path), image_path

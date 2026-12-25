@@ -578,10 +578,12 @@ class GeodesicHybridDistanceTransform(DirectedPerObjectBoundaryDistanceTransform
         ndim = labels.ndim
         kwargs = {} if self.sampling is None else {"sampling": self.sampling}
 
-        # The object's own boundary, not the shared one the euclidean transform uses: a geodesic
-        # solve needs its sources inside the mask it propagates through.
-        sources = np.argwhere(find_boundaries(cropped_mask, mode="inner") & cropped_mask)
-        if len(sources) == 0:  # A one voxel wide object is all boundary.
+        # The object's own part of the inner boundaries: a geodesic solve needs its sources inside the mask
+        # it propagates through. The boundaries come from the full labels, because the crop does not contain
+        # the neighbors beyond its faces.
+        sources = np.argwhere((boundaries[bb] != 0) & cropped_mask)
+        if len(sources) == 0:  # The object fills the full patch, so it has no boundary and no direction.
+            distances[bb][cropped_mask] = 0.0
             return distances
 
         boundary_field = _finite_fill(geodesic_distance_field(cropped_mask, sources, **kwargs), cropped_mask)

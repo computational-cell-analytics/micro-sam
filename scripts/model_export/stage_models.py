@@ -63,6 +63,7 @@ def upload_model_via_oc(model_zip_path):
     trigger_workflow(model_name, url)
 
 
+# NOTE: These links are outdated. See 'micro_sam.v1.util.models' for the current links.
 OC_MODELS = {
     "vit_t_lm": "https://owncloud.gwdg.de/index.php/s/d21I2lnOjsnjLpz/download",
     "vit_b_lm": "https://owncloud.gwdg.de/index.php/s/PIYSswEX6WfP9Tj/download",

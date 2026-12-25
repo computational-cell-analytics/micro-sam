@@ -1,3 +1,4 @@
+# NOTE: This workshop is over and its files are outdated. The links below are not maintained anymore.
 import os
 
 from torch_em.data.datasets.util import download_source, unzip, download_source_gdrive

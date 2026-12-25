@@ -1,11 +1,13 @@
 """Plots for Figure 3 of the micro-sam2 paper.
 
 The figure compares 3d automatic and interactive instance segmentation of micro-sam2 (hvit_l) with the baselines.
+micro-sam2 segments automatically with its Hiera-U decoder (AIS), with the parameters of its grid search.
 It uses the layout and the style of Figure 2 (see plots_for_figure2.py).
 The script writes these plots to 'figures/figure3/<automatic|interactive>/<quantitative|qualitative>':
 - 'automatic_3d': the score of each method per modality, for the in-domain and the out-of-domain datasets.
 - 'automatic_3d_qualitative': one test volume per modality and domain, with the reference and the predictions.
-- 'interactive_3d': the score over the correction iterations, with a point or a box as the first prompt.
+- 'interactive_3d': the mean IoU per object over the correction iterations, with a point or a box as the first
+  prompt.
 - 'interactive_3d_qualitative': the 3d renders of two objects per modality and domain, segmented from one prompt.
 - 'figure_3' (in 'figures/final'): the four plots in one figure.
 
@@ -15,10 +17,14 @@ Usage:
     python plots_for_figure3.py --only figure_3
 
 The inputs are:
-- RESULTS_CSV and INTERACTIVE_CSV: the scores from the scripts in 'finetuning/v2/evaluation'.
+- RESULTS_CSV and INTERACTIVE_CSV: the final scores, collected by 'hiera_u/collect_figure3_results.py'.
 - RENDERS: the renders of 'render_pairs.py' and 'render_methods.py', made headless on a GPU node.
 - INTERACTIVE_PREDICTIONS: the interactive predictions after the first prompt.
-- QUALITATIVE_PREDICTIONS: the automatic predictions of 'run_posthoc_scripts.py predict_samples'.
+- QUALITATIVE_PREDICTIONS: the volumes and the automatic predictions of the baselines, of 'run_posthoc_scripts.py
+  predict_samples'.
+- HIERA_U_PREDICTIONS: the micro-sam2 predictions on these volumes, of 'hiera_u/predict_figure3_samples.py', with
+  their renders of 'hiera_u/render_figure3_samples.py'. The blocks of the volumes in the studio are rendered by
+  'hiera_u/render_figure3_volumes.py'.
 """
 
 import os
@@ -40,13 +46,14 @@ from plot_style import TEXT_COLOR, set_style
 
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-RESULTS_CSV = os.path.join(ROOT, "figures", "cells_automatic_segmentation_3d_results.csv")
-INTERACTIVE_CSV = os.path.join(ROOT, "figures", "cells_interactive_segmentation_3d_results.csv")
+RESULTS_CSV = os.path.join(ROOT, "hiera_u", "cells_automatic_segmentation_3d_results.csv")
+INTERACTIVE_CSV = os.path.join(ROOT, "hiera_u", "cells_interactive_segmentation_3d_results.csv")
 OUTPUT_DIR = os.path.join(ROOT, "figures", "figure3")
 EXPERIMENTS = "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/experiments"
 RENDERS = os.path.join(EXPERIMENTS, "qualitative_3d", "render_tryouts")
 INTERACTIVE_PREDICTIONS = os.path.join(EXPERIMENTS, "interactive_evaluation_v6_center")
 QUALITATIVE_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_3d", "out")
+HIERA_U_PREDICTIONS = os.path.join(EXPERIMENTS, "qualitative_3d", "out_hiera_u")
 
 # The (category, structure, title, score column, score label) of each modality. The EM cells go to the supplement.
 PANELS = {
@@ -64,7 +71,7 @@ METHODS = {
     "SegNeuron": ("segneuron", ("default",), None),
     "micro-sam": ("micro-sam", ("vit_l_lm",), "apg"),
     "CellposeSAM": ("cellpose", ("cpsam_do3d",), None),
-    "micro-sam2": ("micro-sam2", ("hvit_l",), "apg"),
+    "micro-sam2": ("micro-sam2", ("hvit_l",), "ais"),
 }
 PANEL_MODELS = {
     "fluorescence_nuclei": {"Cellpose3": ("nuclei_do3d",), "FOCUS-3D": ("nuclei",)},
@@ -116,7 +123,7 @@ AUTOMATIC_ROWS = [["fluorescence_cells", "fluorescence_nuclei"], ["em_neurites"]
 
 
 def plot_automatic(region=None, compact=False):
-    """Plot the automatic results of all modalities, with micro-sam and micro-sam2 in AIS and APG."""
+    """Plot the automatic results of all modalities, with micro-sam and micro-sam2 in AIS (fig2.FIGURE_MODES)."""
     results = {}
     for name, (category, structure, _, metric, _) in PANELS.items():
         rows = fig2.load_modes(
@@ -137,25 +144,27 @@ def plot_automatic(region=None, compact=False):
 
 
 def plot_interactive(region=None, compact=False):
-    """Plot the interactive results of all modalities over the correction iterations."""
+    """Plot the interactive results of all modalities over the correction iterations.
+
+    The interactive runs are scored per object, so every modality shows the mean IoU (fig2.INTERACTIVE_SCORE_LABEL).
+    """
     results = {}
-    for name, (category, structure, _, metric, _) in PANELS.items():
+    for name, (category, structure, *_) in PANELS.items():
         results[name] = fig2.load_interactive(
             category, structure, PANEL_DATASETS[name], path=INTERACTIVE_CSV, methods=INTERACTIVE_METHODS,
-            metric=metric,
         ).dropna(subset=["score"])
     modalities = [name for row in AUTOMATIC_ROWS for name in row]
     titles = {name: title for name, (_, _, title, _, _) in PANELS.items()}
-    score_labels = {name: score_label for name, (_, _, _, _, score_label) in PANELS.items()}
+    score_labels = {name: fig2.INTERACTIVE_SCORE_LABEL for name in PANELS}
     # The EM panels are lowered, so that the legend does not cover micro-sam2 there.
     return fig2.plot_interactive_by_domain(
         results, modalities, titles, STARRED_METHODS, methods=INTERACTIVE_METHODS, score_labels=score_labels,
-        placeholder=INTERACTIVE_PLACEHOLDER, legend_panel=("OOD", "fluorescence_nuclei"), legend_wide=True,
+        placeholder=INTERACTIVE_PLACEHOLDER, legend_panel=("OOD", "fluorescence_nuclei"), legend_bottom=True,
         room_below=[("ID", "em_neurites"), ("OOD", "em_neurites")], prompts_on_top=True,
         region=region, panel_height=fig2.COMBINED_PANEL_HEIGHT if compact else fig2.PANEL_HEIGHT,
         grid=COMBINED_GRID if compact else None, title_line=compact, shared_rows=True, show_titles=not compact,
         score_gap=0.32 if compact else None, row_gap=fig2.COMBINED_ROW_GAP if compact else None,
-        band_color=fig2.COMBINED_BAND_COLOR if compact else fig2.BOX_BAND_COLOR,
+        x_label=fig2.ITERATION_LABEL,
     )
 
 
@@ -208,6 +217,7 @@ DATASET_NAMES = {
     "embedseg_mouse_skull": "EmbedSeg Mouse Skull",
     "blastospim": "BlastoSPIM",
     "synapseweb": "SynapseWeb",
+    "hemibrain": "Hemibrain",
 }
 # The layout, in inches.
 TRACING_PROMPT_WIDTH = 0.07
@@ -419,37 +429,43 @@ def plot_tracing_block(fig, left, bottom, size, modality, dataset, sample, objec
             fig2.draw_score(ax, score)
 
 
-# The (dataset, sample, modality, domain) of each volume, chosen by the lead of micro-sam2 APG over the best baseline.
+# The (dataset, sample, modality, domain) of each volume, chosen in the earlier version of the figure. The hemibrain
+# volume is a test crop of the final evaluation (user, 2026-12-19): its files come from
+# 'hiera_u/predict_figure3_candidates.py' (see FINAL_CROPS in 'hiera_u/predict_figure3_samples.py').
 # Most PlantSeg Ovules volumes have labels in only a part; the chosen one has labels over a large part.
 AUTOMATIC_QUALITATIVE = [
     ("embedseg_organoid", 0, "fluorescence_cells", "ID"),
     ("plantseg_ovules", 107, "fluorescence_cells", "OOD"),
     ("embedseg_mouse_skull", 1, "fluorescence_nuclei", "ID"),
     ("blastospim", 36, "fluorescence_nuclei", "OOD"),
-    ("snemi", 3, "em_neurites", "ID"),
+    ("hemibrain", 0, "em_neurites", "ID"),
     ("synapseweb", 1, "em_neurites", "OOD"),
 ]
 # SegNeuron replaces CellposeSAM for the EM neurites.
 QUALITATIVE_BASELINES = {"em_neurites": "SegNeuron"}
-PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "SegNeuron": "segneuron", "micro-sam2": "microsam2_apg"}
+PREDICTION_NAMES = {"CellposeSAM": "cellposesam", "SegNeuron": "segneuron", "micro-sam2": "microsam2_hiera_u"}
+# The folders of the predictions that are not in QUALITATIVE_PREDICTIONS.
+PREDICTION_FOLDERS = {"microsam2_hiera_u": HIERA_U_PREDICTIONS}
 # The layout, in inches.
 QUALITATIVE_GAP = 0.03
 QUALITATIVE_HEADER = 0.15
 # The height to width ratio of the panels.
 QUALITATIVE_ASPECT = 0.6
 # The objects of a dataset that crowd their panel are drawn smaller, as a share of the panel size.
-OBJECT_SCALES = {"embedseg_organoid": 0.8}
+OBJECT_SCALES = {"embedseg_organoid": 0.8, "blastospim": 0.8, "plantseg_ovules": 0.93}
 # The volume render takes this share of the width of its panel, and its planes the rest.
 PLANE_SPLIT = 0.6
 PLANE_GAP = 0.02
 # The width of the reference outlines in the planes, in inches (0.6 pt).
 PLANE_OUTLINE_WIDTH = 0.6 / 72
 # Thinner outlines for the volumes with dense objects.
-PLANE_OUTLINE_WIDTHS = {"embedseg_mouse_skull": 0.45 / 72, "snemi": 0.3 / 72, "synapseweb": 0.3 / 72}
+PLANE_OUTLINE_WIDTHS = {
+    "embedseg_mouse_skull": 0.45 / 72, "snemi": 0.3 / 72, "synapseweb": 0.3 / 72, "hemibrain": 0.3 / 72,
+}
 # The z/xy voxel ratios of the volumes, as in their renders (see 'select_tracing.z_scale_of').
 PLANE_Z_SCALES = {
     "embedseg_organoid": 6.0, "plantseg_ovules": 0.235 / 0.15, "embedseg_mouse_skull": 4.0, "blastospim": 10.0,
-    "snemi": 5.0, "synapseweb": 10.0,
+    "snemi": 5.0, "synapseweb": 10.0, "hemibrain": 1.0,
 }
 # The volumes cut to the box of their reference objects, with CROP_MARGIN around it, as in 'render_methods.py'.
 CROPPED = {"plantseg_ovules"}
@@ -457,9 +473,10 @@ CROP_MARGIN = 0.1
 # The direction of the long axis of the objects of a volume, in degrees from the horizontal, so that they fill the
 # wide panels: along the panel diagonal, or flat.
 PANEL_DIAGONAL = float(np.degrees(np.arctan(QUALITATIVE_ASPECT)))
-OBJECT_ANGLES = {
-    "plantseg_ovules": PANEL_DIAGONAL, "embedseg_mouse_skull": PANEL_DIAGONAL, "snemi": 0.0, "synapseweb": 0.0,
-}
+OBJECT_ANGLES = {"snemi": 0.0, "synapseweb": 0.0, "hemibrain": 0.0}
+# The volumes whose objects are seen as their block in the studio ('hiera_u/render_figure3_samples.py', STANDING):
+# upright and from the same corner (user, 2026-12-19). They are not turned.
+STANDING_RENDERS = {"plantseg_ovules", "embedseg_organoid", "embedseg_mouse_skull"}
 # The room around the objects in their panels, as a share of the render size.
 QUALITATIVE_PAD = 0.0
 
@@ -467,13 +484,16 @@ QUALITATIVE_PAD = 0.0
 def automatic_score(dataset, sample, method, metric):
     """Return the score of a prediction as the evaluation computes it.
 
-    The mSA uses the reference with its objects split into connected components.
+    The mSA uses the reference with its objects split into connected components. The CREMI score leaves out the
+    voxels without a reference object (label zero), as the evaluation does (`common.cremi_metrics`).
     """
     folder = os.path.join(QUALITATIVE_PREDICTIONS, dataset)
     labels = tifffile.imread(os.path.join(folder, f"labels_{sample}.tif"))
-    prediction = tifffile.imread(os.path.join(folder, f"{PREDICTION_NAMES[method]}_{sample}.tif"))
+    name = PREDICTION_NAMES[method]
+    prediction_folder = os.path.join(PREDICTION_FOLDERS.get(name, QUALITATIVE_PREDICTIONS), dataset)
+    prediction = tifffile.imread(os.path.join(prediction_folder, f"{name}_{sample}.tif"))
     if metric == "cremi":
-        return float(cremi_score(prediction, labels)[3])
+        return float(cremi_score(prediction, labels, ignore_gt=[0])[3])
     return float(mean_segmentation_accuracy(prediction, label(labels)))
 
 
@@ -508,7 +528,7 @@ def plot_automatic_qualitative(region=None):
     """
     chosen = AUTOMATIC_QUALITATIVE
     modalities = list(dict.fromkeys(modality for _, _, modality, _ in chosen))
-    starts, column_width = fig2.column_grid(COMBINED_IMAGE_GRID, len(modalities))
+    starts, column_width = fig2.column_grid(AUTOMATIC_IMAGE_GRID, len(modalities))
     width = (column_width - QUALITATIVE_GAP) / 2
     size = QUALITATIVE_ASPECT * width
     rows = [None, "reference", "baseline", "micro-sam2"]
@@ -522,6 +542,13 @@ def plot_automatic_qualitative(region=None):
         left = starts[modalities.index(modality)] + (domain == "OOD") * (width + QUALITATIVE_GAP)
         bottoms = [bottom_of(row) for row in range(len(rows))]
         plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modality, domain)
+    # The row names name CellposeSAM, so another baseline is named left of the columns of its modality.
+    for modality, method in QUALITATIVE_BASELINES.items():
+        fig.text(
+            (starts[modalities.index(modality)] - 0.05) / fig2.FIGURE_WIDTH, (bottom_of(2) + size / 2) / height,
+            fig2.names_of([method], set())[0], ha="right", va="center", rotation=90, fontsize=fig2.MAX_FONT_SIZE,
+            color=TEXT_COLOR,
+        )
     names = [None, fig2.REFERENCE_NAME] + fig2.names_of(["CellposeSAM", "micro-sam2"], set())
     for row, name in enumerate(names):
         if name is None:
@@ -575,15 +602,8 @@ def plane_overlay(image, labels, thickness):
     return rgb
 
 
-def plot_planes(fig, left, bottom, width, height, dataset, sample, volume=None):
-    """Plot the xy, the xz and the yz plane through the most objects of a volume from top to bottom, in their true
-    aspect, in a column at 'left' and 'bottom', in inches. 'volume' is the (image, labels, z/xy voxel ratio) of a
-    volume that is not one of QUALITATIVE_PREDICTIONS."""
-    if volume is None:
-        image, labels = planes_of(dataset, sample)
-        z_scale = PLANE_Z_SCALES[dataset]
-    else:
-        image, labels, z_scale = volume
+def object_planes(image, labels, z_scale):
+    """Return the xy, the xz and the yz plane through the most objects of a volume, as (image, labels, aspect)."""
     # Per axis, the plane in the middle half with the most labelled voxels.
     point = []
     for axis in range(3):
@@ -591,9 +611,17 @@ def plot_planes(fig, left, bottom, width, height, dataset, sample, volume=None):
         lo, hi = len(counts) // 4, max(len(counts) * 3 // 4, len(counts) // 4 + 1)
         point.append(lo + int(np.argmax(counts[lo:hi])))
     z, y, x = point
-    planes = [
+    return [
         (image[z], labels[z], 1.0), (image[:, y], labels[:, y], z_scale), (image[:, :, x], labels[:, :, x], z_scale),
     ]
+
+
+def plot_planes(fig, left, bottom, width, height, dataset, sample, planes=None):
+    """Plot the xy, the xz and the yz plane through the most objects of a volume from top to bottom, in their true
+    aspect, in a column at 'left' and 'bottom', in inches. 'planes' are the planes ('object_planes') of a volume
+    that is not one of QUALITATIVE_PREDICTIONS."""
+    if planes is None:
+        planes = object_planes(*planes_of(dataset, sample), PLANE_Z_SCALES[dataset])
     gap = PLANE_GAP
     # The planes share one scale: the widest one fills the column, unless they are too high for it.
     stacked = sum(p.shape[0] * a for p, _, a in planes)
@@ -615,11 +643,12 @@ def plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modalit
 
     The objects of the methods keep the scale of the reference objects.
     """
-    volume = load_method_render(dataset, sample, "volume")
-    reference = load_method_render(dataset, sample, "reference")
-    # The volume render, with its xy, xz and yz planes right of it.
+    volume = load_method_render(dataset, sample, "volume_studio")
+    standing = "_standing" if dataset in STANDING_RENDERS else ""
+    reference = load_method_render(dataset, sample, "reference" + standing)
+    # The volume as a block in the studio, with its xy, xz and yz planes right of it.
     volume_width = PLANE_SPLIT * width
-    render_axes(fig, left, bottoms[0], volume_width, size, trim([volume], TRACING_PAD)[0], framed=False)
+    render_axes(fig, left, bottoms[0], volume_width, size, volume)
     planes_left = left + volume_width + QUALITATIVE_GAP
     plot_planes(fig, planes_left, bottoms[0], width - volume_width - QUALITATIVE_GAP, size, dataset, sample)
     in_domain = domain == "ID"
@@ -630,7 +659,7 @@ def plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modalit
     )
 
     methods = [QUALITATIVE_BASELINES.get(modality, "CellposeSAM"), "micro-sam2"]
-    renders = [load_method_render(dataset, sample, PREDICTION_NAMES[method]) for method in methods]
+    renders = [load_method_render(dataset, sample, PREDICTION_NAMES[method] + standing) for method in methods]
     if dataset in OBJECT_ANGLES:
         reference, *renders = turned([reference] + renders, OBJECT_ANGLES[dataset])
     reference = trim([reference], QUALITATIVE_PAD)[0]
@@ -643,13 +672,6 @@ def plot_volume_column(fig, left, bottoms, width, size, dataset, sample, modalit
     metric = PANELS[modality][3]
     for method, image, bottom in zip(methods, images, bottoms[2:]):
         ax = render_axes(fig, left, bottom, width, size, image)
-        # The row names name CellposeSAM, so another baseline is named in its panel.
-        if method not in ("CellposeSAM", "micro-sam2"):
-            ax.text(
-                0.04, 0.96, method, transform=ax.transAxes, ha="left", va="top",
-                fontsize=fig2.SMALL_FONT_SIZE, color=TEXT_COLOR,
-                bbox={"boxstyle": "square,pad=0.1", "facecolor": "white", "alpha": 0.8, "linewidth": 0},
-            )
         fig2.draw_score(
             ax, automatic_score(dataset, sample, method, metric), fontsize=fig2.SMALL_FONT_SIZE
         )
@@ -669,6 +691,10 @@ COMBINED_DPI = 1200
 COMBINED_GRID = (0.62, 0.45, 0.4)
 IMAGE_WIDENING = (COMBINED_GRID[2] - fig2.IMAGE_GAP) / 2
 COMBINED_IMAGE_GRID = (COMBINED_GRID[0] - IMAGE_WIDENING, COMBINED_GRID[1] - IMAGE_WIDENING, fig2.IMAGE_GAP)
+# The automatic qualitative plot has a wider gap between its modalities, which holds the name of the EM baseline.
+BASELINE_GAP = 0.17
+BASELINE_WIDENING = (COMBINED_GRID[2] - BASELINE_GAP) / 2
+AUTOMATIC_IMAGE_GRID = (COMBINED_GRID[0] - BASELINE_WIDENING, COMBINED_GRID[1] - BASELINE_WIDENING, BASELINE_GAP)
 # The interactive qualitative plot has a smaller gap between its columns, with the same column centers.
 TRACING_COLUMN_GAP = 0.05
 TRACING_WIDENING = (COMBINED_GRID[2] - TRACING_COLUMN_GAP) / 2

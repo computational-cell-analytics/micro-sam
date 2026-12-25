@@ -32,6 +32,7 @@ def test_batch_segmentation_rejects_sam1():
         SegmentationBatchTask(
             ndim=2, model_type="vit_b_lm", embedding_path=None, tile_shape=None, halo=None,
             precompute_autoseg_state=False, checkpoint_path=None, device=None, prefer_decoder=True,
+            initial_segmentations=None,
         )
 
 
@@ -46,12 +47,19 @@ def test_embedding_widget_rejects_sam1(monkeypatch, is_timeseries, tool):
     expected = f"The {tool} annotator does not support the model 'vit_b_lm'. Use a (µ)SAM2 model ('hvit_*')."
     assert messages == [("error", expected)]
 
+    widget = _make_widget(widgets.EmbeddingWidget, "hvit_b_cells", is_timeseries=is_timeseries)
+    assert widget._validate_model_support()
+    expected = (
+        f"The {tool} annotator does not support the model 'hvit_b_cells'. Only the classification tools support it."
+    )
+    assert messages.pop() == ("error", expected)
+
     widget = _make_widget(widgets.EmbeddingWidget, "hvit_t_cells", is_timeseries=is_timeseries)
     assert not widget._validate_model_support()
     assert len(messages) == 1
 
 
-@pytest.mark.parametrize("model_type", ["vit_b_lm", "vit_b_dinov2", "hvit_t_cells"])
+@pytest.mark.parametrize("model_type", ["vit_b_lm", "vit_b_dinov2", "hvit_t_cells", "hvit_b_cells"])
 def test_classification_widget_accepts_other_models(monkeypatch, model_type):
     monkeypatch.setattr(widgets, "_generate_message", lambda kind, msg: pytest.fail(msg))
     widget = _make_widget(widgets.ClassificationEmbeddingWidget, model_type)

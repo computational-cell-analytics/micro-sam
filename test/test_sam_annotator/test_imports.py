@@ -1,8 +1,8 @@
 import importlib
 from pathlib import Path
 
-import pytest
 import yaml
+import pytest
 
 import micro_sam
 

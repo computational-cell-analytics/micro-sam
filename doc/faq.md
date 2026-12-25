@@ -25,14 +25,13 @@ If you have any troubles in the aforementioned steps, remember to first check th
 
 
 ### 1. How to install `micro_sam`?
-The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in four ways: [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source), and [from installers](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-installer).
+The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in three ways: [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), and [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source).
 We recommend installation from pip or conda for most users.
 Check out our [tutorial video](https://youtu.be/gcv0fa84mCc) to get started with `micro_sam`, briefly walking you through the installation process and how to start the tool.
 
 
 ### 2. I cannot install `micro_sam` using the installer, I am getting some errors.
-The installer should work out-of-the-box on Windows and Linux platforms. Please open an issue to report the error you encounter.
->NOTE: The installers enable using `micro_sam` without conda. However, we recommend the installation from pip, from conda, or from source to use all its features seamlessly. Specifically, the installers are out-of-date and currently only support the CPU and won't enable you to use the GPU (if you have one). 
+The old installers contain an outdated version of `micro_sam`. Install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
 
 
 ### 3. What is the minimum system requirement for `micro_sam`?
@@ -61,13 +60,13 @@ Having a GPU will significantly speed up the annotation tools and especially the
 
 
 ### 5. I am missing a few packages (eg. `ModuleNotFoundError: No module named 'elf.io`). What should I do?
-With the latest release 1.0.0, the installation from conda and source should take care of this and install all the relevant packages for you.
-So please reinstall `micro_sam`, following [the installation guide](#installation).
+The installation from pip, conda or source installs all required packages. Create a new environment and install `micro_sam` again, see [the installation guide](#installation).
+If only `napari` is missing, you have the headless installation. Install the annotation tools with `pip install "micro_sam[all]"`.
 
 
 ### 6. Can I install `micro_sam` using pip?
 
-Yes! We recently made available `micro_sam` with pip. Check out [the installation guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip) for details.
+Yes. Use `pip install "micro_sam[all]"` to include the annotation tools. Check out [the installation guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip) for details.
 
 
 ### 7. I get the following error: `importError: cannot import name 'UNETR' from 'torch_em.model'`.
@@ -137,7 +136,7 @@ If you installed via pip on Windows, install PyTorch for your GPU from [pytorch.
 
 
 ### 13. The installation succeeded, but I have an old version of `micro_sam`.
-Check your version with `micro_sam --version`. `conda` / `mamba` install an older version without an error if the current version cannot be installed together with the other packages. This happens for example if you install `micro_sam` in an existing environment with Python 3.10 (`micro_sam` 2 needs Python 3.11 or newer).
+Check your version with `micro_sam --version`. `conda` / `mamba` install an older version without an error if the current version cannot be installed together with the other packages. This happens for example if you install `micro_sam` in an existing environment with Python 3.10 (`micro_sam` 2 needs Python 3.12 or newer).
 Create a new environment with the commands from the [installation instructions](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda). They contain `"micro_sam>=2"`, which gives you an error instead of an old version.
 Note: `micro_sam` 2 cannot be installed from conda-forge on Linux with an ARM CPU (e.g. NVIDIA Grace) yet.
 
@@ -157,29 +156,33 @@ Yes, you can use the annotator tool for:
 
 
 ### 2. Which model should I use for my data?
-We provide the original SAM2 models (`hvit_t`, `hvit_s`, `hvit_b` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells`, `hvit_b_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
+We provide the original SAM2 models (`hvit_t`, `hvit_s` and `hvit_l`) and the `micro-sam2` models: `hvit_t_cells`, `hvit_s_cells` and `hvit_l_cells` for cells and nuclei in light microscopy and neurites in electron microscopy (2D and 3D), `hvit_s_em_mito` for mitochondria and `hvit_s_em_nuclei` for nuclei in electron microscopy.
 You should first try the `micro-sam2` model that best fits your segmentation task. If your segmentation problem does not meet these descriptions, or if these models don't work well, you can try one of the original SAM2 models for interactive segmentation, or finetune a model on your data.
-The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small), `b` (base) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
+The letter after `hvit` denotes the size of the image encoder: `t` (tiny), `s` (small) and `l` (large). The smaller models are faster, the larger models are more accurate, especially for automatic segmentation.
 You can find more information on model choice [here](#choosing-a-model).
 
 
 ### 3. I have high-resolution microscopy images, `micro_sam` does not seem to work.
 The model resizes every input to 1024 x 1024 pixels. Applying it to a much larger image shrinks the objects and leads to inferior results. To address this, `micro_sam` implements tiling: it cuts the input image into tiles of a fixed size (with a fixed overlap) and runs the model on the individual tiles.
 Tiling is turned on by default for images that are larger than 768 pixels, with a tile shape of 512 x 512 and an overlap (halo) of 128 pixels. You can change the tiling with the `tile_shape` and `halo` parameters:
-- In the annotation tools, set `tile_x`, `tile_y`, `halo_x` and `halo_y` in the `Embedding Settings`.
+- In the annotation tools, set `Tiling` to `yes` and adjust `Tile X`, `Tile Y`, `Overlap X` and `Overlap Y` in the `Embedding Settings`.
 - In a python script, pass them as tuples, e.g. `tile_shape=(1024, 1024), halo=(256, 256)`. See also the [wholeslide annotator example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/annotator_2d.py).
 - In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
+
+The model sees each tile with its overlap in the same size, here 512 + 2 x 128 = 768 pixels, so each tile is magnified by the same factor. A tile at the image border is filled up to this size by reflecting the image.
+
+In interactive segmentation, `micro_sam` continues an object that crosses a tile border in the next tile: the next tile segments the object again from a point. Then the border does not cut the object. A part of an object in the next tile that is smaller than 50 pixels is not continued. In python, set `extend_over_tiles=False` to cut the objects at the tile borders, and `min_hand_off_size` to change the minimal size.
 
 
 ### 4. The computation of image embeddings takes very long in napari.
 `micro_sam` pre-computes the image embeddings produced by the image encoder, and (optionally) stores them on disc. If you are using a CPU, this step can take a while for 3d data or time-series (you will see a progress bar on the bottom right of napari). If you have access to a GPU without graphical interface (e.g. via a local computer cluster or a cloud provider), you can also pre-compute the embeddings there and then copy them over to your laptop / local machine to speed this up.
 - You can use the command `micro_sam precompute-embeddings` for this (it is installed with the rest of the software). You can specify the location of the pre-computed embeddings via the `-e` / `--embedding_path` argument.
-- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `embeddings_save_path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
+- You can cache the computed embedding in the napari tool (to avoid recomputing the embeddings again) by passing the path to store the embeddings in the `Embeddings Save Path` option in the `Embedding Settings` drop-down. You can later load the pre-computed image embeddings by entering the path to the stored embeddings there as well.
 
 
 ### 5. Can I use `micro_sam` on a CPU?
-Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series needs a GPU.
+Yes. Interactive segmentation of a 2d image is fast on a CPU after the embeddings are computed. The default model `hvit_l_cells` is about 5 times slower on a CPU than `hvit_s_cells`, so use the smaller model if the embeddings take too long. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series is slow without a GPU.
 
 
 ### 6. I generated some segmentations from another tool, can I use it as a starting point in `micro_sam`?
@@ -223,7 +226,7 @@ The expected shape of a 3D volume with channels is `(Z, Y, X, C)`, with the chan
 
 
 ### 15. I want to use a model stored in a different directory than the `micro_sam` cache. How can I do this?
-The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `custom weights path` option. In python, pass it as `checkpoint_path`.
+The `micro_sam` command line tools (`micro_sam annotator`, `micro_sam inference` and `micro_sam precompute-embeddings`) accept the argument `-c` / `--checkpoint` to pass a model checkpoint. If you start a `micro_sam` annotator from the `napari` plugin menu, you can provide the path to the model checkpoint under the `Embedding Settings` drop-down in the `Custom Weights Path` option. In python, pass it as `checkpoint_path`.
 
 The model size is read from the checkpoint, so you do not have to match it with the model type.
 
@@ -285,7 +288,7 @@ You need instance segmentation labels, i.e. each object of interest in your micr
 
 
 ### 4. I have finetuned Segment Anything on my microscopy data. How can I use it for annotating new images?
-You can load your finetuned model by entering the path to its checkpoint in the `custom weights path` field in the `Embedding Settings` drop-down menu.
+You can load your finetuned model by entering the path to its checkpoint in the `Custom Weights Path` field in the `Embedding Settings` drop-down menu.
 If you are using the python library you can specify this path with the `checkpoint_path` parameter, and in the command line with `-c` / `--checkpoint`.
 A model that you trained in the `interactive` mode has no decoder, so you can use it for interactive segmentation, but not for automatic segmentation.
 
@@ -295,7 +298,7 @@ A model that you trained in the `interactive` mode has no decoder, so you can us
 
 
 ### 6. What is the background of the new APG (Automatic Prompt Generation) feature in `micro_sam`?
-APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg`, with `segmentation_mode="apg"` in python, and in the annotation tools. See [APG](#apg) for details.
+APG (automatic prompt generation) is an automatic instance segmentation method. It derives point prompts from the predictions of the segmentation decoder, and segments each object with these prompts with the interactive part of the model. You can use it with `micro_sam inference segmentation --engine apg` and with `segmentation_mode="apg"` in python. The annotation tools do not offer it. See [APG](#apg) for details.
 
 
 ### 7. I want to finetune only the Segment Anything model without the additional instance decoder.

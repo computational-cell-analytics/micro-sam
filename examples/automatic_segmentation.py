@@ -73,7 +73,7 @@ def wholeslide_automatic_segmentation(model_type, segmentation_mode, generate_kw
 
 def main():
     # The micro-sam2 model. 'hvit_t_cells' is the fastest model for light microscopy,
-    # 'hvit_b_cells' and 'hvit_l_cells' are larger and more accurate.
+    # 'hvit_s_cells' and 'hvit_l_cells' are larger and more accurate.
     model_type = "hvit_t_cells"
 
     # The segmentation engine:

@@ -1,9 +1,9 @@
 import types
 
-import torch
 import numpy as np
 
-from micro_sam.v2.instance_segmentation import ResizeLongestSideWrapper
+import torch
+
 from micro_sam.v2.prompt_based_segmentation import _crop_to_original_shape
 from micro_sam.v2.transforms.resize import (
     ResizeLongestSideTransforms,
@@ -81,30 +81,6 @@ def test_image_transform_coordinates_and_mask_crop():
     assert torch.allclose(restored, torch.ones_like(restored))
 
 
-class EchoModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.encoder = types.SimpleNamespace(img_size=8)
-        self.seen = None
-
-    def forward(self, x):
-        self.seen = x
-        return x[:, :1].repeat(1, 4, 1, 1, 1)
-
-
-def test_automatic_wrapper_uses_resize_longest():
-    model = EchoModel()
-    wrapper = ResizeLongestSideWrapper(model, img_size=8)
-    x = torch.ones((1, 3, 2, 4, 8))
-    output = wrapper(x)
-
-    assert model.seen.shape == (1, 3, 2, 8, 8)
-    assert torch.all(model.seen[..., :4, :] == 1)
-    assert torch.all(model.seen[..., 4:, :] == 0)
-    assert output.shape == (1, 4, 2, 4, 8)
-    assert torch.allclose(output, torch.ones_like(output))
-
-
 def test_get_connected_components_areas():
     from micro_sam.v2.transforms.resize import get_connected_components
 
@@ -133,3 +109,15 @@ def test_postprocess_masks_fills_small_holes():
     assert output[0, 0, 3, 3] > 0
     assert output[0, 0, 0, 7] < 0
     assert torch.all(output[0, 0, 2:6, 2:6] > 0)
+
+
+def test_image_predictor_without_torchscript(monkeypatch):
+    from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+    from micro_sam.v2.util import get_sam2_image_predictor
+
+    # torch 2.16 removed this function.
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    model = types.SimpleNamespace(image_size=8, image_encoder=None)
+
+    assert isinstance(get_sam2_image_predictor(model)._transforms, ResizeLongestSideTransforms)
+    assert isinstance(SAM2AutomaticMaskGenerator(model).predictor._transforms, ResizeLongestSideTransforms)

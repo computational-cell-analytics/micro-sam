@@ -4,19 +4,24 @@ Panel a shows the architecture of micro-sam2: a shared image encoder, the prompt
 decoder for interactive segmentation, and the segmentation decoder for automatic segmentation.
 Panel b shows the diversity of the training data: example crops of the datasets, grouped by domain, with their
 annotations. It reads the crops from the training data.
-Panel c shows the tasks that micro-sam2 supports around its hub: interactive analysis (segmentation in 2D and 3D,
-tracking in 2D+T, pixel and object classification, with the prompts that the tools support) on the left, and
-automatic analysis (segmentation in 2D and 3D, tracking in 2D+T and 3D+T, batch processing) on the right.
+Panel c shows the tasks that micro-sam2 supports around its hub: interactive (segmentation in 2D and 3D,
+tracking in 2D+T and 3D+T, pixel and object classification, with the prompts that the tools support) on the left,
+and automatic (segmentation in 2D and 3D, tracking in 2D+T and 3D+T, batch processing) on the right.
 Panel d shows examples from the user studies as studio renders: the objects in 3D with distinct colours for close
 objects, on a light grey floor with walls and shadows (the expanded Platynereis nuclei, the MCF7 spheroid nuclei and
-the cells of a heart section). The renders run off screen with pyvista on a GPU node (--render) and are saved in
+the classified cells of the heart). The renders run off screen with pyvista on a GPU node (--render) and are saved in
 panel_d of the output folder; panel d puts the examples together from them, in rows.
+The MCF7 spheroid ('spheroid_exploded') is in the style of the FIB-SEM spheroid of Figure 6: one slice of the raw and
+the same slice with its cells and nuclei, and the exploded cells with their nuclei in the studio. It is also a plot of
+its own, with '--panels spheroid_exploded'. The examples before ('spheroid', cells and nuclei side by side, and
+'gruen', the cells of another heart section) can be put back in D_COLUMNS.
 The panels and the whole figure are saved as svg, pdf and png.
 """
 
 import io
 import os
 import re
+import html
 import glob
 import json
 import time
@@ -55,12 +60,24 @@ from micro_sam.v2.transforms.labels import DirectedPerObjectBoundaryDistanceTran
 
 
 PNG_DPI = 600
-# the fonts that render the text: Liberation Sans has the widths of Arial (see plot_style.py)
-FONT_DIR = os.path.expanduser("~/.local/share/fonts/liberation")
+# the fonts that render the text: Arial, or Liberation Sans with the widths of Arial without it (see plot_style.py)
+FONT_DIRS = [os.path.expanduser(f"~/.local/share/fonts/{name}") for name in ("arial", "liberation")]
+FONT_FILES = {
+    "arial": ("arial.ttf", "arialbd.ttf"), "liberation": ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"),
+}
+FONT_NAMES = {"arial": "Arial", "liberation": "Liberation Sans"}
+# the first folder that has its fonts
+FONT_DIR = next(
+    (d for d in FONT_DIRS if os.path.exists(os.path.join(d, FONT_FILES[os.path.basename(d)][0]))), FONT_DIRS[-1]
+)
 # the smallest and the largest text in the figure, 5 pt and 7 pt in mm, as Nature Methods asks
 MIN_TEXT, MAX_TEXT = 5 * 25.4 / 72, 7 * 25.4 / 72
+# the names of the 2D maps of panel a, which stand close to each other: 5.6 pt
+MAP_TEXT = 5.6 * 25.4 / 72
+# the smallest text as drawn, 6 pt: larger than the journal asks; only text that does not fit its place is smaller
+SMALL_TEXT = 6 * 25.4 / 72
 # the layout of the figure in mm
-FIGURE_W, LETTER_W, ROW_GAP, PANEL_GAP, LETTER_SIZE = 183.0, 2.8, 3.5, 2.0, 8 * 25.4 / 72
+FIGURE_W, LETTER_W, ROW_GAP, PANEL_GAP, LETTER_SIZE = 183.0, 2.8, 3.1, 2.0, 8 * 25.4 / 72
 # the height of the figure: an A4 page with the same margins as the width leaves (13.5 mm)
 FIGURE_H = 270.0
 SIZE = 8.5
@@ -70,6 +87,8 @@ ITEM_GAP = 1.5
 BLUE = "#3d4596"
 PURPLE = "#8e4c9f"
 RIM = "#b49ad6"
+# the borders of panel c: one neutral gray with the slight violet tone of the arrows of panel a
+C_BORDER = "#a5a3ad"
 # the object segmented from the box prompt in the 2D output of the interactive band
 BOX_OBJECT = "#e0a030"
 TEAL = "#38b2c4"
@@ -105,13 +124,13 @@ def fmt(value):
 
 @lru_cache
 def font(bold):
-    name = "LiberationSans-Bold.ttf" if bold else "LiberationSans-Regular.ttf"
+    name = FONT_FILES[os.path.basename(FONT_DIR)][int(bold)]
     return ImageFont.truetype(os.path.join(FONT_DIR, name), 1000)
 
 
 def text_width(text, size, bold=False):
-    """Measure the width of a text in mm, for a font size in mm."""
-    return font(bold).getlength(text) / 1000 * size
+    """Measure the width of a text in mm, for a font size in mm. The text is written as in the svg ('&amp;')."""
+    return font(bold).getlength(html.unescape(text)) / 1000 * size
 
 
 def blob_points(cx, cy, r, aspect, angle, seed, n=28):
@@ -151,17 +170,21 @@ class Drawing:
         self.body.append(element)
 
     def text_size(self, size):
-        """Get the size that a text of this size gets: enlarged by the text scale, and between MIN_TEXT and MAX_TEXT in
-        print."""
+        """Get the size that a text of this size gets: enlarged by the text scale, and between SMALL_TEXT and MAX_TEXT
+        in print."""
         size = size * self.text_scale if size >= 1.5 else size
-        return min(max(size, MIN_TEXT / self.scale), MAX_TEXT / self.scale)
+        return min(max(size, SMALL_TEXT / self.scale), MAX_TEXT / self.scale)
 
-    def text(self, x, y, s, size, weight="normal", color=TEXT, anchor="middle", rotate=None):
-        size = self.text_size(size)
+    def text(
+        self, x, y, s, size, weight="normal", color=TEXT, anchor="middle", rotate=None, style="normal", printed=None
+    ):
+        # 'printed' is a size in mm in print that is taken as it is
+        size = self.text_size(size) if printed is None else printed / self.scale
+        slant = f"font-style:{style};" if style != "normal" else ""
         transform = f' transform="rotate({rotate},{fmt(x)},{fmt(y)})"' if rotate is not None else ""
         self.add(
             f'<text x="{fmt(x)}" y="{fmt(y)}"{transform} style="{FONT};font-size:{fmt(size)}px;'
-            f'font-weight:{weight};fill:{color};text-anchor:{anchor}">{s}</text>'
+            f'font-weight:{weight};{slant}fill:{color};text-anchor:{anchor}">{s}</text>'
         )
 
     def linear_gradient(self, x1, y1, x2, y2, start=BLUE, stop=PURPLE):
@@ -1093,8 +1116,14 @@ NUCLEI_3DT = {
 }
 
 
-def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
-    """A dark volume with the segmented nuclei of the last time point and their tracks through earlier ones."""
+# the lineage that is prompted and followed in the interactive 3D time-lapse, and the colour of the other nuclei
+LINEAGE_3DT, UNTRACKED_3DT = ("blue", "pink", "orange"), "#8d8b99"
+
+
+def volume_3dt(drawing, x, cy, tracked=None, front=SIZE, depth=3.5):
+    """A dark volume with the segmented nuclei of the last time point and their tracks through earlier ones. With
+    'tracked' only the nuclei of these colours are segmented and tracked; the others stand grey at their last
+    position, without a track."""
     fx, fy, d = x, cy - (front + depth) / 2 + depth, depth
 
     def project(nx, ny, nz):
@@ -1114,21 +1143,25 @@ def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
     # earlier time points are smaller and faded, the last time point is solid; draw from back to front
     nuclei = []
     for color, positions in NUCLEI_3DT.items():
+        if tracked is not None and color not in tracked:
+            nuclei.append((positions[-1], UNTRACKED_3DT, 0.13, 0.7))
+            continue
         for k, position in enumerate(positions):
             is_last = color != "blue" and k == len(positions) - 1
-            nuclei.append((position, color, 0.13 if is_last else 0.075, 1.0 if is_last else 0.45))
+            nuclei.append((position, NUCLEUS_COLORS[color], 0.13 if is_last else 0.075, 1.0 if is_last else 0.45))
     for (nx, ny, nz), color, r, opacity in sorted(nuclei, key=lambda n: -n[0][2]):
         px, py = project(nx, ny, nz)
         w, h = 2 * r * front, 1.75 * r * front
         parts.append(
             f'<image x="{fmt(px - w / 2)}" y="{fmt(py - h / 2)}" width="{fmt(w)}" height="{fmt(h)}" '
             f'preserveAspectRatio="none" opacity="{fmt(opacity)}" '
-            f'xlink:href="{nucleus_sprite(NUCLEUS_COLORS[color], seed=len(parts))}"/>'
+            f'xlink:href="{nucleus_sprite(color, seed=len(parts))}"/>'
         )
     drawing.add("".join(parts))
 
+    shown = [c for c in ("purple", "teal", "gold", "blue") if tracked is None or c in tracked]
     split = project(*NUCLEI_3DT["blue"][-1])
-    tracks = [([project(*p) for p in NUCLEI_3DT[c]], NUCLEUS_COLORS[c]) for c in ("purple", "teal", "gold", "blue")]
+    tracks = [([project(*p) for p in NUCLEI_3DT[c]], NUCLEUS_COLORS[c]) for c in shown]
     tracks += [([split, project(*NUCLEI_3DT[c][0])], NUCLEUS_COLORS[c]) for c in ("pink", "orange")]
     draw_tracks(drawing, tracks, split)
     drawing.add(
@@ -1136,6 +1169,20 @@ def automatic_3dt(drawing, x, cy, front=SIZE, depth=3.5):
         f'{fmt(-d)}h{fmt(front)}l{fmt(-d)},{fmt(d)}M{fmt(fx + front + d)},{fmt(fy - d)}v{fmt(front)}l{fmt(-d)},'
         f'{fmt(d)}" fill="none" stroke="#2d2b36" stroke-width="0.18" stroke-linejoin="round"/>'
     )
+
+
+def automatic_3dt(drawing, x, cy):
+    volume_3dt(drawing, x, cy)
+
+
+def interactive_3dt(drawing, x, cy, front=SIZE, depth=3.5):
+    """A prompted nucleus of a volume is followed through time and through its division; the other nuclei are not
+    segmented."""
+    volume_3dt(drawing, x, cy, tracked=LINEAGE_3DT, front=front, depth=depth)
+    # the prompt sits on the nucleus at its first time point (the projection of 'volume_3dt')
+    nx, ny, nz = NUCLEI_3DT["blue"][0]
+    fy = cy - (front + depth) / 2 + depth
+    point_prompt(drawing, x + nx * front + nz * depth, fy + ny * front - nz * depth, r=0.55)
 
 
 def batch_stack(drawing, x, cy, draw_slide):
@@ -1198,6 +1245,7 @@ ITEMS = {
     "interactive_2d": (interactive_2d, SIZE, "2D"),
     "interactive_3d": (interactive_3d, SIZE + 3.5, "3D"),
     "interactive_2dt": (interactive_2dt, STACK_FRAME + 2 * STACK_OFFSET, "2D time-lapse"),
+    "interactive_3dt": (interactive_3dt, SIZE + 3.5, "3D time-lapse"),
     "pixel_classification": (pixel_classification, SIZE, "pixels"),
     "object_classification": (object_classification, SIZE, "objects"),
     "automatic_2d": (automatic_2d, SIZE, "2D"),
@@ -1224,9 +1272,8 @@ def superellipse(cx, cy, a, b, power=4.0, samples=240):
 
 def loop_badge(drawing, center, r=2.7):
     cx, cy = center
-    gid = drawing.linear_gradient(cx, cy + r, cx, cy - r)
     drawing.add(
-        f'<circle cx="{fmt(cx)}" cy="{fmt(cy)}" r="{fmt(r)}" fill="#ffffff" stroke="url(#{gid})" stroke-width="0.4"/>'
+        f'<circle cx="{fmt(cx)}" cy="{fmt(cy)}" r="{fmt(r)}" fill="#ffffff" stroke="{C_BORDER}" stroke-width="0.3"/>'
     )
 
 
@@ -1270,13 +1317,13 @@ def draw_interfaces(drawing, cx, cy, logo_path, napari_logo, python_logo, logo_h
     # the napari icon looks larger than the Python icon at one size, so it is drawn smaller
     badge, icon, gap, name_size = 2.5, 3.4, 0.8, 2.12
     icon_scale = {"napari": 0.86, "Python": 1.0}
-    widths = [2 * badge + gap + text_width(name, name_size) for name, _ in interfaces]
+    widths = [2 * badge + gap + text_width(name, drawing.text_size(name_size)) for name, _ in interfaces]
     total = logo_w + sum(3.0 + w for w in widths)
     x = cx - total / 2
     margin = height / 2
     drawing.add(
         f'<rect x="{fmt(x - margin)}" y="{fmt(cy - height / 2)}" width="{fmt(total + 2 * margin)}" '
-        f'height="{fmt(height)}" rx="{fmt(height / 2)}" fill="#ffffff" stroke="{RIM}" stroke-width="0.4"/>'
+        f'height="{fmt(height)}" rx="{fmt(height / 2)}" fill="#ffffff" stroke="{C_BORDER}" stroke-width="0.4"/>'
     )
     drawing.add(
         f'<image x="{fmt(x)}" y="{fmt(cy - logo_h / 2)}" width="{fmt(logo_w)}" height="{fmt(logo_h)}" '
@@ -1287,7 +1334,7 @@ def draw_interfaces(drawing, cx, cy, logo_path, napari_logo, python_logo, logo_h
         x += 3.0
         bx = x + badge
         drawing.add(
-            f'<circle cx="{fmt(bx)}" cy="{fmt(cy)}" r="{fmt(badge)}" fill="#ffffff" stroke="{RIM}" '
+            f'<circle cx="{fmt(bx)}" cy="{fmt(cy)}" r="{fmt(badge)}" fill="#ffffff" stroke="{C_BORDER}" '
             'stroke-width="0.3"/>'
         )
         if icon_uri is None:
@@ -1316,12 +1363,14 @@ def svg_uri(path):
 
 A_W = 169.5
 # the panel is scaled to the usable width of an A4 page, and its main text is enlarged a little
-A4_WIDTH, A_TEXT_SCALE = 180.0, 1.12
+A4_WIDTH, A_TEXT_SCALE = 180.0, 1.27
+# the text scale of panels b and c, which brings their titles to 7 pt
+BC_TEXT_SCALE = 1.17
 A_HEADER_Y = 5.5
 # the inputs in a narrow column, the automatic band right of the encoder, the interactive band below
 A_ENCODER_X = (18.0, 40.0)
-A_BAND_X, A_BAND_GAP = 61.5, 3.0
-AUTO_BAND_H, INTER_H = 57.0, 45.0
+A_BAND_X, A_BAND_GAP = 61.5, 1.2
+AUTO_BAND_H, INTER_H = 59.0, 37.2
 INTER_Y = AUTO_BAND_H + A_BAND_GAP
 A_H = INTER_Y + INTER_H
 A_CONTENT_X = 69.0
@@ -1331,18 +1380,26 @@ A_OUTPUT_X = 151.5
 A_SCALE = 1.45
 # the width of the inputs and of the automatic outputs, in mm of panel a
 INPUT_SIZE = 14.6
-# the prompt encoder of the interactive band (left edge and width); APG leads into it from the decoder maps
+# the prompt encoder of the interactive band (left edge and width)
 PROMPT_ENCODER_X, PROMPT_ENCODER_W = 27.0, 17.0
-# the rows of the 2D and the 3D outputs, relative to the top of a band
-A_ROW_2D, A_ROW_3D, AUTO_ROW_3D = 11.0, 31.0, 44.0
+# the rows of the interactive band, shared by its prompted inputs and its outputs, and the row of the automatic 3D
+# outputs, relative to the top of their band
+INTER_ROW_2D, INTER_ROW_3D, AUTO_ROW_3D = 8.9, 26.5, 46.0
 # the 3D input and its embeddings, relative to the top of the panel
-A_TRUNK_3D = 44.0
+A_TRUNK_3D = 46.0
 # the Hiera stages as (tokens per side, size, layers, global attention), and the gap between them
 HIERA_GAP = 3.0
 # the stages are 7% larger than first drawn, in the room that the lower attention key leaves
+# the resolution of the first stages; the neck returns features at these, and not at the 1/32 of the last stage
+HIERA_RESOLUTIONS = ["1/4", "1/8", "1/16"]
 HIERA_STAGES = [(16, 7.9, 2, False), (8, 6.2, 3, False), (4, 4.8, 5, True), (2, 3.65, 3, True)]
-# the decoder stages as (channels, height, depth) of their feature maps
-STAGES = [(0.9, 22.0, 5.6), (1.5, 16.0, 4.2), (2.2, 11.5, 3.0), (3.0, 8.0, 2.2)]
+# the box of the segmentation decoder (left and right edge), and the rows of its skip features and of its blocks
+DECODER_X = (64.5, 109.0)
+DECODER_SKIP_Y, DECODER_Y = 12.2, 26.0
+# the decoder blocks at stride 16, 8, 4, 2 and 1 as (channels, height, depth) of their feature maps
+STAGES = [(3.0, 5.6, 1.6), (2.4, 7.6, 2.1), (1.8, 9.8, 2.8), (1.2, 12.0, 3.5), (0.7, 14.0, 4.2)]
+# the skip features of the blocks at stride 8 to 1: two levels of the image encoder, two of the image stem
+SKIPS = [(1.6, 4.0, 1.2), (1.3, 5.2, 1.6), (0.9, 6.2, 2.0), (0.55, 7.0, 2.4)]
 ARROW = "#5f5a6b"
 # the fills and outlines of the modules; the heads take the colors of the bands of panel c
 ENCODER_STYLE = ("#d9d4ee", "#7c74ab")
@@ -1350,6 +1407,8 @@ INTERACTIVE_STYLE = ("#d7b9c3", "#8f6676")
 AUTOMATIC_STYLE = ("#b9d1c8", "#6f9186")
 GATE_STYLE = ("#b8e2e8", "#2a8f9c")
 SLICE_STYLE = ("#dcdce1", "#8d8d96")
+# the layer for the convolution along z at the end of a decoder block: a very pale green, lighter than the blocks
+Z_LAYER_FILL = "#f1f7f4"
 
 
 def scaled(drawing, scale, draw, x, cy):
@@ -1391,12 +1450,13 @@ def module(drawing, x, y, w, h, lines, style, size=1.94):
         drawing.text(x + w / 2, y + h / 2 + (k - (len(lines) - 1) / 2) * 1.2 * size + 0.34 * size, line, size)
 
 
-def feature_map(drawing, x, cy, w, h, d, style):
-    """Draw a feature map as a box seen at an angle: w channels deep, h high, and d into the page."""
+def feature_map(drawing, x, cy, w, h, d, style, shade=0.35):
+    """Draw a feature map as a box seen at an angle: w channels deep, h high, and d into the page. 'shade' is the
+    share of the edge colour in its right side."""
     fill, edge = style
     dx, dy = 0.7 * d, -0.5 * d
     y = cy - (h + dy) / 2
-    light, dark = mix(fill, "#ffffff", 0.45), mix(fill, edge, 0.35)
+    light, dark = mix(fill, "#ffffff", 0.45), mix(fill, edge, shade)
     drawing.add(
         f'<path d="M{fmt(x)},{fmt(y)}l{fmt(dx)},{fmt(dy)}h{fmt(w)}l{fmt(-dx)},{fmt(-dy)}Z" fill="{light}"/>'
         f'<path d="M{fmt(x + w)},{fmt(y)}l{fmt(dx)},{fmt(dy)}v{fmt(h)}l{fmt(-dx)},{fmt(-dy)}Z" fill="{dark}"/>'
@@ -1425,7 +1485,7 @@ def embedding_slab(drawing, x, y, w, d, n=5, style=ENCODER_STYLE):
     drawing.add(
         '<path d="M' + "L".join(f"{fmt(px)},{fmt(py)}" for px, py in top) + f'Z" fill="{fill}" stroke="{edge}" '
         'stroke-width="0.15" stroke-linejoin="round"/>'
-        f'<path d="{grid}" stroke="{edge}" stroke-width="0.08"/>'
+        f'<path d="{grid}" stroke="{edge}" stroke-width="0.084"/>'
     )
     return x + w + dx
 
@@ -1792,68 +1852,6 @@ def render_prompted_slice():
 
 
 @lru_cache
-def apg_points():
-    """One positive point per object of the middle slice, at its most interior pixel, as (row, col): the prompts
-    that APG derives from the decoder maps. Every object gets one; only specks of fewer
-    than 20 pixels at the border are left out."""
-    labels, points = slice_labels(), []
-    for label, box in enumerate(ndimage.find_objects(labels), start=1):
-        if box is None:
-            continue
-        mask = labels == label
-        if mask.sum() < 20:
-            continue
-        distance = ndimage.distance_transform_edt(mask)
-        points.append(np.unravel_index(distance.argmax(), distance.shape))
-    return points
-
-
-def slice_apg(drawing, x, cy):
-    """The middle slice with a positive point on each object, as APG prompts it."""
-    tx, ty = slice_tile(drawing, x, cy, em_slice(MIDDLE))
-    for point in apg_points():
-        # the points of objects at the border stay inside the tile
-        px, py = slice_point(tx, ty, point)
-        px, py = np.clip(px, tx + 0.6, tx + SIZE - 0.6), np.clip(py, ty + 0.6, ty + SIZE - 0.6)
-        point_prompt(drawing, px, py, r=0.32)
-
-
-def slice_apg_sheets(drawing, x, cy, n_sheets=3, step=0.85):
-    """The APG plane with the neighbouring slices of the volume behind it, as translucent sheets of paper shifted up
-    and to the right."""
-    for k in range(n_sheets, 0, -1):
-        sx, sy = x + k * step, cy - SIZE / 2 - k * step
-        clip = drawing.clip_rect(sx, sy, SIZE, SIZE, 0.9)
-        drawing.add(
-            f'<image x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" preserveAspectRatio="none" '
-            f'clip-path="url(#{clip})" opacity="0.45" xlink:href="{array_uri(em_slice(MIDDLE + 4 * k))}"/>'
-            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" rx="0.9" fill="none" '
-            f'stroke="#8d8d96" stroke-width="0.15"/>'
-        )
-    slice_apg(drawing, x, cy)
-
-
-@lru_cache
-def render_apg_slice():
-    """The volume with its middle slice, with a positive point on each object of the slice, as APG prompts it."""
-    middle = VOLUME_N // 2
-
-    def add(plotter):
-        n, z, faces = VOLUME_N, VOLUME_N - 1 - middle, em_volume_faces()
-        back = n - middle
-        add_colors(plotter, [
-            color_grid((n, 1, back), (0, n - 1, 0), faces["top"][middle:][::-1][:, None]),
-            color_grid((1, n, back), (n - 1, 0, 0), faces["side"][middle:][::-1, ::-1][:, :, None]),
-        ])
-        front = pv.Box(bounds=(0, n - 1, 0, n - 1, z + 0.5, n - 1))
-        plotter.add_mesh(front, color="#c9c3e3", opacity=0.12, ambient=0.5)
-        add_colors(plotter, [slice_slab(em_slice(middle), middle)])
-        for row, col in apg_points():
-            add_point_prompt(plotter, (col / (n - 1), row / (n - 1), PROMPT[2]), radius=4.0)
-    return render(add)
-
-
-@lru_cache
 def render_map_block(name):
     return render(lambda plotter: add_colors(plotter, face_slabs(decoder_maps()[1][name])))
 
@@ -1861,16 +1859,12 @@ def render_map_block(name):
 @lru_cache
 def render_neuron():
     """The neuron that the prompt on the middle slice segments through the whole volume, among faint other objects."""
-    n = VOLUME_N - 1
-
     def add(plotter):
         for label, mesh in label_surfaces().items():
             if label == NEURON_LABEL:
                 plotter.add_mesh(mesh, color=PURPLE, smooth_shading=True, specular=0.3, specular_power=20)
             else:
                 plotter.add_mesh(mesh, color="#9a9aa2", opacity=0.1, smooth_shading=True)
-        plane = pv.Box(bounds=(0, n, 0, n, n / 2, n / 2)).extract_all_edges()
-        plotter.add_mesh(plane, color=TEAL, line_width=4 * RENDER_SIZE / 900)
     return render(add)
 
 
@@ -1895,27 +1889,6 @@ def colored_slice_rgb(index):
     image = np.where((labels > 0)[..., None], 0.45 * base + 0.55 * colors[labels], base)
     image[membranes(labels)] *= 0.45
     return image
-
-
-def slice_apg_output_sheets(drawing, x, cy, n_sheets=3, step=0.85):
-    """The APG output as a stack like the APG input: the middle slice in front with all objects and their points,
-    and the slices behind it as translucent sheets with the same objects in the same colors, so that the objects
-    chain through the volume."""
-    for k in range(n_sheets, 0, -1):
-        sx, sy = x + k * step, cy - SIZE / 2 - k * step
-        clip = drawing.clip_rect(sx, sy, SIZE, SIZE, 0.9)
-        drawing.add(
-            f'<image x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" preserveAspectRatio="none" '
-            f'clip-path="url(#{clip})" opacity="0.6" xlink:href="{array_uri(colored_slice_rgb(MIDDLE + 4 * k))}"/>'
-            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(SIZE)}" height="{fmt(SIZE)}" rx="0.9" fill="none" '
-            f'stroke="#8d8d96" stroke-width="0.15"/>'
-        )
-    tx, ty = slice_tile(drawing, x, cy, colored_slice_rgb(MIDDLE))
-    # the stack is drawn larger than the APG input, so its points are smaller in its own units
-    for point in apg_points():
-        px, py = slice_point(tx, ty, point)
-        px, py = np.clip(px, tx + 0.45, tx + SIZE - 0.45), np.clip(py, ty + 0.45, ty + SIZE - 0.45)
-        point_prompt(drawing, px, py, r=0.25)
 
 
 def rgba_uri(image):
@@ -2009,7 +1982,7 @@ def slice_point(x, y, point):
     return x + point[1] / VOLUME_N * SIZE, y + point[0] / VOLUME_N * SIZE
 
 
-def draw_slice_prompts(drawing, x, y, negative=True):
+def draw_slice_prompts(drawing, x, y):
     prompts = slice_prompts()
     r0, c0, r1, c1 = prompts["box"][1]
     (x0, y0), (x1, y1) = slice_point(x, y, (r0 - 2, c0 - 2)), slice_point(x, y, (r1 + 2, c1 + 2))
@@ -2018,8 +1991,7 @@ def draw_slice_prompts(drawing, x, y, negative=True):
         'stroke="#ffffff" stroke-width="0.22"/>'
     )
     point_prompt(drawing, *slice_point(x, y, prompts["positive"]), r=0.55)
-    if negative:
-        point_prompt(drawing, *slice_point(x, y, prompts["negative"]), positive=False, r=0.55)
+    point_prompt(drawing, *slice_point(x, y, prompts["negative"]), positive=False, r=0.55)
 
 
 def slice_input(drawing, x, cy):
@@ -2032,12 +2004,12 @@ def slice_prompted(drawing, x, cy):
 
 
 def slice_interactive(drawing, x, cy):
-    """The neuron and the boxed profile, segmented from their prompts on the middle slice."""
+    """The neuron and the boxed profile, segmented from their prompts on the middle slice, without the prompts."""
     labels, prompts = slice_labels(), slice_prompts()
     masks = [labels == NEURON_LABEL, labels == prompts["box"][0]]
     # the object of the point keeps the purple, the object of the box is amber
     image = overlay(em_slice(MIDDLE), masks, colors=[None, BOX_OBJECT])
-    draw_slice_prompts(drawing, *slice_tile(drawing, x, cy, image), negative=False)
+    slice_tile(drawing, x, cy, image)
 
 
 def automatic_slice_rgb():
@@ -2117,16 +2089,16 @@ def item_label(drawing, x, width, y, text, size=1.76):
     drawing.text(x + width / 2, y, text, size, color=SUBTEXT)
 
 
-def outputs(drawing, draw_2d, draw_3d, y, row_2d, row_3d, scale=A_SCALE):
+def outputs(drawing, draw_2d, draw_3d, y, row_2d, row_3d, scale=A_SCALE, label_2d=2.4):
     """Draw the 2D output above the 3D output, and return the left edge of each."""
     # the outputs are as large as the inputs, centered in the column of the widest output
     w2 = w3 = INPUT_SIZE
     wide = (SIZE + 3.5) * A_SCALE
     x2, x3 = A_OUTPUT_X + (wide - w2) / 2, A_OUTPUT_X + (wide - w3) / 2
     scaled(drawing, w2 / SIZE, draw_2d, x2, y + row_2d)
-    item_label(drawing, A_OUTPUT_X, wide, y + row_2d + w2 / 2 + 2.2, "2D")
+    item_label(drawing, A_OUTPUT_X, wide, y + row_2d + w2 / 2 + label_2d, "2D")
     scaled(drawing, w3 / (SIZE + 3.5), draw_3d, x3, y + row_3d)
-    item_label(drawing, A_OUTPUT_X, wide, y + row_3d + w3 / 2 + 2.3, "3D")
+    item_label(drawing, A_OUTPUT_X, wide, y + row_3d + w3 / 2 + 2.5, "3D")
     return x2, x3
 
 
@@ -2154,7 +2126,7 @@ def token_grid(drawing, x, y, size, n, highlight=None, style=ENCODER_STYLE):
     parts = [
         f'<rect x="{fmt(x)}" y="{fmt(y)}" width="{fmt(size)}" height="{fmt(size)}" fill="{fill}" stroke="{edge}" '
         'stroke-width="0.15"/>',
-        f'<path d="{lines}" stroke="{edge}" stroke-width="0.05" stroke-opacity="0.8"/>',
+        f'<path d="{lines}" stroke="{edge}" stroke-width="0.084" stroke-opacity="0.8"/>',
     ]
     if highlight:
         w = size * highlight / n
@@ -2183,6 +2155,9 @@ def hiera(drawing, cx, top):
             window = (n if is_global else n // 4) if last else None
             token_grid(drawing, x + layer * shift, y - layer * shift, size, n, highlight=window)
         links.append((x + width, y + size / 2))
+        # the resolutions that the segmentation decoder takes from the encoder, written as they are there
+        if k < len(HIERA_RESOLUTIONS):
+            drawing.text(x - 0.6, y + size / 2 + 0.4, HIERA_RESOLUTIONS[k], 1.2, color=SUBTEXT, anchor="end")
         y += size
         if k < len(HIERA_STAGES) - 1:
             flow_arrow(drawing, [(cx, y + 0.3), (cx, y + HIERA_GAP - 0.3)], head=0.55, width=0.2)
@@ -2217,15 +2192,15 @@ def draw_trunk(drawing):
     column = 15.4
     drawing.text(column / 2, A_HEADER_Y, "Input", 2.12, weight="bold")
     scaled(drawing, INPUT_SIZE / SIZE, slice_input, 0.3, cy_2d)
-    item_label(drawing, 0.0, column, cy_2d + INPUT_SIZE / 2 + 2.4, "2D image")
+    item_label(drawing, 0.0, column, cy_2d + INPUT_SIZE / 2 + 2.6, "2D image")
     height = place_render(drawing, render_em_block(), 0.4, cy_3d, INPUT_SIZE)
-    item_label(drawing, 0.0, column, cy_3d + height / 2 + 2.4, "3D volume")
+    item_label(drawing, 0.0, column, cy_3d + height / 2 + 2.6, "3D volume")
     # the Hiera encoder, a hierarchical vision transformer, downsamples each image or slice in stages
     (x0, x1), top = A_ENCODER_X, 1.5
     box_index = len(drawing.body)
     drawing.text((x0 + x1) / 2, A_HEADER_Y, "Image encoder", 2.12, weight="bold")
     # the box fits the stages, its legend and its caption, and still takes the arrow of the volume
-    bottom = max(hiera(drawing, x0 + 7.8, top + 7.5) + 6.6, cy_3d + 6.0) + 2.0
+    bottom = max(hiera(drawing, x0 + 8.5, top + 7.5) + 6.6, cy_3d + 6.0) + 2.0
     fill, edge = ENCODER_STYLE
     drawing.body.insert(box_index, (
         f'<rect x="{fmt(x0)}" y="{fmt(top)}" width="{fmt(x1 - x0)}" height="{fmt(bottom - top)}" rx="1.2" '
@@ -2313,20 +2288,9 @@ def memory_bank(drawing, cx, cy, size=5.6, gap=0.7, step=14, squeeze=0.45, shear
             f'height="{fmt(size)}" fill="none" stroke="{SLICE_STYLE[1]}" stroke-width="0.3"/></g>'
         )
     label_x = x + slices_w + 1.2
-    drawing.text(label_x, cy - 0.3, "memory bank", 1.25, weight="bold", color=TEXT, anchor="start")
-    drawing.text(label_x, cy + 1.7, "masks of processed slices", 1.2, color=SUBTEXT, anchor="start")
+    drawing.text(label_x, cy - 0.5, "memory bank", 1.25, weight="bold", color=TEXT, anchor="start")
+    drawing.text(label_x, cy + 1.9, "masks of processed slices", 1.2, color=SUBTEXT, anchor="start")
     return x0, x1
-
-
-def apg_frame():
-    """The dashed frame of the APG stack (x0, y0, x1, y1), centered on the APG arrow above the prompt encoder, the
-    left edge of the stack and the center height of its front sheet."""
-    line_x, shift = PROMPT_ENCODER_X + PROMPT_ENCODER_W / 2, 3 * 0.85 * 9.0 / SIZE
-    apg_cy = INTER_Y + 9.6
-    width = 9.0 + shift
-    stack_x = line_x - width / 2
-    frame = (stack_x - 0.7, apg_cy - 4.5 - shift - 0.7, stack_x + width + 0.7, apg_cy + 4.5 + 0.7)
-    return frame, stack_x, apg_cy
 
 
 def draw_interactive_head(drawing, bus_x):
@@ -2336,7 +2300,8 @@ def draw_interactive_head(drawing, bus_x):
     a_band(
         drawing, 0.0, y0, INTER_H, "Interactive segmentation", INTERACTIVE_BACKGROUND, y0 + INTER_H / 2, horizontal=True
     )
-    decoder_x = A_OUTPUT_X - 30.0
+    # the mask decoder stands close to the outputs, so that the arrows to them are short
+    decoder_x = A_OUTPUT_X - 18.5
     decoder_right = decoder_x + 13.5
     module(
         drawing, decoder_x, y0 + 1.5, decoder_right - decoder_x, INTER_H - 3.0, ["Mask", "decoder"], INTERACTIVE_STYLE
@@ -2354,80 +2319,36 @@ def draw_interactive_head(drawing, bus_x):
     drawing.text(split + 1.5, memory - 0.8, "3D", 1.3, color=SUBTEXT, anchor="start")
     module(drawing, memory_x, memory - 3.6, 26.0, 7.2, ["Memory attention"], INTERACTIVE_STYLE)
     flow_arrow(drawing, [(memory_x + 26.7, memory), (decoder_x - 0.7, memory)])
-    # the APG prompts of a volume take the memory path too: dashed lines next to it
-    apg = dict(color=TEXT, dash="0.9,0.5")
-    flow_arrow(drawing, [(memory_x + 26.7, memory + 1.0), (decoder_x - 0.7, memory + 1.0)], **apg)
     # the loop from the mask decoder through the memory bank into the memory attention
-    loop_y, loop_x, bend = y0 + 0.72 * INTER_H, memory_x + 13.0, 2.0
+    loop_y, loop_x, bend = y0 + INTER_ROW_3D, memory_x + 13.0, 2.0
     drawing.add(
         f'<path d="M{fmt(decoder_x - 0.3)},{fmt(loop_y)}H{fmt(loop_x + bend)}Q{fmt(loop_x)},{fmt(loop_y)} '
         f'{fmt(loop_x)},{fmt(loop_y - bend)}V{fmt(memory + 5.4)}" fill="none" stroke="{ARROW}" stroke-width="0.25"/>'
     )
     flow_arrow(drawing, [(loop_x, memory + 5.5), (loop_x, memory + 4.2)])
-    # the dashed APG loop runs inside the solid loop, with the same round bend
-    dx, dy = loop_x + 1.0, loop_y - 1.0
-    drawing.add(
-        f'<path d="M{fmt(decoder_x - 0.3)},{fmt(dy)}H{fmt(dx + bend)}Q{fmt(dx)},{fmt(dy)} {fmt(dx)},{fmt(dy - bend)}'
-        f'V{fmt(memory + 5.5)}" fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-dasharray="0.9,0.5"/>'
-    )
-    flow_arrow(drawing, [(dx, memory + 5.5), (dx, memory + 4.2)], color=TEXT)
     memory_bank(drawing, (loop_x + decoder_x) / 2, loop_y)
     # prompts are placed on a 2D image, or on one slice of a volume, at the left
-    row_2d, row_3d = y0 + A_ROW_2D, y0 + A_ROW_3D
-    # the prompted volume sits lower, in the room at the bottom left of the band
-    in_row_3d = row_3d + 3.0
+    row_2d, row_3d = y0 + INTER_ROW_2D, y0 + INTER_ROW_3D
     prompt = 12.5  # the size of the prompted image
-    # the prompted inputs move left into the room of the former vertical band title
-    in_2d, in_3d = 3.0, 2.0
+    # the prompted inputs stand in the column of the inputs above them, centred on the same vertical line
+    column = 15.4
+    in_2d, in_3d = (column - prompt) / 2, (column - 1.2 * prompt) / 2
     scaled(drawing, prompt / SIZE, slice_prompted, in_2d, row_2d)
-    place_render(drawing, render_prompted_slice(), in_3d, in_row_3d, 1.2 * prompt)
-    encoder_x, encoder_y, elbow = PROMPT_ENCODER_X, y0 + INTER_H / 2, 23.5
-    # the APG prompts: a dashed frame on the APG arrow, so that both read as one unit
-    (fx0, fy0, fx1, fy1), stack_x, apg_cy = apg_frame()
-    scaled(drawing, 9.0 / SIZE, slice_apg_sheets, stack_x, apg_cy)
-    flow_arrow(drawing, [((fx0 + fx1) / 2, fy1), ((fx0 + fx1) / 2, encoder_y - 5.0 - 0.7)], color=TEXT, dash="0.9,0.5")
-    drawing.add(
-        f'<rect x="{fmt(fx0)}" y="{fmt(fy0)}" width="{fmt(fx1 - fx0)}" height="{fmt(fy1 - fy0)}" rx="1.0" '
-        f'fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-dasharray="0.9,0.5"/>'
-    )
+    place_render(drawing, render_prompted_slice(), in_3d, row_3d, 1.2 * prompt)
+    encoder_x, encoder_y, elbow = PROMPT_ENCODER_X, (row_2d + row_3d) / 2, 23.5
     module(drawing, encoder_x, encoder_y - 5.0, PROMPT_ENCODER_W, 10.0, ["Prompt", "encoder"], INTERACTIVE_STYLE)
-    inputs = ((in_2d + 0.6 + prompt, row_2d, encoder_y - 2.0), (in_3d + 0.6 + 1.2 * prompt, in_row_3d, encoder_y + 2.0))
+    inputs = ((in_2d + 0.6 + prompt, row_2d, encoder_y - 2.0), (in_3d + 0.6 + 1.2 * prompt, row_3d, encoder_y + 2.0))
     for start, row, end in inputs:
         flow_arrow(drawing, [(start, row), (elbow, row), (elbow, end), (encoder_x - 0.7, end)])
     # the prompt embeddings run below the memory to the mask decoder
     lane = y0 + INTER_H - 2.5
     flow_arrow(drawing, [(encoder_x + 8.5, encoder_y + 5.6), (encoder_x + 8.5, lane), (decoder_x - 0.7, lane)])
-    # the APG prompts take the same way to the mask decoder
-    apg_lane = lane - 1.0
-    flow_arrow(
-        drawing, [(encoder_x + 9.5, encoder_y + 5.6), (encoder_x + 9.5, apg_lane), (decoder_x - 0.7, apg_lane)],
-        color=TEXT, dash="0.9,0.5"
+    # the outputs in the output column, the 2D output above the 3D output, as in the automatic band
+    x2, x3 = outputs(
+        drawing, slice_interactive, interactive_3d_render, y0, row_2d=INTER_ROW_2D, row_3d=INTER_ROW_3D, label_2d=2.15
     )
-    # the outputs in two rows: promptable segmentation on top, APG below
-    tile, width_3d = 10.5, 12.0
-    # the outputs keep to the right edge, so that the arrows from the mask decoder get room
-    x_3d = A_W - width_3d - 0.3
-    x_2d = x_3d - tile - 2.5
-    # the interactive outputs: the 2D output left of the 3D output
-    row = row_2d
-    flow_arrow(drawing, [(decoder_right + 0.7, row), (x_2d - 0.6, row)])
-    scaled(drawing, tile / SIZE, slice_interactive, x_2d, row)
-    height = place_render(drawing, render_neuron(), x_3d, row, width_3d)
-    top, bottom = row - max(tile, height) / 2, row + max(tile, height) / 2 + 2.0
-    drawing.text((x_2d + x_3d + width_3d) / 2, top - 1.0, "Interactive segmentation", 1.3, weight="bold", color=SUBTEXT)
-    drawing.text(x_2d + tile / 2, bottom, "2D", 1.5, color=SUBTEXT)
-    drawing.text(x_3d + width_3d / 2, bottom, "3D", 1.5, color=SUBTEXT)
-    # the APG output: one stack of slices, as the APG input
-    row, stack = row_3d + 3.5, 13.0
-    shift = 3 * 0.85 * stack / SIZE
-    x_stack = (x_2d + A_W - 0.3) / 2 - (stack + shift) / 2
-    flow_arrow(drawing, [(decoder_right + 0.7, row), (x_stack - 0.6, row)], color=TEXT, dash="0.9,0.5")
-    scaled(drawing, stack / SIZE, slice_apg_output_sheets, x_stack, row)
-    drawing.text(
-        x_stack + (stack + shift) / 2, row - stack / 2 - shift - 1.0, "APG: automatic segmentation", 1.3, weight="bold",
-        color=SUBTEXT
-    )
-    drawing.text(x_stack + stack / 2, row + stack / 2 + 2.0, "2D / 3D", 1.5, color=SUBTEXT)
+    for row, end in ((row_2d, x2), (row_3d, x3)):
+        flow_arrow(drawing, [(decoder_right + 0.7, row), (end - 1.0, row)])
 
 
 def draw_automatic_head(drawing, bus_x, encoder_box):
@@ -2437,50 +2358,100 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     # the title is centered in the room right of the decoder box
     a_band(
         drawing, A_BAND_X, 0.0, AUTO_BAND_H, "Automatic segmentation", AUTOMATIC_BACKGROUND, AUTO_BAND_H / 2 + 4.0,
-        horizontal=True, title_x=(A_CONTENT_X + 40.0 + A_OUTPUT_X) / 2 + 2.0
+        horizontal=True, title_x=(DECODER_X[1] + A_OUTPUT_X) / 2 + 2.0
     )
     top = encoder_box[0]
-    # the box ends a little below the largest feature map (drawn at 0.85 of its height and 0.75 of its depth)
-    bottom = A_ENTRY + max(0.85 * h / 2 + 0.75 * d for _, h, d in STAGES) + 2.0
-    x0, x1 = A_CONTENT_X, A_CONTENT_X + 40.0
+    cy, skip_cy = DECODER_Y, DECODER_SKIP_Y
+    # the box ends below the largest block, with room for the key of the dashed path
+    bottom = cy + max(h / 2 + 0.25 * d for _, h, d in STAGES) + 2.6
+    x0, x1 = DECODER_X
     fill, edge = AUTOMATIC_STYLE
     drawing.add(
         f'<rect x="{fmt(x0)}" y="{fmt(top)}" width="{fmt(x1 - x0)}" height="{fmt(bottom - top)}" rx="1.2" '
         f'fill="{mix(fill, "#ffffff", 0.55)}" stroke="{edge}" stroke-width="0.25"/>'
     )
-    drawing.text((x0 + x1) / 2, A_HEADER_Y, "Segmentation decoder", 2.12, weight="bold")
-    flow_arrow(drawing, [(bus_x, A_ENTRY), (x0 + 1.3, A_ENTRY)])
-    # an image passes from stage to stage, a volume takes the detour through DSP
-    cy, x, markers = A_ENTRY, x0 + 2.0, []
-    # the DSP circles are wide enough for their name at the smallest print size
-    gap, drop, marker = 5.6, 3.8, 2.3
-    for w, h, d in STAGES[::-1]:
-        x = feature_map(drawing, x, cy, w, 0.85 * h, 0.75 * d, AUTOMATIC_STYLE)
-        mx = x + gap / 2
-        markers.append(mx)
-        flow_arrow(drawing, [(x + 0.25, cy), (x + gap - 0.3, cy)], head=0.5, width=0.2)
+    drawing.text(x0 + 1.5, A_HEADER_Y, "Segmentation decoder", 2.12, weight="bold", anchor="start")
+    # the blocks of the U-Net decoder in a row, from the embedding at stride 16 to the full resolution
+    # the blocks start a little further in on the left: the name of the encoder features needs the room above them
+    pad, pad_left, z_layer = 2.2, 3.2, 0.42
+    # darker than the outline of the blocks, so that the pale layer stands out
+    z_edge = mix(edge, "#000000", 0.4)
+    gap = (x1 - x0 - pad_left - pad - sum(w + 0.7 * d for w, _, d in STAGES)) / (len(STAGES) - 1)
+    flow_arrow(drawing, [(bus_x, cy), (x0 + pad_left - 0.7, cy)])
+    drawing.text(x0 - 0.6, cy - 0.8, "1/16", 1.2, color=SUBTEXT, anchor="end")
+    x, tops = x0 + pad_left, []
+    for k, (w, h, d) in enumerate(STAGES):
+        # the middle of the top face, where the skip features enter the block
+        tops.append((x + w / 2 + 0.35 * d, cy - h / 2))
+        left = x
+        x = feature_map(drawing, x, cy, w, h, d, AUTOMATIC_STYLE)
+        if k == len(STAGES) - 1:
+            break
+        # in a volume each block but the last ends with a convolution along z: a thin pale layer on the right
+        # face of the block, as its last layer
+        sx, sy, dx, dy = left + w, cy - h / 2 + 0.25 * d, 0.7 * d, -0.5 * d
         drawing.add(
-            f'<path d="M{fmt(x + 0.8)},{fmt(cy)}V{fmt(cy + drop)}H{fmt(mx - marker)}'
-            f'M{fmt(mx + marker)},{fmt(cy + drop)}H{fmt(x + gap - 0.8)}V{fmt(cy)}" fill="none" stroke="{ARROW}" '
-            'stroke-width="0.2" stroke-linejoin="round" stroke-dasharray="0.35,0.3"/>'
+            f'<path d="M{fmt(sx)},{fmt(sy)}l{fmt(dx)},{fmt(dy)}h{fmt(z_layer)}l{fmt(-dx)},{fmt(-dy)}Z" '
+            f'fill="{Z_LAYER_FILL}"/>'
+            f'<path d="M{fmt(sx + z_layer)},{fmt(sy)}l{fmt(dx)},{fmt(dy)}v{fmt(h)}l{fmt(-dx)},{fmt(-dy)}Z" '
+            f'fill="{mix(Z_LAYER_FILL, edge, 0.25)}"/>'
+            f'<rect x="{fmt(sx)}" y="{fmt(sy)}" width="{fmt(z_layer)}" height="{fmt(h)}" fill="{Z_LAYER_FILL}"/>'
+            f'<path d="M{fmt(sx)},{fmt(sy)}h{fmt(z_layer)}v{fmt(h)}h{fmt(-z_layer)}ZM{fmt(sx)},{fmt(sy)}'
+            f'l{fmt(dx)},{fmt(dy)}h{fmt(z_layer)}l{fmt(-dx)},{fmt(-dy)}M{fmt(sx + z_layer + dx)},{fmt(sy + dy)}'
+            f'v{fmt(h)}l{fmt(-dx)},{fmt(-dy)}" fill="none" stroke="{z_edge}" stroke-width="0.15" '
+            'stroke-linejoin="round"/>'
         )
+        flow_arrow(drawing, [(x + z_layer + 0.25, cy), (x + gap - 0.3, cy)], head=0.5, width=0.2)
         x += gap
-    # the key of the dashed path: DSP is applied only in 3D
-    for dash, text in (("0.35,0.3", "3D only: DSP = Depth Strip Pooling"),):
-        ky = bottom - 1.2
-        dashed = f' stroke-dasharray="{dash}"' if dash else ""
-        drawing.add(
-            f'<path d="M{fmt(x0 + 1.2)},{fmt(ky - 0.45)}H{fmt(x0 + 4.2)}" fill="none" stroke="{ARROW}" '
-            f'stroke-width="0.22"{dashed}/>'
+    decoder_end = x
+    # the skip features above the blocks: the encoder features at stride 8 and 4, the image stem at stride 2 and 1
+    sides = []
+    styles, resolutions = [ENCODER_STYLE] * 2 + [SLICE_STYLE] * 2, ["1/8", "1/4", "1/2", "1"]
+    for (w, h, d), (tx, ty), style, resolution in zip(SKIPS, tops[1:], styles, resolutions):
+        sx = tx - w / 2 - 0.35 * d
+        sides.append((sx, feature_map(drawing, sx, skip_cy, w, h, d, style), skip_cy - h / 2))
+        skip_bottom = skip_cy + h / 2 + 0.25 * d + 0.3
+        flow_arrow(drawing, [(tx, skip_bottom), (tx, ty - 0.2)], head=0.5, width=0.2)
+        # the resolution of the skip features and of their block, next to the arrow between them
+        drawing.text(tx - 0.5, (skip_bottom + ty) / 2 + 0.3, resolution, 1.2, color=SUBTEXT, anchor="end")
+    # the encoder features come from the embeddings, on a rail above them
+    rail = skip_cy - 4.6
+    enter = [tx for tx, _ in tops[1:3]]
+    drawing.add(
+        f'<path d="M{fmt(bus_x)},{fmt(A_ENTRY)}V{fmt(rail)}H{fmt(enter[1])}" fill="none" stroke="{ARROW}" '
+        'stroke-width="0.25" stroke-linejoin="round"/>'
+    )
+    for tx, (_, _, side_top) in zip(enter, sides):
+        flow_arrow(drawing, [(tx, rail), (tx, side_top - 0.2)], head=0.5, width=0.2)
+    # in two lines, left of the first arrow
+    for k, line in enumerate(("encoder", "features")):
+        drawing.text(x0 + 0.9, rail + 2.0 + 2.1 * k, line, 1.2, color=SUBTEXT, anchor="start")
+    # the encoder has no features above stride 4: convolutions on the input itself give the last two skips; the
+    # second one halves the resolution. The input stands above them as a slice with faint further slices behind
+    # it: an image, or the slices of a volume, which pass one by one
+    stem_x, tile, shift = tops[4][0], 3.6, 0.75
+    tile_cy = top + 0.5 + 2 * shift + tile / 2
+    for k in (2, 1, 0):
+        start = len(drawing.body)
+        sheet_x, sheet_cy = stem_x - tile / 2 + (k - 1) * shift, tile_cy - k * shift
+        scaled(
+            drawing, tile / SIZE, lambda d, x, cy: slice_tile(d, x, cy, em_slice(MIDDLE + 18 * k)), sheet_x, sheet_cy
         )
-        drawing.text(x0 + 4.8, ky, text, 1.3, color=SUBTEXT, anchor="start")
-    for mx in markers:
+        # every sheet has an outline, so that the slices behind the first one show as a stack
         drawing.add(
-            f'<circle cx="{fmt(mx)}" cy="{fmt(cy + drop)}" r="{fmt(marker)}" fill="#ffffff" stroke="{edge}" '
-            'stroke-width="0.22"/>'
+            f'<rect x="{fmt(sheet_x)}" y="{fmt(sheet_cy - tile / 2)}" width="{fmt(tile)}" height="{fmt(tile)}" '
+            f'rx="{fmt(0.9 * tile / SIZE)}" fill="none" stroke="{SLICE_STYLE[1]}" stroke-width="0.12"/>'
         )
-        # darker than the outline, for a contrast above 4.5 on white
-        drawing.text(mx, cy + drop + 0.55, "DSP", 0.85, weight="bold", color=mix(edge, "#000000", 0.4))
+        if k > 0:
+            sheet = "".join(drawing.body[start:])
+            del drawing.body[start:]
+            drawing.add(f'<g opacity="{fmt(0.95 - 0.15 * k)}">{sheet}</g>')
+    flow_arrow(drawing, [(stem_x, tile_cy + tile / 2 + 0.2), (stem_x, sides[3][2] - 0.2)], head=0.5, width=0.2)
+    flow_arrow(drawing, [(sides[3][0] - 0.3, skip_cy), (sides[2][1] + 0.3, skip_cy)], head=0.5, width=0.2)
+    # the key of the pale layers, a slab like them: the convolution along z is applied only in 3D
+    ky = bottom - 1.8
+    key_end = feature_map(drawing, x0 + 2.1, ky - 0.45, 0.5, 1.9, 1.4, (Z_LAYER_FILL, z_edge), shade=0.12)
+    drawing.text(key_end + 0.6, ky, "convolution along z, 3D only", 1.3, color=SUBTEXT, anchor="start")
     # the outputs of the decoder, computed with the training targets of micro-sam; z only exists in volumes
     maps_2d = decoder_maps()[0]
     names = ["foreground", "boundary", "x-distance", "y-distance", "z-distance"]
@@ -2489,10 +2460,11 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     row_2d, row_3d = A_ENTRY, AUTO_ROW_3D
     # the four 2D maps stretch over the whole row, the five 3D maps sit in their own rows; each map is named
     width = len(names) * pitch - map_gap
-    tile = (width - 3 * map_gap) / 4
+    # a little wider, for the names above them
+    tile = (width + 1.7 - 3 * map_gap) / 4
     for k, name in enumerate(names[:4]):
         tx = mx + k * (tile + map_gap)
-        drawing.text(tx + tile / 2, row_2d - tile / 2 - 1.2, name, 1.3, color=SUBTEXT)
+        drawing.text(tx + tile / 2, row_2d - tile / 2 - 1.2, name, 1.3, color=SUBTEXT, printed=MAP_TEXT)
         map_tile(drawing, tx, row_2d - tile / 2, tile, maps_2d[name])
     maps_end = mx + width
     # the 3D maps in one row below the decoder, ending before the 2D maps so that the arrow has room
@@ -2503,38 +2475,19 @@ def draw_automatic_head(drawing, bus_x, encoder_box):
     for k, name in enumerate(names):
         tx = row_start + k * (block + spacing)
         height = place_render(drawing, render_map_block(name), tx, row_3d, block)
-        drawing.text(tx + block / 2, row_3d + height / 2 + 2.0, name, 1.3, color=SUBTEXT)
-    flow_arrow(drawing, [(x - 0.3, row_2d), (mx - 0.7, row_2d)])
+        drawing.text(tx + block / 2, row_3d + height / 2 + 2.2, name, 1.3, color=SUBTEXT)
+    # the maps leave the decoder at the height of its blocks: up to the 2D maps, down to the 3D maps
     branch = x1 + 1.6
-    flow_arrow(drawing, [(branch, row_2d), (branch, row_3d - block / 2 - 0.6)])
-    x2, x3 = outputs(drawing, slice_automatic, automatic_3d_render, 0.0, row_2d=row_2d, row_3d=row_3d)
-    # AIS post-processes the maps; APG makes prompts from them for the interactive branch
-    for row, start, end in ((row_2d, maps_end, x2), (row_3d, row_end, x3)):
-        flow_arrow(drawing, [(start + 0.5, row), (end - 1.0, row)])
-    drawing.text((maps_end + x2) / 2 - 0.4, row_2d - 1.0, "AIS", 1.15, weight="bold", color=SUBTEXT)
-    apg_x = maps_end + 1.6
-    gap_y = AUTO_BAND_H + A_BAND_GAP / 2
-    target_x = PROMPT_ENCODER_X + PROMPT_ENCODER_W / 2
-    # the arrow ends on the top of the dashed frame of the APG stack (see 'apg_frame')
-    target_y = apg_frame()[0][1]
-    # the APG path touches the arrows to both outputs; it is drawn after the interactive band
-    return [(apg_x, row_2d), (apg_x, gap_y), (target_x, gap_y), (target_x, target_y)], [row_2d, row_3d]
-
-
-def draw_apg(drawing, points, taps):
-    """The dashed APG path from the decoder maps down to the prompt encoder, with its name along the line between
-    the arrows to the 2D and the 3D output."""
-    # darker than the other arrows, without a head: it runs into the frame of the APG stack
-    line = "M" + "L".join(f"{fmt(px)},{fmt(py)}" for px, py in points)
     drawing.add(
-        f'<path d="{line}" fill="none" stroke="{TEXT}" stroke-width="0.25" stroke-linejoin="round" '
-        'stroke-dasharray="0.9,0.5"/>'
+        f'<path d="M{fmt(decoder_end + 0.3)},{fmt(cy)}H{fmt(branch)}" fill="none" stroke="{ARROW}" '
+        'stroke-width="0.25"/>'
     )
-    apg_x = points[0][0]
-    for y in taps:
-        drawing.add(f'<circle cx="{fmt(apg_x)}" cy="{fmt(y)}" r="0.55" fill="{TEXT}"/>')
-    # the name runs along the dashed line between the two taps, as AIS names its arrow
-    drawing.text(apg_x - 0.7, (taps[0] + taps[1]) / 2, "APG", 1.3, weight="bold", color=SUBTEXT, rotate=-90)
+    flow_arrow(drawing, [(branch, cy), (branch, row_2d), (mx - 0.7, row_2d)])
+    flow_arrow(drawing, [(branch, cy), (branch, row_3d - block / 2 - 0.6)])
+    x2, x3 = outputs(drawing, slice_automatic, automatic_3d_render, 0.0, row_2d=row_2d, row_3d=row_3d)
+    # the maps are post-processed into the instance segmentation
+    for row, start, end in ((row_2d, mx + 4 * tile + 3 * map_gap, x2), (row_3d, row_end, x3)):
+        flow_arrow(drawing, [(start + 0.5, row), (end - 1.0, row)])
 
 
 def fetch_python_logo(path, url=PYTHON_LOGO_URL):
@@ -2563,24 +2516,25 @@ B_OBJECTS = {
 }
 # the pixels of all 2D images and the voxels of all 3D volumes of the same data
 B_PIXELS, B_VOXELS = 57086325840, 230487473654
-# the domains with their titles, their quadrant (column, row) around the hub, and their fill and edge colors
+# the domains with their titles, their quadrant (column, row) around the hub, and their fill and edge colors, which are
+# the ones of the modules of panel a: the segmentation decoder, the raw input, the encoder and the interactive modules
 B_DOMAINS = (
-    ("fluorescence", "Fluorescence microscopy", (0, 0), ("#e2ece6", "#5f8a78")),
-    ("label-free", "Label-free microscopy", (1, 0), ("#efe9dc", "#9a8256")),
-    ("em", "Electron microscopy", (0, 1), ("#e6e4ee", "#736ca3")),
-    ("histopathology", "Histopathology", (1, 1), ("#f1e2e8", "#8f6676")),
+    ("fluorescence", "Fluorescence microscopy", (0, 0), AUTOMATIC_STYLE),
+    ("label-free", "Label-free microscopy", (1, 0), SLICE_STYLE),
+    ("em", "Electron microscopy", (0, 1), ENCODER_STYLE),
+    ("histopathology", "Histopathology", (1, 1), INTERACTIVE_STYLE),
 )
-# the crops are resized to this size in pixels before they are drawn
-B_TILE_PX = 256
+# the crops are resized to this size in pixels before they are drawn (about 1030 dpi in print)
+B_TILE_PX = 512
 # each quadrant holds a grid of tiles without the cell in its inner corner, which the pie chart covers
 B_COLUMNS, B_ROWS = 3, 2
-B_GAP, B_PAD, B_QUADRANT_GAP = 2.2, 1.6, 1.4
+B_GAP, B_PAD, B_QUADRANT_GAP = 1.7, 1.2, 1.4
 # the gap between the rows of tiles, larger than between the columns, for some air
-B_ROW_GAP = 5.0
+B_ROW_GAP = 3.3
 # how far the cards behind a tile reach to its right
 B_CARD_REACH = 1.5
-# the tiles are as large as needed for their captions at 5 pt; panel c takes the rest of the width
-B_TILE = 12.6
+# the tiles are as large as needed for their captions; panel c takes the rest of the width
+B_TILE = 13.2
 B_CHANNEL_COLORS = {
     "gray": (1.0, 1.0, 1.0), "red": (1.0, 0.25, 0.2), "green": (0.2, 1.0, 0.35), "blue": (0.3, 0.45, 1.0),
     "magenta": (1.0, 0.2, 1.0), "cyan": (0.1, 0.9, 1.0), "yellow": (1.0, 0.9, 0.1),
@@ -2616,7 +2570,7 @@ B_DATASETS = [
         dataset="C. elegans atlas", domain="fluorescence", caption=("confocal", "C. elegans"), ndim=3,
         raw_path="celegans_atlas/c_elegans_nuclei/train/images/cnd1threeL1_1213061.tif", raw_key=None,
         label_path="celegans_atlas/c_elegans_nuclei/train/masks/cnd1threeL1_1213061.tif", label_key=None, index=70,
-        crop=(25, 250, 90),
+        crop=(0, 225, 140),  # the full height of the volume
     ),
     dict(
         dataset="OrgLine", domain="label-free", caption=("brightfield", "organoids"),
@@ -2658,7 +2612,7 @@ B_DATASETS = [
         raw_key="volumes/raw", label_key="volumes/labels/neuron_ids", index=24, crop=(672, 0, 384),
     ),
     dict(
-        dataset="Platynereis cells", domain="em", caption=("SBEM", "platynereis"), ndim=3,
+        dataset="Platynereis cells", domain="em", caption=("SBEM", "Platynereis"), ndim=3,
         raw_path="platynereis/membrane/train_data_membrane_01.n5", raw_key="volumes/raw/s1",
         label_key="volumes/labels/segmentation_corrected/v1/ignore_16777215/s1", index=64, crop=(96, 96, 384),
     ),
@@ -2784,6 +2738,18 @@ def resize(image, size, nearest=False):
     return np.clip(np.stack(channels, axis=-1), 0, 1)
 
 
+def enlarge_labels(labels, size):
+    """Enlarge a label crop without the steps of its pixels: every pixel gets the label whose smoothed mask is the
+    largest there."""
+    best, result = np.zeros((size, size), "float32"), np.zeros((size, size), labels.dtype)
+    for i in np.unique(labels):
+        mask = ndimage.gaussian_filter((labels == i).astype("float32"), 0.7)
+        mask = np.asarray(Image.fromarray(mask).resize((size, size), Image.BICUBIC))
+        larger = mask > best
+        best[larger], result[larger] = mask[larger], i
+    return result
+
+
 # the ignore labels of the training data
 IGNORE_LABELS = (2 ** 64 - 1, 2 ** 32 - 1, 2 ** 24 - 1, 2 ** 16 - 1, -1)
 
@@ -2814,7 +2780,10 @@ def dataset_tile(k):
         labels = labels[..., 0]
     labels = instance_labels(labels, spec.get("instances"))
     rgb = resize(to_display(raw, spec), B_TILE_PX)
-    labels = resize(labels, B_TILE_PX, nearest=True)
+    if max(labels.shape) < B_TILE_PX:
+        labels = enlarge_labels(labels, B_TILE_PX)
+    else:
+        labels = resize(labels, B_TILE_PX, nearest=True)
     return rgb, labels
 
 
@@ -2849,7 +2818,9 @@ def label_overlay(rgb, labels, seed):
     half = (rows + cols >= n)[..., None]
     gray = rgb.mean(axis=-1, keepdims=True)
     inside = (labels > 0)[..., None]
-    boundary = (ndimage.grey_dilation(labels, size=3) != ndimage.grey_erosion(labels, size=3)) & (labels > 0)
+    # the outlines have the same width in print for every tile size: one pixel per 256 pixels of the tile
+    width = 2 * max(round(n / 256), 1) + 1
+    boundary = (ndimage.grey_dilation(labels, size=width) != ndimage.grey_erosion(labels, size=width)) & (labels > 0)
     filled = np.where(inside, 0.4 * gray + 0.6 * colors[labels], 0.75 * gray)
     filled = np.where(boundary[..., None], 0.25 * gray + 0.75 * colors[labels] * 1.1, filled)
     return np.where(half, np.clip(filled, 0, 1), rgb)
@@ -2880,20 +2851,27 @@ def b_tile(drawing, x, y, size, k, spec):
         f'clip-path="url(#{clip})"/>'
     )
     modality, tissue = spec["caption"]
-    tile_tag(drawing, x + 0.2, y + 0.2, modality, "start")
-    tile_tag(drawing, x + size - 0.2, y + size - 2.2, tissue, "end")
+    tile_tag(drawing, x + 0.2, y + 0.2, modality, "start", size - 0.4)
+    tile_tag(drawing, x + size - 0.2, y + size - 0.2, tissue, "end", size - 0.4)
 
 
-def tile_tag(drawing, x, y, text, anchor):
-    """Write a small text (5 pt) on a tile, white on a tight dark box with its top at y, from x to the right (start)
-    or to the left (end)."""
-    size = drawing.text_size(1.76)
-    w = text_width(text, size) + 0.4
-    x0 = x if anchor == "start" else x - w
+# the captions that are names of species or genera, in italics
+B_SPECIES = ("C. elegans", "Platynereis")
+
+
+def tile_tag(drawing, x, y, text, anchor, widest):
+    """Write a small text (6 pt, or as large as fits the width) on a tile, white on a tight dark box: from x to the
+    right with its top at y (start), or from x to the left with its bottom at y (end)."""
+    pad, size = 0.4, SMALL_TEXT
+    size = max(min(size, size * (widest - pad) / text_width(text, size)), MIN_TEXT)
+    w, h = text_width(text, size) + pad, 1.13 * size
+    x0, y0 = (x, y) if anchor == "start" else (x - w, y - h)
     drawing.add(
-        f'<rect x="{fmt(x0)}" y="{fmt(y)}" width="{fmt(w)}" height="2.0" rx="0.45" fill="{TEXT}" fill-opacity="0.72"/>'
+        f'<rect x="{fmt(x0)}" y="{fmt(y0)}" width="{fmt(w)}" height="{fmt(h)}" rx="0.45" fill="{TEXT}" '
+        'fill-opacity="0.72"/>'
     )
-    drawing.text(x0 + w / 2, y + 1.48, text, 1.76, color="#ffffff")
+    style = "italic" if text in B_SPECIES else "normal"
+    drawing.text(x0 + w / 2, y0 + 0.84 * size, text, size, color="#ffffff", style=style, printed=size)
 
 
 def format_count(value):
@@ -2929,7 +2907,7 @@ def b_pie(drawing, cx, cy, radius):
     # the slices run clockwise in the order of the quadrants, each towards its quadrant
     order = ("label-free", "histopathology", "em", "fluorescence")
     start = 20.0
-    colors = {domain: mix(edge, "#000000", 0.15) for domain, _, _, (_, edge) in B_DOMAINS}
+    colors = {domain: edge for domain, _, _, (_, edge) in B_DOMAINS}
     angle = start
     for domain in order:
         span = 360.0 * counts[domain] / total
@@ -2967,11 +2945,11 @@ def b_pie(drawing, cx, cy, radius):
         x1, y1 = cx + (ring + width / 2) * np.sin(t), cy - (ring + width / 2) * np.cos(t)
         drawing.add(f'<path d="M{fmt(x0)},{fmt(y0)}L{fmt(x1)},{fmt(y1)}" stroke="#ffffff" stroke-width="0.3"/>')
         angle += 360.0 * counts[domain] / total
-    drawing.text(cx, cy - 3.0, "Training data", 2.12, weight="bold", color=BLUE)
-    drawing.text(cx, cy - 0.7, f"{B_TRAIN_DATASETS} datasets", 1.94, weight="bold")
-    drawing.text(cx, cy + 1.4, f"{format_count(sum(B_OBJECTS.values()))} objects", 1.76, color=SUBTEXT)
-    drawing.text(cx, cy + 3.3, f"{B_PIXELS / 1e9:.0f} G pixels (2D)", 1.76, color=SUBTEXT)
-    drawing.text(cx, cy + 5.2, f"{B_VOXELS / 1e9:.0f} G voxels (3D)", 1.76, color=SUBTEXT)
+    drawing.text(cx, cy - 3.8, "Training data", 2.12, weight="bold", color=BLUE)
+    drawing.text(cx, cy - 1.2, f"{B_TRAIN_DATASETS} datasets", 1.94, weight="bold")
+    drawing.text(cx, cy + 1.2, f"{format_count(sum(B_OBJECTS.values()))} objects", 1.76, color=SUBTEXT)
+    drawing.text(cx, cy + 3.5, f"{B_PIXELS / 1e9:.0f} G pixels (2D)", 1.76, color=SUBTEXT)
+    drawing.text(cx, cy + 5.8, f"{B_VOXELS / 1e9:.0f} G voxels (3D)", 1.76, color=SUBTEXT)
 
 
 def b_size():
@@ -2979,7 +2957,7 @@ def b_size():
     on the outer edges, so the quadrants need no header; the panel keeps a margin for the outer halves of the names."""
     width_q = 2 * B_PAD + B_CARD_REACH + B_COLUMNS * B_TILE + (B_COLUMNS - 1) * B_GAP
     height_q = 5.4 + B_ROWS * B_TILE + (B_ROWS - 1) * B_ROW_GAP
-    margin = 0.8 * Drawing().text_size(2.12)
+    margin = 0.8 * Drawing(text_scale=BC_TEXT_SCALE).text_size(2.12)
     return width_q, height_q, margin, 2 * width_q + B_QUADRANT_GAP, 2 * height_q + B_QUADRANT_GAP + 2 * margin
 
 
@@ -2988,7 +2966,7 @@ def build_panel_b():
     their training objects. Each domain fills a quadrant with example crops of its datasets; each tile shows the
     image in its upper left half and the annotated instances in its lower right half. Returns the content and the
     size of the panel."""
-    drawing = Drawing()
+    drawing = Drawing(text_scale=BC_TEXT_SCALE)
     pitch_x, pitch_y = B_TILE + B_GAP, B_TILE + B_ROW_GAP
     width_q, height_q, margin, width, height = b_size()
     gap = B_QUADRANT_GAP
@@ -2998,13 +2976,14 @@ def build_panel_b():
         qx, qy = column * (width_q + gap), margin + row * (height_q + gap)
         drawing.add(
             f'<rect x="{fmt(qx)}" y="{fmt(qy)}" width="{fmt(width_q)}" height="{fmt(height_q)}" rx="1.2" '
-            f'fill="#ffffff" stroke="{edge}" stroke-width="0.3" stroke-opacity="0.8"/>'
+            f'fill="#ffffff" stroke="{edge}" stroke-width="0.3"/>'
         )
         # white cards with colored outlines; the titles sit on their outer edges
-        top = qy + (2.7 if row == 0 else 1.9)
+        # below the title in the upper row, so that the cards behind a tile do not touch it
+        top = qy + (3.5 if row == 0 else 1.9)
         title_y = qy if row == 0 else qy + height_q
         title_x, anchor = (qx + B_PAD, "start") if column == 0 else (qx + width_q - B_PAD - B_CARD_REACH, "end")
-        edge_label(drawing, title_x, title_y, title, 2.12, "#ffffff", edge, mix(edge, "#000000", 0.35), anchor=anchor)
+        edge_label(drawing, title_x, title_y, title, 2.12, "#ffffff", edge, edge, anchor=anchor)
         members = [(k, spec) for k, spec in enumerate(B_DATASETS) if spec["domain"] == domain]
         for (r, c), (k, spec) in zip(quadrant_cells(column, row), members):
             x, y = qx + B_PAD + c * pitch_x, top + r * pitch_y
@@ -3025,12 +3004,11 @@ def build_panel_b():
 
 def build_panel_a(width=A4_WIDTH):
     """Draw panel a, the architecture of μSAM2, in its own coordinates, scaled to the given width in mm (the text
-    stays between MIN_TEXT and MAX_TEXT in print)."""
+    stays between SMALL_TEXT and MAX_TEXT in print)."""
     drawing = Drawing(text_scale=A_TEXT_SCALE, scale=width / A_W)
     bus_x, encoder_box = draw_trunk(drawing)
-    apg_path, apg_taps = draw_automatic_head(drawing, bus_x, encoder_box)
+    draw_automatic_head(drawing, bus_x, encoder_box)
     draw_interactive_head(drawing, bus_x)
-    draw_apg(drawing, apg_path, apg_taps)
     w3 = (SIZE + 3.5) * A_SCALE
     drawing.text(A_OUTPUT_X + w3 / 2, A_HEADER_Y, "Output", 2.12, weight="bold")
     body = f'<g transform="scale({fmt(width / A_W)})">{"".join(drawing.body)}</g>'
@@ -3046,7 +3024,7 @@ def draw_items(drawing, cx, cy, names, scale):
     for name in names:
         draw, item_width, label = ITEMS[name]
         scaled(drawing, scale, draw, x, cy)
-        drawing.text(x + scale * item_width / 2, cy + scale * item_width / 2 + 1.9, label, 1.6, color=SUBTEXT)
+        drawing.text(x + scale * item_width / 2, cy + scale * item_width / 2 + 2.2, label, 1.6, color=SUBTEXT)
         x += scale * (item_width + ITEM_GAP)
 
 
@@ -3095,7 +3073,7 @@ def correction_badge(drawing, x, y, label_dy=4.2):
 # the rows of panel c: the name, the interactive items and the automatic items
 C_ROWS = [
     ("Segmentation", ["interactive_2d", "interactive_3d"], ["automatic_2d", "automatic_3d"]),
-    ("Tracking", ["interactive_2dt"], ["automatic_2dt", "automatic_3dt"]),
+    ("Tracking", ["interactive_2dt", "interactive_3dt"], ["automatic_2dt", "automatic_3dt"]),
     (
         "Classification", ["pixel_classification", "object_classification"],
         ["automatic_batch", "automatic_batch_objects"]
@@ -3111,7 +3089,7 @@ def build_panel_c(logo_path, napari_logo, python_logo, width, height):
     above all rows from the automatic to the interactive band, since every automatic result can be corrected
     interactively. Returns the content, the size of the panel and its scale.
     """
-    drawing = Drawing()
+    drawing = Drawing(text_scale=BC_TEXT_SCALE)
     title_size, label_size = 2.12, 2.12
     # the row names stand rotated on the left, so that the bands get the rest of the width
     names_w, gap = 3.6, 1.6
@@ -3127,17 +3105,13 @@ def build_panel_c(logo_path, napari_logo, python_logo, width, height):
     # the items take the largest scale at which the widest cell fits its band and the highest one its row
     widest = max(group_width(names) for _, *cells in C_ROWS for names in cells)
     scale = min((band - 2.5) / widest, (row_h - 3.6) / 12.0)
-    bands = (
-        (lefts[0], INTERACTIVE_STYLE[1], "Interactive analysis"), (lefts[1], AUTOMATIC_STYLE[1], "Automatic analysis")
-    )
-    # the bands have no fill color, only their colored outline
-    for x0, edge, title in bands:
+    # the bands have no fill color, only a gray outline
+    for x0, title in zip(lefts, ("Interactive", "Automatic")):
         drawing.add(
             f'<rect x="{fmt(x0 + 0.15)}" y="{fmt(bands_top)}" width="{fmt(band - 0.3)}" '
-            f'height="{fmt(bands_bottom - bands_top)}" rx="1.2" fill="#ffffff" stroke="{edge}" stroke-width="0.3" '
-            'stroke-opacity="0.8"/>'
+            f'height="{fmt(bands_bottom - bands_top)}" rx="1.2" fill="#ffffff" stroke="{C_BORDER}" stroke-width="0.3"/>'
         )
-        edge_label(drawing, x0 + band / 2, bands_bottom, title, title_size, "#ffffff", edge, BLUE)
+        edge_label(drawing, x0 + band / 2, bands_bottom, title, title_size, "#ffffff", C_BORDER, BLUE)
     draw_interfaces(drawing, cx, pill_y, logo_path, napari_logo, python_logo)
     # the correction badge between the bands, without an arrow: no direction is implied
     correction_badge(drawing, cx, bands_bottom, label_dy=-3.0)
@@ -3196,7 +3170,9 @@ def build_figure(panels):
     d, _, d_h = panels["d"]
     d_y = row_y + max(b_h, c_scale * c_h) + ROW_GAP
     parts.append(f'<g transform="translate({fmt(LETTER_W)},{fmt(d_y)})">{d}</g>')
-    for letter, x, y in (("a", 0.0, 0.0), ("b", 0.0, row_y), ("c", c_x - LETTER_W, row_y), ("d", 0.0, d_y)):
+    # the letter of panel d stands on the line of the number of its first example
+    letter_d = d_y + D_TOP[D_COLUMNS[0][0]] + 0.75 * MAX_TEXT - LETTER_SIZE
+    for letter, x, y in (("a", 0.0, 0.0), ("b", 0.0, row_y), ("c", c_x - LETTER_W, row_y), ("d", 0.0, letter_d)):
         parts.append(
             f'<text x="{fmt(x)}" y="{fmt(y + LETTER_SIZE)}" style="{FONT};font-size:{fmt(LETTER_SIZE)}px;'
             f'font-weight:bold;fill:{TEXT}">{letter}</text>'
@@ -3210,8 +3186,16 @@ def build_figure(panels):
 # Panel d: studio renders of the user study examples, made off screen on a GPU node.
 
 D_LINE = "#1a1a1a"
-# the top margin of each example of panel d in mm: room for its number
-D_TOP = {"platynereis": 2.5, "spheroid": 2.5, "gruen": 2.5, "histai": 2.5}
+# the top margin of each example of panel d in mm (for the heart tissue the gap to the example above it), the left
+# margin with the room for its number, and the strip below the images for the scale bars and the legend
+D_TOP = {"platynereis": 0.3, "spheroid": 0.3, "spheroid_exploded": 0.3, "gruen": 2.5, "heart": 1.6, "histai": 0.3}
+D_LEFT = {"platynereis": 1.5, "spheroid": 3.0, "spheroid_exploded": 2.7, "gruen": 3.0, "heart": 2.7, "histai": 2.5}
+D_STRIP = 3.4
+# where the number of an example ends, as a share of the width of its first image, if the image does not start at its
+# left edge at the top: the core stands at a slant
+D_NUMBER_SHIFT = {"histai": 0.108}
+# the highest print resolution of an image in panel d; images above it are scaled down, to keep the file small
+D_MAX_DPI = 1200
 D_START = time.time()
 # the expanded Platynereis (Huisken lab): nuclei of the whole animal (s1 grid: z, y, x)
 PLATY = os.path.join(DATA_ROOT, "huisken_data/exm_lsm/high_res/stitched/Expanded_Platynereis.ome.zarr")
@@ -3233,15 +3217,39 @@ PLATY_FRAME = tuple(round(v * PLATY_RES) for v in (334, 2639, 0, 1468))
 PLATY_DIRECTION_B = np.array([-0.15, 0.25, -1.0]) / np.linalg.norm([-0.15, 0.25, -1.0])
 # the MCF7 spheroid with DAPI and E-cadherin stains, and its nucleus and cell segmentations
 SPHEROID = os.path.join(DATA_ROOT, "beghin_data/mcf7_spheroids/dapi_ecadh_btub/Composite_s23")
+# the final cells and nuclei of the spheroid (micro-sam2 hvit_t with the Hiera-U decoder), as OME-Zarr
+SPHEROID_SEGMENTATION = (
+    "/mnt/vast-nhr/projects/cidas/cca/experiments/micro_sam2/beghin_data/mcf7_spheroids/export/"
+    "Composite_s23_segmentation.ome.zarr"
+)
 SPHEROID_XY_UM, SPHEROID_Z_UM = 0.414, 1.5
 # the heart section (Gruen lab): the normalized volume (z, y, x, channel), three crops and their cell masks
 GRUEN = os.path.join(DATA_ROOT, "gruen_lab_data")
 # no voxel size in the files: z from the 10 um section in 16 planes, xy estimated from the size of the nuclei
 GRUEN_XY_UM, GRUEN_Z_UM = 0.12, 10.0 / 16
+# the classified heart tissue (Gruen lab, sample 14611, planes 7 to 18): the image, the instances and the classes
+HEART = os.path.join(GRUEN, "transfer_201226", "Transfer20126")
+HEART_FILES = {
+    "raw": "Subsetting_14611/RGB_*_14611_*", "cells": "CleanedMasks/*_14611_*", "classes": "Predictions/*_14611_*"
+}
+HEART_CLASSES = {1: ("cardiomyocytes", "#ff8f6b"), 2: ("non-cardiomyocytes", "#4d96ff")}
+# the region (y0, x0, side), as in Extended Data Figure 5, and the plane that is shown, as its index in the files
+HEART_REGION, HEART_PLANE = (2752, 2432, 1280), 6
+# the pixel size in micrometers, which is not in the files of the sample: set it to draw the scale bar
+HEART_XY_UM, HEART_BAR_UM = None, 100
+# the distance of two planes in pixels: the stack is drawn thicker than it is
+HEART_Z_STEP = 24
+# each cell moves away from the centre of the stack by this share of its distance to it
+HEART_SPREAD = 0.22
+# the line between the image and the classes of the whole tissue passes through the centre of the region, and rises by
+# this share of its length to the right
+HEART_SPLIT_RISE = 0.25
+HEART_VIEW, HEART_SIZE, HEART_MARGIN = (45, -114), (2400, 2000), 50
 # the Ki67 core (HistAI, case_13673): image pyramid, instances and classes; 0.5 um per level 0 px
 HISTAI = os.path.join(DATA_ROOT, "histai_specimen_omezarr_2026-11-06", "case_13673.ome.zarr.zip")
-# one crop of 256 x 256 px (128 um), smaller than first drawn
-HISTAI_UM, HISTAI_CROP = 0.5, 256
+# one crop of 320 x 320 px (160 um), so that its pixels print at more than 300 dpi, around the window of
+# HISTAI_WINDOW px with the most even mix of the classes
+HISTAI_UM, HISTAI_CROP, HISTAI_WINDOW = 0.5, 320, 256
 # the classes of the Ki67 labels, from the label metadata of the OME-Zarr, as (name, rgb)
 HISTAI_CLASSES = [("positive", (214, 39, 40)), ("negative", (31, 90, 214)), ("others", (240, 180, 0))]
 HISTAI_CLASS_RGB = np.array([[200, 200, 200], [214, 39, 40], [31, 90, 214], [240, 180, 0]], np.uint8)
@@ -3703,8 +3711,9 @@ def render_spheroid(out):
         ids, inverse = np.unique(labels, return_inverse=True)
         return inverse.reshape(labels.shape).astype("uint16"), len(ids) - 1
 
-    cells, n_cells = relabel(spheroid_cells(tifffile.imread(f"{SPHEROID}_membrane_prediction.tif")))
-    nuclei, n_nuclei = relabel(tifffile.imread(f"{SPHEROID}_nucleus_prediction.tif"))
+    segmentation = zarr.open_group(SPHEROID_SEGMENTATION, mode="r")
+    cells, n_cells = relabel(spheroid_cells(segmentation["cells/s0"][:]))
+    nuclei, n_nuclei = relabel(segmentation["nuclei/s0"][:])
     cells_sep, pairs = d_separate(cells)
     pairs |= d_near_pairs(cells, radius=3)
     cell_colors = d_distinct_colors(n_cells, pairs)
@@ -3904,7 +3913,7 @@ def render_histai(out):
     size_px = HISTAI_CROP
     # the crops, found on level 3 (1 px = 8 level 0 px), at least two crop sizes apart
     classes3 = group["labels/classes/3"][:]
-    k = size_px // 8
+    k = HISTAI_WINDOW // 8
     maps = {
         "positive": ndimage.uniform_filter((classes3 == 1).astype("float32"), k),
         "negative": ndimage.uniform_filter((classes3 == 2).astype("float32"), k),
@@ -3991,7 +4000,7 @@ def d_fonts():
     for name in os.listdir(FONT_DIR):
         if name.endswith(".ttf"):
             font_manager.fontManager.addfont(os.path.join(FONT_DIR, name))
-    matplotlib.rcParams["font.family"] = "Liberation Sans"
+    matplotlib.rcParams["font.family"] = FONT_NAMES[os.path.basename(FONT_DIR)]
     matplotlib.rcParams["font.size"] = 7
 
 
@@ -4076,11 +4085,15 @@ class DFigure:
         """The image as large as fits in a box, aligned to the top left; with a thin frame or without axes."""
         ih, iw = image.shape[:2]
         scale = min(w / iw, h / ih)
-        # the print resolution of the image (pixels per inch), for the check that panel d stays above 1200 dpi
-        D_DPI.append(25.4 / scale)
+        dpi = 25.4 / scale
+        D_DPI.append(min(dpi, D_MAX_DPI))
         ax = self.axes(x, y, iw * scale, ih * scale)
         # no interpolation: the svg keeps the full resolution of the render, instead of resampling it to 72 dpi
-        ax.imshow(image, interpolation="none")
+        if dpi > D_MAX_DPI:
+            small = (round(iw * D_MAX_DPI / dpi), round(ih * D_MAX_DPI / dpi))
+            image = np.asarray(Image.fromarray(image).resize(small, Image.LANCZOS))
+        # the axes keep the pixels of the image as given
+        ax.imshow(image, interpolation="none", extent=(-0.5, iw - 0.5, ih - 0.5, -0.5))
         if frame:
             ax.set_xticks([])
             ax.set_yticks([])
@@ -4127,7 +4140,7 @@ def d_scale_bar(fig, ax, um, px_per_um, below=1.6, inset=0.03):
     ax.plot([x0, x0 + um * px_per_um], [y, y], color=D_LINE, lw=1.6, solid_capstyle="butt", clip_on=False)
     label = f"{um // 1000} mm" if um >= 1000 and um % 1000 == 0 else f"{um} µm"
     ax.text(
-        x0 + um * px_per_um + 0.8 * px_per_mm, y, label, ha="left", va="center", color=D_LINE, fontsize=6.5,
+        x0 + um * px_per_um + 0.8 * px_per_mm, y, label, ha="left", va="center", color=D_LINE, fontsize=7,
         clip_on=False
     )
     ax.set_ylim(h - 0.5, -0.5)
@@ -4167,12 +4180,13 @@ def build_platynereis(folder, height, measure=False):
     seg, outline = seg[:, a0:a1], outline - [a0, 0]
 
     # the widths follow from one common height of a and b
-    top, gap = D_TOP["platynereis"], 2.5
-    row_h = height - top - 4
+    top, gap = D_TOP["platynereis"], 1.8
+    row_h = height - top - D_STRIP
     wa = row_h * seg.shape[1] / seg.shape[0]
     wb = row_h * section.shape[1] / section.shape[0]
-    xa, xb = 3.0, 3.0 + wa + gap
-    width = xb + wb + 1.5
+    xa = D_LEFT["platynereis"]
+    xb = xa + wa + gap
+    width = xb + wb + 0.3
     if measure:
         return None, width
     fig = DFigure(width, height)
@@ -4241,6 +4255,183 @@ def build_spheroid(folder, height, measure=False):
     return fig.svg(), width
 
 
+def heart_shade(name, label):
+    """The colour of a class, a little lighter or darker by the label, so that touching cells can be told apart."""
+    h, s, v = colorsys.rgb_to_hsv(*matplotlib.colors.to_rgb(name))
+    s, v = s * (0.75 + 0.25 * ((label * 7) % 5) / 4), v * (0.8 + 0.2 * ((label * 3) % 4) / 3)
+    return colorsys.hsv_to_rgb(h, s, v)
+
+
+def render_heart(out):
+    """The renders of the classified heart tissue: one plane of the whole tissue as image and in the colours of the
+    classes, the region of it as image and with its classified cells, and the cells of the region in 3D through the
+    whole stack, in the studio, as two renders with one camera (the empty studio, and the cells on a transparent
+    background)."""
+    from scipy import ndimage
+    from skimage.segmentation import find_boundaries
+    os.makedirs(out, exist_ok=True)
+    raw, cells, classes = (tifffile.imread(glob.glob(f"{HEART}/{HEART_FILES[k]}")[0]) for k in HEART_FILES)
+    y0, x0, side = HEART_REGION
+    region = np.s_[y0:y0 + side, x0:x0 + side]
+    rgb = {k: np.array(matplotlib.colors.to_rgb(color)) for k, (_, color) in HEART_CLASSES.items()}
+
+    # the whole tissue, where the outlines of the cells are a darker shade
+    step = 4
+    tissue_cells, tissue_classes = cells[HEART_PLANE, ::step, ::step], classes[HEART_PLANE, ::step, ::step]
+    tissue = np.full(tissue_cells.shape + (3,), 0.93)
+    for k, color in rgb.items():
+        tissue[tissue_classes == k] = color
+    tissue[find_boundaries(tissue_cells, mode="inner") & (tissue_cells > 0)] *= 0.75
+    Image.fromarray((tissue * 255).astype("uint8")).save(f"{out}/tissue.png")
+
+    # the image of the whole tissue, as the mean of the pixels of each downsampled pixel
+    low, high = np.percentile(raw[:, ::8, ::8], (1, 99.8), axis=(0, 1, 2))
+    h, w = (n // step for n in raw.shape[1:3])
+    tissue_raw = raw[HEART_PLANE, :h * step, :w * step].reshape(h, step, w, step, 3).mean(axis=(1, 3))
+    tissue_raw = np.clip((tissue_raw - low) / (high - low), 0, 1) ** 0.75
+    Image.fromarray((tissue_raw * 255).astype("uint8")).save(f"{out}/tissue_raw.png")
+
+    # the region: each cell has one class, the one of most of its voxels
+    image = np.clip((raw[HEART_PLANE][region].astype("float32") - low) / (high - low), 0, 1) ** 0.75
+    ids, labels = np.unique(cells[(slice(None),) + region], return_inverse=True)
+    if ids[0] != 0:
+        raise ValueError("The region has no background, so the first cell would be lost.")
+    labels = labels.reshape((-1, side, side)).astype("uint16")
+    classes = classes[(slice(None),) + region]
+    votes = np.array([np.bincount(labels[classes == k], minlength=len(ids)) for k in HEART_CLASSES])
+    class_of = np.array(list(HEART_CLASSES))[votes.argmax(0)]
+    colors = np.array([heart_shade(HEART_CLASSES[class_of[i]][1], i) for i in range(len(ids))])
+    plane = labels[HEART_PLANE]
+    inside = plane > 0
+    edge = ndimage.binary_dilation(find_boundaries(plane, mode="inner") & inside, iterations=2) & inside
+    overlay = image.copy()
+    overlay[inside] = 0.25 * image[inside] + 0.75 * colors[plane[inside]]
+    overlay[edge] = 0.6 * colors[plane[edge]]
+    for name, values in (("slice_raw", image), ("slice_classes", overlay)):
+        Image.fromarray((values * 255).astype("uint8")).save(f"{out}/{name}.png")
+
+    # the cells in 3D, at half the resolution in the plane; padded, so that their surfaces close
+    mesh = d_label_surfaces(np.pad(d_separate(labels[:, ::2, ::2])[0], 1))
+    mesh.points = (mesh.points - 1) * np.array([2, -2, HEART_Z_STEP])
+    mesh.flip_faces(inplace=True)
+    of_face = np.asarray(mesh.cell_data["label"])
+    depth = labels.shape[0] * HEART_Z_STEP
+    centre = np.array([side / 2, -side / 2, depth / 2])
+    parts = []
+    for i in np.unique(of_face):
+        part = mesh.extract_cells(np.flatnonzero(of_face == i)).extract_surface(algorithm="dataset_surface")
+        part = part.smooth_taubin(n_iter=30, pass_band=0.1)
+        part.cell_data["rgb"] = np.tile((colors[i] * 255).astype("uint8"), (part.n_cells, 1))
+        parts.append(part.translate((np.array(part.center) - centre) * HEART_SPREAD, inplace=False))
+    scene = pv.merge(parts)
+    b = scene.bounds
+    bounds = (b[0], b[1], b[2], b[3], b[4] - 60, b[5])
+    view = d_view(*HEART_VIEW)[0]
+    plotter = d_studio(HEART_SIZE, bounds, view, 2500, 1.0)
+    plotter.disable_shadows()
+    d_backdrop(plotter, bounds, view, 60, 5000, 1500)
+    Image.fromarray(d_screenshot(plotter, HEART_SIZE)).save(f"{out}/studio.png")
+    # the rectangle of the plane around the cells, from its corner in front, as in the spheroid example
+    z = depth / 2 + ((HEART_PLANE + 0.5) * HEART_Z_STEP - depth / 2) * (1 + HEART_SPREAD)
+    xa, xb, ya, yb = b[0] - 25, b[1] + 25, b[2] - 25, b[3] + 25
+    layout = {
+        "frame": d_project(plotter, [(xa, ya, z), (xb, ya, z), (xb, yb, z), (xa, yb, z)]),
+        "region": [v / step for v in HEART_REGION], "step": step, "cells": len(ids) - 1,
+        "cells_per_class": {name: int((class_of[1:] == k).sum()) for k, (name, _) in HEART_CLASSES.items()},
+    }
+    camera = plotter.camera
+    state = (camera.position, camera.focal_point, camera.up, camera.view_angle)
+    plotter.close()
+    width, height = HEART_SIZE
+    plotter = pv.Plotter(off_screen=True, window_size=(2 * width, 2 * height), lighting="light kit")
+    plotter.set_background("white")
+    plotter.enable_ssao(radius=60, bias=2, kernel_size=128)
+    plotter.add_mesh(
+        scene, scalars="rgb", rgb=True, smooth_shading=True, specular=0.1, ambient=0.35, diffuse=0.75,
+        show_scalar_bar=False
+    )
+    plotter.camera.position, plotter.camera.focal_point, plotter.camera.up, plotter.camera.view_angle = state
+    plotter.reset_camera_clipping_range()
+    Image.fromarray(d_screenshot(plotter, HEART_SIZE, True)).save(f"{out}/cells.png")
+    plotter.close()
+    json.dump(layout, open(f"{out}/layout.json", "w"), indent=1)
+    d_log("heart", layout["cells_per_class"])
+
+
+def build_heart(folder, height, measure=False):
+    """The classified heart tissue in the layout of the spheroid example: on the left the whole tissue, its image above
+    a slanted line and its classes below it, with the outline of the region, joined by lines to the image of the
+    region, which stands above its classified cells; on the right the cells of the region through the whole stack, with
+    the rectangle of the plane around them. The legend of the classes stands below. The scale bar is only drawn once
+    HEART_XY_UM is set."""
+    layout = json.load(open(f"{folder}/layout.json"))
+    tissue, raw, classified = (d_load(f"{folder}/{name}.png") for name in ("tissue", "slice_raw", "slice_classes"))
+    tissue_raw = d_load(f"{folder}/tissue_raw.png")
+    h, w = tissue_raw.shape[:2]
+    tissue = tissue[:h, :w].copy()
+    y0, x0, side = layout["region"]
+    split = y0 + side / 2 - HEART_SPLIT_RISE * (np.arange(w) - x0 - side / 2)
+    above = np.arange(h)[:, None] < split
+    tissue[above] = tissue_raw[above]
+    studio, cells = d_load(f"{folder}/studio.png").astype(float), d_load(f"{folder}/cells.png", "RGBA").astype(float)
+    alpha = cells[..., 3:] / 255
+    scene, covered = (cells[..., :3] * alpha + studio * (1 - alpha)).astype("uint8"), alpha[..., 0] > 0.15
+    frame = np.array(layout["frame"])
+    scene, offset = d_crop_to(scene, frame, covered, HEART_MARGIN)
+    covered = covered[offset[1]:offset[1] + scene.shape[0], offset[0]:offset[0] + scene.shape[1]]
+    frame = frame - offset
+
+    top, gap, stack_gap = D_TOP["heart"], 2.1, 1.0
+    row_h = height - top - D_STRIP
+    slice_h = (row_h - stack_gap) / 2
+    tissue_w, studio_w = row_h * tissue.shape[1] / tissue.shape[0], row_h * scene.shape[1] / scene.shape[0]
+    left = D_LEFT["heart"]
+    width = left + tissue_w + gap + slice_h + gap + studio_w
+    if measure:
+        return None, width
+    fig = DFigure(width, height)
+    ax_tissue = fig.image(tissue, left, top, tissue_w, row_h)
+    x = left + tissue_w + gap
+    ax_raw = fig.image(raw, x, top, slice_h, slice_h)
+    ax_classes = fig.image(classified, x, top + slice_h + stack_gap, slice_h, slice_h)
+    ax_studio = fig.image(scene, x + slice_h + gap, top, studio_w, row_h)
+    ax_tissue.plot([-0.5, w - 0.5], split[[0, -1]], color="white", lw=0.8, solid_capstyle="butt")
+    if HEART_XY_UM is not None:
+        # in the empty corner of the tissue at the lower right
+        h, w = tissue.shape[:2]
+        px_per_mm = h / row_h
+        bar = [w - 1.0 * px_per_mm - HEART_BAR_UM / (HEART_XY_UM * layout["step"]), w - 1.0 * px_per_mm]
+        ax_tissue.plot(bar, [h - 1.2 * px_per_mm] * 2, color=D_LINE, lw=1.6, solid_capstyle="butt")
+        ax_tissue.text(
+            bar[1], h - 1.9 * px_per_mm, f"{HEART_BAR_UM} µm", ha="right", va="bottom", color=D_LINE, fontsize=6
+        )
+        ax_tissue.set_xlim(-0.5, w - 0.5)
+        ax_tissue.set_ylim(h - 0.5, -0.5)
+    d_box(ax_tissue, [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)])
+    # from the outline to the outer left corners of the two images of the region
+    h, w = raw.shape[:2]
+    fig.connect(ax_tissue, (x0 + side, y0), ax_raw, (-0.5, -0.5))
+    fig.connect(ax_tissue, (x0 + side, y0 + side), ax_classes, (-0.5, h - 0.5))
+    draw_exploded_frame(ax_studio, frame, covered, lw=0.8)
+    fig.connect(ax_studio, frame[3], ax_classes, (w - 0.5, -0.5))
+    fig.connect(ax_studio, frame[0], ax_classes, (w - 0.5, h - 0.5))
+    # the legend, from the left edge of the tissue
+    ax = fig.axes(0, 0, width, height)
+    ax.set_xlim(0, width)
+    ax.set_ylim(height, 0)
+    ax.axis("off")
+    ax.patch.set_alpha(0)
+    x, y, swatch = left, top + row_h + 1.8, 1.4
+    renderer = fig.fig.canvas.get_renderer()
+    for name, color in HEART_CLASSES.values():
+        ax.add_patch(matplotlib.patches.Rectangle(
+            (x, y - swatch / 2), swatch, swatch, facecolor=color, edgecolor="none"
+        ))
+        text = ax.text(x + swatch + 0.6, y, name, ha="left", va="center_baseline", color=D_LINE, fontsize=7)
+        x += swatch + 0.6 + text.get_window_extent(renderer=renderer).width / fig.fig.dpi * 25.4 + 1.8
+    return fig.svg(), width
+
+
 def build_gruen(folder, height, measure=False):
     """The heart section panel: the volume as one card of its merged channels with the outline of one crop on it
     (the lowest), and on its right the exploded view of the crop: its three channels at the
@@ -4286,12 +4477,13 @@ def build_histai(folder, height, measure=False):
     layout = json.load(open(f"{folder}/layout.json"))
     image = d_load(f"{folder}/zoom.png")
     top = D_TOP["histai"]
-    row_h = height - top - 4.0
-    width = 3.0 + row_h * image.shape[1] / image.shape[0] + 1.5
+    row_h = height - top - D_STRIP
+    left = D_LEFT["histai"]
+    width = left + row_h * image.shape[1] / image.shape[0] + 0.2
     if measure:
         return None, width
     fig = DFigure(width, height)
-    ax = fig.image(image, 3.0, top, width - 4.5, row_h)
+    ax = fig.image(image, left, top, width - left - 0.2, row_h)
     d_scale_bar(fig, ax, 1000, layout["core_px_per_um"], inset=0.02)
     d_scale_bar(fig, ax, 50, layout["crop_px_per_um"], inset=layout["crop_column_left"])
     h, w = ax.get_ylim()[0] + 0.5, ax.get_xlim()[1] + 0.5
@@ -4306,7 +4498,7 @@ def build_histai(folder, height, measure=False):
         y = layout["crop_column_bottom"] * h + (1.6 + 2.4 * r) * px_per_mm
         texts, widths = [], []
         for name, _ in entries:
-            text = ax.text(0, y, name, ha="left", va="center", color=D_LINE, fontsize=6.5, clip_on=False)
+            text = ax.text(0, y, name, ha="left", va="center", color=D_LINE, fontsize=7, clip_on=False)
             texts.append(text)
             widths.append(text.get_window_extent(renderer=renderer).width * data_per_display)
         total = sum(swatch + inner + tw for tw in widths) + outer * (len(widths) - 1)
@@ -4321,16 +4513,285 @@ def build_histai(folder, height, measure=False):
     return fig.svg(), width
 
 
+# The MCF7 spheroid in the style of the FIB-SEM spheroid of Figure 6 ('plot_spheroid_exploded' there): one slice of
+# the raw and the same slice with its cells and the outlines of its nuclei, and the exploded cells with their nuclei
+# in the studio, with the rectangle of the slice around them.
+EXPLODED_CELL_OPACITY = 0.8
+# each cell moves away from the centre of the spheroid by this share of its distance to it
+EXPLODED_SPREAD = 0.8
+EXPLODED_NUCLEUS_RGB = np.array([0.95, 0.95, 0.97])
+EXPLODED_NUCLEUS_OUTLINE = (1.0, 1.0, 1.0)
+# the share of the colour of a cell in its fill on the slice (0.5 for the FIB-SEM spheroid): the stains are
+# colourful themselves, so the cells need more of their own colour to stand out
+EXPLODED_OVERLAY_ALPHA = 0.75
+# the footprint of the FIB-SEM spheroid in the units of its scene: the distances of this scene are scaled from it
+EXPLODED_EM_SPAN = 250.0
+# a wide render: the cells are a wide and flat dome, and the rectangle around them is wider still
+EXPLODED_RENDER_SIZE = (2300, 1900)
+# the camera of the studio as (elevation, azimuth): the studio opens to the left, towards the slices
+EXPLODED_VIEW = (32, -125)
+# the height of the studio and the gaps of the plot, in inches (as for the FIB-SEM spheroid); a slice has this share
+# of the height of the studio; the shares of the studio render that are cut at its top and at its bottom
+EXPLODED_STUDIO_HEIGHT, EXPLODED_SLICE_GAP, EXPLODED_STACK_GAP, EXPLODED_SLICE_SHARE = 3.12, 0.28, 0.1, 0.465
+EXPLODED_STUDIO_TRIM = (0.03, 0.03)
+EXPLODED_LINE_COLOR = "#1a1a1a"
+# the studio around the cells and the rectangle in panel d, in pixels of the render
+EXPLODED_PANEL_MARGIN = 90
+
+
+def exploded_meshes(labels, colors, z_scale):
+    """One surface per object, as a dict from the id to the mesh."""
+    mesh = d_colored_mesh(labels, colors, z_scale)
+    ids = np.asarray(mesh.cell_data["label"])
+    return {
+        int(i): mesh.extract_cells(np.flatnonzero(ids == i)).extract_surface(algorithm="dataset_surface")
+        for i in np.unique(ids)
+    }
+
+
+def render_spheroid_exploded(out):
+    """The renders of the exploded spheroid: the middle z plane of both channels (E-cadherin magenta, DAPI cyan),
+    alone and with its cells, filled in their colours, and the outlines of its nuclei; and the exploded view in the
+    studio as two renders with one camera, the empty studio and the cells on a transparent background. The cells are
+    translucent in colours that differ between neighbours and the nuclei solid; a nucleus moves with the cell that
+    holds most of it. 'layout.json' has the rectangle of the slice around the cells in the renders."""
+    os.makedirs(out, exist_ok=True)
+    z_scale = SPHEROID_Z_UM / SPHEROID_XY_UM  # the scene is in xy voxel units
+    raw = tifffile.imread(f"{SPHEROID}.tif")  # z, c, y, x: DAPI, E-cadherin, beta-tubulin
+
+    def relabel(labels):
+        ids, inverse = np.unique(labels, return_inverse=True)
+        return inverse.reshape(labels.shape).astype("uint16"), len(ids) - 1
+
+    segmentation = zarr.open_group(SPHEROID_SEGMENTATION, mode="r")
+    cells, n_cells = relabel(spheroid_cells(segmentation["cells/s0"][:]))
+    nuclei, n_nuclei = relabel(segmentation["nuclei/s0"][:])
+    colors = d_distinct_colors(n_cells, d_separate(cells)[1] | d_near_pairs(cells, radius=3))
+    # the cell of each nucleus: the one that holds most of it; a nucleus outside of every cell is left out
+    both = (nuclei > 0) & (cells > 0)
+    votes = np.zeros((n_nuclei + 1, n_cells + 1))
+    np.add.at(votes, (nuclei[both], cells[both]), 1)
+    owner = np.where(votes[:, 1:].sum(1) > 0, votes[:, 1:].argmax(1) + 1, 0)
+    nuclei = np.where(owner[nuclei] > 0, nuclei, 0)
+    zz, yy, xx = np.nonzero(cells)
+    z = int(np.median(zz))
+    unit = max(np.ptp(xx), np.ptp(yy)) / EXPLODED_EM_SPAN
+    layout = {"slice": z, "cells": n_cells, "slice_cells": int(len(np.unique(cells[z])) - 1), "xy_um": SPHEROID_XY_UM}
+
+    # the slice, cropped to the spheroid: both stains, and the same with the cells and the nuclei
+    norm = [np.clip(c / np.percentile(c, 99.5), 0, 1) for c in raw[z].astype("float32")]
+    rgb = np.clip(
+        norm[1][..., None] * np.array([1.0, 0.25, 0.8]) + norm[0][..., None] * np.array([0.2, 0.75, 1.0]), 0, 1
+    )
+    rows, cols = np.nonzero(cells.any(0))
+    pad = 20
+    r0, r1 = max(rows.min() - pad, 0), min(rows.max() + pad, rgb.shape[0])
+    c0, c1 = max(cols.min() - pad, 0), min(cols.max() + pad, rgb.shape[1])
+    rgb, cells_2d, nuclei_2d = rgb[r0:r1, c0:c1], cells[z, r0:r1, c0:c1], nuclei[z, r0:r1, c0:c1]
+    overlay = rgb.copy()
+    inside = cells_2d > 0
+    overlay[inside] = (
+        (1 - EXPLODED_OVERLAY_ALPHA) * overlay[inside] + EXPLODED_OVERLAY_ALPHA * colors[cells_2d[inside]]
+    )
+    edge = find_boundaries(cells_2d, mode="inner") & inside
+    overlay[edge] = colors[cells_2d[edge]] * 0.55
+    # the nuclei as outlines in one colour; the slice has few pixels, so they are thin in pixels
+    outline = find_boundaries(nuclei_2d, mode="inner") & (nuclei_2d > 0)
+    overlay[ndimage.binary_dilation(outline, iterations=1)] = EXPLODED_NUCLEUS_OUTLINE
+    Image.fromarray((rgb * 255).astype("uint8")).save(f"{out}/slice_raw.png")
+    Image.fromarray((overlay * 255).astype("uint8")).save(f"{out}/slice_cells.png")
+    d_log("exploded spheroid slices")
+
+    cell_meshes = exploded_meshes(d_separate(cells)[0], colors * 0.72 + 0.28, z_scale)
+    nucleus_meshes = exploded_meshes(nuclei, np.tile(EXPLODED_NUCLEUS_RGB, (n_nuclei + 1, 1)), z_scale)
+    centre = np.mean([mesh.center for mesh in cell_meshes.values()], axis=0)
+    shifts = {i: (np.asarray(mesh.center) - centre) * EXPLODED_SPREAD for i, mesh in cell_meshes.items()}
+    parts = [(m.translate(shifts[i], inplace=False), EXPLODED_CELL_OPACITY) for i, m in cell_meshes.items()]
+    parts += [
+        (m.translate(shifts[owner[i]], inplace=False), 1.0) for i, m in nucleus_meshes.items() if owner[i] in shifts
+    ]
+    # the cells float above the floor, centred over the origin
+    b = pv.merge([m for m, _ in parts]).bounds
+    move = np.array([-(b[0] + b[1]) / 2, -(b[2] + b[3]) / 2, 70.0 * unit - b[4]])
+    parts = [(m.translate(move, inplace=False), opacity) for m, opacity in parts]
+    bounds = (b[0] + move[0], b[1] + move[0], b[2] + move[1], b[3] + move[1], 0, b[5] + move[2])
+    # the slice in the exploded cells: its height moves away from the centre as the cells do
+    z_frame = centre[2] + ((z + 0.5) * z_scale - centre[2]) * (1 + EXPLODED_SPREAD) + move[2]
+    grow = 9.0 * unit
+    frame = d_rectangle((bounds[0] - grow, bounds[1] + grow, bounds[2] - grow, bounds[3] + grow, z_frame, z_frame))
+
+    width, height = EXPLODED_RENDER_SIZE
+    view = d_view(*EXPLODED_VIEW)[0]
+    plotter = d_studio(EXPLODED_RENDER_SIZE, bounds, view, 700 * unit, 1.12)
+    # nothing casts a shadow in the empty studio, and the shadow maps draw dark bands along the edges of the walls
+    # when the scene is wide
+    plotter.disable_shadows()
+    d_backdrop(plotter, bounds, view, 150 * unit, 1400, 300 * unit)
+    Image.fromarray(d_screenshot(plotter, EXPLODED_RENDER_SIZE)).save(f"{out}/studio.png")
+    layout["frame"] = d_project(plotter, frame)
+    camera = plotter.camera
+    state = (camera.position, camera.focal_point, camera.up, camera.view_angle)
+    # the scale across the view for the scale bar, in the middle of the cells, and at the nearest and farthest ones
+    across = np.cross(view, camera.up)
+    across *= 50 / np.linalg.norm(across)
+    towards = np.array([view[0], view[1], 0]) / np.hypot(view[0], view[1]) * (bounds[1] - bounds[0]) / 2
+    scales = []
+    for shift in (0, 1, -1):
+        a, b = d_project(plotter, [np.array([0, 0, z_frame]) + shift * towards + k * across for k in (0, 1)])
+        scales.append(float(np.hypot(b[0] - a[0], b[1] - a[1])) / 50 / SPHEROID_XY_UM)
+    layout["px_per_um"], layout["px_per_um_range"] = scales[0], scales[1:]
+    plotter.close()
+    # the cells are translucent, so they are a render of their own, to lay over the studio
+    plotter = pv.Plotter(off_screen=True, window_size=(2 * width, 2 * height), lighting="light kit")
+    plotter.set_background("white")
+    for mesh, opacity in parts:
+        plotter.add_mesh(
+            mesh, scalars="rgb", rgb=True, smooth_shading=True, specular=0.25 if opacity < 1 else 0.4,
+            specular_power=25, ambient=0.3, diffuse=0.8, show_scalar_bar=False, opacity=opacity
+        )
+    plotter.camera.position, plotter.camera.focal_point, plotter.camera.up, plotter.camera.view_angle = state
+    plotter.reset_camera_clipping_range()
+    Image.fromarray(d_screenshot(plotter, EXPLODED_RENDER_SIZE, True)).save(f"{out}/cells.png")
+    plotter.close()
+    json.dump(layout, open(f"{out}/layout.json", "w"), indent=1)
+    d_log("exploded spheroid done")
+
+
+def exploded_images(folder):
+    """The images of the exploded spheroid from its renders: the cells laid over the studio, the pixels that they
+    cover, the corners of the rectangle of the slice in it, the raw and the segmented slice, and the layout."""
+    layout = json.load(open(f"{folder}/layout.json"))
+    studio = d_load(f"{folder}/studio.png").astype(float)
+    cells = d_load(f"{folder}/cells.png", "RGBA").astype(float)
+    alpha = cells[..., 3:] / 255
+    scene = (cells[..., :3] * alpha + studio * (1 - alpha)).astype("uint8")
+    # the slices are turned by half a turn: their right edge is then the edge of the volume towards them (x = 0),
+    # with the same corner on top as in the studio
+    raw = d_load(f"{folder}/slice_raw.png")[::-1, ::-1]
+    segmented = d_load(f"{folder}/slice_cells.png")[::-1, ::-1]
+    return scene, alpha[..., 0] > 0.15, np.array(layout["frame"]), raw, segmented, layout
+
+
+def draw_exploded_frame(ax, frame, covered, lw):
+    """The rectangle of the slice around the exploded cells: its two edges towards the camera in full, the two behind
+    the cells only where no cell covers them; the corner (x0, y0) of the rectangle is in front."""
+    for a, b in ((1, 2), (2, 3)):
+        points = frame[a] + np.linspace(0, 1, 3000)[:, None] * (frame[b] - frame[a])
+        cols, rows = np.round(points).astype(int).T
+        inside = (rows >= 0) & (rows < covered.shape[0]) & (cols >= 0) & (cols < covered.shape[1])
+        hidden = np.zeros(len(points), bool)
+        hidden[inside] = covered[rows[inside], cols[inside]]
+        points[hidden] = np.nan
+        ax.plot(*points.T, color=EXPLODED_LINE_COLOR, lw=lw, solid_capstyle="butt", zorder=3)
+    for a, b in ((3, 0), (0, 1)):
+        ax.plot(*zip(frame[a], frame[b]), color=EXPLODED_LINE_COLOR, lw=lw, solid_capstyle="round", zorder=3)
+
+
+def build_spheroid_exploded(folder, height, measure=False):
+    """The spheroid example: on the left the raw slice and below it the same slice with its cells and the outlines of
+    its nuclei; on the right the exploded cells with their nuclei in the studio, with the rectangle of the slice around
+    them, joined to the segmented slice by lines. The scale bar in the studio is for the size of the cells, in the
+    middle of them, and not for their distances, since they are moved apart."""
+    scene, covered, frame, raw, segmented, layout = exploded_images(folder)
+    scene, offset = d_crop_to(scene, frame, covered, EXPLODED_PANEL_MARGIN)
+    covered = covered[offset[1]:offset[1] + scene.shape[0], offset[0]:offset[0] + scene.shape[1]]
+    frame = frame - offset
+
+    top, gap, stack_gap = D_TOP["spheroid_exploded"], 2.3, 1.0
+    row_h = height - top
+    slice_h = (row_h - stack_gap) / 2
+    slice_w, studio_w = slice_h * raw.shape[1] / raw.shape[0], row_h * scene.shape[1] / scene.shape[0]
+    left = D_LEFT["spheroid_exploded"]
+    width = left + slice_w + gap + studio_w
+    if measure:
+        return None, width
+    fig = DFigure(width, height)
+    fig.image(raw, left, top, slice_w, slice_h)
+    ax_segmented = fig.image(segmented, left, top + slice_h + stack_gap, slice_w, slice_h)
+    ax_studio = fig.image(scene, left + slice_w + gap, top, studio_w, row_h)
+    draw_exploded_frame(ax_studio, frame, covered, lw=0.8)
+    # the two corners of the rectangle towards the slices, to the right corners of the segmented slice
+    h, w = segmented.shape[:2]
+    fig.connect(ax_studio, frame[3], ax_segmented, (w - 0.5, -0.5))
+    fig.connect(ax_studio, frame[0], ax_segmented, (w - 0.5, h - 0.5))
+    # the scale bar on the floor of the studio, at the lower right, with its label above it
+    h, w = scene.shape[:2]
+    px_per_mm = h / row_h
+    x1, y = w - 1.5 * px_per_mm, h - 1.3 * px_per_mm
+    x0 = x1 - 50 * layout["px_per_um"]
+    ax_studio.plot([x0, x1], [y, y], color=D_LINE, lw=1.6, solid_capstyle="butt", zorder=4)
+    ax_studio.text(
+        (x0 + x1) / 2, y - 0.7 * px_per_mm, "50 µm", ha="center", va="bottom", color=D_LINE, fontsize=7, zorder=4
+    )
+    ax_studio.set_xlim(-0.5, w - 0.5)
+    ax_studio.set_ylim(h - 0.5, -0.5)
+    return fig.svg(), width
+
+
+def plot_spheroid_exploded(folder, output_folder, name="fig1_panel_d_spheroid_exploded"):
+    """The exploded spheroid from its renders, saved as svg, pdf and png: on the left the raw slice with its index and
+    below it the same slice with its cells and the outlines of its nuclei; on the right the exploded cells with their
+    nuclei in the studio, with the rectangle of the slice around them and a wedge from it to the segmented slice."""
+    from matplotlib.patches import Rectangle
+    scene, covered, frame, raw, segmented, layout = exploded_images(folder)
+    # the studio from the top of its walls to the lower edge of the render (the floor is light), cut a little
+    rows, cols = np.nonzero((scene < 250).any(-1))
+    r0, r1, c0, c1 = rows.min(), scene.shape[0], cols.min(), cols.max() + 1
+    r0, r1 = r0 + round(EXPLODED_STUDIO_TRIM[0] * (r1 - r0)), r1 - round(EXPLODED_STUDIO_TRIM[1] * (r1 - r0))
+    scene, covered, frame = scene[r0:r1, c0:c1], covered[r0:r1, c0:c1], frame - np.array([c0, r0])
+
+    studio_h = EXPLODED_STUDIO_HEIGHT
+    studio_w = studio_h * scene.shape[1] / scene.shape[0]
+    slice_h = EXPLODED_SLICE_SHARE * studio_h
+    slice_w = slice_h * raw.shape[1] / raw.shape[0]
+    pad = 0.05
+    total_w, total_h = pad + slice_w + EXPLODED_SLICE_GAP + studio_w + pad, studio_h + 2 * pad
+    stack = pad + (studio_h - 2 * slice_h - EXPLODED_STACK_GAP) / 2
+    fig = plt.figure(figsize=(total_w, total_h))
+
+    def add_image(x, y, w, h, image, zorder):
+        ax = fig.add_axes([x / total_w, y / total_h, w / total_w, h / total_h], zorder=zorder)
+        ax.imshow(image)
+        ax.set_xlim(0, image.shape[1])
+        ax.set_ylim(image.shape[0], 0)
+        ax.axis("off")
+        return ax
+
+    ax_studio = add_image(pad + slice_w + EXPLODED_SLICE_GAP, pad, studio_w, studio_h, scene, 0)
+    ax_segmented = add_image(pad, stack, slice_w, slice_h, segmented, 2)
+    ax_raw = add_image(pad, stack + slice_h + EXPLODED_STACK_GAP, slice_w, slice_h, raw, 2)
+    h, w = raw.shape[:2]
+    for ax in (ax_segmented, ax_raw):
+        ax.add_patch(Rectangle((0, 0), w, h, fill=False, edgecolor=EXPLODED_LINE_COLOR, lw=0.9, clip_on=False))
+    ax_raw.text(
+        0.97, 0.965, f"z = {layout['slice']}", transform=ax_raw.transAxes, ha="right", va="top", fontsize=7,
+        fontstyle="italic", color="white"
+    )
+    draw_exploded_frame(ax_studio, frame, covered, lw=1.4)
+    # the wedge: the two corners of the rectangle towards the slices, to the right corners of the segmented slice
+    for k, corner in ((3, (w, 0)), (0, (w, h))):
+        fig.add_artist(ConnectionPatch(
+            tuple(frame[k]), corner, "data", "data", axesA=ax_studio, axesB=ax_segmented, color=EXPLODED_LINE_COLOR,
+            lw=0.6, zorder=1
+        ))
+    for extension in ("svg", "pdf", "png"):
+        fig.savefig(os.path.join(output_folder, f"{name}.{extension}"), dpi=PNG_DPI, facecolor="white")
+    plt.close(fig)
+    print(f"Saved {name} as svg, pdf and png in {output_folder}")
+
+
 D_RENDERS = {
-    "platynereis": render_platynereis, "spheroid": render_spheroid, "gruen": render_gruen, "histai": render_histai
+    "platynereis": render_platynereis, "spheroid": render_spheroid, "gruen": render_gruen, "histai": render_histai,
+    "spheroid_exploded": render_spheroid_exploded, "heart": render_heart,
 }
 # the columns of panel d; the examples of a column are stacked at one width
-D_COLUMNS = (("platynereis",), ("spheroid", "gruen"), ("histai",))
+D_COLUMNS = (("platynereis",), ("spheroid_exploded", "heart"), ("histai",))
 D_BUILDERS = {
-    "platynereis": build_platynereis, "spheroid": build_spheroid, "gruen": build_gruen, "histai": build_histai
+    "platynereis": build_platynereis, "spheroid": build_spheroid, "gruen": build_gruen, "histai": build_histai,
+    "spheroid_exploded": build_spheroid_exploded, "heart": build_heart,
 }
-D_EXAMPLE_GAP = 1.5
-# the gap between stacked examples (the one above already ends with its scale bar strip)
+D_EXAMPLE_GAP = 1.0
+# the gap between stacked examples (the room for the number of the lower one is the gap)
 D_STACK_GAP = 0.0
 
 
@@ -4370,10 +4831,12 @@ def build_panel_d(folder, width=A4_WIDTH, height=None):
             example_h = (column_w - line[name][1]) / line[name][0]
             svg, _ = D_BUILDERS[name](os.path.join(folder, name), example_h)
             parts.append(f'<g transform="translate({fmt(x)},{fmt(y)})">{svg}</g>')
-            # right next to the first image of the example (which starts 3 mm in and D_TOP down), at its top
+            # right next to the first image of the example (which starts D_LEFT in and D_TOP down), at its top
+            shift = D_NUMBER_SHIFT.get(name, 0.0) * (column_w - D_LEFT[name])
             parts.append(
-                f'<text x="{fmt(x + 2.6)}" y="{fmt(y + D_TOP[name] + 0.75 * size)}" text-anchor="end" '
-                f'style="{FONT};font-size:{fmt(size)}px;font-weight:bold;fill:{TEXT}">{next(numbers)}</text>'
+                f'<text x="{fmt(x + D_LEFT[name] + shift - 0.4)}" y="{fmt(y + D_TOP[name] + 0.75 * size)}" '
+                f'text-anchor="end" style="{FONT};font-size:{fmt(size)}px;font-weight:bold;fill:{TEXT}">'
+                f'{next(numbers)}</text>'
             )
             y += example_h + D_STACK_GAP
         x += column_w + gap
@@ -4423,6 +4886,9 @@ def main():
     for name, (content, width, height, *_) in panels.items():
         if name in args.panels:
             save_panel(content, args.output_folder, f"fig1_panel_{name}", width, height)
+    # the exploded spheroid is also a plot of its own
+    if "spheroid_exploded" in args.panels:
+        plot_spheroid_exploded(os.path.join(d_folder, "spheroid_exploded"), args.output_folder)
     # the whole figure needs all panels
     if {"a", "b", "c", "d"} <= set(args.panels):
         os.makedirs(args.final_folder, exist_ok=True)

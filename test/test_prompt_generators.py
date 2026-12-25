@@ -1,12 +1,14 @@
 import unittest
 
-import torch
 import pytest
 import numpy as np
 
-from bioimage_cpp.segmentation import label
 from skimage.data import binary_blobs
 from skimage.transform import AffineTransform, warp
+
+import torch
+
+from bioimage_cpp.segmentation import label
 
 from micro_sam.util import segmentation_to_one_hot
 
@@ -22,12 +24,7 @@ class TestPromptGenerators(unittest.TestCase):
         v.add_image(mask)
 
         if box is not None:
-            v.add_shapes(
-                [np.array(
-                    [[box[0], box[1]], [box[2], box[3]]]
-                )],
-                shape_type="rectangle"
-            )
+            v.add_shapes([np.array([[box[0], box[1]], [box[2], box[3]]])], shape_type="rectangle")
 
         if coordinates is not None:
             assert labels is not None

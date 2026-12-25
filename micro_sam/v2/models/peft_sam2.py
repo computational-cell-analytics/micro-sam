@@ -28,9 +28,7 @@ class LoRASurgery(nn.Module):
         block.attn.qkv = AttentionLoRA(rank=rank, block=block.attn.qkv, update_matrices=update_matrices)
 
         if "mlp" in update_matrices:
-            block.mlp = MLPLoRA(
-                rank=rank, mlp_layer=block.mlp, get_layers=lambda m: (m.layers[0], m.layers[1], m.act)
-            )
+            block.mlp = MLPLoRA(rank=rank, mlp_layer=block.mlp, get_layers=lambda m: (m.layers[0], m.layers[1], m.act))
 
     def forward(self, x):
         return x
@@ -56,6 +54,8 @@ class SSFSurgery(nn.Module):
             block.norm2 = ScaleShiftLayer(block.norm2, block.norm2.normalized_shape[0])
 
         elif hasattr(block, "proj"):
+            # TODO: This renames the weight of the patch embedding, so the checkpoints of a SSF finetuning
+            # cannot be loaded yet, see `micro_sam.v2.util._read_sam2_checkpoint`.
             block.proj = ScaleShiftLayer(block.proj, block.proj.out_channels)
 
     def forward(self, x):

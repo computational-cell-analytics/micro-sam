@@ -24,7 +24,28 @@ predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", se
 segmentation = automatic_instance_segmentation(predictor, segmenter, input_path="image.tif")
 ```
 
+Pass `mask_path` (a filepath or an array) to segment only inside of a foreground mask with the shape of the image. The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground.
+
+The input can also be an OME-Zarr file, either a local path or a URL that starts with `s3://`, `http://` or `https://`. Pass `selection` to use only a part of the image. A remote input needs an `output_path`. For example, this code segments the nuclei in one slice of a public electron microscopy volume, at a lower resolution:
+```python
+from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+
+predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_s_em_nuclei", segmentation_mode="ais")
+segmentation = automatic_instance_segmentation(
+    predictor, segmenter, input_path="https://cba.buckets.embl.de/i2k-2020/platy-raw.ome.zarr",
+    output_path="platy_nuclei.ome.zarr",
+    selection={"s": 3, "z": 1420, "y": slice(1458, 1970), "x": slice(1348, 1860)},
+)
+```
+The keys of `selection` are the axis names, and `s` is the scale level. `automatic_tracking` has the same argument. See [the CLI section](#using-the-command-line-interface-cli) for the rules for selections and remote files.
+
+`automatic_instance_segmentation` has these arguments for large inputs:
+- `decoder_prediction_path`: the Zarr path for the predictions of the segmentation decoder (AIS and APG). A later call for the same input, model and tiling reads them and does not run the model again.
+- `output`: a container for the segmentation, for example a zarr array, for a result that does not fit into memory (AIS).
+- `postprocessing_block_shape` and `postprocessing_halo`: the block shape and the overlap of the block-wise post-processing (AIS). By default, an input with more than `2**26` pixels is post-processed block by block.
+
 The functionality of the previous version for SAM1 models is in the `micro_sam.v1` subpackage, for example `micro_sam.v1.instance_segmentation` and `micro_sam.v1.training`.
+For a multi-GPU training example using this API, see the [LIVECell multi-GPU finetuning script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v1/specialists/training/light_microscopy/livecell_multi_gpu_finetuning.py).
 
 We provide jupyter notebooks that demonstrate how to use the library [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/notebooks), and example scripts [here](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples). You can find the full library documentation by scrolling to the end of this page.
 
@@ -37,7 +58,7 @@ So a good strategy is to annotate a few images with one of the provided models u
 
 You need images and the corresponding label images, for example annotations created with the `micro_sam` annotation tools. The data can be:
 - image files, such as tif or png, given as single files, lists of files, or a folder and a pattern like `*.tif`.
-- container files, such as hdf5, zarr, n5 or OME-Zarr, given as the file path and the key of the data in the file.
+- container files, such as hdf5, zarr, n5 or OME-Zarr, given as the file path and the key of the data in the file. The key is optional for an OME-Zarr file with one image and for a zarr or n5 file with one array, see `micro_sam.util.load_image_data`.
 
 The data can be 2d or 3d. The labels are instance segmentations, where each object has its own id, or class labels for semantic segmentation.
 
@@ -83,3 +104,5 @@ To share your model, export it to the [BioImage.IO](https://bioimage.io) model f
 
 Check out [the finetuning notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) and [the finetuning examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for more details.
 The training needs a GPU for reasonable training times. The number of objects per image (`max_num_objects`), the batch size, the patch shape and the model size have a strong impact on the GPU memory that is needed. If the training runs out of memory, reduce them. You can find further information on model training in the [FAQ section](#fine-tuning-questions).
+
+`micro_sam.v2.training` also has functions for training on multiple GPUs: `train_sam2_multi_gpu`, `train_automatic_multi_gpu` and `train_joint_sam2_multi_gpu`. They train on the generalist training data (`input_path`), not on your own data loaders. Start them with `torchrun`, for example `torchrun --nproc_per_node=4 my_training_script.py`. See [the joint training script](https://github.com/computational-cell-analytics/micro-sam/blob/main/finetuning/v2/generalist/train_joint.py) for an example.

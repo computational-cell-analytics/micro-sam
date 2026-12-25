@@ -8,10 +8,57 @@ import torch
 import torch.nn.functional as F
 
 
+class TileSize(tuple):
+    """The size (height, width) of a tile whose image embeddings come from the padded tile.
+
+    The image encoder gets each tile with its halo in the full size, so that each tile has the same
+    magnification. The part of this full tile that lies outside of the image is padded by reflection, see
+    `micro_sam.v2.batched_inference.padded_tile` and `pad_tile`. The size is the size of the part inside of
+    the image.
+    Prompts and masks of a tile refer to this part. `ResizeLongestSideTransforms` maps them to the padded tile.
+
+    Args:
+        size: The size (height, width) of the part of the tile inside of the image.
+        padding: The number of padded pixels (before, after) for y and for x.
+    """
+
+    def __new__(cls, size, padding):
+        self = super().__new__(cls, (int(size[0]), int(size[1])))
+        self.padding = tuple((int(before), int(after)) for before, after in padding)
+        return self
+
+    def __getnewargs__(self):
+        return tuple(self), self.padding
+
+    @property
+    def padded(self) -> Tuple[int, int]:
+        """The size (height, width) of the padded tile."""
+        return tuple(size + before + after for size, (before, after) in zip(self, self.padding))
+
+    @property
+    def offset(self) -> Tuple[int, int]:
+        """The position (y, x) of the part inside of the image in the padded tile."""
+        return tuple(before for before, _ in self.padding)
+
+    @property
+    def crop(self) -> Tuple[slice, slice]:
+        """The slices (y, x) that crop the padded tile to the part inside of the image."""
+        return tuple(slice(offset, offset + size) for offset, size in zip(self.offset, self))
+
+
+def padded_frame(size) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Get the size (height, width) that the image encoder got for an image or a tile, and the position (y, x)
+    of the image content in it. For a size without padding this is the size itself and (0, 0)."""
+    if isinstance(size, TileSize):
+        return size.padded, size.offset
+    return (int(size[0]), int(size[1])), (0, 0)
+
+
 def get_preprocess_shape(old_h: int, old_w: int, target_length: int) -> Tuple[int, int]:
     """Return the aspect-preserving shape whose longest side is ``target_length``."""
     scale = float(target_length) / max(old_h, old_w)
-    return int(old_h * scale + 0.5), int(old_w * scale + 0.5)
+    # A narrow edge tile must still contribute at least one pixel on its short axis.
+    return max(1, int(old_h * scale + 0.5)), max(1, int(old_w * scale + 0.5))
 
 
 def resize_longest_side_and_pad_tensor(
@@ -135,10 +182,7 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         self.mean = [0.485, 0.456, 0.406]
         self.std = [0.229, 0.224, 0.225]
         self.to_tensor = ToTensor()
-        self.transforms = torch.nn.Sequential(
-            ResizeLongestSideAndPad(resolution),
-            Normalize(self.mean, self.std),
-        )
+        self.transforms = torch.nn.Sequential(ResizeLongestSideAndPad(resolution), Normalize(self.mean, self.std))
 
     def _transform_image(self, image):
         return self.transforms(self.to_tensor(image))
@@ -154,9 +198,14 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         if normalize:
             if orig_hw is None:
                 raise ValueError("orig_hw is required when normalizing prompt coordinates.")
-            scale = float(self.resolution) / max(orig_hw)
-            coords[..., 0] *= scale
-            coords[..., 1] *= scale
+            # The resize rounds the short side to a whole pixel, so each axis needs its own scale.
+            # The coordinates of a padded tile refer to its part inside of the image, see `TileSize`.
+            (old_h, old_w), (offset_y, offset_x) = padded_frame(orig_hw)
+            new_h, new_w = get_preprocess_shape(old_h, old_w, self.resolution)
+            if not coords.is_floating_point():
+                coords = coords.float()
+            coords[..., 0] = (coords[..., 0] + offset_x) * (new_w / old_w)
+            coords[..., 1] = (coords[..., 1] + offset_y) * (new_h / old_h)
         else:
             coords *= self.resolution
         return coords
@@ -165,7 +214,7 @@ class ResizeLongestSideTransforms(torch.nn.Module):
         return self.transform_coords(boxes.reshape(-1, 2, 2), normalize=normalize, orig_hw=orig_hw)
 
     def postprocess_masks(self, masks: torch.Tensor, orig_hw) -> torch.Tensor:
-        """Upsample, remove bottom/right padding, and restore the original shape."""
+        """Upsample, remove the padding, and restore the original shape."""
         masks = masks.float()
         flat = masks.flatten(0, 1).unsqueeze(1)
         if self.max_hole_area > 0:
@@ -183,9 +232,10 @@ class ResizeLongestSideTransforms(torch.nn.Module):
                 masks,
             )
 
-        new_h, new_w = get_preprocess_shape(orig_hw[0], orig_hw[1], self.resolution)
-        masks = F.interpolate(
-            masks.float(), (self.resolution, self.resolution), mode="bilinear", align_corners=False,
-        )
+        # The masks of a padded tile are cropped to its part inside of the image, see `TileSize`.
+        padded_hw, (offset_y, offset_x) = padded_frame(orig_hw)
+        new_h, new_w = get_preprocess_shape(padded_hw[0], padded_hw[1], self.resolution)
+        masks = F.interpolate(masks.float(), (self.resolution, self.resolution), mode="bilinear", align_corners=False)
         masks = masks[..., :new_h, :new_w]
-        return F.interpolate(masks, orig_hw, mode="bilinear", align_corners=False)
+        masks = F.interpolate(masks, padded_hw, mode="bilinear", align_corners=False)
+        return masks[..., offset_y:offset_y + int(orig_hw[0]), offset_x:offset_x + int(orig_hw[1])]

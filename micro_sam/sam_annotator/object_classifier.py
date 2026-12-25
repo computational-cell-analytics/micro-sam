@@ -2,19 +2,17 @@ from multiprocessing import cpu_count
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
-import imageio.v3 as imageio
-from skimage.measure import regionprops_table
 
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
 
-import torch
-
 import napari
 from qtpy import QtWidgets
 from magicgui.widgets import ComboBox
+
+import torch
 
 from .. import util
 from . import _widgets as widgets
@@ -22,11 +20,11 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
-from .util import _sync_embedding_widget
 from ._batch import load_batch_image, run_batch
-from ..classical_features import OBJECT_FEATURES
+from .util import _add_image_layer, _sync_embedding_widget
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES
 from ..object_classification import compute_object_features, project_prediction_to_segmentation
 
 # Object features are the object area plus the per-channel mean of the 256-channel SAM/SAM2 image
@@ -36,22 +34,40 @@ INTERNAL_LABEL_LAYER_NAMES = {"annotations", "prediction"}
 
 
 def _accumulate_labels(segmentation, annotations, seg_ids):
+    """Assign each object the class that most of its annotated pixels have.
 
-    def majority_label(mask, annotation):
-        ids, counts = np.unique(annotation[mask], return_counts=True)
-        if len(ids) == 1 and ids[0] == 0:
-            return 0
-        if ids[0] == 0:
-            ids, counts = ids[1:], counts[1:]
-        return ids[np.argmax(counts)]
+    For a tie the object gets the class with the lowest id.
 
-    all_features = regionprops_table(
-        segmentation, intensity_image=annotations, properties=("label",),
-        extra_properties=[majority_label],
-    )
-    labels = dict(zip(all_features["label"], all_features["majority_label"].astype("int")))
+    Args:
+        segmentation: The segmentation.
+        annotations: The class annotations. The id 0 marks pixels without annotation.
+        seg_ids: The object ids that match the rows of the features.
+
+    Returns:
+        The class of each object in `seg_ids`. It is 0 for an object without annotation.
+    """
+    seg_ids = np.asarray(seg_ids)
+    labels = np.zeros(len(seg_ids), dtype="int")
+
+    # Only the annotated pixels count, which are few compared to the image.
+    annotated = (annotations != 0) & (segmentation != 0)
+    pairs = np.stack([segmentation[annotated], annotations[annotated]], axis=1).astype("int64")
+    if len(pairs) == 0 or len(seg_ids) == 0:
+        return labels
+    pairs, counts = np.unique(pairs, axis=0, return_counts=True)
+
+    # Sort by object, then by decreasing count, then by class. Then the first row of each object has its class.
+    pairs = pairs[np.lexsort((pairs[:, 1], -counts, pairs[:, 0]))]
+    first = np.concatenate([[True], pairs[1:, 0] != pairs[:-1, 0]])
+    object_ids, object_labels = pairs[first, 0], pairs[first, 1]
+
     # Match the rows of the features, which leave out the objects that vanish in the embedding resize.
-    return np.array([labels[seg_id] for seg_id in seg_ids], dtype="int")
+    sorter = np.argsort(seg_ids)
+    position = np.searchsorted(seg_ids, object_ids, sorter=sorter).clip(max=len(seg_ids) - 1)
+    rows = sorter[position]
+    found = seg_ids[rows] == object_ids
+    labels[rows[found]] = object_labels[found]
+    return labels
 
 
 def _train_rf(
@@ -91,11 +107,15 @@ class ObjectClassifier(_ClassifierBase):
     rf_attr = "object_rf"
     features_attr = "object_features"
     aux_attr = "seg_ids"
-    label_widget_title = "Object label names:"
+    label_widget_title = "Object Label Names"
     max_components = N_OBJECT_FEATURES
     tool_key = "object"
     classical_feature_choices = OBJECT_FEATURES
     supports_apply_to_volume = False  # object classification always runs over the full image/volume
+
+    @staticmethod
+    def _classical_features_use_channels(features):
+        return any(feature in INTENSITY_FEATURES for feature in features or ())
 
     def _get_selected_segmentation_layer(self):
         state = AnnotatorState()
@@ -105,30 +125,36 @@ class ObjectClassifier(_ClassifierBase):
             return None
         return segmentation_layer
 
-    def _compute_features(self):
-        # Returns (features, seg_ids) for the current image+segmentation, computing/caching if needed.
+    def _prepare_features(self):
+        # The aux of the object features is the id of each object.
         state = AnnotatorState()
-        if state.object_features is None:
-            if widgets._validate_embeddings(self._viewer):
-                return None, None
-            segmentation_layer = self._get_selected_segmentation_layer()
-            if segmentation_layer is None:
-                return None, None
-            image, upsampler, classical_features, ok = self._resolve_feature_inputs()
-            if not ok:
-                return None, None
-            seg_ids, features = compute_object_features(
-                state.image_embeddings, segmentation_layer.data, image=image, upsampler=upsampler,
-                classical_features=classical_features,
-            )
-            state.seg_ids, state.object_features = seg_ids, features
-        return state.object_features, state.seg_ids
-
-    def _compute_training_labels(self, aux):
+        if state.object_features is not None:
+            features, seg_ids = state.object_features, state.seg_ids
+            return lambda: (features, seg_ids)
+        if widgets._validate_embeddings(self._viewer):
+            return None
         segmentation_layer = self._get_selected_segmentation_layer()
         if segmentation_layer is None:
             return None
-        return _accumulate_labels(segmentation_layer.data, self._viewer.layers["annotations"].data, aux)
+        image, upsampler, classical_features, ok = self._resolve_feature_inputs()
+        if not ok:
+            return None
+        segmentation = segmentation_layer.data
+
+        def compute():
+            seg_ids, features = compute_object_features(
+                state.image_embeddings, segmentation, image=image, upsampler=upsampler,
+                classical_features=classical_features, verbose=False,
+            )
+            return features, seg_ids
+        return compute
+
+    def _prepare_training_labels(self):
+        segmentation_layer = self._get_selected_segmentation_layer()
+        if segmentation_layer is None:
+            return None
+        segmentation, annotations = segmentation_layer.data, self._viewer.layers["annotations"].data.copy()
+        return lambda seg_ids: _accumulate_labels(segmentation, annotations, seg_ids)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return _train_rf(
@@ -136,11 +162,17 @@ class ObjectClassifier(_ClassifierBase):
             n_estimators=200, max_depth=10, n_jobs=cpu_count(), n_components=n_components, random_state=random_state,
         )
 
-    def _project_prediction(self, prediction, aux):
+    def _predict(self, rf, features, aux):
+        predict = self._prepare_predict()
+        return None if predict is None else predict(rf, features, aux)
+
+    def _prepare_predict(self):
+        # The background job must not read the segmentation-layer selector, so read it here.
         segmentation_layer = self._get_selected_segmentation_layer()
         if segmentation_layer is None:
             return None
-        return project_prediction_to_segmentation(segmentation_layer.data, prediction, aux)
+        segmentation = segmentation_layer.data
+        return lambda rf, features, aux: project_prediction_to_segmentation(segmentation, rf.predict(features), aux)
 
     #
     # The segmentation-layer selector (object classifier only).
@@ -172,6 +204,21 @@ class ObjectClassifier(_ClassifierBase):
     def _segmentation_layer_choices(self):
         return [(layer.name, layer) for layer in self._viewer.layers if self._is_segmentation_layer(layer)]
 
+    def _connect_segmentation_layer(self, *args):
+        # The features belong to the objects of the selected segmentation, so an edit of it clears them.
+        # napari emits 'paint' for the brush, the eraser and the fill bucket, and 'data' for new data.
+        layer = self.segmentation_selection.value
+        previous = self._connected_segmentation
+        if layer is previous:
+            return
+        if previous is not None:
+            previous.events.paint.disconnect(self._invalidate_features)
+            previous.events.data.disconnect(self._invalidate_features)
+        if layer is not None:
+            layer.events.paint.connect(self._invalidate_features)
+            layer.events.data.connect(self._invalidate_features)
+        self._connected_segmentation = layer
+
     def _reset_segmentation_layer_choices(self, *args):
         previous_selection = self.segmentation_selection.value
         self.segmentation_selection.reset_choices()
@@ -182,16 +229,20 @@ class ObjectClassifier(_ClassifierBase):
             self._select_default_segmentation_layer()
         if self.segmentation_selection.value is not previous_selection:
             self._invalidate_features()
+        self._connect_segmentation_layer()
 
     def _create_segmentation_layer_section(self):
-        segmentation_selection = QtWidgets.QVBoxLayout()
-        seg_label = QtWidgets.QLabel("Segmentation:")
+        segmentation_selection = QtWidgets.QHBoxLayout()
+        seg_label = QtWidgets.QLabel("Segmentation")
         seg_label.setToolTip(get_tooltip("classification", "segmentation"))
         segmentation_selection.addWidget(seg_label)
         self.segmentation_selection = ComboBox(choices=lambda _: self._segmentation_layer_choices())
         self.segmentation_selection.native.setToolTip(get_tooltip("classification", "segmentation"))
         self._select_default_segmentation_layer()
         self.segmentation_selection.changed.connect(self._invalidate_features)
+        self._connected_segmentation = None
+        self.segmentation_selection.changed.connect(self._connect_segmentation_layer)
+        self._connect_segmentation_layer()
         AnnotatorState().segmentation_selection = self.segmentation_selection
         segmentation_selection.addWidget(self.segmentation_selection.native)
         # Keep the choices in sync as layers are added, removed or reordered.
@@ -271,10 +322,12 @@ def object_classifier(
     if viewer is None:
         viewer = napari.Viewer()
 
-    viewer.add_image(image, name="image", rgb=rgb)
-    viewer.add_labels(util.match_image_shape(segmentation, state.image_shape), name="segmentation")
+    image_layer = _add_image_layer(viewer, image, rgb)
+    segmentation_layer = viewer.add_labels(util.match_image_shape(segmentation, state.image_shape), name="segmentation")
 
     annotator = ObjectClassifier(viewer)
+    annotator._embedding_widget.select_image_layer(viewer, image_layer)
+    annotator.segmentation_selection.value = segmentation_layer
 
     # Trigger layer update of the annotator so that layers have the correct shape.
     annotator._update_image()
@@ -306,32 +359,59 @@ class ObjectClassificationBatchTask(ClassificationBatchTask):
     aux_attr = "seg_ids"
     rf_attr = "object_rf"
 
-    def __init__(self, *, segmentations, **kwargs):
+    def __init__(self, *, segmentations, segmentation_key=None, **kwargs):
         super().__init__(**kwargs)
         self.segmentations = segmentations
+        self.segmentation_key = segmentation_key
+        self.segmentation_layer = None
         self.visited_segmentations = {}
 
     def on_leave_item(self, viewer, entry, index):
         # Keep the segmentation, which may be edited or produced in-tool, for going back to this item.
-        self.visited_segmentations[index] = viewer.layers["segmentation"].data.copy()
+        # The user can also select another layer with the segmentation of this item.
+        layer = AnnotatorState().segmentation_selection.value
+        if layer is None or layer.data.shape != self.segmentation_layer.data.shape:
+            layer = self.segmentation_layer
+        self.visited_segmentations[index] = np.array(layer.data)
         super().on_leave_item(viewer, entry, index)
 
-    def _set_layers(self, viewer, index):
-        # Load (or carry over) the per-item segmentation. When none is provided, start from an empty
-        # segmentation the user can fill in-tool (the 'produce' path).
+    def _load_segmentation(self, index, shape):
         seg = None if self.segmentations is None else self.segmentations[index]
         seg = self.visited_segmentations.get(index, seg)
         if seg is not None and not isinstance(seg, np.ndarray):
-            seg = imageio.imread(seg)
-        if seg is not None:
-            seg = util.match_image_shape(seg, AnnotatorState().image_shape)
+            seg = util.load_image_data(seg, key=self.segmentation_key, is_segmentation=True)
+        return None if seg is None else util.match_image_shape(seg, shape)
+
+    def _compute_legacy_samples(self, index, image, annotations, embeddings, upsampler, classical_features):
+        segmentation = self._load_segmentation(index, annotations.shape)
+        if segmentation is None or not segmentation.any():
+            return None
+        use_image = upsampler is not None or classical_features is not None
+        seg_ids, features = compute_object_features(
+            embeddings, segmentation, image=image if use_image else None, upsampler=upsampler,
+            classical_features=classical_features, verbose=False,
+        )
+        return features, _accumulate_labels(segmentation, annotations, seg_ids)
+
+    def _set_layers(self, viewer, index):
+        shape = AnnotatorState().image_shape
+        seg = self._load_segmentation(index, shape)
         # Without a segmentation, an empty one, so the objects of the previous item are not carried over.
         if seg is None:
-            seg = np.zeros(tuple(AnnotatorState().image_shape), dtype="uint32")
-        if "segmentation" in viewer.layers:
-            viewer.layers["segmentation"].data = seg
+            seg = np.zeros(shape, dtype="uint32")
+        if self.segmentation_layer in viewer.layers:
+            self.segmentation_layer.data = seg
         else:
-            viewer.add_labels(seg, name="segmentation")
+            self.segmentation_layer = viewer.add_labels(seg, name="segmentation")
+        self.segmentation_layer.scale = AnnotatorState().image_scale
+
+    def _has_targets(self, annotator):
+        segmentation_layer = annotator.segmentation_selection.value
+        return segmentation_layer is not None and bool(segmentation_layer.data.any())
+
+    def _select_layers(self, annotator):
+        super()._select_layers(annotator)
+        annotator.segmentation_selection.value = self.segmentation_layer
 
 
 def batch_object_classifier(
@@ -349,17 +429,20 @@ def batch_object_classifier(
     return_viewer: bool = False,
     skip_done: bool = False,
     batch_size: Optional[int] = 1,
+    precompute_all: Optional[bool] = None,
+    key: Optional[str] = None,
+    segmentation_key: Optional[str] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Start the object classifier for a list of images and segmentations.
 
-    This function saves the features and labels for annotated objects across the batch, so a random
-    forest can be trained on multiple images, plus the per-image prediction and the trained classifier.
+    This function saves the features and labels of the annotated objects of each image, so that a random
+    forest trains on multiple images. It also saves the prediction of each image and the trained classifier.
+    A later session with the same output folder continues to train on the saved features and labels.
 
     Args:
         images: The input images.
         segmentations: The input segmentations, one per image.
-        output_folder: The folder where predictions, the trained random forest and the accumulated
-            features/labels are saved.
+        output_folder: The folder for the predictions, the trained random forest and the training data.
         embedding_paths: Filepaths where to save/load the embeddings, one per image.
         model_type: The Segment Anything model to use. For details on the available models check out
             https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#finetuned-models.
@@ -378,6 +461,11 @@ def batch_object_classifier(
             Only has an effect on a GPU. Pass None to select it per device from the free VRAM
             (SAM2 only). By default a single tile / slice is used.
         skip_done: Whether to skip images whose prediction already exists in `output_folder`.
+        precompute_all: Whether to compute the embeddings of all images before the annotation starts.
+            Otherwise the tool computes the embeddings of an image when it loads the image. This needs
+            embedding paths. By default the embeddings are computed at the start if there are embedding paths.
+        key: The key for loading the images from files, see `micro_sam.util.load_image_data`.
+        segmentation_key: The key for loading the segmentations from files.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.
@@ -389,14 +477,14 @@ def batch_object_classifier(
 
     have_inputs_as_arrays = isinstance(images[0], np.ndarray)
     if ndim is None:
-        ndim = load_batch_image(images[0])[1]
+        ndim = load_batch_image(images[0], key=key)[1]
 
     task = ObjectClassificationBatchTask(
-        segmentations=segmentations, ndim=ndim, model_type=model_type, embedding_paths=embedding_paths,
-        tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path, device=device,
-        batch_size=batch_size,
+        segmentations=segmentations, segmentation_key=segmentation_key, ndim=ndim, model_type=model_type,
+        embedding_paths=embedding_paths, tile_shape=tile_shape, halo=halo, checkpoint_path=checkpoint_path,
+        device=device, batch_size=batch_size, image_key=key,
     )
     return run_batch(
         images, output_folder, task, have_inputs_as_arrays=have_inputs_as_arrays,
-        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done,
+        viewer=viewer, return_viewer=return_viewer, skip_done=skip_done, precompute_all=precompute_all, key=key,
     )

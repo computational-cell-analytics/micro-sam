@@ -2,8 +2,9 @@ import platform
 
 import pytest
 import numpy as np
-from qtpy import QtWidgets
 from skimage.data import binary_blobs
+
+from qtpy import QtWidgets
 from napari.utils.key_bindings import coerce_keybinding
 
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -44,8 +45,8 @@ def test_classifier_shortcuts_and_button_labels(make_napari_viewer_proxy, classi
         selected.append(viewer.layers["annotations"].selected_label)
     assert selected == [3, 1, 3, 1]
     assert annotator._class_group.checkedId() == 1
-    label_texts = {label.text() for label in annotator.findChildren(QtWidgets.QLabel)}
-    assert "Previous / next class [Alt + Left / Right]" in label_texts
+    tooltips = {label.toolTip() for label in annotator.findChildren(QtWidgets.QLabel)}
+    assert any("Alt + Left / Right" in tooltip for tooltip in tooltips)
 
     viewer.layers.remove("annotations")
     next_class(viewer)
@@ -95,14 +96,14 @@ def test_classifier_classical_features_option(make_napari_viewer_proxy, classifi
 
     # Restoring a spec enables the option with the stored selection and clears the cached features.
     setattr(state, annotator.features_attr, np.zeros((1, 1)))
-    annotator._set_options(False, None, False, "fixed", choices[:2])
+    annotator._set_options(False, None, "interpolation", "fixed", choices[:2])
     assert annotator._get_classical_features() == choices[:2]
     assert getattr(state, annotator.features_attr) is None
 
     # An empty selection is treated as switched off.
-    annotator._set_options(False, None, False, "fixed", [])
+    annotator._set_options(False, None, "interpolation", "fixed", [])
     assert annotator._get_classical_features() is None
-    annotator._set_options(False, None, False, "fixed", None)
+    annotator._set_options(False, None, "interpolation", "fixed", None)
     assert annotator._get_classical_features() is None
     viewer.close()
 

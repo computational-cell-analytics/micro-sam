@@ -5,22 +5,15 @@ import unittest
 import threading
 from unittest import mock
 
-import torch
 import numpy as np
-import torch.nn.functional as F
+
+import torch
+
 from bioimage_cpp.utils import Blocking
 
 import micro_sam.v2.batched_inference as batched_inference
 from micro_sam.v2.prompt_based_segmentation import TiledPromptableSegmentation3D
-from micro_sam.v2.batched_inference import (
-    _compute_auto_batch_sizes,
-    _decode_tiled_3d_embeddings,
-    _decode_tiled_3d_slice,
-    _decode_volume_embeddings,
-    _run_batched_pipeline,
-    _run_decoder_jobs,
-    _select_throughput_batch_size,
-)
+from micro_sam.v2.batched_inference import _run_batched_pipeline
 
 
 class ArrayWithAttrs:
@@ -40,35 +33,6 @@ class Group(dict):
     def __init__(self, *args, **attrs):
         super().__init__(*args)
         self.attrs = attrs
-
-
-class FakeEncoder(torch.nn.Module):
-    def __init__(self, img_size=8):
-        super().__init__()
-        self.img_size = img_size
-
-
-class FakeUNETR(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.encoder = FakeEncoder()
-        self.scale = torch.nn.Parameter(torch.ones(1))
-        self.batch_sizes = []
-
-    def forward(self, x):
-        self.batch_sizes.append(int(x.shape[0]))
-        features = torch.stack(
-            [self.encoder(x[:, :, index])[0] for index in range(x.shape[2])],
-            dim=2,
-        )
-        prediction = features.mean(dim=1, keepdim=True)
-        prediction = F.interpolate(
-            prediction,
-            size=(x.shape[2], *x.shape[-2:]),
-            mode="trilinear",
-            align_corners=False,
-        )
-        return prediction.repeat(1, 5, 1, 1, 1) * self.scale
 
 
 class FakeVideoBackbone(torch.nn.Module):
@@ -115,6 +79,44 @@ class TestVolumeNormalization(unittest.TestCase):
 
         self.assertEqual(tuple(bound.shape for bound in bounds), ((1, 1, 1), (1, 1, 1)))
 
+    def test_custom_normalization_replaces_the_percentiles(self):
+        from micro_sam.v2.normalization import to_image
+        from micro_sam.v2.models._video_predictor import _load_frame_as_tensor
+
+        frame = np.random.default_rng(0).random((8, 8, 3)).astype("float32") * 100
+        calls = []
+
+        def normalization(data):
+            calls.append(data.shape)
+            # Values above 1 are clipped.
+            return data / 50
+
+        expected = np.clip(frame / 50, 0, 1)
+        tensor = _load_frame_as_tensor(frame, image_size=8, bounds=None, normalization=normalization)
+        np.testing.assert_allclose(tensor.numpy(), expected.transpose(2, 0, 1), atol=1e-6)
+
+        # A grayscale frame is passed on as it is and repeated into the three channels afterwards.
+        tensor = _load_frame_as_tensor(frame[..., 0], image_size=8, normalization=normalization)
+        np.testing.assert_allclose(tensor.numpy(), np.stack([expected[..., 0]] * 3), atol=1e-6)
+
+        image = to_image(frame, normalization=normalization)
+        self.assertEqual(image.dtype, np.uint8)
+        np.testing.assert_array_equal(image, np.round(expected * 255).astype("uint8"))
+        self.assertEqual(calls, [(8, 8, 3), (8, 8), (8, 8, 3)])
+
+    def test_custom_normalization_must_keep_the_shape(self):
+        from micro_sam.v2.normalization import apply_normalization
+
+        with self.assertRaisesRegex(ValueError, "keep the shape"):
+            apply_normalization(lambda data: data[..., 0], np.zeros((4, 4, 3), dtype="float32"))
+
+    def test_embeddings_are_not_stored_with_a_custom_normalization(self):
+        with self.assertRaisesRegex(ValueError, "custom normalization"):
+            batched_inference._compute_embeddings(
+                np.zeros((8, 8), dtype="float32"), None, 2, None, None, Group(), None, False, None, None,
+                normalization=lambda data: data,
+            )
+
     def test_embedding_cache_distinguishes_normalization_bounds(self):
         from micro_sam.v2.util import precompute_image_embeddings
 
@@ -145,6 +147,58 @@ class TestVolumeNormalization(unittest.TestCase):
         np.testing.assert_array_equal(cached, first)
         self.assertFalse(np.array_equal(changed, first))
 
+    def test_the_input_is_not_hashed_with_a_given_or_a_temporary_data_signature(self):
+        from micro_sam.util import TEMPORARY_DATA_SIGNATURE, _open_embeddings
+        from micro_sam.v2.util import precompute_image_embeddings
+
+        def stored_signature(embeddings):
+            return _open_embeddings(embeddings.path, mode="r").attrs["data_signature"]
+
+        predictor = FakeVideoBackbone()
+        predictor.image_size = 8
+        predictor.model_type = predictor.model_name = "hvit_t"
+        predictor.device = "cpu"
+        volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
+        kwargs = dict(ndim=3, tile_shape=(2, 8, 8), halo=(0, 0, 0), batch_size=2, verbose=False)
+
+        with mock.patch("micro_sam.util._compute_data_signature", side_effect=AssertionError("The input was hashed.")):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                save_path = os.path.join(tmpdir, "embeddings.zarr")
+                for _ in range(2):  # The second call checks the stored signature.
+                    with precompute_image_embeddings(
+                        predictor, volume, save_path=save_path, data_signature="given", **kwargs
+                    ) as embeddings:
+                        self.assertEqual(stored_signature(embeddings), "given")
+
+            # Without a save path, lazy embeddings are in a temporary store.
+            with precompute_image_embeddings(predictor, volume, lazy_loading=True, **kwargs) as embeddings:
+                self.assertEqual(stored_signature(embeddings), TEMPORARY_DATA_SIGNATURE)
+
+    def test_tiled_embeddings_skip_the_tiles_outside_of_the_mask(self):
+        from micro_sam.v2.util import precompute_image_embeddings
+
+        predictor = FakeVideoBackbone()
+        predictor.image_size = 8
+        predictor.model_type = predictor.model_name = "hvit_t"
+        predictor.device = "cpu"
+        volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
+        mask = np.zeros(volume.shape, dtype=bool)
+        mask[1, :4, :4] = True
+        kwargs = dict(ndim=3, tile_shape=(2, 8, 8), halo=(0, 0, 0), batch_size=2, verbose=False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kwargs["save_path"] = os.path.join(tmpdir, "embeddings.zarr")
+            with precompute_image_embeddings(predictor, volume, mask=mask, **kwargs) as embeddings:
+                self.assertEqual(sorted(embeddings["features"].keys()), ["0"])
+            calls = predictor.forward_calls
+            precompute_image_embeddings(predictor, volume, mask=mask, **kwargs).close()
+            self.assertEqual(predictor.forward_calls, calls)
+
+            # Embeddings with a mask lack tiles, so they are computed again without the mask.
+            with self.assertWarnsRegex(UserWarning, "do not match"):
+                with precompute_image_embeddings(predictor, volume, **kwargs) as embeddings:
+                    self.assertEqual(sorted(embeddings["features"].keys()), ["0", "1", "2", "3"])
+
 
 class TestSharedPositionalEncoding(unittest.TestCase):
     """The encodings are shape-determined, so only one copy is computed, stored and read back."""
@@ -162,27 +216,15 @@ class TestSharedPositionalEncoding(unittest.TestCase):
         for result in results[1:]:
             for shared, other in zip(results[0]["pos_enc"], result["pos_enc"]):
                 self.assertIs(shared, other)
+        # The features differ per item.
+        self.assertFalse(np.array_equal(results[0]["fpn"][0], results[-1]["fpn"][0]))
 
-    def test_fpn_stays_per_item(self):
-        model = FakeVideoBackbone()
-        items = [{"tensor": torch.full((1, 8, 8), float(index)), "original_size": (8, 8)} for index in range(3)]
-        results = batched_inference._forward_video_batch(model, items, torch.device("cpu"))
-        first, last = results[0]["fpn"][0], results[-1]["fpn"][0]
-        self.assertFalse(np.array_equal(first, last))
-
-    def test_shape_check_accepts_matching_encodings(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")]
-        batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 4, 4), dtype="float32")], stored)
-
-    def test_shape_check_rejects_a_different_resolution(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")]
-        with self.assertRaises(RuntimeError):
-            batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 8, 8), dtype="float32")], stored)
-
-    def test_shape_check_rejects_a_different_level_count(self):
-        stored = [np.zeros((1, 2, 4, 4), dtype="float32")] * 2
-        with self.assertRaises(RuntimeError):
-            batched_inference._check_pos_enc_shapes([np.zeros((1, 2, 4, 4), dtype="float32")], stored)
+    def test_shape_check_rejects_other_encodings(self):
+        level, other_level = np.zeros((1, 2, 4, 4), dtype="float32"), np.zeros((1, 2, 8, 8), dtype="float32")
+        batched_inference._check_pos_enc_shapes([level], [level])
+        for computed, stored in [([other_level], [level]), ([level], [level, level])]:
+            with self.assertRaises(RuntimeError):
+                batched_inference._check_pos_enc_shapes(computed, stored)
 
     def test_shared_reader_ignores_the_slice_index(self):
         from micro_sam.v2.util import _shared_pos_enc
@@ -357,39 +399,6 @@ class TestBatchedPipeline(unittest.TestCase):
         self.assertEqual(attempts, 2)
 
 
-class TestAutomaticBatchSizing(unittest.TestCase):
-    def test_requires_material_throughput_improvement(self):
-        self.assertEqual(
-            _select_throughput_batch_size([(1, 10.0), (2, 10.5)]),
-            1,
-        )
-        self.assertEqual(
-            _select_throughput_batch_size([(1, 10.0), (2, 11.5)]),
-            2,
-        )
-
-    @mock.patch(
-        "micro_sam.v2.batched_inference._measure_batch_throughput",
-        side_effect=[10.0, 10.5, 10.6],
-    )
-    def test_stops_after_two_non_improving_candidates(self, measure):
-        model = torch.nn.Linear(1, 1)
-
-        batch_sizes = _compute_auto_batch_sizes(
-            model_devices=[(model, torch.device("cuda:0"))],
-            n_jobs=64,
-            patch_shape=(8, 8),
-            in_channels=3,
-            prediction_function=lambda this_model, inputs: this_model(inputs),
-        )
-
-        self.assertEqual(batch_sizes, [1])
-        self.assertEqual(
-            [call.kwargs["batch_size"] for call in measure.call_args_list],
-            [1, 2, 4],
-        )
-
-
 class TestEncoderBatchSizes(unittest.TestCase):
     """The encoder batch size is looked up per device, capped by that device's share of the work."""
 
@@ -411,15 +420,15 @@ class TestEncoderBatchSizes(unittest.TestCase):
         # Not [16, 16, 16, 16]: a consumer fills its batch before it runs, so a device that waits for
         # all of the jobs starves the others instead of overlapping with them.
         self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=4), [4, 4, 4, 4])
-
-    def test_an_uneven_split_rounds_up(self):
-        self.assertEqual(self._batch_sizes(n_jobs=10, n_devices=4), [3, 3, 3, 3])
-
-    def test_a_single_device_takes_all_of_the_jobs(self):
-        self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=1), [16])
-
-    def test_an_explicit_batch_size_is_used_on_every_device(self):
+        self.assertEqual(self._batch_sizes(n_jobs=10, n_devices=4), [3, 3, 3, 3])  # an uneven split rounds up
+        # An explicit batch size is used on every device.
         self.assertEqual(self._batch_sizes(n_jobs=16, n_devices=2, batch_size=3), [3, 3])
+
+    def test_the_batch_size_is_capped(self):
+        # The image encoder fails on CUDA for 64 or more images of the full input size in half precision.
+        limit = batched_inference.MAX_ENCODER_BATCH
+        self.assertEqual(self._batch_sizes(n_jobs=1000, n_devices=2, batch_size=64), [limit, limit])
+        self.assertEqual(self._batch_sizes(n_jobs=1000, n_devices=1), [limit])
 
     def test_an_invalid_batch_size_is_rejected_before_any_replica_is_created(self):
         model = torch.nn.Linear(1, 1)
@@ -443,6 +452,212 @@ class TestEncoderBatchSizes(unittest.TestCase):
         release.assert_called_once_with(pairs)
 
 
+class TestZBlocking(unittest.TestCase):
+    """The Z block of the decoder: the defaults, the clamp to the volume and the selection by the free memory."""
+
+    def test_clamp_z_blocking(self):
+        from micro_sam.v2.util import DECODER_Z_BLOCK, DECODER_Z_HALO, clamp_z_blocking
+
+        self.assertEqual(clamp_z_blocking(32), (DECODER_Z_BLOCK, DECODER_Z_HALO))
+        self.assertEqual(clamp_z_blocking(32, 4, 1), (4, 1))
+        # One block holds the volume, so it has no halo.
+        self.assertEqual(clamp_z_blocking(6), (6, 0))
+        self.assertEqual(clamp_z_blocking(6, 6, 2), (6, 0))
+        with self.assertRaises(ValueError):
+            clamp_z_blocking(6, 0, 2)
+        with self.assertRaises(ValueError):
+            clamp_z_blocking(6, 2, -1)
+
+    def test_small_z_block_for_a_device_with_too_little_free_memory(self):
+        from micro_sam.v2.util import DECODER_Z_BLOCK, DECODER_Z_HALO
+
+        model = torch.nn.Linear(1, 1)  # on the CPU
+        small = (batched_inference.SMALL_Z_BLOCK, batched_inference.SMALL_Z_HALO)
+        with mock.patch.object(batched_inference, "_free_memory_gib", return_value=8.0):
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32), small)
+            # The Z halo from the caller is kept. Only the Z block gets smaller.
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32, z_halo=5), (small[0], 5))
+            # A Z block from the caller is used as it is.
+            self.assertEqual(batched_inference.resolve_z_blocking(model, 32, z_block=10), (10, DECODER_Z_HALO))
+            # A volume that fits in one small block has nothing to select.
+            self.assertEqual(batched_inference.resolve_z_blocking(model, 4), (4, 0))
+        for free in (64.0, None):  # Enough memory, or memory that cannot be read.
+            with mock.patch.object(batched_inference, "_free_memory_gib", return_value=free):
+                self.assertEqual(batched_inference.resolve_z_blocking(model, 32), (DECODER_Z_BLOCK, DECODER_Z_HALO))
+
+    def test_free_memory_of_the_cpu_is_the_available_system_memory(self):
+        from micro_sam.v2.util import _free_memory_gib
+
+        free = _free_memory_gib("cpu")
+        self.assertIsNotNone(free)
+        self.assertGreater(free, 0)
+
+
+class TestPredictionTarget(unittest.TestCase):
+    """The writers of the prediction and the retry of the decoder after it runs out of memory."""
+
+    def test_unaligned_chunks_get_a_single_writer(self):
+        import zarr
+
+        def limit(chunks, tile_shape, z_block=None, shape=(5, 8, 64, 64), **kwargs):
+            prediction = zarr.create_array({}, shape=shape, chunks=chunks, dtype="float32", **kwargs)
+            target = batched_inference._PredictionTarget(None, prediction, 1024, z_block=z_block)
+            return target.limit_write_workers(4, tile_shape)
+
+        self.assertEqual(limit((5, 2, 16, 16), (32, 32), z_block=4), 4)
+        # One block covers the full axis, so its chunk can have any size.
+        self.assertEqual(limit((5, 8, 48, 48), (64, 64), z_block=8), 4)
+        self.assertEqual(limit((5, 48, 48), (64, 64), shape=(5, 64, 64)), 4)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 2, 48, 48), (32, 32), z_block=4), 1)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 8, 16, 16), None, z_block=4), 1)
+        with self.assertWarnsRegex(RuntimeWarning, "not aligned with the chunks"):
+            self.assertEqual(limit((5, 16, 16), (32, 32), shape=(5, 64, 64), shards=(5, 64, 64)), 1)
+
+        # A numpy array has no chunks.
+        target = batched_inference._PredictionTarget(None, np.zeros((5, 64, 64), dtype="float32"), 1024)
+        self.assertEqual(target.limit_write_workers(4, (24, 24)), 4)
+
+    def test_decoder_retries_with_smaller_z_blocks(self):
+        n_slices, depths = 8, []
+
+        def decode(device, levels, image, original_size, n_z=None):
+            depths.append(n_z)
+            if n_z > 5:
+                raise RuntimeError("CUDA out of memory.")
+            return np.broadcast_to(image[:, 0].numpy()[None, None], (1, 5, n_z, 4, 4)).copy()
+
+        image = torch.arange(n_slices, dtype=torch.float32)[:, None, None, None].expand(n_slices, 3, 4, 4)
+        for z_halo, begin, end in ((1, 1, 7), (0, 0, 8)):
+            target = batched_inference._PredictionTarget(None, None, 1024, z_block=end - begin, z_halo=z_halo)
+            target.decode = decode
+            with self.assertWarnsRegex(RuntimeWarning, "ran out of memory"):
+                prediction, max_slices = target.decode_z_block(
+                    torch.device("cpu"), [image], image, (4, 4), begin, end, end - begin,
+                )
+            # Each slice comes from its own position, without the context slices.
+            np.testing.assert_array_equal(prediction[0, :, 0, 0], np.arange(begin, end))
+            self.assertEqual(prediction.shape, (5, end - begin, 4, 4))
+            self.assertLess(max_slices, end - begin)
+
+            # The next block uses the reduced size from the start.
+            depths.clear()
+            target.decode_z_block(torch.device("cpu"), [image], image, (4, 4), begin, end, max_slices)
+            self.assertLessEqual(max(depths), 5)
+
+    def test_mask_zeroes_the_foreground_and_skips_z_blocks(self):
+        mask = np.zeros((4, 4), dtype=bool)
+        mask[:2] = True
+        target = batched_inference._PredictionTarget(None, np.zeros((5, 4, 4), dtype="float32"), 1024, mask=mask)
+        target.write((slice(None), slice(2, 4)), np.ones((5, 4, 2), dtype="float32"))
+        np.testing.assert_array_equal(target.prediction[0, :, 2:], mask[:, 2:])
+        np.testing.assert_array_equal(target.prediction[1:, :, 2:], 1)
+
+        # Only tile 0 has mask foreground, in the Z context of the Z blocks [0, 2) and [2, 4): the context of
+        # a block reaches one slice beyond it.
+        streams = batched_inference._z_streams(
+            10, 2, 1, [0, 1], 1, in_mask=lambda tile_id, context_begin, context_end: tile_id == 0 and context_begin < 3,
+        )
+        streams = [(s.tile_id, s.begin, s.end, s.context_begin, s.context_end) for s in streams]
+        self.assertEqual(streams, [(0, 0, 4, 0, 5)])
+
+    def test_decoder_raises_other_errors(self):
+        target = batched_inference._PredictionTarget(None, None, 1024, z_block=4, z_halo=1)
+        target.decode = mock.Mock(side_effect=RuntimeError("boom"))
+        image = torch.zeros(4, 3, 4, 4)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            target.decode_z_block(torch.device("cpu"), [image], image, (4, 4), 0, 4, 4)
+        self.assertEqual(target.decode.call_count, 1)
+
+
+class TestPaddedTiles(unittest.TestCase):
+    """The image encoder gets each tile in its full size. Prompts and masks refer to the tile inside of the image."""
+
+    def test_tile_size_crop_and_tile_with_halo(self):
+        from micro_sam.v2.transforms.resize import TileSize
+
+        shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
+        tiling = Blocking([0, 0], list(shape), list(tile_shape))
+        image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
+        for tile_id in range(tiling.number_of_blocks):
+            outer, padding, _, _ = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
+            self.assertEqual(batched_inference.tile_with_halo(tiling, halo, tile_id), outer)
+            size = TileSize(image[outer].shape, padding)
+            self.assertEqual(size.padded, (320, 320))
+            # The crop of the padded tile is the tile inside of the image.
+            np.testing.assert_array_equal(batched_inference.pad_tile(image[outer], padding)[size.crop], image[outer])
+
+    def test_each_tile_is_padded_to_the_full_size(self):
+        shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
+        tiling = Blocking([0, 0], list(shape), list(tile_shape))
+        image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
+        covered = np.zeros(shape, dtype=int)
+        for tile_id in range(tiling.number_of_blocks):
+            outer, padding, inner, local = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
+            tile = batched_inference.pad_tile(image[outer], padding)
+            self.assertEqual(tile.shape, (320, 320))
+            # The inner block of the padded tile is the inner block of the image.
+            np.testing.assert_array_equal(tile[local], image[inner])
+            covered[inner] += 1
+        self.assertTrue((covered == 1).all())
+
+        # The first tile has its halo padded before the image, the last tile is padded after the image.
+        _, padding, _, _ = batched_inference.padded_tile(tiling, tile_shape, halo, 0)
+        self.assertEqual(padding, ((32, 0), (32, 0)))
+        outer, padding, _, local = batched_inference.padded_tile(tiling, tile_shape, halo, tiling.number_of_blocks - 1)
+        self.assertEqual(outer, (slice(224, 300), slice(224, 500)))
+        self.assertEqual(padding, ((0, 244), (0, 44)))
+        self.assertEqual(local, (slice(32, 76), slice(32, 276)))
+
+        # An RGB tile is padded in y and x only, and a tile without padding is returned as it is.
+        rgb = np.zeros((76, 276, 3), dtype="uint8")
+        self.assertEqual(batched_inference.pad_tile(rgb, padding).shape, (320, 320, 3))
+        self.assertIs(batched_inference.pad_tile(rgb, ((0, 0), (0, 0))), rgb)
+
+    def test_transforms_map_prompts_and_masks_to_the_padded_tile(self):
+        from micro_sam.v2.transforms.resize import ResizeLongestSideTransforms, TileSize, padded_frame
+
+        size = TileSize((76, 276), ((32, 212), (32, 12)))
+        self.assertEqual(tuple(size), (76, 276))
+        self.assertEqual((size.padded, size.offset), ((320, 320), (32, 32)))
+        self.assertEqual(padded_frame(size), ((320, 320), (32, 32)))
+        self.assertEqual(padded_frame((76, 276)), ((76, 276), (0, 0)))
+
+        transforms = ResizeLongestSideTransforms(resolution=640, mask_threshold=0.0)
+        # A point (x, y) of the tile inside of the image is shifted by the padding, then scaled.
+        points = transforms.transform_coords(torch.tensor([[[10.0, 20.0]]]), normalize=True, orig_hw=size)
+        torch.testing.assert_close(points, torch.tensor([[[84.0, 104.0]]]))
+        boxes = transforms.transform_boxes(torch.tensor([[0.0, 0.0, 276.0, 76.0]]), normalize=True, orig_hw=size)
+        torch.testing.assert_close(boxes, torch.tensor([[[64.0, 64.0], [616.0, 216.0]]]))
+
+        # A mask of the padded tile is cropped to the tile inside of the image.
+        low_res = torch.full((1, 1, 160, 160), -1.0)
+        low_res[..., 16:54, 16:154] = 1.0   # The tile inside of the image, at a quarter of the resolution.
+        masks = transforms.postprocess_masks(low_res, size)
+        self.assertEqual(tuple(masks.shape), (1, 1, 76, 276))
+        self.assertGreater(float((masks > 0).float().mean()), 0.95)
+
+    def test_tile_features_in_image(self):
+        from micro_sam.v2.transforms.resize import TileSize
+        from micro_sam.v2.util import tile_features_in_image
+
+        # A feature map of a 512 x 512 tile that holds the position of each cell.
+        n = 64
+        y, x = np.meshgrid((np.arange(n) + 0.5) * 8, (np.arange(n) + 0.5) * 8, indexing="ij")
+        features = np.stack([y, x]).astype("float32")
+        size = TileSize((448, 320), ((64, 0), (0, 192)))
+        selected = tile_features_in_image(features, size)
+        # The result is square, with the content at the top left: 448 x 320 pixels are 56 x 40 cells.
+        self.assertEqual(selected.shape, (2, 56, 56))
+        np.testing.assert_allclose(selected[0, :, 0], 64 + (np.arange(56) + 0.5) * 8, atol=1e-3)
+        np.testing.assert_allclose(selected[1, 0, :40], (np.arange(40) + 0.5) * 8, atol=1e-3)
+        self.assertTrue((selected[:, :, 40:] == 0).all())
+        self.assertIs(tile_features_in_image(features, TileSize((512, 512), ((0, 0), (0, 0)))), features)
+
+
 class TestResolveDevices(unittest.TestCase):
     def test_fans_out_over_all_visible_cuda_devices(self):
         model = torch.nn.Linear(1, 1)
@@ -451,14 +666,6 @@ class TestResolveDevices(unittest.TestCase):
                 mock.patch.object(torch.cuda, "is_available", return_value=True):
             devices = batched_inference._resolve_devices(model, None)
         self.assertEqual(devices, [torch.device("cuda", 0), torch.device("cuda", 1)])
-
-    def test_single_cuda_device_when_only_one_visible(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(batched_inference, "_model_device", return_value=torch.device("cuda", 0)), \
-                mock.patch.object(torch.cuda, "device_count", return_value=1), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, None)
-        self.assertEqual(devices, [torch.device("cuda", 0)])
 
     def test_cpu_model_stays_single_device(self):
         model = torch.nn.Linear(1, 1)
@@ -477,13 +684,6 @@ class TestResolveDevices(unittest.TestCase):
                 mock.patch.object(torch.cuda, "current_device", return_value=1), \
                 mock.patch.object(torch.cuda, "is_available", return_value=True):
             devices = batched_inference._resolve_devices(model, "cuda")
-        self.assertEqual(devices, [torch.device("cuda", 1)])
-
-    def test_indexed_cuda_device_pins(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(torch.cuda, "device_count", return_value=2), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, "cuda:1")
         self.assertEqual(devices, [torch.device("cuda", 1)])
 
     def test_bare_cuda_without_cuda_reports_the_missing_backend(self):
@@ -518,6 +718,33 @@ class TestReleaseModelReplicas(unittest.TestCase):
             batched_inference._release_model_replicas(pairs)
         mps_empty.assert_not_called()
         cuda_empty.assert_not_called()
+
+    def test_collects_garbage_only_for_replicas(self):
+        model, cpu = torch.nn.Linear(1, 1), torch.device("cpu")
+        replica = torch.nn.Linear(1, 1)
+        with mock.patch.object(batched_inference.gc, "collect") as collect:
+            pairs = [(model, cpu)]
+            batched_inference._release_model_replicas(pairs, source_model=model)
+            self.assertEqual(pairs, [])
+            collect.assert_not_called()
+
+            # A replica next to the original model, and a replica alone.
+            batched_inference._release_model_replicas([(model, cpu), (replica, cpu)], source_model=model)
+            batched_inference._release_model_replicas([(replica, cpu)], source_model=model)
+            self.assertEqual(collect.call_count, 2)
+
+            # Without the source model, the garbage collection always runs.
+            batched_inference._release_model_replicas([(model, cpu)])
+            self.assertEqual(collect.call_count, 3)
+
+    def test_clears_the_cuda_cache_only_for_replicas(self):
+        model, cuda = torch.nn.Linear(1, 1), torch.device("cuda:0")
+        with mock.patch.object(torch.cuda, "empty_cache") as empty_cache:
+            batched_inference._release_model_replicas([(model, cuda)], source_model=model)
+            empty_cache.assert_not_called()
+            batched_inference._release_model_replicas([(torch.nn.Linear(1, 1), cuda)], source_model=model)
+            batched_inference._release_model_replicas([(model, cuda)])
+            self.assertEqual(empty_cache.call_count, 2)
 
 
 class TestPrepareModels(unittest.TestCase):
@@ -557,109 +784,6 @@ class TestPrepareModels(unittest.TestCase):
         self.assertIn(("to", "cuda:0"), events)
 
 
-class TestBatchedDecoder(unittest.TestCase):
-    def test_volume_decoder_batches_z_blocks(self):
-        features = np.arange(8 * 2 * 2 * 2, dtype="float32").reshape(8, 2, 2, 2)
-        model = FakeUNETR()
-        progress = []
-
-        output = _decode_volume_embeddings(
-            model,
-            {"features": features, "original_size": (8, 8)},
-            z_block=2,
-            z_halo=0,
-            batch_size=2,
-            num_prefetch_workers=2,
-            pbar_update=progress.append,
-        )
-
-        self.assertEqual(output.shape, (5, 8, 8, 8))
-        self.assertEqual(model.batch_sizes, [2, 2])
-        self.assertEqual(sum(progress), 8)
-
-    def test_tiled_volume_decoder_batches_tiles_and_z_blocks(self):
-        features = Group(
-            {
-                str(tile_id): ArrayWithAttrs(
-                    np.full((4, 1, 2, 2, 2), tile_id + 1, dtype="float32"),
-                    original_size=(4, 4),
-                )
-                for tile_id in range(4)
-            },
-            shape=(4, 8, 8),
-            tile_shape=(4, 4),
-            halo=(0, 0),
-        )
-        model = FakeUNETR()
-        progress = []
-
-        output = _decode_tiled_3d_embeddings(
-            model,
-            {"features": features},
-            z_block=2,
-            z_halo=0,
-            batch_size=2,
-            num_prefetch_workers=2,
-            pbar_update=progress.append,
-        )
-
-        self.assertEqual(output.shape, (5, 4, 8, 8))
-        self.assertTrue(np.allclose(output[:, :, :4, :4], 1))
-        self.assertTrue(np.allclose(output[:, :, :4, 4:], 2))
-        self.assertTrue(np.allclose(output[:, :, 4:, :4], 3))
-        self.assertTrue(np.allclose(output[:, :, 4:, 4:], 4))
-        self.assertEqual(model.batch_sizes, [2, 2, 2, 2])
-        self.assertEqual(sum(progress), 16)
-
-    def test_largest_decoder_shape_runs_first(self):
-        jobs = [
-            {"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8), "name": "small"},
-            {"source": np.ones((4, 2, 2, 2), dtype="float32"), "original_size": (8, 8), "name": "large"},
-        ]
-        write_order = []
-
-        _run_decoder_jobs(
-            FakeUNETR(), jobs, lambda job, prediction: write_order.append(job["name"]),
-            batch_size=1, devices="cpu", num_prefetch_workers=1,
-        )
-
-        self.assertEqual(write_order, ["large", "small"])
-
-
-class TestDecoderEncoderRestoration(unittest.TestCase):
-    def test_encoder_is_restored_when_job_inspection_fails(self):
-        # Regression: the encoder was swapped for the decoder-only replica before the job shapes were
-        # inspected, so a malformed job left the caller's model with the placeholder encoder.
-        model = FakeUNETR()
-        encoder = model.encoder
-        malformed = [{"source": np.ones((2,) * 6, dtype="float32"), "original_size": (8, 8)}]
-
-        with self.assertRaises(ValueError):
-            _run_decoder_jobs(model, malformed, lambda job, prediction: None, batch_size=1, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-    def test_encoder_is_restored_when_batch_size_is_invalid(self):
-        model = FakeUNETR()
-        encoder = model.encoder
-        jobs = [{"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}]
-
-        with self.assertRaisesRegex(ValueError, "batch_size must be positive"):
-            _run_decoder_jobs(model, jobs, lambda job, prediction: None, batch_size=0, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-    def test_encoder_is_restored_when_a_write_fails(self):
-        model = FakeUNETR()
-        encoder = model.encoder
-        jobs = [{"source": np.ones((2, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}]
-
-        def write(job, prediction):
-            raise RuntimeError("synthetic write failure")
-
-        with self.assertRaisesRegex(RuntimeError, "synthetic write failure"):
-            _run_decoder_jobs(model, jobs, write, batch_size=1, devices="cpu")
-        self.assertIs(model.encoder, encoder)
-
-
 class FakeInteractiveTile:
     def __init__(self, value):
         self.value = value
@@ -676,6 +800,7 @@ class TestInteractiveTileScheduling(unittest.TestCase):
         segmenter.shape = (2, 8, 8)
         segmenter.halo = (0, 0)
         segmenter.tiling = Blocking([0, 0], [8, 8], [4, 4])
+        segmenter.extend_over_tiles = False
         segmenter._predictor_devices = [(None, torch.device("cpu")), (None, torch.device("cpu"))]
         segmenter._active_worker = threading.local()
         segmenter._tile_workers = {tile_id: tile_id % 2 for tile_id in range(4)}
@@ -698,48 +823,6 @@ class TestInteractiveTileScheduling(unittest.TestCase):
         self.assertTrue(np.all(output[:, 4:, 4:] == 4))
         self.assertEqual(sum(progress), 8)
         self.assertEqual(set(progress_threads), {threading.get_ident()})
-
-
-class TestZBlockValidation(unittest.TestCase):
-    def _tiled_embeddings(self):
-        features = Group(
-            {
-                "0": ArrayWithAttrs(np.zeros((4, 1, 2, 2, 2), dtype="float32"), original_size=(4, 4)),
-            },
-            shape=(4, 4, 4),
-            tile_shape=(4, 4),
-            halo=(0, 0),
-        )
-        return {"features": features}
-
-    def test_tiled_decoder_rejects_invalid_z_blocking(self):
-        # Regression: a negative z_block made the job range empty, so an all-zero prediction was
-        # returned without ever running the decoder.
-        model = FakeUNETR()
-        for z_block, z_halo in [(-1, 0), (0, 0), (2, -1)]:
-            with self.assertRaisesRegex(ValueError, "z_block must be positive"):
-                _decode_tiled_3d_embeddings(
-                    model, self._tiled_embeddings(), z_block=z_block, z_halo=z_halo, batch_size=1,
-                )
-
-    def test_volume_decoder_rejects_invalid_z_blocking(self):
-        model = FakeUNETR()
-        embeddings = {"features": np.zeros((4, 2, 2, 2), dtype="float32"), "original_size": (8, 8)}
-        for z_block, z_halo in [(-1, 0), (0, 0), (2, -1)]:
-            with self.assertRaisesRegex(ValueError, "z_block must be positive"):
-                _decode_volume_embeddings(model, embeddings, z_block=z_block, z_halo=z_halo, batch_size=1)
-
-    def test_tiled_slice_decoder_rejects_out_of_range_index(self):
-        # A negative index would decode from the end, an index past the volume nothing at all.
-        model = FakeUNETR()
-        for index in (-1, 4, 10):
-            with self.assertRaisesRegex(ValueError, "slice index must be in"):
-                _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=index, batch_size=1)
-
-    def test_tiled_slice_decoder_accepts_valid_index(self):
-        model = FakeUNETR()
-        output = _decode_tiled_3d_slice(model, self._tiled_embeddings(), index=3, batch_size=1)
-        self.assertEqual(output.shape, (5, 4, 4))
 
 
 class TestTileDeviceAffinity(unittest.TestCase):

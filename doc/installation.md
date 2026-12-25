@@ -12,13 +12,21 @@ You can find more information on the installation and how to troubleshoot it in 
 
 `pip` is the default python package manager. You can install `micro_sam` via pip with the command:
 ```bash
+pip install "micro_sam[all]"
+```
+This includes the napari annotation tools.
+
+For a headless installation, for example on a server or a cluster, install `micro_sam` without napari and Qt:
+```bash
 pip install micro_sam
 ```
+The headless installation contains the command line interface and the python library for promptable and automatic segmentation, tracking, classification, training and model export. It does not contain the annotation tools.
+
 Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
 [uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
 ```bash
 uv venv --python 3.12
-uv pip install micro_sam
+uv pip install "micro_sam[all]"
 ```
 
 Check these points for your system before you install via pip:
@@ -26,7 +34,7 @@ Check these points for your system before you install via pip:
 - Older NVIDIA GPUs (e.g. V100): the default PyTorch packages on PyPI do not support them any more. Install PyTorch from the `cu126` index as described above.
 - Mac with an Intel CPU: PyPI has no recent PyTorch packages for these computers. Install `micro_sam` [from conda](#from-conda) instead.
 
-The AnyUp upsampling option of the pixel and object classification tools needs [AnyUp](https://github.com/wimmerth/anyup). It is not available on PyPI or conda-forge, so it has to be installed from GitHub:
+The `Sharp` upsampling option of the classification tools and of `Show Features` needs [AnyUp](https://github.com/wimmerth/anyup). It is not available on PyPI or conda-forge, so it has to be installed from GitHub:
 ```bash
 pip install git+https://github.com/wimmerth/anyup
 ```
@@ -65,7 +73,7 @@ You can check that `micro_sam` uses the GPU with `micro_sam info`.
 
 `"micro_sam>=2"` makes sure that you get the current version: if the current version cannot be installed together with other packages, e.g. in an existing environment, you get an error instead of an old version.
 
-The AnyUp upsampling option of the pixel and object classification tools needs [AnyUp](https://github.com/wimmerth/anyup). Install it with pip in the conda environment, since it is not available on PyPI or conda-forge:
+The `Sharp` upsampling option of the classification tools and of `Show Features` needs [AnyUp](https://github.com/wimmerth/anyup). Install it with pip in the conda environment, since it is not available on PyPI or conda-forge:
 ```bash
 pip install git+https://github.com/wimmerth/anyup
 ```

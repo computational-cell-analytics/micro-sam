@@ -1,32 +1,25 @@
+import os
 import types
-import inspect
 import warnings
 from pathlib import Path
 from contextlib import nullcontext
 
-import torch
 import pytest
+import zarr
 import numpy as np
 
+import torch
+
 from micro_sam._model_settings import DEFAULT_POSTPROCESSING
-from micro_sam.v2.postprocessing import default_postprocessing, run_multicut
-from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_Z, DEFAULT_HALO_Z, ImageEmbeddings
+from micro_sam.v2.postprocessing import (
+    default_postprocessing, flow_instance_segmentation, multicut_boundary_map, multicut_segmentation,
+)
+from micro_sam.v2.util import ImageEmbeddings
 from micro_sam.v2.instance_segmentation import (
-    _block_shape_and_halo, _set_image_predictor_from_backbone, _decode_3d_feature_batch,
-    UniSAM2InstanceSegmentation, TiledUniSAM2InstanceSegmentation,
+    _set_image_predictor_from_backbone, AutomaticMaskGenerationSegmenter, InstanceSegmentationWithDecoder,
     TiledAutomaticMaskGenerationSegmenter, amg_3d_segmentation,
     get_instance_segmentation_generator, get_decoder, retile_instance_segmentation_generator,
 )
-
-
-def _run_decoder_3d(model, image_embeddings, device="cpu"):
-    """Run the UniSAM2 decoder on 3d embeddings through the class (the only inference entry point)."""
-    return UniSAM2InstanceSegmentation(model, device=device)._run_decoder_3d(image_embeddings)
-
-
-def _run_decoder_2d(model, image_embeddings, device="cpu"):
-    """Run the UniSAM2 decoder on 2d embeddings through the class (the only inference entry point)."""
-    return UniSAM2InstanceSegmentation(model, device=device)._run_decoder_2d(image_embeddings)
 
 
 def test_sparse_defaults_depend_on_dimensionality():
@@ -53,11 +46,132 @@ def test_defaults_are_selected_by_model_family():
         default_postprocessing("hvit_t_em_mito", "sparse")
 
 
-def test_run_multicut_uses_dense_defaults():
-    signature = inspect.signature(run_multicut)
-    assert signature.parameters["model_type"].default == DEFAULT_MODEL
+def test_dense_tem_preset_replaces_the_dense_defaults(monkeypatch):
+    """The 'tem' preset selects its own multicut parameters, and a given parameter still replaces its value."""
+    from micro_sam.v2 import postprocessing
+
     for backbone, modes in DEFAULT_POSTPROCESSING["cells"].items():
-        assert default_postprocessing(backbone, "dense") == modes["dense"]
+        assert default_postprocessing(f"{backbone}_cells", "dense", preset="tem") == modes["dense_tem"]
+        assert modes["dense_tem"] != modes["dense"]
+    for model_type, mode, preset in (("hvit_s_em_mito", "dense", "tem"), ("hvit_s_cells", "dense", "sem")):
+        with pytest.raises(ValueError):
+            default_postprocessing(model_type, mode, preset=preset)
+
+    seen = []
+
+    def record(parameters, defaults, optional=()):
+        seen.append(dict(defaults, **parameters))
+        raise RuntimeError("resolved")
+
+    monkeypatch.setattr(postprocessing, "_resolve_parameters", record)
+    prediction = np.zeros((5, 2, 16, 16), dtype="float32")
+    for kwargs in ({}, {"preset": "tem"}, {"preset": "tem", "beta": 0.3}):
+        with pytest.raises(RuntimeError, match="resolved"):
+            multicut_segmentation(prediction, model_type="hvit_s_cells", verbose=False, **kwargs)
+    tables = DEFAULT_POSTPROCESSING["cells"]["hvit_s"]
+    assert seen == [tables["dense"], tables["dense_tem"], dict(tables["dense_tem"], beta=0.3)]
+    assert "preset" in postprocessing.postprocessing_parameter_names("hvit_s_cells", "dense")
+
+
+def test_multicut_segmentation_reports_slice_progress_to_callbacks(capsys):
+    rng = np.random.default_rng(0)
+    prediction = rng.random((5, 3, 16, 16)).astype("float32")
+    prediction[1:4] = rng.standard_normal((3, 3, 16, 16))
+    stages = []
+
+    def pbar_init(total, description):
+        stages.append([description, total, 0])
+
+    def pbar_update(n):
+        stages[-1][2] += n
+
+    multicut_segmentation(prediction, num_workers=2, pbar_init=pbar_init, pbar_update=pbar_update)
+
+    # The over-segmentation reports one step per slice to the callbacks and not to the terminal.
+    assert ["Slice-wise oversegmentation", 3, 3] in stages
+    assert "Slice-wise oversegmentation" not in capsys.readouterr().err
+
+
+def _cut_object(shape=(8, 24, 24)):
+    """An object that fills the volume, with its flow pointing out of the volume (its centre lies outside)."""
+    foreground = np.ones(shape, dtype="float32")
+    distances = np.zeros((3, *shape), dtype="float32")
+    distances[2] = 1.0  # The flow is the negated distance: every voxel moves towards x = 0 and leaves the volume.
+    return foreground, distances
+
+
+def _flow_segmentation(foreground, distances, **parameters):
+    prediction = np.concatenate([foreground[None], distances, np.zeros_like(foreground)[None]])
+    return flow_instance_segmentation(
+        prediction, foreground_threshold=0.5, dt=1.0, sigma=1.0, min_size=10, foreground_weight=1.0,
+        spacing=None, boundary_weight=None, boundary_mask_threshold=None, verbose=False, **parameters,
+    )
+
+
+def test_flow_segmentation_keeps_an_object_without_a_seed():
+    foreground, distances = _cut_object()
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6)
+    assert np.unique(seg[seg > 0]).tolist() == [1]
+    assert (seg > 0).all()
+
+
+def test_flow_segmentation_drops_an_object_without_a_seed_when_disabled():
+    foreground, distances = _cut_object()
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6, fill_unseeded=False)
+    assert seg.max() == 0
+
+
+def test_flow_segmentation_seeds_only_the_regions_without_a_seed():
+    # Two separate objects: the left one has a seed at its centre; the right one touches the border at x = 47 and
+    # its flow leaves the volume there, so it has none.
+    shape = (8, 24, 48)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[:, 4:20, 2:20] = 1.0
+    foreground[:, 4:20, 28:48] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    zz, yy, xx = np.meshgrid(*(np.arange(n, dtype="float32") for n in shape), indexing="ij")
+    left = foreground.astype(bool) & (xx < 24)
+    for axis, (grid, centre) in enumerate(zip((zz, yy, xx), (3.5, 11.5, 10.5))):
+        distances[axis][left] = (grid - centre)[left] / 10.0
+    distances[2][foreground.astype(bool) & (xx >= 24)] = -1.0
+    seg = _flow_segmentation(foreground, distances, n_iter=50, density_threshold=50.0)
+    assert len(np.unique(seg[:, 4:20, 2:20])) == 1 and seg[4, 12, 10] > 0
+    assert len(np.unique(seg[:, 4:20, 28:48])) == 1 and seg[4, 12, 37] > 0
+    assert seg[4, 12, 10] != seg[4, 12, 37]
+
+
+def test_flow_segmentation_does_not_fill_an_unseeded_region_inside():
+    # A blob inside the volume whose flow converges nowhere gets no seed and stays background.
+    shape = (8, 24, 24)
+    foreground = np.zeros(shape, dtype="float32")
+    foreground[2:6, 8:16, 8:16] = 1.0
+    distances = np.zeros((3, *shape), dtype="float32")
+    seg = _flow_segmentation(foreground, distances, n_iter=20, density_threshold=1e6)
+    assert seg.max() == 0
+
+
+def test_multicut_boundary_map_inverts_and_scales_the_foreground():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    expected = np.array([[1.0, 0.0], [0.5, 1.0]], dtype="float32")
+    for weight in (None, 0):
+        np.testing.assert_allclose(multicut_boundary_map(foreground, None, weight), expected, atol=1e-6)
+
+
+def test_multicut_boundary_map_mixes_in_the_clipped_boundary():
+    foreground = np.array([[0.2, 1.0], [0.6, 0.2]], dtype="float32")
+    boundary = np.array([[0.0, 1.5], [0.5, -0.5]], dtype="float32")
+    boundary_map = multicut_boundary_map(foreground, boundary, 0.25)
+    expected = 0.75 * np.array([[1.0, 0.0], [0.5, 1.0]]) + 0.25 * np.array([[0.0, 1.0], [0.5, 0.0]])
+    np.testing.assert_allclose(boundary_map, expected, atol=1e-6)
+    assert boundary_map.dtype == np.float32
+
+
+def test_multicut_boundary_map_rejects_a_missing_or_mismatched_boundary():
+    foreground = np.zeros((4, 4), dtype="float32")
+    with pytest.raises(ValueError, match="needs the predicted boundary"):
+        multicut_boundary_map(foreground, None, 0.5)
+    with pytest.raises(ValueError, match="must have the shape"):
+        multicut_boundary_map(foreground, np.zeros((4, 5), dtype="float32"), 0.5)
 
 
 class _FakeSAM2Model:
@@ -98,7 +212,7 @@ class _FakeEmbeddingFile:
 
 def _make_tiled_amg_segmenter():
     segmenter = object.__new__(TiledAutomaticMaskGenerationSegmenter)
-    segmenter._mask_generator = types.SimpleNamespace(predictor=object())
+    segmenter._mask_generator = types.SimpleNamespace(predictor=types.SimpleNamespace())
 
     def no_masks(shape):
         return []
@@ -134,7 +248,13 @@ def _mock_tiled_amg_embeddings(monkeypatch, tmp_path, fail_precompute=False):
 
     monkeypatch.setattr("micro_sam.v2.instance_segmentation.make_temp_embedding_path", make_temp_path)
     monkeypatch.setattr("micro_sam.v2.instance_segmentation.precompute_image_embeddings", fake_precompute)
-    monkeypatch.setattr("micro_sam.v2.instance_segmentation.set_precomputed", lambda *args, **kwargs: None)
+
+    def fake_set_precomputed(predictor, image_embeddings, tile_id=None):
+        # The size of a tile holds its padding, see `micro_sam.v2.util.tile_size`.
+        from micro_sam.v2.transforms.resize import TileSize
+        predictor._orig_hw = [TileSize((4, 4), ((0, 0), (0, 0)))]
+
+    monkeypatch.setattr("micro_sam.v2.instance_segmentation.set_precomputed", fake_set_precomputed)
     return temporary_paths, embedding_files, save_paths
 
 
@@ -142,10 +262,7 @@ def test_tiled_amg_removes_implicit_embedding_store(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
     temporary_paths, embedding_files, save_paths = _mock_tiled_amg_embeddings(monkeypatch, tmp_path)
 
-    segmenter.initialize(
-        np.zeros((4, 4), dtype="uint8"),
-        tile_shape=(4, 4), halo=(0, 0), verbose=False,
-    )
+    segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert len(temporary_paths) == 1
     assert save_paths == temporary_paths
@@ -163,10 +280,7 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
     segmenter._generate_masks_for_shape = boom
     with pytest.raises(RuntimeError, match="mask generation failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"),
-            tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files[0].closed
@@ -175,14 +289,10 @@ def test_tiled_amg_removes_implicit_store_on_mask_error(monkeypatch, tmp_path):
 
 def test_tiled_amg_removes_implicit_store_on_encoder_error(monkeypatch, tmp_path):
     segmenter = _make_tiled_amg_segmenter()
-    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(
-        monkeypatch, tmp_path, fail_precompute=True,
-    )
+    temporary_paths, embedding_files, _ = _mock_tiled_amg_embeddings(monkeypatch, tmp_path, fail_precompute=True)
 
     with pytest.raises(RuntimeError, match="encoder failed"):
-        segmenter.initialize(
-            np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False,
-        )
+        segmenter.initialize(np.zeros((4, 4), dtype="uint8"), tile_shape=(4, 4), halo=(0, 0), verbose=False)
 
     assert not temporary_paths[0].exists()
     assert embedding_files == []
@@ -248,90 +358,6 @@ def test_set_image_predictor_from_backbone_reconstructs_features():
     assert np.allclose(high_res[1].numpy(), fpn[1][2])
 
 
-class _FakeUNETR:
-    """A stand-in for UNETR3D that mimics its per-slice encoder loop, for model-free tests.
-
-    `UniSAM2InstanceSegmentation._run_decoder_3d` swaps in a stub encoder and calls `model(dummy)`. This fake
-    reproduces UNETR3D.forward's ``[self.encoder(x[:, :, i])[0] for i in range(Z)]`` loop, records the
-    per-slice features the stub returned, and emits a (1, 4, Z, H, W) prediction of the dummy size.
-    A plain (non-nn.Module) class so the encoder attribute can be freely swapped and restored.
-    """
-
-    def __init__(self, img_size=8, output_dtype=torch.float32):
-        self.encoder = types.SimpleNamespace(img_size=img_size)
-        self.seen = []  # features the stub returned on the most recent call
-        self.output_dtype = output_dtype
-        self.call_z = []  # z size of each decoder call (one per z block)
-        self.call_hw = []
-
-    def __call__(self, x):  # x: (1, 3, Z, H, W) dummy
-        z = x.shape[2]
-        self.seen = [self.encoder(x[:, :, i])[0] for i in range(z)]
-        self.call_z.append(z)
-        h, w = x.shape[-2:]
-        self.call_hw.append((h, w))
-        return torch.zeros((1, 5, z, h, w), dtype=self.output_dtype)
-
-
-def test_decoder_3d_stub_returns_per_slice_features_in_order():
-    # The stub must hand the decoder each slice's feature, in order, as a (1, C, h, w) tensor.
-    # z <= DEFAULT_TILE_Z so it is a single decoder pass.
-    z, c, h, w = DEFAULT_TILE_Z, 2, 4, 4
-    feats = np.arange(z * c * h * w, dtype="float32").reshape(z, c, h, w)
-    model = _FakeUNETR(img_size=8)
-    out = _run_decoder_3d(model, {"features": feats, "original_size": (8, 8)})
-    assert out.shape == (5, z, 8, 8)
-    assert model.call_z == [z]  # single pass
-    assert len(model.seen) == z
-    for i, feat in enumerate(model.seen):
-        assert tuple(feat.shape) == (1, c, h, w)
-        assert np.allclose(feat[0].cpu().numpy(), feats[i])
-
-
-def test_decoder_3d_squeezes_5d_features():
-    # Regression: tiled / save-path features are (Z, 1, C, h, w); the singleton batch axis must be
-    # squeezed so the decoder still gets (1, C, h, w) per slice (previously raised 'got 5').
-    z, c, h, w = 3, 2, 4, 4
-    feats5 = np.arange(z * 1 * c * h * w, dtype="float32").reshape(z, 1, c, h, w)
-    model = _FakeUNETR(img_size=8)
-    out = _run_decoder_3d(model, {"features": feats5, "original_size": (8, 8)})
-    assert out.shape == (5, z, 8, 8)
-    for i, feat in enumerate(model.seen):
-        assert tuple(feat.shape) == (1, c, h, w)
-        assert np.allclose(feat[0].cpu().numpy(), feats5[i, 0])
-
-
-def test_decoder_2d_squeezes_5d_features():
-    # Regression: a single slice from save-path 3d embeddings is (1, 1, C, h, w); the singleton batch
-    # axis must be squeezed so the 2d decoder gets (1, C, h, w). This is the auto-tracking per-frame
-    # and interactive single-slice path, which crashed ('got 5') when embeddings came from a cache.
-    c, h, w = 2, 4, 4
-    feats5 = np.arange(1 * 1 * c * h * w, dtype="float32").reshape(1, 1, c, h, w)
-    model = _FakeUNETR(img_size=8)
-    out = _run_decoder_2d(model, {"features": feats5, "original_size": (8, 8)})
-    assert out.shape == (5, 8, 8)
-    assert len(model.seen) == 1
-    assert tuple(model.seen[0].shape) == (1, c, h, w)
-    assert np.allclose(model.seen[0][0].cpu().numpy(), feats5[0, 0])
-
-
-def test_decoder_2d_uses_original_non_square_shape():
-    features = np.zeros((1, 2, 4, 4), dtype="float32")
-    model = _FakeUNETR(img_size=8)
-    out = _run_decoder_2d(model, {"features": features, "original_size": (4, 8)})
-
-    assert out.shape == (5, 4, 8)
-    assert model.call_hw == [(4, 8)]
-
-
-def test_decoder_predictions_are_cached_as_float32():
-    features = np.zeros((1, 2, 4, 4), dtype="float32")
-    model = _FakeUNETR(img_size=8, output_dtype=torch.float16)
-    out = _run_decoder_2d(model, {"features": features, "original_size": (8, 8)})
-
-    assert out.dtype == np.float32
-
-
 def test_decoder_autocast_follows_the_device_precision(monkeypatch):
     """The decoder uses the one policy, so on Ampere it is bfloat16 rather than a fixed fp16."""
     from micro_sam.v2.util import autocast
@@ -380,158 +406,101 @@ def test_inference_runs_in_fp16_on_mps(monkeypatch):
     assert precision_name(torch.device("mps")) == "fp16"
 
 
-def test_full_inference_uses_decoder_autocast(monkeypatch):
-    autocast_devices = []
-
-    def fake_autocast(device):
-        autocast_devices.append(device)
-        return nullcontext()
-
-    def fake_predict_with_halo_pipelined(**kwargs):
-        prediction_function = kwargs["prediction_function"]
-        prediction_function(lambda inputs: inputs, torch.zeros(1))
-        return kwargs["output"]
-
-    monkeypatch.setattr(
-        "micro_sam.v2.instance_segmentation.autocast",
-        fake_autocast,
-    )
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
-
-    model = _FakeUNETR(img_size=8)
-    segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((8, 8), dtype="float32"),
-        ndim=2,
-        batch_size=1,
-        devices="cpu",
-    )
-
-    assert output.shape == (5, 8, 8)
-    assert autocast_devices == [torch.device("cpu")]
-
-
-def test_full_inference_normalizes_each_volume_slice_independently(monkeypatch):
-    from micro_sam.v2.normalization import normalize_raw
-
-    crop = np.array(
-        [[[[0.0, 1.0], [2.0, 3.0]], [[100.0, 110.0], [120.0, 130.0]]]],
-        dtype="float32",
-    )
-    preprocessed = {}
-
-    def fake_predict_with_halo_pipelined(**kwargs):
-        preprocessed["crop"] = kwargs["preprocess"](crop)
-        return kwargs["output"]
-
-    monkeypatch.setattr(
-        "torch_em.util.prediction.predict_with_halo_pipelined",
-        fake_predict_with_halo_pipelined,
-    )
-
-    model = _FakeUNETR(img_size=8)
-    segmenter = UniSAM2InstanceSegmentation(model, device="cpu")
-    output = segmenter._run_full_inference(
-        np.zeros((2, 2, 2), dtype="float32"),
-        ndim=3,
-        batch_size=1,
-        devices="cpu",
-    )
-
-    expected = np.concatenate([normalize_raw(crop, axis=(-2, -1))] * 3, axis=0)
-    assert output.shape == (5, 2, 2, 2)
-    assert np.allclose(preprocessed["crop"], expected)
-    assert np.allclose(preprocessed["crop"].min(axis=(-2, -1)), 0.0)
-    assert np.allclose(preprocessed["crop"].max(axis=(-2, -1)), 1.0)
-
-
-def _stage_3d_ais(
-    monkeypatch, embedding_path, initialize=None, calls=None, segmenter=None, device=None, devices=None,
-    tile_shape=None, halo=None, norm_bounds=None,
-):
-    """Drive `automatic_instance_segmentation` for 3d AIS with fakes, capturing the temp-store calls."""
+def _stage_3d_ais(segmenter=None, **kwargs):
+    """Run `automatic_instance_segmentation` for 3d AIS and return the arguments of `initialize`."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
-    calls = {"removed": []} if calls is None else calls
-    embedding_model = object()
-    embedding_file = _FakeEmbeddingFile()
-    embeddings = ImageEmbeddings({
-        "features": types.SimpleNamespace(file=embedding_file),
-        "input_size": 8,
-        "original_size": (8, 8),
-    }, store=embedding_file)
-    calls["embedding_file"] = embedding_file
-    temp_path = "ephemeral-embeddings.zarr"
-
-    def fake_precompute(predictor, raw, **kwargs):
-        calls["precompute"] = (predictor, raw, kwargs)
-        return embeddings
-
-    monkeypatch.setattr("micro_sam.v2.util.precompute_image_embeddings", fake_precompute)
-    monkeypatch.setattr("micro_sam.util.make_temp_embedding_path", lambda: temp_path)
-    monkeypatch.setattr("shutil.rmtree", lambda path, **kwargs: calls["removed"].append(path))
-
-    segmenter = segmenter or UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cpu")
-    segmenter.initialize = initialize or (lambda raw, ndim, **kwargs: calls.__setitem__("initialize", (raw, kwargs)))
-    segmenter.generate = lambda mode, **kwargs: np.ones((2, 8, 8), dtype="uint32")
-    raw = np.zeros((2, 8, 8), dtype="uint8")
-    result = automatic_instance_segmentation(
-        predictor=types.SimpleNamespace(model=embedding_model),
-        segmenter=segmenter, input_path=raw, ndim=3, embedding_path=embedding_path, verbose=False,
-        device=device, devices=devices, tile_shape=tile_shape, halo=halo, norm_bounds=norm_bounds,
+    calls = {}
+    segmenter = segmenter or InstanceSegmentationWithDecoder(object(), device="cpu")
+    segmenter.initialize = lambda raw, ndim, **init_kwargs: calls.update(init_kwargs)
+    segmenter.generate = lambda mode, **generate_kwargs: np.ones((2, 8, 8), dtype="uint32")
+    automatic_instance_segmentation(
+        predictor=None, segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"), ndim=3, verbose=False,
+        **kwargs,
     )
-    return calls, embeddings, embedding_model, raw, temp_path, result
+    return calls
 
 
-def test_automatic_3d_ais_stages_embeddings_without_save_path(monkeypatch):
-    calls, embeddings, embedding_model, raw, temp_path, result = _stage_3d_ais(monkeypatch, embedding_path=None)
-
-    predictor, precompute_raw, precompute_kwargs = calls["precompute"]
-    assert predictor is embedding_model
-    assert precompute_raw is raw
-    # The front end owns the ephemeral store: it passes the temp path and removes it after decoding.
-    assert precompute_kwargs["save_path"] == temp_path
-    assert precompute_kwargs["lazy_loading"] is True
-    assert calls["initialize"][1]["image_embeddings"] is embeddings
-    assert calls["removed"] == [temp_path]
-    assert calls["embedding_file"].closed
-    assert (result == 1).all()
+def test_generate_rejects_an_unknown_mode_for_a_stored_prediction():
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    segmenter.set_state({"prediction": np.zeros((5, 8, 8), dtype="float32")})
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        segmenter.generate(mode="desne")
 
 
-def test_automatic_3d_ais_keeps_user_embedding_path(monkeypatch):
-    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path="user.zarr")
-    # A caller-provided path is used as-is and never removed.
-    assert calls["precompute"][2]["save_path"] == "user.zarr"
-    assert calls["removed"] == []
-    assert calls["embedding_file"].closed
+def test_automatic_ais_rejects_an_unknown_mode_before_the_inference():
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    segmenter.initialize = lambda *args, **kwargs: pytest.fail("The inference ran.")
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((8, 8), dtype="uint8"), ndim=2,
+            mode="desne", verbose=False,
+        )
 
 
-def test_automatic_3d_ais_keeps_full_3d_tile_shape(monkeypatch):
-    tile_shape = (1, 4, 4)
-    halo = (0, 1, 1)
-    calls, _, _, _, _, _ = _stage_3d_ais(
-        monkeypatch, embedding_path=None, tile_shape=tile_shape, halo=halo,
+def test_automatic_tracking_rejects_an_unknown_mode_before_the_inference(monkeypatch):
+    from micro_sam.v2 import automatic_segmentation
+
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation._require_trackastra", lambda: None)
+    monkeypatch.setattr(
+        "micro_sam.precompute_state.get_decoder_predictions", lambda *args, **kwargs: pytest.fail("The inference ran."),
     )
+    segmenter = InstanceSegmentationWithDecoder(object(), device="cpu")
+    # The mode is checked before the parameter names: an unknown name otherwise gives a TypeError.
+    with pytest.raises(ValueError, match="Invalid postprocessing mode 'desne'"):
+        automatic_segmentation.automatic_tracking(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"),
+            mode="desne", verbose=False, not_a_parameter=1,
+        )
 
-    assert calls["precompute"][2]["tile_shape"] == tile_shape
-    assert calls["precompute"][2]["halo"] == halo
-    assert calls["initialize"][1]["tile_shape"] == tile_shape
-    assert calls["initialize"][1]["halo"] == halo
+
+def test_automatic_3d_ais_splits_the_tile_shape_into_z_block_and_tiles():
+    calls = _stage_3d_ais(tile_shape=(1, 8, 8), halo=(0, 1, 1))
+    assert (calls["z_block"], calls["z_halo"]) == (1, 0)
+    assert calls["tile_shape"] == (8, 8) and calls["halo"] == (1, 1)
+
+    # Without a tile shape the decoder selects the Z block.
+    calls = _stage_3d_ais()
+    assert calls["tile_shape"] is None and calls["z_block"] is None
 
 
-def test_automatic_3d_ais_forwards_norm_bounds(monkeypatch):
-    # The bounds of a larger volume reach the embeddings, so that a block is not normalized by its own bounds.
+def test_automatic_3d_ais_forwards_norm_bounds():
+    # The bounds of a larger volume reach the encoder, so that a block is not normalized by its own bounds.
     norm_bounds = (np.array([100.0]), np.array([900.0]))
-    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None, norm_bounds=norm_bounds)
-    assert calls["precompute"][2]["norm_bounds"] is norm_bounds
+    assert _stage_3d_ais(norm_bounds=norm_bounds)["norm_bounds"] is norm_bounds
 
 
-def test_automatic_3d_ais_computes_its_own_norm_bounds_by_default(monkeypatch):
-    calls, _, _, _, _, _ = _stage_3d_ais(monkeypatch, embedding_path=None)
-    assert calls["precompute"][2]["norm_bounds"] is None
+@pytest.mark.parametrize("engine, ndim, mode, valid", [
+    ("ais", 2, "sparse", {"foreground_threshold": 0.5, "num_workers": 2}),
+    ("ais", 3, "sparse", {"spacing": (4, 1, 1)}),
+    ("ais", 3, "dense", {"beta": 0.6, "boundary_weight": None}),
+    ("amg", 2, "sparse", {"min_object_size": 10}),
+    ("amg", 3, "sparse", {"min_object_size": 10, "gap_closing": 2}),
+    ("apg", 2, "sparse", {"candidate_threshold": 0.5}),
+])
+@pytest.mark.parametrize("is_tiled", [False, True])
+def test_unknown_parameters_fail_before_the_inference(engine, ndim, mode, valid, is_tiled):
+    from micro_sam.v2.automatic_prompt_generation import AutomaticPromptGenerator, TiledAutomaticPromptGenerator
+    from micro_sam.v2.automatic_segmentation import _check_generate_kwargs, automatic_instance_segmentation
+
+    classes = {
+        "ais": (InstanceSegmentationWithDecoder, InstanceSegmentationWithDecoder),
+        "amg": (AutomaticMaskGenerationSegmenter, TiledAutomaticMaskGenerationSegmenter),
+        "apg": (AutomaticPromptGenerator, TiledAutomaticPromptGenerator),
+    }
+    segmenter = object.__new__(classes[engine][is_tiled])
+    segmenter._model_type = "hvit_t_cells"
+    segmenter.initialize = lambda *args, **kwargs: pytest.fail("The inference ran.")
+
+    _check_generate_kwargs(segmenter, mode, ndim, valid)
+    tiling = {"tile_shape": (8, 8), "halo": (0, 0)} if is_tiled else {}
+    with pytest.raises(TypeError, match="Unknown post-processing parameters: embedding_path"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros((2, 16, 16)[-ndim:], dtype="uint8"), ndim=ndim,
+            mode=mode, verbose=False, embedding_path="embeddings.zarr", **valid, **tiling,
+        )
 
 
 def test_precompute_3d_embeddings_uses_in_plane_tiles_internally(monkeypatch):
@@ -565,100 +534,88 @@ def test_precompute_3d_embeddings_requires_full_3d_tile_shape():
         )
 
 
-@pytest.mark.parametrize("embedding_path", [None, "embeddings.zarr"])
+@pytest.mark.parametrize("with_prediction_path", [False, True])
 @pytest.mark.parametrize(
     "shape,ndim,tile_shape,halo",
-    [((8, 8), 2, (4, 4), (1, 1)), ((2, 8, 8), 3, (1, 4, 4), (0, 1, 1))],
+    [((16, 16), 2, (8, 8), (1, 1)), ((2, 16, 16), 3, (1, 8, 8), (0, 1, 1))],
 )
-def test_tiled_apg_reads_its_blocks_from_cached_embeddings_only(
-    monkeypatch, shape, ndim, tile_shape, halo, embedding_path,
-):
-    """Without an embedding path, the blocks encode themselves.
-
-    With an embedding path, the front end caches the embeddings with the tiling of the blocks, and the
-    blocks read them, as in the annotator.
-    """
+def test_decoder_based_segmenter_gets_a_prediction_store(tmp_path, shape, ndim, tile_shape, halo, with_prediction_path):
+    """A volume or a tiled image keeps the prediction in a Zarr: the one of the caller, or a temporary one."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
     class TiledAPG:
         _is_decoder_based = True
-        _precompute_embeddings_in_frontend = False
         _has_postprocessing_mode = False
+        cleared = False
 
         def _inference_devices(self, devices):
             return devices
 
-        def initialize(self, image, ndim, tile_shape, halo, verbose, image_embeddings):
-            self.image = image
-            self.initialize_args = ndim, tile_shape, halo, verbose, image_embeddings
+        def initialize(self, image, ndim, save_path, **kwargs):
+            self.image, self.save_path, self.kwargs = image, save_path, kwargs
+            os.makedirs(save_path)
 
         def generate(self, **kwargs):
             self.generate_kwargs = kwargs
             return np.ones(shape, dtype="uint32")
 
-    class Embeddings(dict):
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    embeddings = Embeddings()
-    precompute_calls = []
-
-    def precompute(predictor, raw, **kwargs):
-        precompute_calls.append(kwargs)
-        return embeddings
-
-    def fail(*args, **kwargs):
-        pytest.fail("Tiled APG must not run slice-wise AMG.")
-
-    monkeypatch.setattr("micro_sam.v2.util.precompute_image_embeddings", precompute)
-    monkeypatch.setattr("micro_sam.v2.instance_segmentation.amg_3d_segmentation", fail)
+        def clear_state(self):
+            self.cleared = True
 
     raw = np.zeros(shape, dtype="uint8")
     segmenter = TiledAPG()
+    prediction_path = str(tmp_path / "predictions.zarr") if with_prediction_path else None
     result = automatic_instance_segmentation(
-        predictor=object(), segmenter=segmenter, input_path=raw, embedding_path=embedding_path,
+        predictor=object(), segmenter=segmenter, input_path=raw, decoder_prediction_path=prediction_path,
         ndim=ndim, tile_shape=tile_shape, halo=halo, devices="cpu", verbose=False,
     )
 
     assert segmenter.image is raw
     assert segmenter.generate_kwargs == {}
     assert result.shape == shape
-    if embedding_path is None:
-        assert precompute_calls == []
-        assert segmenter.initialize_args == (ndim, tile_shape, halo, False, None)
+    assert segmenter.cleared
+    # The segmenter gets the in-plane tiling. The Z entry of a 3D tile shape is the Z block.
+    assert (segmenter.kwargs["tile_shape"], segmenter.kwargs["halo"]) == (tile_shape[-2:], halo[-2:])
+    assert (segmenter.kwargs["z_block"], segmenter.kwargs["z_halo"]) == ((1, 0) if ndim == 3 else (None, None))
+    if with_prediction_path:
+        assert segmenter.save_path == prediction_path and os.path.exists(prediction_path)
     else:
-        assert len(precompute_calls) == 1
-        call = precompute_calls[0]
-        assert (call["save_path"], call["ndim"], call["tile_shape"], call["halo"]) == (
-            embedding_path, ndim, tile_shape, halo,
-        )
-        assert segmenter.initialize_args == (ndim, tile_shape, halo, False, embeddings)
-        assert embeddings.closed
+        assert not os.path.exists(segmenter.save_path)
 
 
-def test_automatic_3d_ais_removes_temp_store_on_error(monkeypatch):
-    calls = {"removed": []}
+@pytest.mark.parametrize("is_large", [False, True])
+def test_ais_keeps_the_prediction_of_a_small_volume_in_memory(monkeypatch, is_large):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
-    def boom(raw, ndim, **kwargs):
-        raise RuntimeError("decoder failed")
+    save_paths = []
 
-    with pytest.raises(RuntimeError, match="decoder failed"):
-        _stage_3d_ais(monkeypatch, embedding_path=None, initialize=boom, calls=calls)
-    # The temp store is removed even when decoding raises.
-    assert calls["removed"] == ["ephemeral-embeddings.zarr"]
-    assert calls["embedding_file"].closed
+    def initialize(image, ndim, save_path, **kwargs):
+        save_paths.append(save_path)
+
+    if is_large:
+        monkeypatch.setattr("micro_sam.v2.postprocessing.MAX_IN_MEMORY_VOXELS", 1)
+    segmenter = InstanceSegmentationWithDecoder(object(), model=object(), device="cpu")
+    segmenter.initialize = initialize
+    monkeypatch.setattr(
+        "micro_sam.v2.automatic_segmentation.postprocess_prediction",
+        lambda segmenter, mode, spatial_shape, **kwargs: np.ones(spatial_shape, dtype="uint32"),
+    )
+    automatic_instance_segmentation(
+        predictor=object(), segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"), ndim=3,
+        device="cpu", verbose=False,
+    )
+    assert len(save_paths) == 1
+    assert (save_paths[0] is not None) == is_large
 
 
 def test_inference_device_intent():
     # The 'devices=None' fallback: default pins to the model device. The front end's auto (None)
     # intent fans out (None); an explicit device/list is used as given.
-    pin = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:1")
+    pin = InstanceSegmentationWithDecoder(object(), device="cuda:1")
     assert pin._inference_devices(None) == "cuda:1"
-    fan_out = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:1", inference_device=None)
+    fan_out = InstanceSegmentationWithDecoder(object(), device="cuda:1", inference_device=None)
     assert fan_out._inference_devices(None) is None
-    explicit = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:0", inference_device="cuda:1")
+    explicit = InstanceSegmentationWithDecoder(object(), device="cuda:0", inference_device="cuda:1")
     assert explicit._inference_devices(None) == "cuda:1"
     assert fan_out._inference_devices(["cuda:0", "cuda:1"]) == ["cuda:0", "cuda:1"]
 
@@ -672,100 +629,136 @@ def test_inference_device_intent():
         ("cuda:0", "cuda:0", ["cuda:1"], ["cuda:1"]),
     ],
 )
-def test_automatic_ais_uses_same_effective_devices_for_encoder_and_decoder(
-    monkeypatch, configured_device, device, devices, expected,
-):
-    segmenter = UniSAM2InstanceSegmentation(
-        _FakeUNETR(img_size=8), device="cuda:0", inference_device=configured_device,
+def test_automatic_ais_resolves_the_inference_devices(monkeypatch, configured_device, device, devices, expected):
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    calls = {}
+
+    def fake_predictions(predictor, decoder, input_, ndim, **kwargs):
+        calls.update(kwargs)
+        return np.zeros((5, *input_.shape), dtype="float32")
+
+    # The front end passes the device selection on. `initialize` resolves it with the device intent.
+    monkeypatch.setattr("micro_sam.v2.batched_inference.encode_and_decode", fake_predictions)
+    segmenter = InstanceSegmentationWithDecoder(
+        object(), model=object(), device="cuda:0", inference_device=configured_device,
     )
-    calls, _, _, _, _, _ = _stage_3d_ais(
-        monkeypatch,
-        embedding_path=None,
-        segmenter=segmenter,
-        device=device,
-        devices=devices,
+    segmenter.generate = lambda mode, **generate_kwargs: np.ones((2, 8, 8), dtype="uint32")
+    automatic_instance_segmentation(
+        predictor=None, segmenter=segmenter, input_path=np.zeros((2, 8, 8), dtype="uint8"), ndim=3, verbose=False,
+        device=device, devices=devices,
+    )
+    assert calls["devices"] == expected
+
+
+def test_a_model_normalizes_with_the_percentiles_of_its_family(tmp_path):
+    """The embeddings and the decoder prediction of a model use the percentiles of its family."""
+    from micro_sam._model_settings import DEFAULT_NORM_PERCENTILES
+    from micro_sam.precompute_state import decoder_prediction_signature
+    from micro_sam.util import _open_embeddings
+    from micro_sam.v2.batched_inference import _volume_normalization_bounds
+    from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING, preprocessing_tag, to_image
+    from micro_sam.v2.util import (
+        _write_normalization_bounds, default_norm_percentiles, load_normalization_bounds, model_norm_percentiles,
     )
 
-    assert calls["precompute"][2]["devices"] == expected
-    assert calls["initialize"][1]["devices"] == expected
+    assert default_norm_percentiles("hvit_t_cells") == (1.0, 99.5)
+    assert default_norm_percentiles("hvit_s_em_nuclei") == (0.0, 98.0)
+    assert default_norm_percentiles("hvit_s_em_mito") == (2.0, 98.0)
+    # A SAM2 backbone without a family keeps the percentiles of the training.
+    assert default_norm_percentiles("hvit_t") is None
+    assert set(DEFAULT_NORM_PERCENTILES) == set(DEFAULT_POSTPROCESSING)
+
+    def model(name):
+        return types.SimpleNamespace(model_name=name, _hash="h")
+
+    # The model, the image predictor around it and the video predictor give the same percentiles.
+    assert model_norm_percentiles(model("hvit_l_cells")) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model=model("hvit_l_cells"))) == (1.0, 99.5)
+    assert model_norm_percentiles(types.SimpleNamespace(model_type="hvit_s_em_nuclei")) == (0.0, 98.0)
+    assert model_norm_percentiles(model("hvit_t")) is None and model_norm_percentiles(object()) is None
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 4000, size=(64, 64)).astype("uint16")
+    assert np.array_equal(to_image(image), to_image(image, (2, 98)))
+    assert not np.array_equal(to_image(image), to_image(image, (1, 99.5)))
+    assert (to_image(image, (0, 98)) == 0).sum() < (to_image(image) == 0).sum()
+    with pytest.raises(ValueError):
+        to_image(image, (98, 2))
+    volume = rng.integers(0, 4000, size=(4, 64, 64)).astype("uint16")
+    default_bounds = _volume_normalization_bounds(volume)
+    bounds = _volume_normalization_bounds(volume, percentiles=(1, 99.5))
+    assert bounds[0] < default_bounds[0] and bounds[1] > default_bounds[1]
+
+    # Stored results are valid only for their percentiles. The training percentiles keep the old policy.
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (2, 98)) == IMAGE_PREPROCESSING
+    assert preprocessing_tag(IMAGE_PREPROCESSING, (1, 99.5)) == IMAGE_PREPROCESSING + "_p1_99.5"
+    signatures = {
+        name: decoder_prediction_signature(image, model(name), object(), 2)["normalization"]
+        for name in ("hvit_t", "hvit_s_em_mito", "hvit_s_cells", "hvit_s_em_nuclei")
+    }
+    assert signatures["hvit_t"] == signatures["hvit_s_em_mito"] == IMAGE_PREPROCESSING
+    assert len(set(signatures.values())) == 3
+
+    # The bounds of embeddings with the percentiles of the training are not used for a cells model.
+    path = str(tmp_path / "embeddings.zarr")
+    f = _open_embeddings(path, mode="a")
+    f.attrs["normalization"] = VIDEO_PREPROCESSING
+    _write_normalization_bounds(f, default_bounds)
+    assert load_normalization_bounds(path) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_em_mito")) is not None
+    assert load_normalization_bounds(path, predictor=model("hvit_s_cells")) is None
 
 
-def test_decoder_3d_zchunks_deep_volume():
-    # Regression for the z-tiling fix: a deep volume (small in-plane, not tiled in-plane) must be
-    # decoded in bounded z blocks, not all at once, so peak memory stays bounded.
-    z, c, h, w = 10, 2, 4, 4
+def test_automatic_ais_reuses_the_tiling_of_stored_predictions(tmp_path, monkeypatch):
+    """Without tiling arguments, a later call uses the tiling of the stored predictions and runs no model."""
+    from micro_sam.precompute_state import read_decoder_prediction_tiling
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
-    feats = np.zeros((z, c, h, w), dtype="float32")
-    model = _FakeUNETR(img_size=8)
-    out = _run_decoder_3d(model, {"features": feats, "original_size": (8, 8)})
-    assert out.shape == (5, z, 8, 8)
-    assert len(model.call_z) > 1  # chunked along z, not a single whole-stack pass
-    # Every decoder call stays within one z block plus the halo on each side.
-    assert max(model.call_z) <= DEFAULT_TILE_Z + 2 * DEFAULT_HALO_Z
-    # The inner z blocks fully tile the stack (ceil(10 / 4) = 3 blocks).
-    assert len(model.call_z) == int(np.ceil(z / DEFAULT_TILE_Z))
+    runs = []
 
+    def fake_encode_and_decode(predictor, decoder, input_, ndim, tile_shape=None, halo=None, prediction=None, **kwargs):
+        runs.append((tile_shape, halo))
+        prediction[:] = np.zeros(prediction.shape, dtype="float32")
+        return prediction
 
-def test_block_shape_3d_no_tiling_chunks_z():
-    # Deep volume, no in-plane tiling -> chunk along z with the default z block + halo, full in-plane.
-    # Regression: this used to be the whole volume as one block, which blew up memory.
-    block, halo = _block_shape_and_halo((100, 512, 512), ndim=3, tile_shape=None, halo=None)
-    assert block == (DEFAULT_TILE_Z, 512, 512)
-    assert halo == (DEFAULT_HALO_Z, 0, 0)
+    monkeypatch.setattr("micro_sam.v2.batched_inference.encode_and_decode", fake_encode_and_decode)
+    image = np.random.default_rng(0).integers(0, 255, size=(32, 40)).astype("uint8")
+    segmenter = InstanceSegmentationWithDecoder(object(), model=object(), device="cpu")
+    segmenter._image_predictor = types.SimpleNamespace(model=types.SimpleNamespace(model_name="m", _hash="h"))
+    segmenter.generate = lambda mode, **generate_kwargs: np.zeros(image.shape, dtype="uint32")
+    path = str(tmp_path / "predictions.zarr")
+    assert read_decoder_prediction_tiling(path) is None
 
+    def segment(**tiling):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=image, ndim=2, verbose=False,
+            decoder_prediction_path=path, **tiling,
+        )
 
-def test_block_shape_3d_no_tiling_shallow_volume():
-    # Fewer slices than the default z block -> single z block, no z halo.
-    block, halo = _block_shape_and_halo((3, 256, 256), ndim=3, tile_shape=None, halo=None)
-    assert block == (3, 256, 256)
-    assert halo == (0, 0, 0)
+    segment(tile_shape=(16, 16), halo=(4, 4))
+    assert runs == [((16, 16), (4, 4))]
+    assert read_decoder_prediction_tiling(path) == ((16, 16), (4, 4))
 
+    # The image is below the size for the default tiling, so only the stored tiling matches the predictions.
+    segment()
+    assert len(runs) == 1
 
-def test_block_shape_2d_no_tiling_single_block():
-    block, halo = _block_shape_and_halo((256, 256), ndim=2, tile_shape=None, halo=None)
-    assert block == (1, 256, 256)
-    assert halo == (0, 0, 0)
-
-
-def test_block_shape_3d_tiling_uses_tile():
-    block, halo = _block_shape_and_halo((50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64))
-    assert block == (4, 512, 512)
-    assert halo == (2, 64, 64)
-
-
-def test_block_shape_3d_tiling_rejects_in_plane_only():
-    # A 3d tile_shape is always the full (z, y, x); an in-plane (y, x) one is no longer accepted.
-    with pytest.raises(ValueError, match="3 entries"):
-        _block_shape_and_halo((50, 1024, 1024), ndim=3, tile_shape=(512, 512), halo=(64, 64))
-
-
-def test_block_shape_3d_matches_predict_with_halo_arity():
-    # predict_with_halo asserts len(block_shape) == len(halo) == ndim.
-    block, block_halo = _block_shape_and_halo(
-        (50, 1024, 1024), ndim=3, tile_shape=(4, 512, 512), halo=(2, 64, 64),
-    )
-    assert len(block) == len(block_halo) == 3
-
-
-def test_block_shape_2d_tiling_uses_tile():
-    block, halo = _block_shape_and_halo((1024, 1024), ndim=2, tile_shape=(512, 512), halo=(64, 64))
-    assert block == (1, 512, 512)
-    assert halo == (0, 64, 64)
+    # A tiling from the caller is used as it is.
+    segment(tile_shape=(8, 8), halo=(2, 2))
+    assert runs[-1] == ((8, 8), (2, 2)) and len(runs) == 2
 
 
 def test_factory_dispatch_ais():
-    # A decoder + 'ais' resolves to the (tiled) decoder-based segmenter. Construction is model-free.
-    decoder = object()
-    seg = get_instance_segmentation_generator(decoder=decoder, segmentation_mode="ais")
-    assert isinstance(seg, UniSAM2InstanceSegmentation)
-    assert not isinstance(seg, TiledUniSAM2InstanceSegmentation)
-    seg_tiled = get_instance_segmentation_generator(decoder=decoder, is_tiled=True, segmentation_mode="ais")
-    assert isinstance(seg_tiled, TiledUniSAM2InstanceSegmentation)
-
-
-def test_factory_defaults_to_ais_with_decoder():
+    # A decoder + 'ais' resolves to the decoder-based segmenter. Construction is model-free.
+    decoder, model = object(), object()
+    segmenter = get_instance_segmentation_generator(model=model, decoder=decoder, segmentation_mode="ais")
+    assert isinstance(segmenter, InstanceSegmentationWithDecoder)
+    assert segmenter._decoder is decoder and segmenter._sam_model is model
     # With a decoder and no explicit mode, the factory defaults to AIS.
-    assert isinstance(get_instance_segmentation_generator(decoder=object()), UniSAM2InstanceSegmentation)
+    assert isinstance(get_instance_segmentation_generator(decoder=decoder), InstanceSegmentationWithDecoder)
+    # Tiling is an argument of 'initialize', so there is no other class to swap in.
+    assert retile_instance_segmentation_generator(segmenter, is_tiled=True) is segmenter
 
 
 def test_factory_amg_dispatch(monkeypatch):
@@ -786,87 +779,26 @@ def test_factory_amg_dispatch(monkeypatch):
     assert get_instance_segmentation_generator(model=model) is sentinel
 
 
-def test_retile_generator_swaps_the_tiling_variant():
-    from micro_sam.v2.instance_segmentation import retile_instance_segmentation_generator
-
-    decoder = object()
-    untiled = get_instance_segmentation_generator(decoder=decoder, segmentation_mode="ais")
-    assert isinstance(untiled, UniSAM2InstanceSegmentation)
-    assert not isinstance(untiled, TiledUniSAM2InstanceSegmentation)
-
-    # The same tiling is a no-op, the other one swaps in the matching class built from the same decoder.
-    assert retile_instance_segmentation_generator(untiled, is_tiled=False) is untiled
-    tiled = retile_instance_segmentation_generator(untiled, is_tiled=True)
-    assert isinstance(tiled, TiledUniSAM2InstanceSegmentation)
-
-    # The counterpart is cached, so swapping back and forth reuses the same two objects.
-    assert retile_instance_segmentation_generator(untiled, is_tiled=True) is tiled
-    assert retile_instance_segmentation_generator(tiled, is_tiled=False) is untiled
-
-    # A generator built by hand carries no config, so it is left alone rather than silently replaced.
-    handmade = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cpu")
-    assert retile_instance_segmentation_generator(handmade, is_tiled=True) is handmade
-
-
-@pytest.fixture
-def precompute_calls(monkeypatch):
-    """Stands in for the encoder, which the decoder-based front-end always runs first."""
-    calls = []
-
-    class Embeddings(dict):
-        def close(self):
-            pass
-
-    def precompute(predictor, raw, **kwargs):
-        calls.append(kwargs)
-        return Embeddings(features=raw)
-
-    monkeypatch.setattr("micro_sam.v2.util.precompute_image_embeddings", precompute)
-    return calls
-
-
 @pytest.mark.parametrize(
     "shape, expect_tiled",
     [((2048, 2048), True), ((769, 100), True), ((768, 768), False), ((256, 256), False)],
 )
-def test_inference_tiles_large_images_by_default(precompute_calls, shape, expect_tiled):
-    """The headless front-end applies the same size cutoff as the GUI, and swaps the segmenter.
-
-    It decodes from precomputed embeddings like the GUI, also without an embedding path. It keeps
-    them in memory for an untiled image, and in an ephemeral store for a tiled image.
-    """
+def test_inference_tiles_large_images_by_default(shape, expect_tiled):
+    """The headless front-end applies the same size cutoff as the GUI."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
     from micro_sam.v2.util import DEFAULT_TILE_SHAPE, DEFAULT_HALO
 
     calls = {}
-    untiled = get_instance_segmentation_generator(decoder=_FakeUNETR(img_size=8), segmentation_mode="ais")
-
-    def track(segmenter):
-        segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(
-            tile_shape=kwargs.get("tile_shape"), halo=kwargs.get("halo"), used=segmenter,
-            image_embeddings=kwargs.get("image_embeddings"),
-        )
-        segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
-        return segmenter
-
-    track(untiled)
-    track(retile_instance_segmentation_generator(untiled, is_tiled=True))
+    segmenter = get_instance_segmentation_generator(decoder=object(), segmentation_mode="ais")
+    segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(kwargs)
+    segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
 
     automatic_instance_segmentation(
-        predictor=types.SimpleNamespace(model=object()), segmenter=untiled,
-        input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+        predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
     )
 
-    assert isinstance(calls["used"], TiledUniSAM2InstanceSegmentation) is expect_tiled
     assert calls["tile_shape"] == (DEFAULT_TILE_SHAPE if expect_tiled else None)
     assert calls["halo"] == (DEFAULT_HALO if expect_tiled else None)
-
-    assert len(precompute_calls) == 1
-    precompute = precompute_calls[0]
-    assert precompute["tile_shape"] == calls["tile_shape"] and precompute["halo"] == calls["halo"]
-    assert (precompute["save_path"] is not None) is expect_tiled  # an untiled image stays in memory
-    assert precompute["lazy_loading"] is expect_tiled
-    assert calls["image_embeddings"]["features"].shape == shape
 
 
 @pytest.mark.parametrize(
@@ -882,31 +814,27 @@ def test_inference_tiles_large_images_by_default(precompute_calls, shape, expect
         # 2- and 4-channel inputs are mapped to RGB, and singleton axes are squeezed out.
         ((700, 2048, 2), None, (700, 2048, 3), (700, 2048), True),
         ((1, 700, 2048), None, (700, 2048), (700, 2048), True),
-        # Plain images are untouched. (Volumes go through the 3d staging path, covered separately.)
+        # Plain images are untouched. (Volumes go through the 3d path, covered separately.)
         ((2048, 2048), 2, (2048, 2048), (2048, 2048), True),
         ((768, 768), 2, (768, 768), (768, 768), False),
     ],
 )
-def test_inference_normalizes_the_channel_axis(
-    precompute_calls, shape, ndim, expect_array, expect_spatial, expect_tiled,
-):
+def test_inference_normalizes_the_channel_axis(shape, ndim, expect_array, expect_spatial, expect_tiled):
     """The headless path reads the same array the GUI does, so tiling sees the real spatial axes."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
     from micro_sam.v2.util import DEFAULT_TILE_SHAPE
 
     calls = {}
-    untiled = get_instance_segmentation_generator(decoder=_FakeUNETR(img_size=8), segmentation_mode="ais")
-    for segmenter in (untiled, retile_instance_segmentation_generator(untiled, is_tiled=True)):
-        segmenter.initialize = lambda raw, _s=segmenter, **kwargs: calls.update(
-            array=raw.shape, ndim=kwargs.get("ndim"), tile_shape=kwargs.get("tile_shape"),
-        )
-        segmenter.generate = lambda mode, **kwargs: np.ones((4, 4), dtype="uint32")
+    segmenter = get_instance_segmentation_generator(decoder=object(), segmentation_mode="ais")
+    segmenter.initialize = lambda raw, **kwargs: calls.update(
+        array=raw.shape, ndim=kwargs.get("ndim"), tile_shape=kwargs.get("tile_shape"),
+    )
+    segmenter.generate = lambda mode, **kwargs: np.ones((4, 4), dtype="uint32")
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the 4-channel mapping warns, which is not what is tested here
         automatic_instance_segmentation(
-            predictor=types.SimpleNamespace(model=object()), segmenter=untiled,
-            input_path=np.zeros(shape, dtype="uint8"), ndim=ndim, verbose=False,
+            predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=ndim, verbose=False,
         )
 
     assert calls["array"] == expect_array
@@ -914,53 +842,77 @@ def test_inference_normalizes_the_channel_axis(
     assert calls["tile_shape"] == (DEFAULT_TILE_SHAPE if expect_tiled else None)
 
 
-def test_headless_and_gui_read_the_same_array():
-    """Both front-ends share one normalizer, so they cannot disagree on the spatial axes."""
-    from micro_sam.util import prepare_annotation_image
-    from micro_sam.sam_annotator.util import prepare_annotation_image as gui_prepare
-
-    assert gui_prepare is prepare_annotation_image
-
-
-def test_inference_does_not_claim_tiling_a_handmade_segmenter_cannot_do(precompute_calls):
-    """A segmenter built by hand cannot be swapped, so auto-tiling backs off instead of being dropped."""
+def test_inference_does_not_claim_tiling_a_handmade_segmenter_cannot_do():
+    """A segmenter without a tiled variant cannot be swapped, so auto-tiling backs off instead of being dropped."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
     calls = {}
     shape = (2048, 2048)
-    segmenter = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cpu")
-    segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(tile_shape=kwargs.get("tile_shape"))
-    segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
+    segmenter = types.SimpleNamespace(
+        _is_decoder_based=True, _has_postprocessing_mode=False,
+        _inference_devices=lambda devices: devices,
+        initialize=lambda raw, ndim, **kwargs: calls.update(tile_shape=kwargs.get("tile_shape")),
+        generate=lambda **kwargs: np.ones(shape, dtype="uint32"),
+    )
 
     with pytest.warns(UserWarning, match="cannot be swapped"):
         automatic_instance_segmentation(
-            predictor=types.SimpleNamespace(model=object()), segmenter=segmenter,
-            input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+            predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
         )
     # It must not be handed a tile shape whose in-plane entries it would ignore.
     assert calls["tile_shape"] is None
 
 
-def test_inference_tiling_can_be_turned_off(precompute_calls):
+def test_inference_tiling_can_be_turned_off():
     """An all-zero tile shape runs a large image in one piece, overriding the size cutoff."""
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
 
     calls = {}
     shape = (2048, 2048)
-    untiled = get_instance_segmentation_generator(decoder=_FakeUNETR(img_size=8), segmentation_mode="ais")
-    for segmenter in (untiled, retile_instance_segmentation_generator(untiled, is_tiled=True)):
-        segmenter.initialize = lambda raw, ndim, _s=segmenter, **kwargs: calls.update(
-            tile_shape=kwargs.get("tile_shape"), used=_s,
-        )
-        segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
+    segmenter = get_instance_segmentation_generator(decoder=object(), segmentation_mode="ais")
+    segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(kwargs)
+    segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
 
     automatic_instance_segmentation(
-        predictor=types.SimpleNamespace(model=object()), segmenter=untiled,
-        input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+        predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
         tile_shape=(0, 0), halo=(0, 0),
     )
-    assert calls["used"] is untiled
     assert calls["tile_shape"] is None
+
+
+def test_inference_forwards_the_mask(tmp_path):
+    import imageio.v3 as imageio
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    calls = {}
+    shape = (64, 64)
+    segmenter = get_instance_segmentation_generator(decoder=object(), segmentation_mode="ais")
+    segmenter.initialize = lambda raw, ndim, **kwargs: calls.update(kwargs)
+    segmenter.generate = lambda mode, **kwargs: np.ones(shape, dtype="uint32")
+    mask = np.zeros((1, *shape), dtype="uint8")
+    mask[0, :10] = 255
+    mask_path = tmp_path / "mask.tif"
+    imageio.imwrite(mask_path, mask)
+
+    automatic_instance_segmentation(
+        predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+        mask_path=mask_path,
+    )
+    assert calls["mask"].dtype == bool
+    np.testing.assert_array_equal(calls["mask"], mask[0] > 0)
+
+    with pytest.raises(ValueError, match="does not match"):
+        automatic_instance_segmentation(
+            predictor=None, segmenter=segmenter, input_path=np.zeros(shape, dtype="uint8"), ndim=2, verbose=False,
+            mask_path=np.ones((32, 32), dtype=bool),
+        )
+
+
+def test_amg_does_not_run_for_an_empty_mask():
+    segmenter = AutomaticMaskGenerationSegmenter.__new__(AutomaticMaskGenerationSegmenter)
+    segmenter._mask_generator = types.SimpleNamespace(predictor=None)
+    segmenter.initialize(np.zeros((16, 16), dtype="uint8"), mask=np.zeros((16, 16), dtype=bool))
+    np.testing.assert_array_equal(segmenter.generate(), 0)
 
 
 def test_factory_invalid_and_missing_args():
@@ -978,246 +930,213 @@ def test_get_decoder_requires_a_source():
         get_decoder("hvit_t")
 
 
-def test_unisam2_string_encoder_defaults_to_cpu(monkeypatch):
-    from micro_sam.v2.models import util as models_util
+def test_automatic_tracking_checks_trackastra_before_segmenting(monkeypatch):
+    from micro_sam.v2 import automatic_segmentation
 
-    requested_devices = []
+    def missing_trackastra():
+        raise RuntimeError("Automatic tracking requires trackastra.")
 
-    def get_sam2_model(**kwargs):
-        requested_devices.append(kwargs["device"])
-        return types.SimpleNamespace(image_encoder=torch.nn.Linear(1, 1))
-
-    monkeypatch.setattr(models_util, "get_sam2_model", get_sam2_model)
-
-    model = models_util.UniSAM2(encoder="hvit_t", initial_features=4)
-
-    assert requested_devices == [torch.device("cpu")]
-    assert {parameter.device.type for parameter in model.parameters()} == {"cpu"}
-
-
-def test_unisam2_uses_one_device(monkeypatch):
-    from micro_sam.v2.models import util as models_util
-
-    def get_sam2_model(**kwargs):
-        return types.SimpleNamespace(image_encoder=torch.nn.Linear(1, 1, device=kwargs["device"]))
-
-    monkeypatch.setattr(models_util, "get_device", lambda device: device)
-    monkeypatch.setattr(models_util, "get_sam2_model", get_sam2_model)
-
-    model = models_util.UniSAM2(encoder="hvit_t", initial_features=4, device="meta")
-
-    assert {parameter.device.type for parameter in model.parameters()} == {"meta"}
-
-
-def test_get_decoder_preserves_the_peft_encoder_architecture(tmp_path, monkeypatch):
-    from micro_sam.v2 import util as v2_util
-    from micro_sam.v2.models import peft_sam2
-    from micro_sam.v2.models import util as models_util
-
-    class FakeUniSAM2:
-        def __init__(self, encoder, output_channels, initial_features=64, device=None):
-            self.encoder = encoder
-
-        def load_state_dict(self, state):
-            self.state = state
-
-        def eval(self):
-            return self
-
-    built_encoder = object()
-    requested_model_types = []
-
-    def get_sam2_model(model_type, **kwargs):
-        requested_model_types.append(model_type)
-        return types.SimpleNamespace(image_encoder=built_encoder)
-
-    monkeypatch.setattr(v2_util, "get_sam2_model", get_sam2_model)
-    monkeypatch.setattr(models_util, "UniSAM2", FakeUniSAM2)
-    monkeypatch.setattr(peft_sam2, "PEFT_Sam2", lambda model, **kwargs: types.SimpleNamespace(sam=model))
-
-    checkpoint = tmp_path / "decoder.pt"
-    model_state = {"out_conv.weight": torch.zeros(5, 64, 1, 1, 1)}
-    torch.save(
-        {"model_state": model_state, "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery"}}, checkpoint
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation._require_trackastra", missing_trackastra)
+    monkeypatch.setattr(
+        automatic_segmentation, "automatic_instance_segmentation",
+        lambda **kwargs: pytest.fail("The frames were segmented."),
     )
 
-    decoder = get_decoder("hvit_l", checkpoint=checkpoint, encoder=object())
+    with pytest.raises(RuntimeError, match="requires trackastra"):
+        automatic_segmentation.automatic_tracking(
+            predictor=None, segmenter=None, input_path=np.zeros((2, 8, 8), dtype="float32"), verbose=False,
+        )
 
-    assert requested_model_types == ["hvit_l"]
-    assert decoder.encoder is built_encoder
+
+@pytest.fixture
+def failed_trackastra_import(monkeypatch):
+    """The state of the module after its import of trackastra failed. The fixture restores the state after the test."""
+    import micro_sam.v1.multi_dimensional_segmentation as mds
+
+    for name in ("Trackastra", "graph_to_ctc", "graph_to_napari_tracks"):
+        monkeypatch.setattr(mds, name, None)
+    monkeypatch.setattr(mds, "TRACKASTRA_IMPORT_ERROR", ModuleNotFoundError("No module named 'trackastra'"))
+    return mds
 
 
-def test_get_unisam2_model_converts_automatic_qlora_state(tmp_path, monkeypatch):
-    from micro_sam.v2 import util as v2_util
-    from micro_sam.v2.models import peft_sam2
-    from micro_sam.v2.models import util as models_util
-    from micro_sam.v2.instance_segmentation import get_unisam2_model
+def test_require_trackastra_retries_a_failed_import(failed_trackastra_import, monkeypatch):
+    # For example, the user installed trackastra while napari was open.
+    import sys
+    import types
 
-    class FakeUniSAM2(torch.nn.Module):
-        def __init__(self, encoder, output_channels, initial_features=64, device=None):
-            super().__init__()
-            self.encoder = torch.nn.Module()
-            self.encoder.inner = torch.nn.Module()
-            self.encoder.inner.frozen_weight = torch.nn.Parameter(torch.tensor([1.0, 2.0]), requires_grad=False)
-            self.encoder.inner.adapter_weight = torch.nn.Parameter(torch.tensor([0.0]))
-            self.decoder_weight = torch.nn.Parameter(torch.tensor([0.0]))
-            self.out_conv = torch.nn.Conv3d(initial_features, output_channels, 1)
+    mds = failed_trackastra_import
+    model, tracking = types.ModuleType("trackastra.model"), types.ModuleType("trackastra.tracking")
+    model.Trackastra = object()
+    tracking.graph_to_ctc = tracking.graph_to_napari_tracks = lambda *args: None
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", model)
+    monkeypatch.setitem(sys.modules, "trackastra.tracking", tracking)
 
-    monkeypatch.setattr(v2_util, "get_sam2_model", lambda **kwargs: types.SimpleNamespace(image_encoder=object()))
-    monkeypatch.setattr(models_util, "UniSAM2", FakeUniSAM2)
-    monkeypatch.setattr(peft_sam2, "PEFT_Sam2", lambda model, **kwargs: types.SimpleNamespace(sam=model))
+    mds._require_trackastra()
+    assert mds.Trackastra is model.Trackastra
+    assert mds.TRACKASTRA_IMPORT_ERROR is None
 
-    checkpoint = tmp_path / "automatic-qlora.pt"
-    torch.save(
-        {
-            "model_state": {
-                "encoder.inner.frozen_weight": torch.tensor([9], dtype=torch.uint8),
-                "encoder.inner.frozen_weight.quant_state.bitsandbytes__nf4": torch.tensor([8]),
-                "encoder.inner.adapter_weight": torch.tensor([3.0]),
-                "decoder_weight": torch.tensor([4.0]),
-                "out_conv.weight": torch.zeros(5, 64, 1, 1, 1),
-                "out_conv.bias": torch.zeros(5),
-            },
-            "peft_kwargs": {"rank": 2, "peft_module": "LoRASurgery", "quantize": True},
-        },
-        checkpoint,
+
+def test_require_trackastra_reports_a_missing_package(failed_trackastra_import, monkeypatch):
+    import sys
+
+    for name in ("trackastra", "trackastra.model", "trackastra.tracking"):
+        monkeypatch.setitem(sys.modules, name, None)
+    with pytest.raises(RuntimeError, match="pip install trackastra"):
+        failed_trackastra_import._require_trackastra()
+
+
+def test_require_trackastra_reports_a_broken_dependency(failed_trackastra_import, monkeypatch):
+    import sys
+    import types
+
+    def raise_numpy_error(name):
+        raise RuntimeError("Numpy is not available")
+
+    broken = types.ModuleType("trackastra.model")
+    broken.__getattr__ = raise_numpy_error
+    monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
+    monkeypatch.setitem(sys.modules, "trackastra.model", broken)
+    monkeypatch.setattr("micro_sam.v1.multi_dimensional_segmentation.find_spec", lambda name: object())
+    with pytest.raises(RuntimeError, match="fails to import: Numpy is not available"):
+        failed_trackastra_import._require_trackastra()
+
+
+@pytest.mark.parametrize("extension", [".tif", ".ome.zarr"])
+def test_automatic_instance_segmentation_skips_existing_output(tmp_path, extension):
+    from micro_sam._io import write_segmentation
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    image = np.zeros((16, 16), dtype="uint8")
+    stored = np.arange(256, dtype="uint32").reshape(16, 16)
+    output_path = str(tmp_path / f"out{extension}")
+    write_segmentation(output_path, stored, label_name="cells")
+
+    # Without the model, the function can only return the stored result.
+    result = automatic_instance_segmentation(
+        predictor=None, segmenter=None, input_path=image, output_path=output_path, label_name="cells",
+    )
+    np.testing.assert_array_equal(result, stored)
+
+
+def test_automatic_instance_segmentation_with_selections(tmp_path):
+    from micro_sam._test_util import write_ome_zarr
+    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation
+
+    path, mask_path = str(tmp_path / "image.ome.zarr"), str(tmp_path / "mask.ome.zarr")
+    raw = np.random.default_rng(0).integers(0, 255, size=(3, 2, 32, 32)).astype("uint8")
+    write_ome_zarr(path, raw, n_scales=2, axes="tcyx")
+    mask = np.zeros((3, 32, 32), dtype="uint8")
+    mask[:, 8:] = 1
+    write_ome_zarr(mask_path, mask, axes="tyx")
+
+    # A segmenter without a model: it gives two objects for the image that it gets.
+    seen = {}
+
+    def initialize(image, verbose=False, mask=None):
+        seen.update(image=image, mask=mask)
+
+    def generate():
+        segmentation = np.zeros(seen["image"].shape, dtype="uint32")
+        segmentation[:4], segmentation[4:8] = 1, 2
+        return segmentation
+
+    segmenter = types.SimpleNamespace(initialize=initialize, generate=generate)
+    kwargs = dict(
+        predictor=None, segmenter=segmenter, input_path=path, output_path=path, label_name="cells",
+        mask_path=mask_path, verbose=False,
     )
 
-    model = get_unisam2_model(checkpoint, encoder="hvit_t")
+    # The image and the mask are loaded with the selection. The mask has no channel axis.
+    first = automatic_instance_segmentation(selection={"t": 0, "c": 1, "y": slice(8, 24)}, **kwargs)
+    np.testing.assert_array_equal(seen["image"], raw[0, 1, 8:24])
+    assert seen["mask"].shape == (16, 32) and seen["mask"].all()
+    assert set(np.unique(first)) == {0, 1, 2}
 
-    assert torch.equal(model.encoder.inner.frozen_weight, torch.tensor([1.0, 2.0]))
-    assert torch.equal(model.encoder.inner.adapter_weight, torch.tensor([3.0]))
-    assert torch.equal(model.decoder_weight, torch.tensor([4.0]))
+    # The result of the next time point is added to the label image, with unique ids.
+    second = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert set(np.unique(second)) == {0, 3, 4}
+    labels = zarr.open_group(path, mode="r")["labels/cells"]
+    assert labels["s0"].shape == (3, 32, 32) and labels["s1"].shape == (3, 16, 16)
+    np.testing.assert_array_equal(labels["s0"][0, 8:24], first)
+    np.testing.assert_array_equal(labels["s0"][1, 8:24], second)
+    assert not labels["s0"][2].any() and not labels["s0"][:, :8].any()
+    steps = labels.attrs["provenance:steps"]
+    assert [step["inputs"][0]["micro_sam:selection"]["t"] for step in steps] == [0, 1]
 
+    # A stored part is loaded and not computed again.
+    seen.clear()
+    stored = automatic_instance_segmentation(selection={"t": 1, "c": 1, "y": slice(8, 24)}, **kwargs)
+    assert not seen
+    np.testing.assert_array_equal(stored, second)
 
-def test_train_automatic_multi_gpu_preserves_peft_positional_slot():
-    from micro_sam.v2.training.training import train_automatic_multi_gpu
-
-    parameters = list(inspect.signature(train_automatic_multi_gpu).parameters)
-
-    assert parameters[17:19] == ["peft_kwargs", "initial_features"]
-
-
-class _AttrArray(np.ndarray):
-    """A numpy array carrying a zarr-like `.attrs` dict, to mimic a per-tile embedding dataset."""
-
-    def __new__(cls, data, attrs):
-        obj = np.asarray(data).view(cls)
-        obj.attrs = attrs
-        return obj
-
-
-class _FakeFeatsGroup:
-    """Mimic a zarr features group: per-tile datasets keyed by str(tile_id), plus tiling attrs."""
-
-    def __init__(self, tiles, attrs):
-        self._tiles = tiles
-        self.attrs = attrs
-
-    def __getitem__(self, key):
-        return self._tiles[key]
+    with pytest.raises(ValueError, match="3 time points"):
+        automatic_instance_segmentation(**{**kwargs, "output_path": None})
 
 
-def test_tiled_decoder_2d_stitches_all_tiles():
-    # A (8, 8) image tiled into four (4, 4) tiles (no halo): the tiled AIS decoder must decode each
-    # tile through the class (_run_decoder_2d) and stitch them into a (5, 8, 8) prediction.
-    c, h, w = 2, 2, 2
-    tile_shape, shape = (4, 4), (8, 8)
-    tiles = {
-        str(tid): _AttrArray(np.zeros((1, c, h, w), dtype="float32"), {"original_size": tile_shape})
-        for tid in range(4)
-    }
-    feats_group = _FakeFeatsGroup(tiles, {"shape": shape, "tile_shape": tile_shape, "halo": (0, 0)})
+def _provenance_segmenter(engine, **config):
+    model = types.SimpleNamespace(
+        model_type="hvit_t_cells", _weights_reference={"uri": "https://a.org/model", "name": "model"}
+    )
+    decoder = None if engine == "amg" else types.SimpleNamespace(
+        _weights_reference={"uri": "https://a.org/decoder", "name": "decoder"}
+    )
 
-    model = _FakeUNETR(img_size=8)
-    segmenter = TiledUniSAM2InstanceSegmentation(model, device="cpu")
-    out = segmenter._run_decoder_tiled_2d({"features": feats_group})
-    assert out.shape == (5, *shape)
-    assert len(model.call_z) == 4  # one decoder pass per tile
+    def generate(mode="sparse", min_object_size=0, pbar_init=None, **kwargs):
+        pass
 
-
-@pytest.mark.parametrize("devices,expected", [(None, "cuda:1"), ("cpu", "cpu")])
-def test_configured_device_is_used_when_no_devices_are_given(devices, expected, monkeypatch):
-    # Regression: the batched decoder paths only forwarded 'devices', so the device the segmenter was
-    # constructed with was silently replaced by the model's device (or by all visible GPUs).
-    import micro_sam.v2.batched_inference as batched_inference
-
-    forwarded = {}
-
-    def fake_decode(model, image_embeddings, **kwargs):
-        forwarded["devices"] = kwargs["devices"]
-        return np.zeros((5, 1, 8, 8), dtype="float32")
-
-    monkeypatch.setattr(batched_inference, "_decode_volume_embeddings", fake_decode)
-    segmenter = UniSAM2InstanceSegmentation(_FakeUNETR(img_size=8), device="cuda:1")
-    segmenter._run_decoder_3d({"features": np.zeros((1, 2, 4, 4), dtype="float32")}, devices=devices)
-    assert forwarded["devices"] == expected
+    segmenter = types.SimpleNamespace(
+        generate=generate,
+        _generator_config=dict(model=model, decoder=decoder, segmentation_mode=engine, is_tiled=False, **config),
+    )
+    return model, segmenter
 
 
-class _RecordingOutput:
-    """Stands in for the decoder output tensor and records the conversions applied to it."""
+def test_provenance_step(tmp_path):
+    from micro_sam._test_util import write_ome_zarr
+    from micro_sam.v2.automatic_segmentation import _provenance_step
 
-    def __init__(self, array, calls):
-        self._array = array
-        self._calls = calls
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, np.zeros((4, 4), dtype="uint8"))
+    model, segmenter = _provenance_segmenter("ais")
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=2, tile_shape=(64, 64), halo=(8, 8), mode="sparse",
+        norm_bounds=None, generate_kwargs={"min_object_size": 5}, started=None,
+    )
+    assert step["software"]["entry_point"].startswith("micro_sam.v2.automatic_segmentation")
+    assert [reference["name"] for reference in step["inputs"]] == ["image", "model", "decoder"]
+    assert step["inputs"][0]["path"] == "."
+    parameters = step["parameters"]
+    assert parameters["model_type"] == "hvit_t_cells" and parameters["segmentation_mode"] == "ais"
+    assert parameters["mode"] == "sparse" and parameters["tile_shape"] == [64, 64]
+    # The defaults of the model, updated with the parameters of the call.
+    defaults = default_postprocessing("hvit_t_cells", "sparse")
+    assert set(defaults) <= set(parameters["generate"])
+    assert parameters["generate"]["min_object_size"] == 5
+    assert "pbar_init" not in parameters["generate"] and "mode" not in parameters["generate"]
 
-    def detach(self):
-        self._calls.append("detach")
-        return self
+    # A joint checkpoint is recorded once, and an array input is not recorded.
+    segmenter._generator_config["decoder"]._weights_reference = {**model._weights_reference, "name": "decoder"}
+    step = _provenance_step(
+        model, segmenter, np.zeros((4, 4)), None, path, ndim=2, tile_shape=None, halo=None, mode="dense",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    assert [reference["name"] for reference in step["inputs"]] == ["model"]
 
-    def cpu(self):
-        self._calls.append("cpu")
-        return self
+    model, segmenter = _provenance_segmenter("amg", points_per_side=8)
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=3, tile_shape=None, halo=None, mode="sparse",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    parameters = step["parameters"]
+    assert "mode" not in parameters and parameters["segmenter"] == {"points_per_side": 8}
+    assert parameters["generate"] == {"min_object_size": 0} and parameters["norm_bounds"] == "default"
 
-    def float(self):
-        self._calls.append("float")
-        return self
-
-    def numpy(self):
-        return self._array
-
-
-class _RecordingModel:
-    def __init__(self, output):
-        self.encoder = types.SimpleNamespace(img_size=8)
-        self._output = output
-
-    def __call__(self, x):
-        return self._output
-
-
-def test_decoder_output_is_moved_to_cpu_before_the_float_cast():
-    # Casting on the device would hold an fp32 copy of the whole output next to the fp16 one,
-    # cancelling out the memory that fp16 inference saves.
-    calls = []
-    array = np.zeros((1, 5, 1, 8, 8), dtype="float32")
-    model = _RecordingModel(_RecordingOutput(array, calls))
-
-    out = _decode_3d_feature_batch(model, torch.zeros((1, 1, 2, 4, 4)), (8, 8), "cpu")
-
-    assert out is array
-    assert calls == ["detach", "cpu", "float"]
-
-
-def test_decoder_width_mismatch_names_torch_em():
-    """An outdated torch-em builds a fixed-width decoder; say so instead of dumping size mismatches."""
-    from micro_sam.v2.instance_segmentation import CONFIGURABLE_DECODER_WIDTH_VERSION, _check_decoder_width
-
-    # Only 'out_conv.weight.shape[1]' is read, so a bare namespace stands in for the built model.
-    model = types.SimpleNamespace(out_conv=types.SimpleNamespace(weight=torch.zeros(5, 64, 1, 1, 1)))
-
-    _check_decoder_width(model, 64)  # Matching width: no error.
-
-    with pytest.raises(RuntimeError) as excinfo:
-        _check_decoder_width(model, 32)
-    message = str(excinfo.value)
-    assert "torch-em" in message
-    assert CONFIGURABLE_DECODER_WIDTH_VERSION in message
-    assert "64" in message and "32" in message
-
-
-def test_decoder_width_check_skips_models_without_out_conv():
-    """The check is a diagnostic, so a module that has no 'out_conv' passes through it untouched."""
-    from micro_sam.v2.instance_segmentation import _check_decoder_width
-
-    _check_decoder_width(types.SimpleNamespace(), 32)
+    # A model without a model type has no default parameters.
+    model, segmenter = _provenance_segmenter("ais")
+    model.model_type = None
+    step = _provenance_step(
+        model, segmenter, path, None, path, ndim=2, tile_shape=None, halo=None, mode="sparse",
+        norm_bounds=None, generate_kwargs={}, started=None,
+    )
+    assert step["parameters"]["model_type"] is None and step["parameters"]["generate"] == {"min_object_size": 0}
