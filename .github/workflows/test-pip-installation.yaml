@@ -115,6 +115,15 @@ jobs:
           key: models-pip-${{ runner.os }}-${{ hashFiles('micro_sam/v1/util.py', 'micro_sam/v2/util.py', 'micro_sam/sample_data.py') }}
           restore-keys: models-pip-${{ runner.os }}-
 
+      # The schema has its own cache entry, because an existing model cache entry is not updated.
+      # The test verifies the checksum of the schema, so a restored older entry is safe.
+      - name: Cache the provenance schema
+        uses: actions/cache@v6
+        with:
+          path: .micro_sam_cache/schemas
+          key: schemas-${{ runner.os }}-${{ hashFiles('micro_sam/_provenance.py') }}
+          restore-keys: schemas-${{ runner.os }}-
+
       # The non-gui tests run in two parts: the SAM1 tests (marked with 'pytest.mark.v1') and the
       # SAM2 and annotator tests. The v2 part also runs when the v1 part fails.
       - name: Run v1 non-gui tests

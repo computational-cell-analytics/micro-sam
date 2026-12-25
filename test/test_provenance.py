@@ -9,6 +9,7 @@ import pytest
 from micro_sam._provenance import (
     CONVENTION, IMAGE, image_reference, local_reference, make_step, registry_reference, timestamp,
 )
+from micro_sam.util import get_cache_directory
 
 # The sha256 checksum of the schema at CONVENTION["schema_url"]. Update it together with the convention version.
 SCHEMA_HASH = "1d240d05cb5bf090a8a2aa57725d03d03fa8f8f3e0c8a7c40dc8c1bb6063a2c8"
@@ -67,7 +68,9 @@ def test_image_reference(tmp_path):
 
 def test_step_matches_the_schema(tmp_path):
     jsonschema = pytest.importorskip("jsonschema")
-    with open(pooch.retrieve(CONVENTION["schema_url"], known_hash=SCHEMA_HASH)) as f:
+    # The CI caches this folder, so that the test does not depend on the availability of GitHub.
+    schema_folder = get_cache_directory() / "schemas"
+    with open(pooch.retrieve(CONVENTION["schema_url"], known_hash=SCHEMA_HASH, path=schema_folder)) as f:
         schema = json.load(f)
 
     from micro_sam._test_util import write_ome_zarr
