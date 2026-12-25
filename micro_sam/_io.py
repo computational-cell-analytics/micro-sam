@@ -654,6 +654,10 @@ def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...
         with tifffile.TiffFile(path) as f:
             series, level = _get_wsi_level(f, path, key)
             return tuple(series.levels[level].shape)
+    if key is None and str(path).lower().endswith((".tif", ".tiff")):
+        # For a stack, 'improps' only gives the shape of the first page.
+        with tifffile.TiffFile(path) as f:
+            return tuple(f.series[0].shape)
     if key is None:
         return tuple(imageio.improps(path).shape)
     with open_file(path, mode="r") as f:

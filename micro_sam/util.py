@@ -6,6 +6,7 @@ from . import _triton_guard  # noqa
 
 import os
 import json
+import math
 import uuid
 import types
 import atexit
@@ -16,8 +17,9 @@ import warnings
 from pathlib import Path
 from numbers import Integral
 from abc import ABC, abstractmethod
+from itertools import accumulate
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import z5py
 import zarr
@@ -65,6 +67,9 @@ DEFAULT_SAM1_MODEL = "vit_b_lm"
 # The valid model types. Each type corresponds to the architecture of the
 # vision transformer used within SAM.
 SAM1_MODEL_TYPES = ("vit_l", "vit_b", "vit_h", "vit_t")
+
+# The CPU is fast enough for this number of tiles, see `get_cpu_warning`.
+CPU_TILE_BUDGET = 16
 
 
 ImageEmbeddings = Dict[str, Any]
@@ -232,25 +237,56 @@ def get_gpu_setup_warning() -> Optional[str]:
     )
 
 
+def count_tiles(shape: Tuple[int, ...], tile_shape: Optional[Tuple[int, ...]] = None) -> int:
+    """Count the tiles of an image over all its slices or frames.
+
+    Args:
+        shape: The image shape. The function reads a trailing axis of size 2, 3 or 4 as channels.
+        tile_shape: The tile shape. By default, only large images have tiles, see `v2.util.resolve_default_tiling`.
+            Pass all zeros if the image is not tiled.
+
+    Returns:
+        The number of tiles. A slice or frame without tiling counts as one tile.
+    """
+    from .v2.util import resolve_default_tiling
+
+    shape = [size for size in shape if size > 1]
+    if len(shape) > 2 and shape[-1] in (2, 3, 4):
+        shape = shape[:-1]
+    n_slices = math.prod(shape[:-2])
+    tile_shape, _ = resolve_default_tiling(shape, tile_shape, None)
+    if tile_shape is None:
+        return n_slices
+    return n_slices * math.prod(math.ceil(size / tile) for size, tile in zip(shape[-2:], tile_shape[-2:]))
+
+
 def get_cpu_warning(
-    device: Optional[Union[str, torch.device]] = None, model_type: Optional[str] = None
+    device: Optional[Union[str, torch.device]] = None,
+    shapes: Optional[Iterable[Tuple[int, ...]]] = None,
+    tile_shape: Optional[Tuple[int, ...]] = None,
 ) -> Optional[str]:
     """Get a warning for users who run micro_sam on the CPU.
 
     Args:
         device: The device that runs the model. By default, the function uses the best available device.
-        model_type: The name of the model. For a large SAM2 model, the warning names the faster small model.
+        shapes: The shapes of the images to process. With them, the function only warns if the images have
+            more than `CPU_TILE_BUDGET` tiles in total, or if PyTorch cannot use the GPU of the computer.
+        tile_shape: The tile shape, see `count_tiles`.
 
     Returns:
-        The warning, or None if the device is not a CPU.
+        The warning, or None if no warning is needed.
     """
     if device_type(get_device(device)) != "cpu":
         return None
-    warning = get_gpu_setup_warning() or "micro_sam runs on the CPU, which can be slow. Use a GPU if you have one."
-    if model_type is not None and model_type.startswith("hvit_l"):
-        small_model = model_type.replace("hvit_l", "hvit_s", 1)
-        warning += f" The model '{small_model}' is about 5 times faster on a CPU."
-    return warning
+    warning = get_gpu_setup_warning()
+    if warning is not None:
+        return warning
+    if shapes is not None:
+        # The sum stops at the budget, so that not every file of a large folder is opened.
+        n_tiles = accumulate(count_tiles(shape, tile_shape) for shape in shapes)
+        if not any(n > CPU_TILE_BUDGET for n in n_tiles):
+            return None
+    return "micro_sam runs on the CPU, which can be slow. Use a GPU if you have one."
 
 
 def device_type(device: Union[str, torch.device]) -> str:

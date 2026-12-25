@@ -21,7 +21,7 @@ def reset_annotator_state():
 def no_cpu_popup(monkeypatch):
     """Turn off the CPU popup, because it blocks a test until the user closes it."""
     from micro_sam.sam_annotator import _widgets
-    monkeypatch.setattr(_widgets.EmbeddingWidget, "_maybe_warn_cpu", lambda self: None)
+    monkeypatch.setattr(_widgets.EmbeddingWidget, "_maybe_warn_cpu", lambda self, *args: None)
 
 
 @pytest.fixture

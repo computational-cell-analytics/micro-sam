@@ -180,22 +180,38 @@ def test_inference_tiling_options_accept_3d_shapes():
 
 
 @pytest.mark.parametrize(
-    "command, module, function",
+    "command, module, function, always",
     [
-        (["precompute-embeddings", "-e", "out.zarr"], "micro_sam.precompute_state", "precompute_state"),
-        (["annotator", "segmentation", "-d", "cpu"], "micro_sam.sam_annotator.annotator", "annotator"),
-        (["v1", "automatic_segmentation", "-o", "out.tif", "-d", "cpu"], "micro_sam.v1.automatic_segmentation", "main"),
+        (
+            ["precompute-embeddings", "-e", "out.zarr", "--devices", "cpu"],
+            "micro_sam.precompute_state", "precompute_state", False
+        ),
+        (["annotator", "segmentation", "-d", "cpu"], "micro_sam.sam_annotator.annotator", "annotator", False),
+        (
+            ["v1", "automatic_segmentation", "-o", "out.tif", "-d", "cpu"],
+            "micro_sam.v1.automatic_segmentation", "main", True
+        ),
     ],
 )
-@pytest.mark.parametrize("cpu_warning", ["runs on the CPU", None])
-def test_commands_warn_on_cpu(monkeypatch, tmp_path, command, module, function, cpu_warning):
+@pytest.mark.parametrize("n_slices", [16, 17])
+def test_commands_warn_on_cpu(monkeypatch, tmp_path, command, module, function, always, n_slices):
     image_path = str(tmp_path / "image.tif")
-    imageio.imwrite(image_path, np.zeros((8, 8), dtype="uint8"))
+    imageio.imwrite(image_path, np.zeros((n_slices, 8, 8), dtype="uint8"))
     monkeypatch.setattr(importlib.import_module(module), function, lambda *args, **kwargs: None)
-    monkeypatch.setattr(util, "get_cpu_warning", lambda device, model_type: cpu_warning)
+    monkeypatch.setattr(util, "get_gpu_setup_warning", lambda: None)
     result = CliRunner().invoke(cli, [*command, "-i", image_path])
     assert result.exit_code == 0, result.output
-    assert ("Warning: runs on the CPU" in result.output) == (cpu_warning is not None)
+    assert ("runs on the CPU" in result.output) == (always or n_slices > 16)
+
+
+def test_input_shapes(tmp_path):
+    from micro_sam._cli import _input_shapes
+    from micro_sam._test_util import write_ome_zarr
+
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, np.zeros((5, 2, 20, 16, 16), dtype="uint8"), axes="tczyx")
+    assert list(_input_shapes([path], None)) == [(5, 20, 16, 16)]
+    assert list(_input_shapes([path], None, {"t": 0, "z": slice(2, 6)})) == [(1, 4, 16, 16)]
 
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):

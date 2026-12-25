@@ -50,6 +50,10 @@ def test_image_files_and_folders(tmp_path, raw):
     np.testing.assert_array_equal(load_image_data(path), _data(0))
     assert get_image_shape(path) == SHAPE
 
+    volume_path = str(tmp_path / "volume.tif")
+    imageio.imwrite(volume_path, _data(0, (5,) + SHAPE))
+    assert get_image_shape(volume_path) == load_image_data(volume_path).shape == (5,) + SHAPE
+
     stack = load_image_data(str(folder), key="*.tif")
     assert stack.shape == (3,) + SHAPE
     assert get_image_shape(str(folder), key="*.tif") == (3,) + SHAPE

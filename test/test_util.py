@@ -1191,28 +1191,50 @@ def test_get_gpu_setup_warning(monkeypatch, cuda_available, has_gpu, cuda_versio
 
 
 @pytest.mark.parametrize(
-    "default_device, device, gpu_warning, model_type, expected",
+    "shape, tile_shape, expected",
     [
-        ("cuda", None, None, "hvit_l_cells", None),
-        ("mps", None, None, "hvit_l_cells", None),
-        ("cpu", None, None, "hvit_s_cells", ["runs on the CPU"]),
-        ("cpu", None, None, "hvit_l_cells", ["runs on the CPU", "'hvit_s_cells'"]),
-        ("cpu", None, "GPU not usable", "hvit_l", ["GPU not usable", "'hvit_s'"]),
-        ("cuda", "cpu", None, None, ["runs on the CPU"]),  # The user selects the CPU.
+        ((512, 512), None, 1),
+        ((2048, 2048), None, 16),
+        ((2048, 2049, 3), None, 20),
+        ((1, 1, 1, 2048, 2048), None, 16),
+        ((2048, 2048), (0, 0), 1),
+        ((2048, 2048), (1024, 1024), 4),
+        ((10, 512, 512), None, 10),
+        ((10, 1024, 1024), None, 40),
+        ((10, 1024, 1024), (4, 512, 512), 40),
+        ((5, 10, 1024, 1024), None, 50),  # A 3d timeseries has no tiles.
     ],
 )
-def test_get_cpu_warning(monkeypatch, default_device, device, gpu_warning, model_type, expected):
+def test_count_tiles(shape, tile_shape, expected):
+    from micro_sam.util import count_tiles
+
+    assert count_tiles(shape, tile_shape) == expected
+
+
+@pytest.mark.parametrize(
+    "default_device, device, gpu_warning, shapes, expected",
+    [
+        ("cuda", None, None, None, None),
+        ("mps", None, None, [(17, 512, 512)], None),
+        ("cpu", None, None, None, "runs on the CPU"),
+        ("cpu", None, None, [(16, 512, 512)], None),
+        ("cpu", None, None, [(17, 512, 512)], "runs on the CPU"),
+        ("cpu", None, None, [(512, 512)] * 17, "runs on the CPU"),
+        ("cpu", None, "GPU not usable", [(512, 512)], "GPU not usable"),
+        ("cuda", "cpu", None, None, "runs on the CPU"),  # The user selects the CPU.
+    ],
+)
+def test_get_cpu_warning(monkeypatch, default_device, device, gpu_warning, shapes, expected):
     from micro_sam import util
 
     monkeypatch.setattr(util, "_get_default_device", lambda: default_device)
     monkeypatch.setattr(util, "_configure_mps_memory", lambda device: None)
     monkeypatch.setattr(util, "get_gpu_setup_warning", lambda: gpu_warning)
-    warning = util.get_cpu_warning(device, model_type)
+    warning = util.get_cpu_warning(device, shapes)
     if expected is None:
         assert warning is None
     else:
-        assert all(text in warning for text in expected)
-        assert ("hvit_s" in warning) == (model_type is not None and model_type.startswith("hvit_l"))
+        assert expected in warning
 
 
 def test_mask_helpers():

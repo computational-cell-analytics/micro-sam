@@ -669,8 +669,6 @@ class BatchAnnotator(widgets._WidgetBase):
         if not skip_validate and self._validate_inputs():
             return
 
-        ew._maybe_warn_cpu()
-
         # The progress bars process the Qt events, so a second click could start a nested batch.
         self.run_button.setEnabled(False)
         launched = False
@@ -712,9 +710,12 @@ class BatchAnnotator(widgets._WidgetBase):
         layers = self._get_selected_layers() if self._use_layers() else []
         if layers:
             images = [BatchLayer.from_layer(layer) for layer in layers]
+            shapes = (image.data.shape for image in images)
         else:
             images = self._image_files()
             common["key"] = self.key or None
+            shapes = (get_image_shape(image, key=common["key"]) for image in images)
+        ew._maybe_warn_cpu(shapes, tile_shape)
 
         if self.task == "Segmentation" and layers:
             launched_viewer = batch_annotator(

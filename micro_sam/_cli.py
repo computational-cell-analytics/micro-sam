@@ -89,12 +89,23 @@ def _require_napari():
         )
 
 
-def _warn_on_cpu(device, model_type=None, checkpoint_path=None):
-    """Print a warning if the command runs on the CPU."""
+def _input_shapes(input_paths, key, selection=None):
+    """Yield the shape of each input. This does not load the data."""
+    from ._io import get_image_shape, resolve_selection
+
+    for path in input_paths:
+        resolved = resolve_selection(path, key, selection)
+        if resolved is None:
+            yield get_image_shape(path, key=key)
+        else:
+            yield tuple(stop - start for start, stop in resolved.region(resolved.label_axes).values())
+
+
+def _warn_on_cpu(device, shapes=None, tile_shape=None):
+    """Print a warning if the command runs on the CPU, see `micro_sam.util.get_cpu_warning`."""
     from .util import get_cpu_warning
 
-    # A custom checkpoint has no smaller version.
-    warning = get_cpu_warning(device, None if checkpoint_path else model_type)
+    warning = get_cpu_warning(device, shapes, tile_shape)
     if warning is not None:
         click.secho(f"Warning: {warning}", fg="yellow", err=True)
 
@@ -326,7 +337,7 @@ def annotator_segmentation(
     from .v2.util import DEFAULT_MODEL
 
     model_type = model_type or DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, _input_shapes([input_], key), tile_shape)
     image = load_image_data(input_, key=key)
     segmentation = None if segmentation_result is None else load_image_data(
         segmentation_result, key=segmentation_key, is_segmentation=True
@@ -365,7 +376,7 @@ def annotator_tracking(
     from .v2.util import DEFAULT_MODEL
 
     model_type = model_type or DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, _input_shapes([input_], key), tile_shape)
     lazy_loading = key is not None and input_.rstrip("/").lower().endswith((".zarr", ".n5"))
     image = load_image_data(input_, key=key, lazy_loading=lazy_loading)
     run_annotator_tracking(
@@ -401,7 +412,7 @@ def annotator_pixel_classification(
     from .v2.util import DEFAULT_MODEL
 
     model_type = model_type or DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, _input_shapes([input_], key), tile_shape)
     image = load_image_data(input_, key=key)
     pixel_classifier(
         image,
@@ -444,7 +455,7 @@ def annotator_object_classification(
     from .sam_annotator.object_classifier import object_classifier
 
     model_type = model_type or DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, _input_shapes([input_], key), tile_shape)
     image = load_image_data(input_, key=key)
     if segmentation_result is None:
         # The classifier prepares the image in the same way, so the empty segmentation matches it.
@@ -546,7 +557,8 @@ def annotator_batch(
     from .v2.util import DEFAULT_MODEL
 
     model_type = model_type or DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    images = get_input_paths(input_folder, pattern)
+    _warn_on_cpu(device, _input_shapes(images, key), tile_shape)
 
     if task == "segmentation":
         from .sam_annotator.batch_annotator import image_folder_annotator
@@ -562,7 +574,6 @@ def annotator_batch(
         )
         return
 
-    images = get_input_paths(input_folder, pattern)
     if len(images) == 0:
         raise click.UsageError(f"No images matched the pattern '{pattern}' in '{input_folder}'.")
 
@@ -892,7 +903,8 @@ def inference_segmentation(
             )
 
     if outputs:
-        _warn_on_cpu(device or (devices[0] if devices else None), model_type, checkpoint_path)
+        shapes = _input_shapes([input_paths[i] for i, _, _ in outputs], key, selection)
+        _warn_on_cpu(device or (devices[0] if devices else None), shapes, tile_shape)
     predictor, segmenter, segmenter_ndim = None, None, None
     for i, output_fpath, name in tqdm(outputs, desc="Run automatic segmentation"):
         path = input_paths[i]
@@ -1018,7 +1030,7 @@ def inference_tracking(
         except ValueError as e:
             raise click.UsageError(str(e))
 
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, _input_shapes([input_path], key, selection), tile_shape)
     try:
         predictor, segmenter = get_predictor_and_segmenter(
             model_type=model_type, checkpoint=checkpoint_path, device=device,
@@ -1052,7 +1064,7 @@ def _classifier_model_spec(rf_path):
     return obj.get("model_spec", {}) if isinstance(obj, dict) else {}
 
 
-def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device):
+def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device, shapes):
     """Build the predictor, upsampler and classical features for classifier inference from the training config."""
     from .util import _get_sam_model
     from .upsampling import get_upsampler
@@ -1069,7 +1081,7 @@ def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo
     if model_type is None:
         from .v2.util import DEFAULT_MODEL
         model_type = DEFAULT_MODEL
-    _warn_on_cpu(device, model_type, checkpoint_path)
+    _warn_on_cpu(device, shapes, tile_shape)
     predictor_ndim = ndim if ndim is not None else spec.get("ndim") or 2
 
     predictor, _ = _get_sam_model(
@@ -1188,6 +1200,7 @@ def inference_pixel_classification(
 
     predictor, upsampler, classical_features, model_type, tile_shape, halo = _classifier_predictor(
         rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device,
+        _input_shapes(input_paths, key, selection),
     )
 
     started = timestamp()
@@ -1250,6 +1263,7 @@ def inference_object_classification(
 
     predictor, upsampler, classical_features, model_type, tile_shape, halo = _classifier_predictor(
         rf_path, model_type, checkpoint_path, tile_shape, halo, ndim, device,
+        _input_shapes(input_paths, key, selection),
     )
 
     started = timestamp()
@@ -1332,11 +1346,13 @@ def precompute_embeddings(
     precompute_autoseg_state, prefer_decoder, batch_size, devices, tile_shape, halo, z_block, z_halo, slice_wise,
 ):
     """Precompute image embeddings (and optionally the automatic-segmentation state)."""
-    from .v2.util import DEFAULT_MODEL
+    from ._io import get_input_paths
     from .precompute_state import precompute_state
 
     devices = _parse_devices(devices)
-    _warn_on_cpu(devices[0] if devices else None, model_type or DEFAULT_MODEL, checkpoint_path)
+    selection = _parse_select(select)
+    input_paths = [input_path] if pattern is None else get_input_paths(input_path, pattern)
+    _warn_on_cpu(devices[0] if devices else None, _input_shapes(input_paths, key, selection), tile_shape)
     precompute_state(
         input_path, embedding_path, model_type=model_type, checkpoint_path=checkpoint_path,
         pattern=pattern, key=key, ndim=ndim,
@@ -1344,7 +1360,7 @@ def precompute_embeddings(
         prefer_decoder=prefer_decoder,
         batch_size=_parse_batch_size(batch_size), devices=devices,
         tile_shape=tile_shape, halo=halo,
-        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise, selection=_parse_select(select),
+        z_block=z_block, z_halo=z_halo, slice_wise=slice_wise, selection=selection,
     )
 
 

@@ -2865,14 +2865,12 @@ class EmbeddingWidget(_WidgetBase):
         if widget is not None:
             widget._drop_prediction()
 
-    def _maybe_warn_cpu(self):
+    def _maybe_warn_cpu(self, shapes, tile_shape):
         """Show an info popup to CPU users, once per session."""
         state = AnnotatorState()
         if state.cpu_info_shown:
             return
-        # A custom checkpoint has no smaller version.
-        model_type = None if self.custom_weights else self.model_type
-        cpu_warning = util.get_cpu_warning(self.device, model_type)
+        cpu_warning = util.get_cpu_warning(self.device, shapes, tile_shape)
         if cpu_warning is None:
             return
         state.cpu_info_shown = True
@@ -2940,7 +2938,7 @@ class EmbeddingWidget(_WidgetBase):
         )
         image_data = image.data
 
-        self._maybe_warn_cpu()
+        self._maybe_warn_cpu([state.image_shape], tile_shape or (0, 0))
 
         # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
         # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
