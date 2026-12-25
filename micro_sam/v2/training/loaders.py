@@ -103,6 +103,20 @@ def _is_image_with_channels(shape):
     return len(shape) == 3 and (shape[-1] <= 4 or shape[0] <= 4)
 
 
+def _resolve_rois(rois, n_files, is_image):
+    """Bring the regions of interest into the format of torch_em: one tuple of slices per file."""
+    if rois is None:
+        return None
+    if is_image:
+        # torch_em ignores the rois for a list of image files.
+        raise ValueError("'rois' is not supported for 2d images. Split the list of images instead.")
+    if isinstance(rois, tuple) and all(isinstance(roi, slice) for roi in rois):
+        rois = [rois]
+    if len(rois) != n_files:
+        raise ValueError(f"Expected one region of interest per file, got {len(rois)} for {n_files} files.")
+    return rois
+
+
 def _label_settings(mode, num_classes):
     """The label transform, the label dtype and the default sampler for a training mode."""
     from torch_em.data.sampler import MinInstanceSampler
@@ -175,6 +189,8 @@ def default_sam2_dataset(
             segmentation into background, boundary and interior classes for 'semantic' training.
             It must be importable from a module, because the checkpoint stores a reference to it.
         rois: The region(s) of interest of the data, e.g. to train and validate on different parts of one volume.
+            Either a tuple of slices for a single file, or a list with one tuple of slices per file.
+            Not supported for 2d image files or 2d arrays.
         with_channels: Whether the images of a container file have a channel axis. By default, image files are
             checked for a channel axis, and container data is expected without one.
         kwargs: Additional keyword arguments for `torch_em.default_segmentation_dataset`.
@@ -184,7 +200,7 @@ def default_sam2_dataset(
         with shape (channels, z, y, x). A 2d image has a single z slice.
 
     Raises:
-        ValueError: If the training mode, the patch shape or the data is not valid.
+        ValueError: If the training mode, the patch shape, the regions of interest or the data is not valid.
     """
     import torch_em
     from ..normalization import normalize_raw, normalize_raw_per_channel
@@ -215,6 +231,8 @@ def default_sam2_dataset(
     if ndim == 3 and len(shape) < 3:
         raise ValueError(f"Training in 3d needs volumes, but the images have the shape {shape}.")
     is_image = raw_key is None and (len(shape) == 2 or (ndim == 2 and _is_image_with_channels(shape)))
+
+    rois = _resolve_rois(rois, len(raw_paths), is_image)
 
     if is_image:
         is_seg_dataset, data_patch_shape = False, patch_shape[-2:]

@@ -224,6 +224,29 @@ def test_loader(data_folder):
     assert loader.shuffle
 
 
+@pytest.mark.parametrize("patch_shape", [PATCH_2D, (2,) + PATCH_2D])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_rois(data_folder, patch_shape, as_list):
+    path = str(data_folder / "data.h5")
+    roi = (slice(0, 4), slice(None), slice(None))
+    dataset = default_sam2_dataset(
+        path, "raw", path, "labels", patch_shape, "interactive", rois=[roi] if as_list else roi
+    )
+    assert dataset.ds.datasets[0].raw.shape == (4,) + SHAPE_3D[1:]
+    assert dataset.ds.datasets[0].labels.shape == (4,) + SHAPE_3D[1:]
+    _check_sample(dataset, "interactive", depth=1 if len(patch_shape) == 2 else 2)
+
+
+def test_invalid_rois(data_folder):
+    path = str(data_folder / "data.h5")
+    roi = (slice(0, 4), slice(None), slice(None))
+    with pytest.raises(ValueError, match="one region of interest per file"):
+        default_sam2_dataset([path] * 2, "raw", [path] * 2, "labels", PATCH_2D, "interactive", rois=roi)
+    images, labels = str(data_folder / "tif_images"), str(data_folder / "tif_labels")
+    with pytest.raises(ValueError, match="not supported for 2d images"):
+        default_sam2_dataset(images, "*.tif", labels, "*.tif", PATCH_2D, "interactive", rois=roi[:2])
+
+
 def test_invalid_inputs(data_folder):
     path = str(data_folder / "data.h5")
     with pytest.raises(ValueError, match="training mode"):
