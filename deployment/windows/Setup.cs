@@ -404,7 +404,24 @@ class Installer
             link.SetWorkingDirectory(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             link.SetIconLocation(Path.Combine(root, "logo.ico"), 0);
             link.SetDescription("Segment Anything for Microscopy");
+            SetAppId((IPropertyStore)link, "uSAM2");
             ((IPersistFile)link).Save(path, true);
+        }
+    }
+
+    // The launcher uses the same ID. The taskbar shows the name and icon of the shortcut with the ID of the app.
+    static void SetAppId(IPropertyStore store, string id)
+    {
+        var key = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
+        var value = new PropertyValue { Type = 31, Text = Marshal.StringToCoTaskMemUni(id) };
+        try
+        {
+            store.SetValue(ref key, ref value);
+            store.Commit();
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(value.Text);
         }
     }
 
@@ -521,6 +538,23 @@ class Installer
         void Save([MarshalAs(UnmanagedType.LPWStr)] string file, [MarshalAs(UnmanagedType.Bool)] bool remember);
         void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string file);
         void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string file);
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PropertyKey { public Guid Format; public uint Id; }
+
+    // PROPVARIANT with a string.
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyValue { public ushort Type, Reserved1, Reserved2, Reserved3; public IntPtr Text, Unused; }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    interface IPropertyStore
+    {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        void GetValue(ref PropertyKey key, out PropertyValue value);
+        void SetValue(ref PropertyKey key, ref PropertyValue value);
+        void Commit();
     }
 }
 
