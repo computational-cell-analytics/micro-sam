@@ -112,13 +112,15 @@ def create_viewer(show=True, splash=None):
     show_step("Loading μSAM2")
     import napari
     from qtpy import QtGui, QtWidgets
+    from napari._qt import qt_main_window
 
     from micro_sam.sam_annotator import Annotator
     from micro_sam.sam_annotator._titles import get_dock_title
 
     show_step("Opening napari", 0.88)
+    # napari sets its own logo for the whole app, which also changes the icon in the Dock and the taskbar.
+    qt_main_window._svg_path_to_icon = lambda path: QtGui.QIcon(LOGO_PATH)
     viewer = napari.Viewer(title="μSAM2", show=show)
-    viewer.window._qt_window.setWindowIcon(QtGui.QIcon(LOGO_PATH))
     # A maximized window shrinks if the annotator is added before the window is open.
     QtWidgets.QApplication.processEvents()
     show_step("Opening the annotator", 0.97)

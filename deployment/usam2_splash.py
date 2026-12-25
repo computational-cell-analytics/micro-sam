@@ -399,6 +399,8 @@ def read_progress(splash):
 
 def main():
     app = QtWidgets.QApplication(["μSAM2"])
+    # The start screen has its own icon in the Dock of macOS.
+    app.setWindowIcon(QtGui.QIcon(LOGO_PATH))
     splash = Splash()
     splash.move(app.primaryScreen().availableGeometry().center() - splash.rect().center())
     splash.show()
