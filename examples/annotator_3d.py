@@ -1,6 +1,7 @@
 import os
 
-from elf.io import open_file
+import imageio.v3 as imageio
+
 from micro_sam.sam_annotator import annotator_3d
 from micro_sam.sample_data import fetch_3d_example_data
 from micro_sam.util import get_cache_directory
@@ -12,11 +13,8 @@ os.makedirs(EMBEDDING_CACHE, exist_ok=True)
 
 def em_3d_annotator(use_finetuned_model):
     """Run the 3d annotator for an example EM volume."""
-    # download the example data
-    example_data = fetch_3d_example_data(DATA_CACHE)
-    # load the example data (load the sequence of tif files as 3d volume)
-    with open_file(example_data) as f:
-        raw = f["*.png"][:]
+    # download the example volume and load it
+    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
 
     if use_finetuned_model:
         embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-lucchi-vit_b_em_organelles.zarr")
@@ -40,6 +38,6 @@ def main():
 
 # The corresponding CLI call for em_3d_annotator:
 # (replace with cache directory on your machine)
-# $ micro_sam.annotator_3d -i /home/pape/.cache/micro_sam/sample_data/lucchi_pp.zip.unzip/Lucchi++/Test_In -k *.png -e /home/pape/.cache/micro_sam/embeddings/embeddings-lucchi.zarr  # noqa
+# $ micro_sam.annotator_3d -i /home/pape/.cache/micro_sam/sample_data/lucchi-test-volume.tif -e /home/pape/.cache/micro_sam/embeddings/embeddings-lucchi.zarr  # noqa
 if __name__ == "__main__":
     main()

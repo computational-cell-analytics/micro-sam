@@ -6,8 +6,6 @@ import numpy as np
 from micro_sam.util import get_cache_directory
 from micro_sam.sample_data import fetch_livecell_example_data, fetch_wholeslide_example_data, fetch_3d_example_data
 
-from elf.io import open_file
-
 
 DATA_CACHE = os.path.join(get_cache_directory(), "sample_data")
 EMBEDDING_CACHE = os.path.join(get_cache_directory(), "embeddings")
@@ -48,9 +46,7 @@ def wholeslide_annotator():
 def lucchi_annotator():
     from micro_sam.sam_annotator.object_classifier import object_classifier
 
-    example_data = fetch_3d_example_data(DATA_CACHE)
-    with open_file(example_data) as f:
-        raw = f["*.png"][:]
+    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
 
     embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-lucchi-vit_b_em_organelles.zarr")
 
@@ -107,9 +103,7 @@ def _get_wholeslide_data():
 
 
 def _get_lucchi_data():
-    example_data = fetch_3d_example_data(DATA_CACHE)
-    with open_file(example_data) as f:
-        raw = f["*.png"][:]
+    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
 
     embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-lucchi-vit_b_em_organelles.zarr")
 

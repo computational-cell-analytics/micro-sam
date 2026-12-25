@@ -1,7 +1,9 @@
 import os
 import unittest
+import warnings
 from shutil import rmtree
 from unittest import mock
+from urllib.parse import urlparse
 
 import numpy as np
 import requests
@@ -25,26 +27,43 @@ class TestUtil(unittest.TestCase):
     def tearDown(self):
         rmtree(self.tmp_folder)
 
-    # Check that the URLs for all models are valid.
+    # Check that all models can be downloaded.
     def test_model_registry(self):
-        from micro_sam.util import models
+        from micro_sam.util import MICRO_SAM_URL, models
 
-        # The model hosts can respond slowly or drop connections under load.
-        # Retry before the test reports a URL as unavailable.
+        # The model hosts can respond slowly or drop connections under load, so the requests are retried.
         retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
         session = requests.Session()
         session.mount("https://", HTTPAdapter(max_retries=retries))
 
-        registry = models()
-        for name in registry.registry.keys():
-            url = registry.get_url(name)
+        unavailable_hosts = set()
+
+        def is_available(url):
+            host = urlparse(url).netloc
+            if host in unavailable_hosts:
+                return False
             try:
                 # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
                 with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
                     status_code = response.status_code
-            except requests.RequestException as e:
-                self.fail(f"The URL for '{name}' is not reachable: {url} ({type(e).__name__}: {e})")
-            self.assertLess(status_code, 400, f"The URL for '{name}' returned HTTP {status_code}: {url}")
+            except requests.RequestException:
+                status_code = None
+            if status_code is None or status_code >= 500:
+                unavailable_hosts.add(host)
+                return False
+            self.assertLess(status_code, 400, f"The URL {url} returned HTTP {status_code}.")
+            return True
+
+        registry = models()
+        for name in registry.registry.keys():
+            urls = [registry.get_url(name)]
+            # The models on Hypha have a copy on HuggingFace, see 'fetch_model_file'.
+            if urls[0].startswith("https://hypha.aicell.io/"):
+                urls.append(f"{MICRO_SAM_URL}/micro_sam/{name}.pt")
+            unavailable_urls = [url for url in urls if not is_available(url)]
+            self.assertLess(len(unavailable_urls), len(urls), f"The model '{name}' is not available: {urls}")
+            if unavailable_urls:
+                warnings.warn(f"The model '{name}' is not available from {unavailable_urls}.")
 
     def test_fetch_model_file_fallback(self):
         from micro_sam.util import MICRO_SAM_URL, fetch_model_file, models
