@@ -172,6 +172,13 @@ def test_annotator_tiling_options(monkeypatch, tmp_path, options, expected):
         assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
 
 
+def test_inference_tiling_options_accept_3d_shapes():
+    options = ["--tile_shape", "4", "384", "384", "--overlap", "2", "64", "64"]
+    command = cli.commands["inference"].commands["segmentation"]
+    ctx = command.make_context("segmentation", ["-i", "volume.tif", "-o", "out.tif", *options])
+    assert (ctx.params["tile_shape"], ctx.params["halo"]) == ((4, 384, 384), (2, 64, 64))
+
+
 @pytest.mark.parametrize(
     "command, module, function",
     [

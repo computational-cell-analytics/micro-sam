@@ -18,7 +18,7 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..util import prepare_annotation_image
-from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ..v2.util import DEFAULT_MODEL, resolve_default_tiling, tiling_is_turned_off
 from ._batch import BatchAnnotatorTask, get_entry_name, run_batch, write_label_image
 
 # Cyan (track) and Magenta (division)
@@ -495,6 +495,8 @@ def annotator_tracking(
     if volumetric:
         ndim, rgb = 4, False
         state.image_shape = image.shape
+        if tiling_is_turned_off(tile_shape):
+            tile_shape, halo = None, None
     else:
         # Prepare the image in the same way as the annotator. A timeseries is read as a volume (T, H, W).
         ndim = 3
