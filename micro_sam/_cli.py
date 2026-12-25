@@ -90,15 +90,8 @@ def _require_napari():
 
 
 def _input_shapes(input_paths, key, selection=None):
-    """Yield the shape of each input. This does not load the data."""
-    from ._io import get_image_shape, resolve_selection
-
-    for path in input_paths:
-        resolved = resolve_selection(path, key, selection)
-        if resolved is None:
-            yield get_image_shape(path, key=key)
-        else:
-            yield tuple(stop - start for start, stop in resolved.region(resolved.label_axes).values())
+    from ._io import iter_input_shapes
+    yield from iter_input_shapes(input_paths, key, selection)
 
 
 def _warn_on_cpu(device, shapes=None, tile_shape=None):

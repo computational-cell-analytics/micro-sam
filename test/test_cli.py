@@ -213,6 +213,11 @@ def test_input_shapes(tmp_path):
     assert list(_input_shapes([path], None)) == [(5, 20, 16, 16)]
     assert list(_input_shapes([path], None, {"t": 0, "z": slice(2, 6)})) == [(1, 4, 16, 16)]
 
+    # An input that cannot be read must not stop the command, because the shapes are only for the CPU warning.
+    broken_path = tmp_path / "broken.tif"
+    broken_path.touch()
+    assert list(_input_shapes([str(broken_path), str(tmp_path / "missing.tif"), path], None)) == [(5, 20, 16, 16)]
+
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):
     import micro_sam.v1.automatic_segmentation as v1_automatic_segmentation

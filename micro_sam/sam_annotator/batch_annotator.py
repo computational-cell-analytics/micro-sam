@@ -19,7 +19,7 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from .._io import get_image_shape, get_input_paths
+from .._io import get_image_shape, get_input_paths, iter_input_shapes
 from .util import _sync_tiling_widget, _sync_widgets_after_embeddings, _validate_sam2_model_type
 from ._batch import (
     BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
@@ -714,7 +714,7 @@ class BatchAnnotator(widgets._WidgetBase):
         else:
             images = self._image_files()
             common["key"] = self.key or None
-            shapes = (get_image_shape(image, key=common["key"]) for image in images)
+            shapes = iter_input_shapes(images, common["key"])
         ew._maybe_warn_cpu(shapes, tile_shape)
 
         if self.task == "Segmentation" and layers:

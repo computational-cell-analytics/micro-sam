@@ -43,7 +43,7 @@ import warnings
 from glob import glob
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 import clearscale as cs
@@ -662,6 +662,30 @@ def get_image_shape(path: PathLike, key: Optional[str] = None) -> Tuple[int, ...
         return tuple(imageio.improps(path).shape)
     with open_file(path, mode="r") as f:
         return tuple(f[key].shape)
+
+
+def iter_input_shapes(
+    paths: Iterable[PathLike], key: Optional[str] = None, selection: Optional[Selection] = None
+) -> Iterator[Tuple[int, ...]]:
+    """Yield the shapes of the inputs without loading them, for the CPU warning.
+
+    This skips an input that cannot be read. The error is reported when the input is loaded.
+
+    Args:
+        paths: The paths to the inputs.
+        key: The internal key for containers or a wildcard for image stacks.
+        selection: The selection along the axes of OME-Zarr inputs, see `resolve_selection`.
+    """
+    for path in paths:
+        try:
+            resolved = resolve_selection(path, key, selection)
+            if resolved is None:
+                shape = get_image_shape(path, key=key)
+            else:
+                shape = tuple(stop - start for start, stop in resolved.region(resolved.label_axes).values())
+        except Exception:
+            continue
+        yield shape
 
 
 def get_input_paths(paths: Union[PathLike, Sequence[PathLike]], pattern: Optional[str] = None) -> List[str]:
