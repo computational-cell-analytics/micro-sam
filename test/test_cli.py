@@ -113,11 +113,70 @@ def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
     for options, expected in [
         ([], (None, None)),  # resolved per image, like the other tools
         (["--tile_shape", "256,256", "--overlap", "32,32"], ((256, 256), (32, 32))),
+        (["--tile_shape", "256", "256", "--overlap", "32", "32"], ((256, 256), (32, 32))),
         (["--tile_shape", "none", "--overlap", "none"], ((0, 0), (0, 0))),
+        (["--tile_shape", "off"], ((0, 0), None)),
     ]:
         result = runner.invoke(cli, ["precompute-embeddings", "-i", "image.tif", "-e", "embeddings.zarr", *options])
         assert result.exit_code == 0, result.output
         assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
+
+
+def _commands(group, prefix=()):
+    for name, command in group.commands.items():
+        if hasattr(command, "commands"):
+            yield from _commands(command, prefix + (name,))
+        else:
+            yield prefix + (name,), command
+
+
+def test_commands_share_the_tiling_options():
+    """Each command with tiling must define its options with `micro_sam._cli._tiling_options`."""
+    from micro_sam._cli import _Command, _ShapeType
+
+    tiled = set()
+    for name, command in _commands(cli):
+        params = {param.name: param for param in command.params}
+        if name[0] == "v1" or "tile_shape" not in params:  # The v1 commands forward their arguments unchanged.
+            continue
+        assert isinstance(command, _Command), name
+        assert isinstance(params["tile_shape"].type, _ShapeType), name
+        assert isinstance(params["halo"].type, _ShapeType), name
+        tiled.add(name)
+    assert {("annotator", "segmentation"), ("inference", "segmentation"), ("precompute-embeddings",)} <= tiled
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        (["--tile_shape", "384,384", "--overlap", "64,64"], ((384, 384), (64, 64))),
+        (["--tile_shape", "384", "384", "--overlap", "64", "64"], ((384, 384), (64, 64))),
+        (["--tile_shape", "none"], ((0, 0), None)),
+        (["--tile_shape", "384"], None),
+        (["--tile_shape", "abc"], None),
+    ],
+)
+def test_annotator_tiling_options(monkeypatch, tmp_path, options, expected):
+    annotator_module = importlib.import_module("micro_sam.sam_annotator.annotator")
+
+    image_path = str(tmp_path / "image.tif")
+    imageio.imwrite(image_path, np.zeros((8, 8), dtype="uint8"))
+    calls = []
+    monkeypatch.setattr(annotator_module, "annotator", lambda *args, **kwargs: calls.append(kwargs))
+    result = CliRunner().invoke(cli, ["annotator", "segmentation", "-d", "cpu", *options, "-i", image_path])
+    if expected is None:  # An invalid shape is a usage error.
+        assert result.exit_code == 2, result.output
+        assert "--tile_shape" in result.output and not calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
+
+
+def test_inference_tiling_options_accept_3d_shapes():
+    options = ["--tile_shape", "4", "384", "384", "--overlap", "2", "64", "64"]
+    command = cli.commands["inference"].commands["segmentation"]
+    ctx = command.make_context("segmentation", ["-i", "volume.tif", "-o", "out.tif", *options])
+    assert (ctx.params["tile_shape"], ctx.params["halo"]) == ((4, 384, 384), (2, 64, 64))
 
 
 @pytest.mark.parametrize(

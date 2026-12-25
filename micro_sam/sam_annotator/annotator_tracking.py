@@ -18,7 +18,7 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..util import prepare_annotation_image
-from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
+from ..v2.util import DEFAULT_MODEL, resolve_default_tiling, tiling_is_turned_off
 from ._batch import BatchAnnotatorTask, get_entry_name, run_batch, write_label_image
 
 # Cyan (track) and Magenta (division)
@@ -442,7 +442,7 @@ def annotator_tracking(
     halo: Optional[Tuple[int, int]] = None,
     return_viewer: bool = False,
     viewer: Optional["napari.viewer.Viewer"] = None,
-    precompute_autoseg_state: bool = False,
+    precompute_autoseg_state: Optional[bool] = None,
     checkpoint_path: Optional[str] = None,
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
@@ -467,7 +467,8 @@ def annotator_tracking(
         precompute_autoseg_state: Whether to precompute the automatic segmentation state (the decoder
             predictions). Requires an embedding path and a model with a decoder; it is ignored for a
             model without one. This will take more time when precomputing embeddings, but will then
-            make automatic segmentation much faster. By default, set to 'False'.
+            make automatic segmentation much faster. By default, the state is not computed for a
+            timeseries, as in the napari plugin.
         checkpoint_path: Path to a custom checkpoint from which to load the SAM model.
         decoder_path: Path to a custom decoder checkpoint from which to load the 'micro-sam` decoder.
         device: The computational device to use for the SAM model.
@@ -494,6 +495,8 @@ def annotator_tracking(
     if volumetric:
         ndim, rgb = 4, False
         state.image_shape = image.shape
+        if tiling_is_turned_off(tile_shape):
+            tile_shape, halo = None, None
     else:
         # Prepare the image in the same way as the annotator. A timeseries is read as a volume (T, H, W).
         ndim = 3
@@ -532,18 +535,9 @@ def annotator_tracking(
 
     # Add the annotator widget to the viewer and sync widgets.
     viewer.window.add_dock_widget(annotator, name=get_dock_title("tracking"))
-    vutil._sync_embedding_widget(
-        widget=state.widgets["embeddings"],
-        model_type=(
-            model_type
-            if checkpoint_path is None
-            else state.predictor.model_type
-        ),
-        save_path=embedding_path,
-        checkpoint_path=checkpoint_path,
-        device=device,
-        tile_shape=tile_shape,
-        halo=halo,
+    vutil._sync_widgets_after_embeddings(
+        state, model_type, save_path=embedding_path, checkpoint_path=checkpoint_path, device=device,
+        tile_shape=tile_shape, halo=halo, cache_state=False if precompute_autoseg_state is False else None,
     )
 
     if return_viewer:
@@ -567,7 +561,7 @@ class TrackingBatchTask(BatchAnnotatorTask):
     def __init__(
         self, *, model_type, embedding_path=None, tile_shape=None, halo=None,
         checkpoint_path=None, decoder_path=None, device=None,
-        precompute_autoseg_state=False, batch_size=1,
+        precompute_autoseg_state=None, batch_size=None,
     ):
         vutil._validate_sam2_model_type(model_type, "tracking")
         self.model_type = model_type
@@ -658,11 +652,10 @@ class TrackingBatchTask(BatchAnnotatorTask):
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=get_dock_title("batch_tracking"))
-        vutil._sync_embedding_widget(
-            widget=state.widgets["embeddings"],
-            model_type=self.model_type if self.checkpoint_path is None else state.predictor.model_type,
-            save_path=embedding_path, checkpoint_path=self.checkpoint_path,
+        vutil._sync_widgets_after_embeddings(
+            state, self.model_type, save_path=embedding_path, checkpoint_path=self.checkpoint_path,
             device=self.device, tile_shape=tile_shape, halo=halo,
+            cache_state=False if self.precompute_autoseg_state is False else None,
         )
         return annotator
 
@@ -701,11 +694,11 @@ def batch_tracking_annotator(
     checkpoint_path: Optional[str] = None,
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
-    precompute_autoseg_state: bool = False,
+    precompute_autoseg_state: Optional[bool] = None,
     viewer: Optional["napari.viewer.Viewer"] = None,
     return_viewer: bool = False,
     skip_done: bool = True,
-    batch_size: Optional[int] = 1,
+    batch_size: Optional[int] = None,
     precompute_all: Optional[bool] = None,
     key: Optional[str] = None,
 ) -> Optional["napari.viewer.Viewer"]:
@@ -727,12 +720,12 @@ def batch_tracking_annotator(
             By default, automatically chooses the best available device.
         precompute_autoseg_state: Whether to precompute the automatic segmentation state (the decoder
             predictions). Requires an embedding path and a model with a decoder.
+            By default, the state is not computed for a timeseries.
         viewer: The viewer to which the functionality should be added.
         return_viewer: Whether to return the napari viewer instead of starting the event loop.
         skip_done: Whether to skip videos whose tracking result already exists in `output_folder`.
         batch_size: The number of tiles / slices per model call when computing the embeddings.
-            Only has an effect on a GPU. Pass None to select it per device from the free VRAM
-            (SAM2 only). By default a single tile / slice is used.
+            Only has an effect on a GPU. By default, it is selected per device from the free VRAM.
         precompute_all: Whether to compute the embeddings of all videos before the annotation starts.
             Otherwise the tool computes the embeddings of a video when it loads the video. This needs
             an embedding path. By default the embeddings are computed at the start if there is an embedding path.

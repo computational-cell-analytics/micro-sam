@@ -1017,7 +1017,9 @@ def show_feature_pca(
         viewer.layers.selection.active = active
 
 
-def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, device, tile_shape, halo):
+def _sync_embedding_widget(
+    widget, model_type, save_path, checkpoint_path, device, tile_shape, halo, disable_tiling_when_none=False,
+):
 
     # VFM families (DINO / UNI / SAM3) live in the classification widget's advanced tier. Let the widget
     # place the selection. The SAM family/size parsing below is skipped for these names: it parses the
@@ -1076,9 +1078,64 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
         if index >= 0:
             widget.device_dropdown.setCurrentIndex(index)
 
-    # Keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
+    # By default, keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
     # old classifier spec without them), and the widget has already applied its own defaults.
-    _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=False)
+    _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=disable_tiling_when_none)
+
+
+def _sync_widgets_after_embeddings(
+    state, model_type, save_path, checkpoint_path, device, tile_shape, halo, cache_state=None, embedding_widget=None,
+):
+    """Show the settings of the computed embeddings and of the loaded model in the widgets.
+
+    The embedding widget calls this function after a computation. The functions that start a tool call it
+    after they computed the embeddings and created the widgets. Both starts thus show the same settings.
+
+    Args:
+        state: The annotator state. It holds the widgets, the predictor and the decoder.
+        model_type: The name of the model that the embeddings were computed with.
+        save_path: The path of the embeddings, or None.
+        checkpoint_path: The path of the custom weights, or None.
+        device: The device of the model, or None to keep the device selection.
+        tile_shape: The in-plane tile shape, None if the embeddings are computed without tiling.
+        halo: The in-plane tile overlap, None if the embeddings are computed without tiling.
+        cache_state: The value for the 'cache automatic segmentation state' option. None keeps the option.
+        embedding_widget: The embedding widget. By default the embedding widget of the state.
+
+    Returns:
+        The name of the loaded model. With custom weights, this is the model type of the predictor.
+    """
+    if checkpoint_path:
+        model_type = state.predictor.model_type
+
+    if embedding_widget is None:
+        embedding_widget = state.widgets["embeddings"]
+    _sync_embedding_widget(
+        embedding_widget, model_type=model_type, save_path=save_path, checkpoint_path=checkpoint_path,
+        device=device, tile_shape=tile_shape, halo=halo, disable_tiling_when_none=True,
+    )
+    cache_state_checkbox = getattr(embedding_widget, "cache_state_checkbox", None)
+    if cache_state is not None and cache_state_checkbox is not None:
+        cache_state_checkbox.setChecked(bool(cache_state))
+
+    # The model selects the modes and the default parameters of the automatic segmentation.
+    # The automatic segmentation needs the decoder.
+    if "autosegment" in state.widgets:
+        _sync_autosegment_widget(
+            state.widgets["autosegment"], model_type, checkpoint_path, update_decoder=state.decoder is not None,
+        )
+
+    # The 'Batched' control depends on the tiling of the embeddings.
+    for widget in state.widgets.values():
+        update_batched = getattr(widget, "_update_batched_visibility", None)
+        if callable(update_batched):
+            update_batched()
+        # The cached volume segmentation comes from the previous embeddings.
+        segment_widget = getattr(widget, "_segment_widget", None)
+        if segment_widget is not None:
+            segment_widget.reset_last_volume_run()
+
+    return model_type
 
 
 def _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=True):
