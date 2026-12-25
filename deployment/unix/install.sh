@@ -2,6 +2,8 @@
 # The Linux and macOS installer of μSAM2. 'build.py' appends the payload, a tar.gz archive, after the last line.
 # Options: --cpu (do not use the GPU), --prefix <folder>, --uninstall
 set -u -o pipefail
+# The tools of an active conda environment can behave differently, e.g. its 'gio' cannot mark the icon as trusted.
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 fail() {
     echo
@@ -42,7 +44,10 @@ check_disk_space() {
     # An update needs less space. pip creates this command once the environment is complete.
     [ -f "$root/.pixi/envs/$environment/bin/micro_sam" ] && needed=$((needed / 2))
     free=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1000000) }')
-    [ "$free" -ge "$needed" ] || fail "μSAM2 needs $needed GB of free disk space, but only $free GB are free."
+    [ "$free" -ge "$needed" ] && return
+    rmdir "$root" 2> /dev/null
+    fail "μSAM2 needs $needed GB of free disk space, but only $free GB are free in $root.
+Use the option '--prefix <folder>' to install it on another disk."
 }
 
 sha256() {
@@ -113,7 +118,7 @@ Comment=Segment Anything for Microscopy
 Exec="$python" -I -X utf8 "$root/usam2_launcher.py"
 Icon=$root/logo.png
 Terminal=false
-Categories=Science;Graphics;
+Categories=Science;Biology;
 END
     chmod +x "$applications/uSAM2.desktop"
     desktop=$(xdg-user-dir DESKTOP 2> /dev/null || echo "$HOME/Desktop")
@@ -184,7 +189,7 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --cpu) use_gpu=false ;;
-            --prefix) root="$2"; shift ;;
+            --prefix) [ -n "${2:-}" ] || fail "The option --prefix needs a folder."; root="$2"; shift ;;
             --uninstall) remove=true ;;
             *) fail "Unknown option: $1" ;;
         esac

@@ -14,7 +14,7 @@ You can find more information on the installation and how to troubleshoot it in 
 The installer sets up everything that you need for the annotation tools, including python. Download the file for your system from [the latest release](https://github.com/computational-cell-analytics/micro-sam/releases/latest):
 - Windows: `uSAM2-Windows.exe`. Double-click the file and click on `Install`. If Windows shows the message "Windows protected your PC", click on `More info` and then on `Run anyway`.
 - Mac: `uSAM2-macOS.dmg`. Open the file and double-click `Install μSAM2`. If macOS blocks it, open `System Settings`, go to `Privacy & Security` and click on `Open Anyway`.
-- Linux (x86_64 or aarch64): `uSAM2-Linux.sh`. Open a terminal in the download folder and run `bash uSAM2-Linux.sh`.
+- Linux (x86_64 or aarch64): `uSAM2-Linux.sh`. Open a terminal in the download folder and run `bash uSAM2-Linux.sh`. To install it on another disk, add the option `--prefix <folder>`, and use the same option to update or remove it.
 
 Then start the annotation tool with the `μSAM2` icon on your desktop. The first start can take a minute.
 

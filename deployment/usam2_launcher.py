@@ -79,6 +79,8 @@ class Splash:
 
 def create_app():
     """Create the Qt application."""
+    # On Wayland with an NVIDIA GPU, napari selects X11, which only works before the application is created.
+    import napari  # noqa
     from qtpy import QtGui, QtWidgets
 
     if sys.platform == "win32":
@@ -88,6 +90,8 @@ def create_app():
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["μSAM2"])
     app.setApplicationName("μSAM2")
+    # Linux desktops show the logo of the desktop file with this name.
+    app.setDesktopFileName("uSAM2")
     app.setWindowIcon(QtGui.QIcon(LOGO_PATH))
     return app
 
@@ -121,10 +125,18 @@ def create_viewer(show=True, splash=None):
     # napari sets its own logo for the whole app, which also changes the icon in the Dock and the taskbar.
     qt_main_window._svg_path_to_icon = lambda path: QtGui.QIcon(LOGO_PATH)
     viewer = napari.Viewer(title="μSAM2", show=show)
+    if show:
+        # The default window has no space for the image. The size applies once the user restores the window.
+        window = viewer.window._qt_window
+        window.resize(window.screen().availableSize() * 0.75)
+        window.showMaximized()
     # A maximized window shrinks if the annotator is added before the window is open.
     QtWidgets.QApplication.processEvents()
     show_step("Opening the annotator", 0.97)
-    viewer.window.add_dock_widget(Annotator(viewer), name=get_dock_title("segmentation"))
+    annotator = Annotator(viewer)
+    viewer.window.add_dock_widget(annotator, name=get_dock_title("segmentation"))
+    # Qt limits the default width of a scroll area, which cuts off the settings.
+    annotator.setMinimumWidth(annotator.widget().sizeHint().width() + annotator.verticalScrollBar().sizeHint().width())
     return viewer
 
 
