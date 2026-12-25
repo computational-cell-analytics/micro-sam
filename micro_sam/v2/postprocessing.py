@@ -22,7 +22,7 @@ from bioimage_py.graph import distributed_edge_features
 from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition, relabel
 from bioimage_py.wrapper import MultiTransformationSource, RoiSource
 
-from .util import DEFAULT_MODEL, DECODER_OUTPUT_CHANNELS, check_tile_shape, parameter_family
+from .util import DEFAULT_MODEL, DECODER_OUTPUT_CHANNELS, check_block_shape, parameter_family
 from .._model_settings import DEFAULT_POSTPROCESSING
 
 # The in-memory path needs about 70 bytes per voxel at its peak, so this limit is about 4.5 GB.
@@ -265,7 +265,7 @@ def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_s
         spatial_shape: The shape of the image (Y, X) or of the volume (Z, Y, X).
         block_shape: The block shape of the post-processing. It is a multiple of the chunk shape of each container.
             It can be larger than the image or the volume. Its in-plane entries must be multiples of 8,
-            see `micro_sam.v2.util.check_tile_shape`.
+            see `micro_sam.v2.util.check_block_shape`.
 
     Returns:
         The containers, as keyword arguments for `flow_instance_segmentation` ('sparse')
@@ -276,7 +276,7 @@ def create_intermediates(group, mode: str, spatial_shape: Sequence[int], block_s
     """
     from ..util import _aligned_chunk, _create_dataset_without_data
 
-    check_tile_shape(block_shape, "block_shape")
+    check_block_shape(block_shape)
     ndim = len(spatial_shape)
     limits = (64,) * (ndim - 2) + (512, 512)
     # The block shape is a multiple of each chunk, also for a block that is larger than the container.

@@ -2233,7 +2233,7 @@ def _process_tiling_inputs(tile_shape_x, tile_shape_y, halo_x, halo_y):
     elif halo[0] == 0 or halo[1] == 0:
         max_val = max(halo[0], halo[1])
         halo = (max_val, max_val)
-    # The tile shape must be a multiple of 8, see `micro_sam.v2.util.check_tile_shape`.
+    # Round up to a multiple of 8, so that the size is valid, see `micro_sam.v2.util.check_tile_shape`.
     if tile_shape is not None:
         tile_shape = tuple(8 * math.ceil(tile / 8) for tile in tile_shape)
     return tile_shape, halo

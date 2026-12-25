@@ -2,7 +2,6 @@
 """
 
 import os
-import math
 import pickle
 import inspect
 import warnings
@@ -256,7 +255,7 @@ def _prediction_chunks(shape, tile_shape):
     """Get the chunks for a prediction dataset, with one chunk per channel and per slice.
 
     Each tile must cover full chunks, so that two writers of the inference pipeline never share a chunk.
-    The tile shape is a multiple of 8, see `micro_sam.v2.util.check_tile_shape`.
+    For the valid tile shapes, see `micro_sam.v2.util.check_tile_shape`.
     """
     def in_plane_chunk(size, tile):
         if tile is None or tile >= size:  # One tile covers the axis, so the chunk needs no alignment.
@@ -377,7 +376,7 @@ def read_decoder_prediction_tiling(save_path, state_index=None):
 
 def _check_prediction_tile_shape(tile_shape, save_path):
     """Check the tile shape, and name the stored embeddings in the error if the tile shape comes from them."""
-    from .v2.util import check_tile_shape
+    from .v2.util import check_tile_shape, suggest_tile_shape
 
     try:
         check_tile_shape(tile_shape)
@@ -385,10 +384,10 @@ def _check_prediction_tile_shape(tile_shape, save_path):
         cached = util.read_cached_tiling(save_path)
         if cached is None or cached[0] is None or tuple(cached[0]) != tuple(tile_shape):
             raise
-        valid = tuple(8 * math.ceil(size / 8) for size in tile_shape)
         raise ValueError(
-            f"The embeddings at '{save_path}' have the tile shape {tuple(tile_shape)}. The segmentation decoder "
-            f"needs multiples of 8. Compute the embeddings again, for example with the tile shape {valid}."
+            f"The embeddings at '{save_path}' have the tile shape {tuple(tile_shape)}, which is not supported "
+            "for the stored predictions. Compute the embeddings again, for example with the tile shape "
+            f"{suggest_tile_shape(tile_shape)}."
         ) from None
 
 
@@ -435,7 +434,7 @@ def get_decoder_predictions(
             one prediction per slice of a volume or a time series. The decoder then processes each slice on its
             own, with the preprocessing of the volume.
         tile_shape: The in-plane tile shape (y, x). None runs each plane in one piece.
-            The entries must be multiples of 8, see `micro_sam.v2.util.check_tile_shape`.
+            See `micro_sam.v2.util.check_tile_shape` for the valid sizes.
         halo: The in-plane overlap of the tiles (y, x).
         z_block: The number of slices that the decoder processes together for a volume, see
             `micro_sam.v2.batched_inference.resolve_z_blocking`. With None for `z_block` and `z_halo`, stored

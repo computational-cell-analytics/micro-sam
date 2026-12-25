@@ -17,7 +17,7 @@ import numpy as np
 
 import torch
 
-from .util import DEFAULT_MODEL, Devices, check_tile_shape
+from .util import DEFAULT_MODEL, Devices, check_block_shape
 
 
 def get_predictor_and_segmenter(
@@ -384,8 +384,8 @@ def automatic_instance_segmentation(
             For any other input it is inferred from the data: a
             trailing axis of size 2, 3 or 4 is read as channels, anything else as a volume. Pass 2
             to read a 3d array as a multi-channel image (channels-first or channels-last).
-        tile_shape: Shape of the tiles for tiled prediction, (y, x). The in-plane entries must be
-            multiples of 8, see `micro_sam.v2.util.check_tile_shape`. For a 3d AIS or APG volume,
+        tile_shape: Shape of the tiles for tiled prediction, (y, x). See
+            `micro_sam.v2.util.check_tile_shape` for the valid sizes. For a 3d AIS or APG volume,
             always the full (z, y, x) instead - it is chunked along z regardless of tiling, so the z
             entry sets that chunk too (its own default when tile_shape is None). For AIS the z entry is
             the Z block of the decoder, see `batched_inference.resolve_z_blocking`. For tiled APG it is the
@@ -496,7 +496,7 @@ def automatic_instance_segmentation(
     tile_shape, halo, is_tiled = _resolve_tiling(
         spatial_shape, tile_shape, halo, prediction_path=decoder_prediction_path,
     )
-    check_tile_shape(postprocessing_block_shape, "postprocessing_block_shape")
+    check_block_shape(postprocessing_block_shape, "postprocessing_block_shape")
     swapped = retile_instance_segmentation_generator(segmenter, is_tiled=is_tiled)
 
     # A generator built by hand (not through the factory) records no build config, so it cannot be
@@ -624,7 +624,7 @@ def automatic_tracking(
             A remote input needs an `output_path`.
         output_path: Optional folder to save the tracking result in CTC format.
         key: The key of the image data, see `micro_sam.util.load_image_data`.
-        tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x), in multiples of 8. By default frames
+        tile_shape: Shape of the tiles for tiled per-frame prediction, (y, x). By default frames
             exceeding the in-plane size threshold are tiled with the default tile shape.
         halo: Overlap of the tiles for tiled per-frame prediction. By default the default overlap
             is used whenever tiling is active.

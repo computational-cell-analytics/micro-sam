@@ -1,8 +1,10 @@
 import os
 import sys
+import math
 import shutil
 import hashlib
 import warnings
+import itertools
 import contextlib
 from pathlib import Path
 from typing import Any, Union, Literal, Optional, Sequence, Tuple
@@ -24,7 +26,7 @@ from micro_sam.util import (
     MICRO_SAM_URL,
     get_device, get_model_cache_directory, _open_embeddings,
     _configure_mps_memory, device_type, make_temp_embedding_path, BF16_MIN_CAPABILITY, get_mask_signature,
-    TEMPORARY_DATA_SIGNATURE,
+    TEMPORARY_DATA_SIGNATURE, _aligned_chunk,
 )
 
 # 'SAM2Transforms' calls 'torch.jit.script', which torch 2.16 removed.
@@ -458,24 +460,65 @@ def tiling_is_turned_off(value):
     return value is not None and len(value) > 0 and all(int(entry) == 0 for entry in value)
 
 
-def check_tile_shape(tile_shape, name: str = "tile_shape") -> None:
-    """Check that the in-plane entries of a tile shape or of a block shape are multiples of 8.
+def _has_suitable_chunks(tile_size: int) -> bool:
+    """Check whether a tile size fits in one prediction chunk or allows chunks of at least 64 pixels."""
+    return tile_size <= 512 or _aligned_chunk(tile_size, tile_size, 512) >= 64
 
-    Parallel workers write the decoder predictions and the intermediate results of the post-processing,
-    one tile or block each. The chunks of these containers are thus divisors of the tile shape. A multiple
-    of 8 has a divisor of a suitable size. A prime tile shape, for example, only allows chunks of one pixel.
+
+def suggest_tile_shape(tile_shape: Sequence[int]) -> Tuple[int, ...]:
+    """Get the next larger in-plane tile shape in multiples of 8 that `check_tile_shape` accepts.
 
     Args:
-        tile_shape: The tile shape or block shape, (y, x) or (z, y, x). None and all zeros are not checked.
+        tile_shape: The tile shape, (y, x) or (z, y, x).
+
+    Returns:
+        The tile shape (y, x).
+    """
+    return tuple(
+        next(size for size in itertools.count(8 * math.ceil(entry / 8), 8) if _has_suitable_chunks(size))
+        for entry in map(int, tuple(tile_shape)[-2:])
+    )
+
+
+def check_tile_shape(tile_shape) -> None:
+    """Check that the decoder predictions can be stored in chunks of a suitable size for a tile shape.
+
+    Parallel workers write the predictions, one tile each. The chunks are thus divisors of the tile shape and
+    at most 512 pixels long. Each tile size up to 512 is valid. A larger tile size needs a divisor of at least
+    64: the prime number 1021, for example, only allows chunks of one pixel.
+
+    Args:
+        tile_shape: The tile shape, (y, x) or (z, y, x). None and all zeros are not checked.
+
+    Raises:
+        ValueError: If an in-plane entry only allows small chunks.
+    """
+    if tile_shape is None or tiling_is_turned_off(tile_shape):
+        return
+    if not all(_has_suitable_chunks(int(entry)) for entry in tuple(tile_shape)[-2:]):
+        raise ValueError(
+            f"The tile shape {tuple(tile_shape)} is not supported, because it only allows very small chunks for the "
+            f"stored predictions. Use for example {suggest_tile_shape(tile_shape)} in-plane."
+        )
+
+
+def check_block_shape(block_shape, name: str = "block_shape") -> None:
+    """Check that the in-plane entries of a block shape for the post-processing are multiples of 8.
+
+    Parallel workers write the intermediate results, one block each. The chunks of these containers are thus
+    divisors of the block shape. A multiple of 8 has a divisor of a suitable size.
+
+    Args:
+        block_shape: The block shape, (y, x) or (z, y, x). None is not checked.
         name: The name of the parameter for the error message.
 
     Raises:
         ValueError: If an in-plane entry is not a multiple of 8.
     """
-    if tile_shape is None or tiling_is_turned_off(tile_shape):
+    if block_shape is None:
         return
-    if any(int(entry) % 8 != 0 for entry in tuple(tile_shape)[-2:]):
-        raise ValueError(f"The in-plane entries of '{name}' must be multiples of 8, got {tuple(tile_shape)}.")
+    if any(int(entry) % 8 != 0 for entry in tuple(block_shape)[-2:]):
+        raise ValueError(f"The in-plane entries of '{name}' must be multiples of 8, got {tuple(block_shape)}.")
 
 
 def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
@@ -501,7 +544,7 @@ def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
         shape: The image shape without any channel axis. Either 2d (y, x) or 3d (z / t, y, x).
         tile_shape: The requested in-plane tile shape. If None, the tile shape of the cached
             embeddings is used, else the default tile shape for images exceeding the in-plane size
-            cutoff. All zeros turns tiling off. The entries must be multiples of 8, see `check_tile_shape`.
+            cutoff. All zeros turns tiling off. See `check_tile_shape` for the valid sizes.
         halo: The requested in-plane tile overlap. If None, the overlap of the cached embeddings is
             used, or the default overlap, since tiling without an overlap cuts objects at the tile
             borders.
@@ -513,7 +556,7 @@ def resolve_default_tiling(shape, tile_shape, halo, embedding_path=None):
 
     Raises:
         ValueError: If tiling is turned off with an all-zero tile shape but a real halo is given,
-            or if the requested tile shape is not a multiple of 8.
+            or if the requested tile shape is not valid, see `check_tile_shape`.
     """
     from micro_sam.util import read_cached_tiling
 

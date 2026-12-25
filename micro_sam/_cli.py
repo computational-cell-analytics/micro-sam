@@ -144,7 +144,7 @@ def _model_options(f):
             "--tile_shape", type=int, nargs=2, default=None,
             help="The tile shape for tiled prediction. By default the tiling of already cached embeddings "
             "is reused, else images larger than 768 pixels in-plane are tiled with the default tile shape. "
-            "Pass '0 0' to run untiled. The in-plane entries must be multiples of 8."
+            "Pass '0 0' to run untiled."
         ),
         click.option(
             "--overlap", "halo", type=int, nargs=2, default=None,
@@ -382,7 +382,7 @@ def annotator_object_classification(
     "--tile_shape", type=int, nargs=2, default=None,
     help="The tile shape for tiled prediction. By default the tiling of already cached embeddings "
     "is reused, else images larger than 768 pixels in-plane are tiled with the default tile shape. "
-    "Pass '0 0' to run untiled. The in-plane entries must be multiples of 8."
+    "Pass '0 0' to run untiled."
 )
 @click.option(
     "--overlap", "halo", type=int, nargs=2, default=None,
@@ -687,8 +687,7 @@ def _view_result(image_path, key, segmentation, decoder_prediction_path=None, se
     "--tile_shape", default=None,
     help="The tile shape for tiled prediction, comma-separated, e.g. '384,384' (2D) or '4,384,384' (3D). "
     "By default the tiling of the predictions at '--decoder_prediction_path' is reused, else images larger than "
-    "768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled. "
-    "The in-plane entries must be multiples of 8."
+    "768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or '0,0') to run untiled."
 )
 @click.option(
     "--overlap", "halo", default=None,
@@ -883,7 +882,7 @@ def inference_segmentation(
     "--tile_shape", default=None,
     help="The tile shape for tiled per-frame prediction, comma-separated, e.g. '384,384'. By default "
     "frames larger than 768 pixels in-plane are tiled with the default tile shape. Pass 'none' (or "
-    "'0,0') to run untiled. The entries must be multiples of 8."
+    "'0,0') to run untiled."
 )
 @click.option(
     "--overlap", "halo", default=None,
@@ -1013,7 +1012,7 @@ def _classifier_common_options(f):
         click.option("-c", "--checkpoint", "checkpoint_path", default=None, help="Checkpoint to load the model from."),
         click.option(
             "--tile_shape", default=None,
-            help="The tile shape for tiled prediction in multiples of 8, e.g. '384,384'."
+            help="The tile shape for tiled prediction, e.g. '384,384'."
         ),
         click.option("--overlap", "halo", default=None, help="The tile overlap for tiled prediction, e.g. '64,64'."),
         click.option("-n", "--ndim", type=int, default=None, help="The number of spatial dimensions in the data."),
@@ -1228,8 +1227,7 @@ def inference_object_classification(
     "--tile_shape", default=None,
     help="The in-plane tile shape, comma-separated, e.g. '384,384'. By default, the tool uses the tiling of cached "
     "embeddings. Without them, it tiles images that are larger than 768 pixels in-plane, as the annotation tools "
-    "and 'inference segmentation' do. Pass 'none' (or '0,0') to compute the embeddings without tiles. "
-    "The entries must be multiples of 8."
+    "and 'inference segmentation' do. Pass 'none' (or '0,0') to compute the embeddings without tiles."
 )
 @click.option(
     "--overlap", "halo", default=None,

@@ -991,8 +991,8 @@ def _aligned_chunk(block: int, size: int, limit: int) -> int:
 
     Each block must cover full chunks, so that two writers never share a chunk. The chunk is thus a divisor of
     the block. It is also not larger than the axis: a container clips a larger chunk, and the block is then
-    no multiple of the clipped chunk. The in-plane tile shapes and block shapes are multiples of 8
-    (see `micro_sam.v2.util.check_tile_shape`), so a divisor of a suitable size exists.
+    no multiple of the clipped chunk. The functions `check_tile_shape` and `check_block_shape` in
+    `micro_sam.v2.util` ensure that a divisor of a suitable size exists.
 
     Args:
         block: The length of the blocks along the axis. It can be larger than the axis.
