@@ -46,9 +46,9 @@ Older versions of the SAM1 models are available on Zenodo or on the BioImage.IO 
 It seems like there's no easy way to link to previous versions on BioImage.IO right now.
 -->
 An improved version of the light microscopy that were trained on a larger dataset compared to the v2 light microscopy models:
-- [vit_t_lm](TODO): the ViT-Tiny model for segmenting cells and nuclei in LM.
-- [vit_b_lm](TODO): the ViT-Base model for segmenting cells and nuclei in LM.
-- [vit_l_lm](TODO): the ViT-Large model for segmenting cells and nuclei in LM.
+- `vit_t_lm`: the ViT-Tiny model for segmenting cells and nuclei in LM.
+- `vit_b_lm`: the ViT-Base model for segmenting cells and nuclei in LM.
+- `vit_l_lm`: the ViT-Large model for segmenting cells and nuclei in LM.
 
 #### v2 Models
 

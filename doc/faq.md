@@ -25,14 +25,13 @@ If you have any troubles in the aforementioned steps, remember to first check th
 
 
 ### 1. How to install `micro_sam`?
-The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in four ways: [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source), and [from installers](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-installer).
+The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in three ways: [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), and [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source).
 We recommend installation from pip or conda for most users.
 Check out our [tutorial video](https://youtu.be/gcv0fa84mCc) to get started with `micro_sam`, briefly walking you through the installation process and how to start the tool.
 
 
 ### 2. I cannot install `micro_sam` using the installer, I am getting some errors.
-The installer should work out-of-the-box on Windows and Linux platforms. Please open an issue to report the error you encounter.
->NOTE: The installers enable using `micro_sam` without conda. However, we recommend the installation from pip, from conda, or from source to use all its features seamlessly. Specifically, the installers are out-of-date and currently only support the CPU and won't enable you to use the GPU (if you have one). 
+The old installers contain an outdated version of `micro_sam`. Install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
 
 
 ### 3. What is the minimum system requirement for `micro_sam`?
@@ -61,13 +60,13 @@ Having a GPU will significantly speed up the annotation tools and especially the
 
 
 ### 5. I am missing a few packages (eg. `ModuleNotFoundError: No module named 'elf.io`). What should I do?
-With the latest release 1.0.0, the installation from conda and source should take care of this and install all the relevant packages for you.
-So please reinstall `micro_sam`, following [the installation guide](#installation).
+The installation from pip, conda or source installs all required packages. Create a new environment and install `micro_sam` again, see [the installation guide](#installation).
+If only `napari` is missing, you have the headless installation. Install the annotation tools with `pip install "micro_sam[all]"`.
 
 
 ### 6. Can I install `micro_sam` using pip?
 
-Yes! We recently made available `micro_sam` with pip. Check out [the installation guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip) for details.
+Yes. Use `pip install "micro_sam[all]"` to include the annotation tools. Check out [the installation guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip) for details.
 
 
 ### 7. I get the following error: `importError: cannot import name 'UNETR' from 'torch_em.model'`.

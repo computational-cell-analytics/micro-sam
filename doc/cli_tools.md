@@ -39,7 +39,7 @@ A key of an OME-Zarr file is one of:
 - The name of an image in the OME-Zarr metadata. The commands use the name if no path matches. The name must be unique in the file.
 - The full path of an array, for example `-k 1/s2`.
 
-The commands `micro_sam inference` and `micro_sam precompute-embeddings` can use a part of an OME-Zarr image. Use `--select <axis>=<value>` to select it. Give the option once per axis:
+The commands `micro_sam inference` and `micro_sam precompute-embeddings` can use a part of an OME-Zarr image. Use `--select <axis>=<value>` to select it. Give the option once per axis. The commands `micro_sam annotator` do not support `--select` yet.
 - One index, for example `--select t=0`. The axis is removed.
 - A range, for example `--select z=20:80`. The range does not include the stop. You can omit the start or the stop: `--select y=:2048`.
 - A list of channels, for example `--select c=0,2`. A list is only valid for the channel axis.
@@ -65,6 +65,19 @@ These rules apply to a remote OME-Zarr file:
 - An `s3://` URL uses the AWS endpoint. For another S3 server, use its `https://` URL, or set the environment variable `FSSPEC_S3_ENDPOINT_URL`.
 - Install the optional packages `fsspec` and `aiohttp` for an `http(s)://` URL, and `fsspec` and `s3fs` for an `s3://` URL.
 - The training does not support remote data.
+
+These examples segment parts of a large electron microscopy volume of a Platynereis on a public S3 server. They only download the selected part:
+```bash
+# Segment the mitochondria in one slice, at the highest resolution.
+micro_sam inference segmentation -i https://cba.buckets.embl.de/i2k-2020/platy-raw.ome.zarr -o platy_mito.ome.zarr \
+    -m hvit_s_em_mito --tile_shape 384,384 --overlap 64,64 --view \
+    --select s=0 --select z=5696 --select y=13200:14224 --select x=12320:13344
+
+# Segment the nuclei in a small volume, at a lower resolution.
+micro_sam inference segmentation -i https://cba.buckets.embl.de/i2k-2020/platy-raw.ome.zarr -o platy_nuclei.ome.zarr \
+    -m hvit_s_em_nuclei --view \
+    --select s=3 --select z=1418:1430 --select y=1458:1970 --select x=1348:1860
+```
 
 The commands `micro_sam inference segmentation`, `pixel-classification` and `object-classification` write these outputs with `-o` / `--output`:
 - A tif file for a single input. A path without an extension also writes a tif file.

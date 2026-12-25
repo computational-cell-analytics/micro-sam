@@ -26,6 +26,19 @@ segmentation = automatic_instance_segmentation(predictor, segmenter, input_path=
 
 Pass `mask_path` (a filepath or an array) to segment only inside of a foreground mask with the shape of the image. The segmentation is zero outside of the mask, and the model does not run for tiles without mask foreground.
 
+The input can also be an OME-Zarr file, either a local path or a URL that starts with `s3://`, `http://` or `https://`. Pass `selection` to use only a part of the image. A remote input needs an `output_path`. For example, this code segments the nuclei in one slice of a public electron microscopy volume, at a lower resolution:
+```python
+from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+
+predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_s_em_nuclei", segmentation_mode="ais")
+segmentation = automatic_instance_segmentation(
+    predictor, segmenter, input_path="https://cba.buckets.embl.de/i2k-2020/platy-raw.ome.zarr",
+    output_path="platy_nuclei.ome.zarr",
+    selection={"s": 3, "z": 1420, "y": slice(1458, 1970), "x": slice(1348, 1860)},
+)
+```
+The keys of `selection` are the axis names, and `s` is the scale level. `automatic_tracking` has the same argument. See [the CLI section](#using-the-command-line-interface-cli) for the rules for selections and remote files.
+
 `automatic_instance_segmentation` has these arguments for large inputs:
 - `decoder_prediction_path`: the Zarr path for the predictions of the segmentation decoder (AIS and APG). A later call for the same input, model and tiling reads them and does not run the model again.
 - `output`: a container for the segmentation, for example a zarr array, for a result that does not fit into memory (AIS).
