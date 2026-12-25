@@ -1,16 +1,8 @@
 import os
-
-import numpy as np
-
-import torch
-import torch_em
-from torch_em.data.sampler import MinInstanceSampler
+from glob import glob
 
 from micro_sam.util import get_device
-from micro_sam.v2.training import train_automatic
-from micro_sam.v2.normalization import normalize_raw
-from micro_sam.v2.datasets.wrapper import UniDataWrapper
-from micro_sam.v2.transforms.labels import GeodesicHybridDistanceTransform
+from micro_sam.v2.training import default_sam2_loader, train_automatic
 from micro_sam.sample_data import fetch_tracking_example_data, fetch_tracking_segmentation_data
 
 
@@ -21,11 +13,11 @@ def get_dataloader(split, patch_shape, batch_size):
     """Return the train or val data loader for training the decoder for automatic segmentation.
 
     The data loader must be a torch data loader that returns `x, y` tensors, where `x` is the image data
-    and `y` are the targets for the decoder. The targets are computed from instance labels, i.e. a label mask
-    with each object mask having its own ID, by `GeodesicHybridDistanceTransform`.
+    and `y` are the targets for the training. The targets are computed from instance labels, i.e. a label mask
+    of the same spatial shape as the image, with each object mask having its own ID.
     Important: the ID 0 is reserved for background.
 
-    Here, we use `torch_em.default_segmentation_dataset` to load the example HeLa data.
+    Here, we use `micro_sam.v2.training.default_sam2_loader` to load the example HeLa data.
     You can adapt this for your own data (see comments below) or write a suitable torch dataset yourself.
     """
     assert split in ("train", "val")
@@ -35,31 +27,27 @@ def get_dataloader(split, patch_shape, batch_size):
     image_dir = fetch_tracking_example_data(DATA_FOLDER)
     segmentation_dir = fetch_tracking_segmentation_data(DATA_FOLDER)
 
-    # We load the images and labels from the two folders with tif images that were downloaded above,
-    # by setting `raw_key` and `label_key` to `*.tif`. This loads all tif images in a folder as one stack.
-    # If you have tif stacks with multiple slices instead of a folder of images, set both keys to None.
-    raw_key, label_key = "*.tif", "*.tif"
+    # The images and labels are stored as tif images in two folders. We select the first 70 images (frames)
+    # for the train split and the other images for the val split.
+    image_paths = sorted(glob(os.path.join(image_dir, "*.tif")))
+    segmentation_paths = sorted(glob(os.path.join(segmentation_dir, "*.tif")))
+    split_slice = slice(0, 70) if split == "train" else slice(70, None)
 
-    # The 'rois' argument selects a part of the data.
-    # Here, we select the first 70 frames for the train split and the other frames for the val split.
-    roi = np.s_[:70, :, :] if split == "train" else np.s_[70:, :, :]
-
-    dataset = torch_em.default_segmentation_dataset(
-        raw_paths=image_dir, raw_key=raw_key,
-        label_paths=segmentation_dir, label_key=label_key,
-        patch_shape=patch_shape, ndim=2, rois=roi,
-        # Normalize the images to [0, 1]. 'UniDataWrapper' then copies a grayscale image to three channels.
-        # Use a function from an importable module here: the checkpoint stores a reference to it.
-        raw_transform=normalize_raw,
-        # The decoder predicts the foreground, the directed distances to the object centers and boundaries,
-        # and the object boundaries.
-        label_transform2=GeodesicHybridDistanceTransform(with_boundaries=True),
-        sampler=MinInstanceSampler(min_num_instances=3),
-        label_dtype=torch.float32,
+    # 'default_sam2_loader' supports image data in various formats. Here, we pass the lists of tif images,
+    # so that 'raw_key' and 'label_key' are None. You can also pass a folder and a pattern for the files in it,
+    # e.g. 'raw_paths=image_dir, raw_key="*.tif"', or container files (e.g. hdf5, zarr or ome-zarr) and the key
+    # of the data in the file, e.g. 'raw_paths="data.h5", raw_key="raw"'.
+    return default_sam2_loader(
+        raw_paths=image_paths[split_slice], raw_key=None,
+        label_paths=segmentation_paths[split_slice], label_key=None,
+        patch_shape=patch_shape,
+        # The mode selects the targets for the training. The mode 'automatic' returns the targets of the decoder:
+        # the foreground, the directed distances to the object centers and boundaries, and the object boundaries.
+        mode="automatic",
+        batch_size=batch_size,
+        is_train=(split == "train"),
+        num_workers=8,
     )
-    # The micro-sam2 trainers expect every sample as (channels, z, y, x). A 2d image has a single z slice.
-    dataset = UniDataWrapper(dataset, source_ndim=2)
-    return torch_em.get_data_loader(dataset, batch_size=batch_size, shuffle=(split == "train"), num_workers=8)
 
 
 def main():
@@ -68,9 +56,10 @@ def main():
     This example uses image data and segmentations from the cell tracking challenge,
     but can easily be adapted for other data (including data you have annotated with micro_sam beforehand).
 
-    Unlike 'finetune_hela.py', this script trains the image encoder together with the decoder for automatic
-    instance segmentation (AIS and APG), but not the prompt encoder and the mask decoder for interactive
-    segmentation. Use this when you mainly need automatic instance segmentation.
+    Unlike 'finetune_hela.py', which finetunes the model for interactive and automatic segmentation, this script
+    trains only the image encoder together with the decoder for automatic instance segmentation (AIS and APG),
+    but not the prompt encoder and the mask decoder for interactive segmentation.
+    Use this when you only need automatic instance segmentation.
     """
     # The model that is finetuned. We start from the micro-sam2 model for cells, including its decoder.
     # You can also start from a base SAM2 model, e.g. 'hvit_t', which trains the decoder from scratch.
@@ -80,7 +69,7 @@ def main():
     checkpoint_name = "sam2_hela_instance_segmentation"
 
     batch_size = 1  # The training batch size.
-    patch_shape = (1, 512, 512)  # The size of the patches for training.
+    patch_shape = (512, 512)  # The size of the patches for training.
 
     train_loader = get_dataloader("train", patch_shape, batch_size)
     val_loader = get_dataloader("val", patch_shape, batch_size)
