@@ -39,7 +39,8 @@ detect_platform() {
 check_disk_space() {
     local needed=7 free
     [ "$environment" = "gpu" ] && needed=18
-    [ -f "$root/usam2_launcher.py" ] && needed=$((needed / 2))
+    # An update needs less space. pip creates this command once the environment is complete.
+    [ -f "$root/.pixi/envs/$environment/bin/micro_sam" ] && needed=$((needed / 2))
     free=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1000000) }')
     [ "$free" -ge "$needed" ] || fail "μSAM2 needs $needed GB of free disk space, but only $free GB are free."
 }
@@ -56,9 +57,9 @@ download_pixi() {
     for attempt in 1 2 3; do
         [ -f "$archive" ] && [ "$(sha256 "$archive")" = "$hash" ] && break
         if command -v curl > /dev/null; then
-            curl -fsSL -o "$archive" "$url" || sleep $((attempt * 2))
+            curl -fsSL -o "$archive" "$url" 2>> "$root/install.log" || sleep $((attempt * 2))
         elif command -v wget > /dev/null; then
-            wget -q -O "$archive" "$url" || sleep $((attempt * 2))
+            wget -nv -O "$archive" "$url" 2>> "$root/install.log" || sleep $((attempt * 2))
         else
             fail "The installation needs 'curl' or 'wget'. Please install one of them and try again."
         fi
@@ -75,14 +76,22 @@ download_size() {
     LC_ALL=C awk -v name="$1_$platform" '$1 == name { sum += $3 } END { printf "%.1f", sum / 1e9 }' "$root/packages.txt"
 }
 
+run_pixi() {
+    PIXI_HOME="$root/tools" PIXI_CACHE_DIR="$root/cache" RATTLER_CACHE_DIR="$root/cache" "$root/tools/pixi" install \
+        --frozen --no-config --environment "$1" --manifest-path "$root/pixi.toml"
+}
+
 install_environment() {
     local attempt=0 before after
     echo "Step 1 of 3: Download ($(download_size "$1") GB)"
     before=$(count_packages)
     while [ "$attempt" -lt 3 ]; do
-        PIXI_HOME="$root/tools" PIXI_CACHE_DIR="$root/cache" RATTLER_CACHE_DIR="$root/cache" "$root/tools/pixi" install \
-            --frozen --no-config --environment "$1" \
-            --manifest-path "$root/pixi.toml" >> "$root/install.log" && return 0
+        if [ "$attempt" -lt 2 ]; then
+            run_pixi "$1" >> "$root/install.log" && return 0
+        else
+            # pixi only shows the progress in a terminal, so only the last attempt writes the errors to the log.
+            run_pixi "$1" 2>&1 | tee -a "$root/install.log" && return 0
+        fi
         # The next attempt continues with the packages that are finished.
         after=$(count_packages)
         if [ "$after" -gt "$before" ]; then attempt=1; else attempt=$((attempt + 1)); fi
@@ -137,6 +146,8 @@ create_mac_app() {
     <key>CFBundleExecutable</key><string>uSAM2</string>
     <key>CFBundleIconFile</key><string>logo</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- Without this, macOS starts an app that is a script with Rosetta. -->
+    <key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>
 </dict>
 </plist>
 END

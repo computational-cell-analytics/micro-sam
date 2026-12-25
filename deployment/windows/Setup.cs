@@ -197,7 +197,9 @@ class Installer
         if (drive.StartsWith(@"\\")) return;
         double needed = gpu ? 18 : 7;
         double free = new DriveInfo(drive).AvailableFreeSpace / 1e9;
-        if (File.Exists(Launcher)) needed /= 2;
+        // An update needs less space. pip creates this command once the environment is complete.
+        string command = Path.Combine(EnvironmentPath(gpu ? "gpu" : "default"), "Scripts", "micro_sam.exe");
+        if (File.Exists(command)) needed /= 2;
         if (free < needed)
             throw new SetupException(string.Format(
                 "μSAM2 needs {0:0} GB of free disk space on drive {1}, but only {2:0.0} GB are free.", needed, drive, free
