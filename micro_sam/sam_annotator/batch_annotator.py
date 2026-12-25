@@ -675,6 +675,8 @@ class BatchAnnotator(widgets._WidgetBase):
         if not skip_validate and self._validate_inputs():
             return
 
+        ew._maybe_warn_cpu()
+
         # The progress bars process the Qt events, so a second click could start a nested batch.
         self.run_button.setEnabled(False)
         launched = False

@@ -34,7 +34,7 @@ All tools need the image embeddings, which you compute with `Compute Embeddings`
 After that, `Show Features` (in `Embedding Settings`) shows the embeddings as an RGB image of their first three principal components, in the `features` layer. Regions with a similar color have similar embeddings. Select `Sharp` next to the button for sharper boundaries, with [AnyUp](https://github.com/wimmerth/anyup).
 Keep the image layer at the bottom of the napari layer list, so that the prompts, annotations and segmentations are shown on top of it.
 
-The segmentation and tracking tools work best with a GPU or on a Mac with an M-series chip. On a CPU they are slow, and 3d segmentation and automatic tracking take very long. The classifiers also work well on a CPU.
+The segmentation and tracking tools work best with a GPU or on a Mac with an M-series chip. On a CPU they are slow, and 3d segmentation and automatic tracking take very long. The classifiers also work on a CPU. Select a smaller `Model Size` to compute the embeddings faster.
 
 The videos for the previous version show the general workflow, but the user interface has changed since then: [2d annotation](https://www.youtube.com/watch?v=9xjJBg_Bfuc&list=PLwYZXQJ3f36GQPpKCrSbHjGiH39X4XjSO&index=2), [3d annotation](https://www.youtube.com/watch?v=nqpyNQSyu74&list=PLwYZXQJ3f36GQPpKCrSbHjGiH39X4XjSO&index=3) and [tracking](https://www.youtube.com/watch?v=1gg8OPHqOyc&list=PLwYZXQJ3f36GQPpKCrSbHjGiH39X4XjSO&index=4).
 

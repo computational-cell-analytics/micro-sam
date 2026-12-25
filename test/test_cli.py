@@ -2,6 +2,7 @@ import os
 import sys
 import platform
 import unittest
+import importlib
 from shutil import rmtree
 from subprocess import run
 
@@ -117,6 +118,25 @@ def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
         result = runner.invoke(cli, ["precompute-embeddings", "-i", "image.tif", "-e", "embeddings.zarr", *options])
         assert result.exit_code == 0, result.output
         assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
+
+
+@pytest.mark.parametrize(
+    "command, module, function",
+    [
+        (["precompute-embeddings", "-e", "out.zarr"], "micro_sam.precompute_state", "precompute_state"),
+        (["annotator", "segmentation", "-d", "cpu"], "micro_sam.sam_annotator.annotator", "annotator"),
+        (["v1", "automatic_segmentation", "-o", "out.tif", "-d", "cpu"], "micro_sam.v1.automatic_segmentation", "main"),
+    ],
+)
+@pytest.mark.parametrize("cpu_warning", ["runs on the CPU", None])
+def test_commands_warn_on_cpu(monkeypatch, tmp_path, command, module, function, cpu_warning):
+    image_path = str(tmp_path / "image.tif")
+    imageio.imwrite(image_path, np.zeros((8, 8), dtype="uint8"))
+    monkeypatch.setattr(importlib.import_module(module), function, lambda *args, **kwargs: None)
+    monkeypatch.setattr(util, "get_cpu_warning", lambda device, model_type: cpu_warning)
+    result = CliRunner().invoke(cli, [*command, "-i", image_path])
+    assert result.exit_code == 0, result.output
+    assert ("Warning: runs on the CPU" in result.output) == (cpu_warning is not None)
 
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):

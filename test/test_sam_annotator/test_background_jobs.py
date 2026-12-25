@@ -132,7 +132,6 @@ def _blocking_initialize_predictor(calls, release):
 def test_a_second_compute_click_is_ignored(make_napari_viewer_proxy, monkeypatch, wait_for_job):
     calls, release = [], threading.Event()
     monkeypatch.setattr(AnnotatorState, "initialize_predictor", _blocking_initialize_predictor(calls, release))
-    monkeypatch.setattr(_widgets.EmbeddingWidget, "warn_on_cpu", False)
     monkeypatch.setattr(_widgets, "_download_model", lambda model_type: None)
     messages = []
     monkeypatch.setattr(_widgets, "show_info", messages.append)

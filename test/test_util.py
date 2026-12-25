@@ -1190,6 +1190,31 @@ def test_get_gpu_setup_warning(monkeypatch, cuda_available, has_gpu, cuda_versio
         assert expected in warning
 
 
+@pytest.mark.parametrize(
+    "default_device, device, gpu_warning, model_type, expected",
+    [
+        ("cuda", None, None, "hvit_l_cells", None),
+        ("mps", None, None, "hvit_l_cells", None),
+        ("cpu", None, None, "hvit_s_cells", ["runs on the CPU"]),
+        ("cpu", None, None, "hvit_l_cells", ["runs on the CPU", "'hvit_s_cells'"]),
+        ("cpu", None, "GPU not usable", "hvit_l", ["GPU not usable", "'hvit_s'"]),
+        ("cuda", "cpu", None, None, ["runs on the CPU"]),  # The user selects the CPU.
+    ],
+)
+def test_get_cpu_warning(monkeypatch, default_device, device, gpu_warning, model_type, expected):
+    from micro_sam import util
+
+    monkeypatch.setattr(util, "_get_default_device", lambda: default_device)
+    monkeypatch.setattr(util, "_configure_mps_memory", lambda device: None)
+    monkeypatch.setattr(util, "get_gpu_setup_warning", lambda: gpu_warning)
+    warning = util.get_cpu_warning(device, model_type)
+    if expected is None:
+        assert warning is None
+    else:
+        assert all(text in warning for text in expected)
+        assert ("hvit_s" in warning) == (model_type is not None and model_type.startswith("hvit_l"))
+
+
 def test_mask_helpers():
     from bioimage_cpp.utils import Blocking
     from micro_sam.util import get_blocks_in_mask, load_mask

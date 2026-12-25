@@ -32,7 +32,6 @@ def _fake_initialize_predictor(self, image_data, model_type, ndim, **kwargs):
 @pytest.fixture
 def fake_compute(monkeypatch):
     monkeypatch.setattr(AnnotatorState, "initialize_predictor", _fake_initialize_predictor)
-    monkeypatch.setattr(_widgets.EmbeddingWidget, "warn_on_cpu", False)
     # Answer OK to the 'embeddings have already been precomputed' dialog.
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: None)
 

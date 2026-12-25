@@ -17,6 +17,13 @@ def reset_annotator_state():
     Singleton._instances.pop(AnnotatorState, None)
 
 
+@pytest.fixture(autouse=True)
+def no_cpu_popup(monkeypatch):
+    """Turn off the CPU popup, because it blocks a test until the user closes it."""
+    from micro_sam.sam_annotator import _widgets
+    monkeypatch.setattr(_widgets.EmbeddingWidget, "_maybe_warn_cpu", lambda self: None)
+
+
 @pytest.fixture
 def run_jobs_inline(monkeypatch):
     """Run the background jobs of the widgets in the calling thread, for tests of their results."""

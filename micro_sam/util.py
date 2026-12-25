@@ -232,6 +232,27 @@ def get_gpu_setup_warning() -> Optional[str]:
     )
 
 
+def get_cpu_warning(
+    device: Optional[Union[str, torch.device]] = None, model_type: Optional[str] = None
+) -> Optional[str]:
+    """Get a warning for users who run micro_sam on the CPU.
+
+    Args:
+        device: The device that runs the model. By default, the function uses the best available device.
+        model_type: The name of the model. For a large SAM2 model, the warning names the faster small model.
+
+    Returns:
+        The warning, or None if the device is not a CPU.
+    """
+    if device_type(get_device(device)) != "cpu":
+        return None
+    warning = get_gpu_setup_warning() or "micro_sam runs on the CPU, which can be slow. Use a GPU if you have one."
+    if model_type is not None and model_type.startswith("hvit_l"):
+        small_model = model_type.replace("hvit_l", "hvit_s", 1)
+        warning += f" The model '{small_model}' is about 5 times faster on a CPU."
+    return warning
+
+
 def device_type(device: Union[str, torch.device]) -> str:
     """Get the device type ('cpu', 'cuda' or 'mps'), ignoring any device index.
 

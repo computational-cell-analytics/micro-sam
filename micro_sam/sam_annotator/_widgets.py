@@ -2243,12 +2243,6 @@ class EmbeddingWidget(_WidgetBase):
     # Emitted only after a successful computation.
     embeddings_computed = Signal()
 
-    # Whether to show the CPU info popup for expensive (many-tile / 3D) computations.
-    warn_on_cpu = True
-
-    # A tiled 2D image only gets slow on the CPU once it has many tiles. Warn from this many on.
-    cpu_warn_tiles = 64
-
     # Whether to offer the 'cache automatic segmentation state' option (segmentation / tracking only,
     # not the classification tools which have no automatic segmentation).
     supports_state_caching = True
@@ -2897,40 +2891,18 @@ class EmbeddingWidget(_WidgetBase):
         if widget is not None:
             widget._drop_prediction()
 
-    def _n_tiles(self, tile_shape, shape):
-        """The number of tiles the embedding computation is split into (1 without tiling)."""
-        if tile_shape is None:
-            return 1
-        from bioimage_cpp.utils import Blocking
-        return Blocking([0, 0], list(shape[:2]), list(tile_shape)).number_of_blocks
-
-    def _maybe_warn_cpu(self, ndim, tile_shape, shape):
-        """Show a one-time-per-session info popup for CPU computations.
-
-        The popup appears for expensive CPU computations (many tiles or 3D), and always when the computer
-        has an NVIDIA GPU that PyTorch cannot use.
-        """
+    def _maybe_warn_cpu(self):
+        """Show an info popup to CPU users, once per session."""
         state = AnnotatorState()
-        if state.cpu_info_shown or not self.warn_on_cpu:
+        if state.cpu_info_shown:
             return
-        if str(util.get_device(self.device)) != "cpu":
-            return
-        gpu_warning = util.get_gpu_setup_warning()
-        if gpu_warning is not None:
-            state.cpu_info_shown = True
-            QtWidgets.QMessageBox.warning(self, "GPU not used", gpu_warning, QtWidgets.QMessageBox.Ok)
-            return
-        # 3D runs the encoder per slice. 2D is a single pass per tile, which only adds up for many tiles.
-        if ndim < 3 and self._n_tiles(tile_shape, shape) < self.cpu_warn_tiles:
+        # A custom checkpoint has no smaller version.
+        model_type = None if self.custom_weights else self.model_type
+        cpu_warning = util.get_cpu_warning(self.device, model_type)
+        if cpu_warning is None:
             return
         state.cpu_info_shown = True
-        data_kind = "timeseries" if self.is_timeseries else "3D"  # A timeseries uses the 3D compute path.
-        QtWidgets.QMessageBox.information(
-            self, "Running on CPU",
-            f"micro_sam runs on the CPU, so computations can be slow for tiled or {data_kind} data. "
-            "Using a GPU is recommended.",
-            QtWidgets.QMessageBox.Ok,
-        )
+        QtWidgets.QMessageBox.information(self, "Running on CPU", cpu_warning, QtWidgets.QMessageBox.Ok)
 
     def __call__(self, skip_validate=False):
         if _job_running():
@@ -2994,8 +2966,7 @@ class EmbeddingWidget(_WidgetBase):
         )
         image_data = image.data
 
-        # Warn CPU users once per session that processing can be slow.
-        self._maybe_warn_cpu(ndim, tile_shape, state.image_shape)
+        self._maybe_warn_cpu()
 
         # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
         # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
@@ -3073,10 +3044,6 @@ class ClassificationEmbeddingWidget(EmbeddingWidget):
 
     sam2_sizes = ("t", "s", "b", "l")
     size_order = ["tiny", "small", "base", "large", "huge", "giant"]
-
-    # The classifiers only run the image encoder and a lightweight classifier on top, so they stay
-    # fast on the CPU and don't need the info popup.
-    warn_on_cpu = False
 
     # Advanced SAM1 families: UI label -> model-name suffix on the SAM1 'vit_' prefix, resolved in
     # '_get_model_size_options'.

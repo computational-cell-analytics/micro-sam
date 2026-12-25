@@ -182,7 +182,7 @@ In interactive segmentation, `micro_sam` continues an object that crosses a tile
 
 
 ### 5. Can I use `micro_sam` on a CPU?
-Yes. Interactive segmentation of a 2d image is fast on a CPU. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series is slow without a GPU.
+Yes. Interactive segmentation of a 2d image is fast on a CPU after the embeddings are computed. The default model `hvit_l_cells` is about 5 times slower on a CPU than `hvit_s_cells`, so use the smaller model if the embeddings take too long. Computing the embeddings, automatic segmentation, and segmenting or tracking objects in volumes and time-series take longer without a GPU. Automatic prompt generation (APG) for volumes and time-series is slow without a GPU.
 
 
 ### 6. I generated some segmentations from another tool, can I use it as a starting point in `micro_sam`?
