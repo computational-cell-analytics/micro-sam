@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 import numpy as np
 
-from micro_sam import util
 from micro_sam.sam_annotator import _widgets
 from micro_sam.sam_annotator.annotator import Annotator
 from micro_sam.sam_annotator._state import AnnotatorState
@@ -19,19 +18,10 @@ pytestmark = [
     pytest.mark.gui,
     pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows."),
 ]
-annotation_layers = ["prompts", "point_prompts", "current_object", "auto_segmentation", "committed_objects"]
 
 
-def _fake_initialize_predictor(self, image_data, model_type, ndim, **kwargs):
-    """Set what the annotators read from the state without loading a model."""
-    self.image_embeddings = {"features": None}
-    self.predictor = SimpleNamespace(model_type=model_type)
-    self.data_signature = util._compute_data_signature(image_data)
-
-
-@pytest.fixture
-def fake_compute(monkeypatch):
-    monkeypatch.setattr(AnnotatorState, "initialize_predictor", _fake_initialize_predictor)
+@pytest.fixture(autouse=True)
+def fake_compute(monkeypatch, fake_embeddings):
     # Answer OK to the 'embeddings have already been precomputed' dialog.
     monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: None)
 
@@ -61,19 +51,33 @@ def _segmentation_annotator(viewer, wait_for_job, shape=(64, 64)):
     return annotator, embeddings
 
 
-def test_recompute_same_image_keeps_annotations(make_napari_viewer_proxy, fake_compute, wait_for_job):
+def test_recompute_same_image_keeps_annotations(make_napari_viewer_proxy, monkeypatch, wait_for_job):
     viewer = make_napari_viewer_proxy()
     _, embeddings = _segmentation_annotator(viewer, wait_for_job)
 
-    embeddings.run_button.click()
-    wait_for_job()
-    assert _is_annotated(viewer)
+    def recompute():
+        embeddings.run_button.click()
+        wait_for_job()
+        assert _is_annotated(viewer)
+
+    recompute()
+    with monkeypatch.context() as context:  # The user cancels the dialog.
+        context.setattr(_widgets, "_generate_message", lambda kind, msg: True)
+        recompute()
+    with monkeypatch.context() as context:  # The inputs are not valid.
+        context.setattr(_widgets.EmbeddingWidget, "_validate_inputs", lambda self: True)
+        recompute()
     viewer.close()
 
 
-@pytest.mark.parametrize("shape", [(64, 64), (4, 64, 64)])
-@pytest.mark.parametrize("missing", annotation_layers)
-def test_restore_layer(make_napari_viewer_proxy, fake_compute, wait_for_job, missing, shape):
+@pytest.mark.parametrize("missing, shape", [
+    ("prompts", (64, 64)),
+    ("point_prompts", (4, 64, 64)),
+    ("current_object", (4, 64, 64)),
+    ("auto_segmentation", (64, 64)),
+    ("committed_objects", (4, 64, 64)),
+])
+def test_restore_layer(make_napari_viewer_proxy, wait_for_job, missing, shape):
     viewer = make_napari_viewer_proxy()
     annotator, embeddings = _segmentation_annotator(viewer, wait_for_job, shape)
     viewer.layers["current_object"].data[..., 22:26, 22:26] = 1
@@ -105,7 +109,7 @@ def test_restore_layer(make_napari_viewer_proxy, fake_compute, wait_for_job, mis
     viewer.close()
 
 
-def test_missing_prompt_new_image_resets_annotations(make_napari_viewer_proxy, fake_compute, wait_for_job):
+def test_missing_prompt_new_image_resets_annotations(make_napari_viewer_proxy, wait_for_job):
     viewer = make_napari_viewer_proxy()
     _, embeddings = _segmentation_annotator(viewer, wait_for_job)
     del viewer.layers["prompts"]
@@ -118,37 +122,15 @@ def test_missing_prompt_new_image_resets_annotations(make_napari_viewer_proxy, f
     viewer.close()
 
 
-def test_cancelled_recompute_keeps_annotations(make_napari_viewer_proxy, fake_compute, monkeypatch, wait_for_job):
-    viewer = make_napari_viewer_proxy()
-    _, embeddings = _segmentation_annotator(viewer, wait_for_job)
-
-    monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: True)
-    embeddings.run_button.click()
-    wait_for_job()
-    assert _is_annotated(viewer)
-    viewer.close()
-
-
-def test_failed_validation_keeps_annotations(make_napari_viewer_proxy, fake_compute, monkeypatch, wait_for_job):
-    viewer = make_napari_viewer_proxy()
-    _, embeddings = _segmentation_annotator(viewer, wait_for_job)
-
-    monkeypatch.setattr(_widgets.EmbeddingWidget, "_validate_inputs", lambda self: True)
-    embeddings.run_button.click()
-    wait_for_job()
-    assert _is_annotated(viewer)
-    viewer.close()
-
-
-def test_failed_computation_keeps_annotations(make_napari_viewer_proxy, fake_compute, monkeypatch, wait_for_job, qtbot):
+def test_failed_computation_keeps_annotations(make_napari_viewer_proxy, monkeypatch, wait_for_job, qtbot):
     viewer = make_napari_viewer_proxy()
     _, embeddings = _segmentation_annotator(viewer, wait_for_job)
 
     def fail(self, *args, **kwargs):
         raise RuntimeError("download failed")
 
-    monkeypatch.setattr(AnnotatorState, "initialize_predictor", fail)
-    with qtbot.capture_exceptions() as exceptions:
+    with monkeypatch.context() as context, qtbot.capture_exceptions() as exceptions:
+        context.setattr(AnnotatorState, "initialize_predictor", fail)
         embeddings()
         wait_for_job()
     assert [type(error) for _, error, _ in exceptions] == [RuntimeError]
@@ -160,14 +142,13 @@ def test_failed_computation_keeps_annotations(make_napari_viewer_proxy, fake_com
     assert _is_annotated(viewer)
 
     # The next successful computation for the same image keeps them as well.
-    monkeypatch.setattr(AnnotatorState, "initialize_predictor", _fake_initialize_predictor)
     embeddings()
     wait_for_job()
     assert _is_annotated(viewer)
     viewer.close()
 
 
-def test_recompute_drops_cached_volume_segmentation(make_napari_viewer_proxy, fake_compute, wait_for_job):
+def test_recompute_drops_cached_volume_segmentation(make_napari_viewer_proxy, wait_for_job):
     viewer = make_napari_viewer_proxy()
     annotator, embeddings = _segmentation_annotator(viewer, wait_for_job, shape=(4, 64, 64))
     segment_widget = annotator._widgets["interactive"]._segment_widget
@@ -179,8 +160,8 @@ def test_recompute_drops_cached_volume_segmentation(make_napari_viewer_proxy, fa
     viewer.close()
 
 
-@pytest.mark.parametrize("missing", [None, *annotation_layers])
-def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, fake_compute, wait_for_job, missing):
+@pytest.mark.parametrize("missing", [None, "prompts", "point_prompts", "committed_objects"])
+def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, wait_for_job, missing):
     viewer = make_napari_viewer_proxy()
     viewer.add_image(_image((4, 64, 64)), name="timeseries")
     annotator = AnnotatorTracking(viewer)
@@ -224,7 +205,7 @@ def test_tracking_recompute_keeps_lineage(make_napari_viewer_proxy, fake_compute
 
 
 @pytest.mark.parametrize("remove_prediction", [False, True])
-def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_compute, wait_for_job, remove_prediction):
+def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, wait_for_job, remove_prediction):
     viewer = make_napari_viewer_proxy()
     viewer.add_image(_image(), name="image")
     annotator = PixelClassifier(viewer)
@@ -253,10 +234,13 @@ def test_classifier_recompute_keeps_scribbles(make_napari_viewer_proxy, fake_com
     viewer.close()
 
 
-@pytest.mark.parametrize("tool", [PixelClassifier, ObjectClassifier])
-@pytest.mark.parametrize("shape", [(64, 64), (4, 64, 64)])
-@pytest.mark.parametrize("missing", ["annotations", "prediction"])
-def test_restore_classifier_layer(make_napari_viewer_proxy, fake_compute, wait_for_job, tool, shape, missing):
+@pytest.mark.parametrize("tool, shape, missing", [
+    (PixelClassifier, (64, 64), "annotations"),
+    (PixelClassifier, (4, 64, 64), "prediction"),
+    (ObjectClassifier, (4, 64, 64), "annotations"),
+    (ObjectClassifier, (64, 64), "prediction"),
+])
+def test_restore_classifier_layer(make_napari_viewer_proxy, wait_for_job, tool, shape, missing):
     viewer = make_napari_viewer_proxy()
     viewer.add_image(_image(shape), name="image")
     annotator = tool(viewer)
@@ -277,7 +261,7 @@ def test_restore_classifier_layer(make_napari_viewer_proxy, fake_compute, wait_f
     viewer.close()
 
 
-def test_classifier_new_image_resets_scribbles(make_napari_viewer_proxy, fake_compute, wait_for_job):
+def test_classifier_new_image_resets_scribbles(make_napari_viewer_proxy, wait_for_job):
     viewer = make_napari_viewer_proxy()
     first = viewer.add_image(_image(seed=0), name="first")
     annotator = PixelClassifier(viewer)

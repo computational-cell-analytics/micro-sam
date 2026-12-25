@@ -1,9 +1,12 @@
 import time
+from types import SimpleNamespace
 
 import pytest
+import numpy as np
 
 from qtpy.QtWidgets import QApplication
 
+from micro_sam.util import _compute_data_signature
 from micro_sam.sam_annotator._state import AnnotatorState, Singleton
 
 
@@ -22,6 +25,21 @@ def no_cpu_popup(monkeypatch):
     """Turn off the CPU popup, because it blocks a test until the user closes it."""
     from micro_sam.sam_annotator import _widgets
     monkeypatch.setattr(_widgets.EmbeddingWidget, "_maybe_warn_cpu", lambda self, *args: None)
+
+
+@pytest.fixture
+def fake_embeddings(monkeypatch):
+    """Replace the model and the embeddings, for tests that only need the layers, the widgets or a classifier."""
+    def initialize_predictor(self, image_data, model_type, ndim, **kwargs):
+        planes = image_data.shape[:ndim - 2]
+        self.image_embeddings = {
+            "features": np.random.default_rng(0).random((*planes, 1, 16, 64, 64), dtype="float32"),
+            "input_size": 1024, "original_size": image_data.shape[ndim - 2:ndim],
+        }
+        self.predictor = SimpleNamespace(model_type=model_type)
+        self.data_signature = _compute_data_signature(image_data)
+
+    monkeypatch.setattr(AnnotatorState, "initialize_predictor", initialize_predictor)
 
 
 @pytest.fixture

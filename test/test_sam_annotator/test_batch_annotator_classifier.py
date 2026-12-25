@@ -16,6 +16,11 @@ from micro_sam.sam_annotator._state import AnnotatorState
 from micro_sam.sam_annotator.pixel_classifier import batch_pixel_classifier
 from micro_sam.sam_annotator.object_classifier import batch_object_classifier
 
+pytestmark = [
+    pytest.mark.gui,
+    pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows."),
+]
+
 MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
@@ -23,17 +28,27 @@ def _images(n, size=256):
     return [binary_blobs(size).astype("float32") for _ in range(n)]
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
+def _pixel_annotations():
+    ann = np.zeros((256, 256), dtype="uint32")
+    ann[10:60, 10:60] = 1
+    ann[120:170, 120:170] = 2
+    return ann
+
+
+def _object_annotations(segmentation, n_objects=2):
+    ann = np.zeros(segmentation.shape, dtype="uint32")
+    object_ids = np.unique(segmentation)[1:n_objects + 1]
+    for i, object_id in enumerate(object_ids):
+        ann[segmentation == object_id] = i % 2 + 1
+    return ann
+
+
+def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """The object classifier carries morphology features from grayscale to RGB by default."""
     images = _images(2)
     images[1] = np.repeat(images[1][..., None], 3, axis=-1)
     segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(2)]
-    ann = np.zeros((256, 256), dtype="uint32")
-    object_ids = np.unique(segmentations[0])[1:3]
-    ann[segmentations[0] == object_ids[0]] = 1
-    ann[segmentations[0] == object_ids[1]] = 2
+    ann = _object_annotations(segmentations[0])
 
     with tempfile.TemporaryDirectory() as tmpdir:
         embedding_paths = [os.path.join(tmpdir, f"{i}.zarr") for i in range(len(images))]
@@ -63,18 +78,13 @@ def test_object_classifier_forwards_state_by_default(make_napari_viewer_proxy, w
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy, wait_for_job):
+def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """With 'Keep Classifier' off, advancing resets the classifier, so the next image is classified
     independently (no carried-over RF, no auto-prediction). The saved training data is kept.
     """
     images = _images(3)
     segmentations = [label(binary_blobs(256)).astype("uint32") for _ in range(3)]
-    ann = np.zeros((256, 256), dtype="uint32")
-    object_ids = np.unique(segmentations[0])[1:3]
-    ann[segmentations[0] == object_ids[0]] = 1
-    ann[segmentations[0] == object_ids[1]] = 2
+    ann = _object_annotations(segmentations[0])
 
     with tempfile.TemporaryDirectory() as tmpdir:
         viewer = make_napari_viewer_proxy()
@@ -109,14 +119,10 @@ def test_object_classifier_independent_when_forward_off(make_napari_viewer_proxy
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wait_for_job):
+def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """Auto-predict and retune an unlabeled image using the earlier image's annotations."""
     images = _images(2)
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
+    ann = _pixel_annotations()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         embedding_paths = [os.path.join(tmpdir, f"{i}.zarr") for i in range(len(images))]
@@ -168,17 +174,7 @@ def test_pixel_classifier_forwards_state_by_default(make_napari_viewer_proxy, wa
         viewer.close()
 
 
-def _object_annotations(segmentation, n_objects=2):
-    ann = np.zeros(segmentation.shape, dtype="uint32")
-    object_ids = np.unique(segmentation)[1:n_objects + 1]
-    for i, object_id in enumerate(object_ids):
-        ann[segmentation == object_id] = i % 2 + 1
-    return ann
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
+def test_object_classifier_go_back(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """Going back restores the annotations and segmentation of an image. Leaving it again replaces its
     training data instead of adding it twice, so the classifier is trained once on each image's latest annotations.
     """
@@ -240,14 +236,10 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
+def test_pixel_classifier_go_back(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """Going back in the pixel classifier restores the annotations and predicts on the image again."""
     images = _images(2)
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
+    ann = _pixel_annotations()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         output_folder = os.path.join(tmpdir, "results")
@@ -279,9 +271,7 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, wait_for_job):
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_classifier_saves_on_close(make_napari_viewer_proxy):
+def test_classifier_saves_on_close(make_napari_viewer_proxy, fake_embeddings):
     """Closing the viewer saves the untrained annotations and a classifier trained on them, but not the
     prediction, so a resumed session starts on this image and restores its annotations.
     """
@@ -313,14 +303,10 @@ def test_classifier_saves_on_close(make_napari_viewer_proxy):
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, wait_for_job):
+def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
     """Changing a training setting after the last training run retrains the classifier when leaving the image."""
     images = _images(2)
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
+    ann = _pixel_annotations()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         viewer = make_napari_viewer_proxy()
@@ -343,15 +329,13 @@ def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, wait_
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 @pytest.mark.parametrize("classifier, old_cache", [("pixel", None), ("pixel", "incomplete"), ("object", "widget_path")])
-def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job, classifier, old_cache):
+def test_classifier_resumes_training_data(make_napari_viewer_proxy, request, wait_for_job, classifier, old_cache):
     """A later session with the same output folder trains on the training data of the earlier session."""
+    if old_cache is None:  # An old cache is recovered with the model.
+        request.getfixturevalue("fake_embeddings")
     images = _images(3)
-    ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
+    ann = _pixel_annotations()
 
     if classifier == "pixel":
         start_batch = batch_pixel_classifier
@@ -409,9 +393,9 @@ def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job
         viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_resume_warns_when_no_training_data_matches(make_napari_viewer_proxy, tmp_path, monkeypatch):
+def test_batch_resume_warns_when_no_training_data_matches(
+    make_napari_viewer_proxy, fake_embeddings, tmp_path, monkeypatch
+):
     images = _images(2)
     imageio.imwrite(tmp_path / "prediction_00000.tif", np.zeros(images[0].shape, dtype="uint32"))
     settings = {
