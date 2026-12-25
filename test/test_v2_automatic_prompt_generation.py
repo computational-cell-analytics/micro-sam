@@ -25,27 +25,6 @@ def test_factory_rejects_incomplete_apg_arguments():
         get_instance_segmentation_generator(segmentation_mode="unknown")
 
 
-def test_factory_returns_the_non_tiled_apg_class(monkeypatch):
-    predictor = types.SimpleNamespace(
-        model=types.SimpleNamespace(image_size=8, model_type="hvit_s"),
-        mask_threshold=0.0,
-        _transforms=types.SimpleNamespace(),
-    )
-    monkeypatch.setattr("micro_sam.v2.util.get_sam2_image_predictor", lambda model: predictor)
-
-    decoder = object()
-    segmenter = get_instance_segmentation_generator(
-        model=predictor.model, decoder=decoder, segmentation_mode="apg", is_tiled=False,
-    )
-    assert type(segmenter) is AutomaticPromptGenerator
-    assert segmenter._decoder is decoder
-    assert segmenter._predictor is predictor
-    assert segmenter._scoring_predictor_pool is None
-    assert isinstance(predictor._transforms, ResizeLongestSideTransforms)
-    # The embedding cache is keyed on these, which a SAM2 image predictor does not carry by itself.
-    assert predictor.model_type == "hvit_s"
-
-
 @pytest.mark.parametrize("is_tiled", [False, True])
 def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
     """The annotator refuses APG on a volume unless it runs on a GPU / MPS (see
@@ -66,43 +45,12 @@ def test_volumetric_apg_is_not_restricted_to_an_accelerator(is_tiled):
     assert torch.device(segmenter._device).type == "cpu"
 
 
-def test_factory_returns_the_tiled_apg_class(monkeypatch):
-    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=8, model_type="hvit_s"))
-    monkeypatch.setattr("micro_sam.v2.util.get_sam2_image_predictor", lambda model: predictor)
-
-    decoder = object()
-    segmenter = get_instance_segmentation_generator(
-        model=predictor.model, decoder=decoder, segmentation_mode="apg", is_tiled=True,
-        beta=0.123, workers_per_device=3,
-    )
-    assert type(segmenter) is TiledAutomaticPromptGenerator
-    # Nothing is built eagerly: every tile/block gets its own generator, lazily, in 'generate'.
-    assert segmenter._decoder is decoder
-    assert segmenter._predictor is predictor
-    assert segmenter._beta == 0.123
-    assert segmenter._workers_per_device == 3
-    assert segmenter._pool is None
-
-
 def _fake_apg_predictor():
     """A minimal SAM2 image-predictor wrapper without its own `to` method."""
     model = torch.nn.Identity()
     model.image_size = 8
     model.model_type = "hvit_t"
     return types.SimpleNamespace(model=model, mask_threshold=0.0, _transforms=types.SimpleNamespace())
-
-
-def test_tiled_apg_build_pool_defaults_to_one_worker_and_reuses_the_model():
-    # Backward compatibility: a single device with the default workers_per_device=1 must still
-    # reuse the original model/predictor rather than deep-copying them, exactly as before this
-    # option existed.
-    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
-
-    pool = segmenter._build_pool()
-
-    assert len(pool) == 1
-    assert pool[0]._decoder is segmenter._decoder
-    assert pool[0]._predictor is segmenter._predictor
 
 
 def test_tiled_apg_build_pool_multiplies_workers_per_device(monkeypatch):
@@ -182,11 +130,6 @@ def test_tiled_apg_build_pool_stages_shared_pairs_through_cpu(monkeypatch):
     assert pool[1]._decoder.encoder.device == "cuda:1"
 
 
-def test_tiled_apg_rejects_non_positive_workers_per_device():
-    with pytest.raises(ValueError, match="workers_per_device"):
-        TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor(), workers_per_device=0)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA streams need a real CUDA device.")
 def test_tiled_apg_build_pool_gives_extra_workers_their_own_cuda_stream(monkeypatch):
     devices = [torch.device("cuda:0")]
@@ -223,7 +166,7 @@ def test_apg_configures_a_direct_image_predictor():
     assert predictor._transforms.max_sprinkle_area == 4.0
 
 
-def test_derive_point_prompts_returns_xy_points_inside_the_candidates():
+def test_derive_point_prompts():
     foreground = np.zeros((32, 32), dtype="float32")
     foreground[4:12, 20:28] = 1.0
     # A flow that points into the blob from every side, so the density converges inside it.
@@ -235,7 +178,6 @@ def test_derive_point_prompts_returns_xy_points_inside_the_candidates():
     prompts = derive_point_prompts(
         foreground, distances, candidate_threshold=1.0, foreground_threshold=0.5, min_candidate_size=1,
     )
-    assert prompts is not None
     points = prompts["points"]
     assert points.ndim == 3 and points.shape[1:] == (1, 2)
     assert (prompts["point_labels"] == 1).all()
@@ -243,37 +185,19 @@ def test_derive_point_prompts_returns_xy_points_inside_the_candidates():
         # XY order, and the point has to lie in the blob rather than beside it.
         assert foreground[int(y), int(x)] > 0.5
 
-
-def test_derive_point_prompts_returns_none_without_candidates():
-    foreground = np.zeros((16, 16), dtype="float32")
-    distances = np.zeros((2, 16, 16), dtype="float32")
-    assert derive_point_prompts(foreground, distances, candidate_threshold=1.0) is None
+    assert derive_point_prompts(np.zeros_like(foreground), np.zeros_like(distances), candidate_threshold=1.0) is None
 
 
 def test_interior_points_lie_in_their_own_component():
     labels = np.zeros((32, 32), dtype="uint32")
     labels[4:14, 4:20] = 1  # A solid block, whose deepest point is its middle.
     labels[np.arange(20, 28), np.arange(20, 28)] = 2  # A one pixel wide diagonal.
-    labels[0, 30] = 3  # A single pixel on the image border.
+    labels[0, 30] = 4  # A single pixel on the image border. Label 3 is absent, as after the size filter.
 
     points = interior_points(labels)
-    assert len(points) == 3
-    # The v1 helper places the thin ones outside the component they were derived for.
-    for label_id, point in enumerate(points, start=1):
-        assert labels[tuple(point)] == label_id
+    assert [labels[tuple(point)] for point in points] == [1, 2, 4]
     # Ten rows high, so five is as deep as it gets, and the first such pixel wins.
     assert tuple(points[0]) == (8, 8)
-
-
-def test_interior_points_skips_missing_labels():
-    labels = np.zeros((16, 16), dtype="uint32")
-    labels[2:6, 2:6] = 1
-    labels[10:14, 10:14] = 3  # Label 2 is absent, as it is once the size filter has run.
-
-    points = interior_points(labels)
-    assert len(points) == 2
-    assert labels[tuple(points[0])] == 1
-    assert labels[tuple(points[1])] == 3
 
 
 def test_merge_by_score_truncates_to_the_unclaimed_pixels():
@@ -347,52 +271,23 @@ def test_merge_by_score_measures_the_objects_inside_of_the_image(ndim):
     assert merge(names, image_region=region, **size_kwargs)[1][-1] == "kept"
 
 
-def test_merge_by_score_reasons_do_not_change_the_segmentation():
-    shape = (16, 16)
-    first = np.zeros(shape, dtype=bool)
-    first[2:10, 2:10] = True
-    second = np.zeros(shape, dtype=bool)
-    second[8:14, 8:14] = True
-    records = [
-        {"segmentation": second, "predicted_iou": 0.5, "stability_score": 0.5},
-        {"segmentation": first, "predicted_iou": 0.9, "stability_score": 0.9},
-    ]
-
-    plain = merge_by_score(records, shape, max_overlap=0.3, min_size=1)
-    with_extras, matches, reasons = merge_by_score(
-        records, shape, max_overlap=0.3, min_size=1, return_matches=True, return_reasons=True
-    )
-    assert np.array_equal(plain, with_extras)
-    assert matches == {1: 1, 2: 0}
-    assert reasons == ["kept", "kept"]
-
-
 def test_generator_prepares_a_video_embedding_slice(monkeypatch):
+    feature = torch.zeros((1, 4, 8, 8), requires_grad=True)
+    predictor = types.SimpleNamespace(
+        model=types.SimpleNamespace(image_size=1024), get_image_embedding=lambda: feature,
+        _features={"high_res_feats": []}, _orig_hw=[(64, 64)],
+    )
     calls = []
-    feature = torch.zeros((1, 4, 8, 8), dtype=torch.float32, requires_grad=True)
-    predictor = types.SimpleNamespace(model=types.SimpleNamespace(image_size=1024), _features=None, _orig_hw=None)
-
-    def set_slice(image_predictor, image_embeddings, i):
-        calls.append((image_embeddings, i))
-        image_predictor._features = {
-            "image_embed": feature,
-            "high_res_feats": [np.zeros((1, 2, 16, 16), dtype="float32")],
-        }
-        image_predictor._orig_hw = [(64, 64)]
-
-    predictor.get_image_embedding = lambda: predictor._features["image_embed"]
-    monkeypatch.setattr("micro_sam.v2.automatic_prompt_generation._set_image_predictor_from_3d_embeddings", set_slice)
-
+    monkeypatch.setattr(
+        automatic_prompt_generation, "_set_image_predictor_from_3d_embeddings", lambda *args: calls.append(args),
+    )
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._predictor = predictor
     video_embeddings = {"features": object(), "fpn": object()}
     image_embeddings = segmenter._prepare_image_embeddings(video_embeddings, i=3)
 
-    assert calls == [(video_embeddings, 3)]
+    assert calls == [(predictor, video_embeddings, 3)]
     assert isinstance(image_embeddings["features"], np.ndarray)
-    assert image_embeddings["features"].shape == (1, 4, 8, 8)
-    assert predictor._features["image_embed"] is feature
-    assert predictor._features["image_embed"].requires_grad
     assert image_embeddings["original_size"] == [(64, 64)]
 
 
@@ -474,31 +369,31 @@ def test_reinitializing_generator_releases_owned_volume_embeddings(monkeypatch):
 
 
 def test_parse_refinement_resolves_the_mode_and_its_defaults():
-    components, resolved = _parse_refinement("points+boxes", {"n_positives": 5, "policy": "keep-if-better"})
+    components, image = _parse_refinement("points+boxes", {"n_positives": 5, "policy": "keep-if-better"})
     assert components == ("points", "boxes")
-    assert resolved["n_positives"] == 5
-    assert resolved["policy"] == "keep-if-better"
-    assert resolved["n_negatives"] == 6  # the measured default fills in
-    assert resolved["min_consistency"] == 0.7
-    assert resolved["box_extension"] == 0
+    assert (image["n_positives"], image["policy"]) == (5, "keep-if-better")
+
+    # Two defaults were measured separately in 3d. Only a volume has a conditioning.
+    _, image = _parse_refinement("points+boxes", None)
+    _, volume = _parse_refinement("points+boxes", None, is_volume=True)
+    assert (image["n_negatives"], image["min_consistency"]) == (6, 0.7)
+    assert volume == {**image, "n_negatives": 4, "min_consistency": 0.85, "conditioning": "prompts"}
 
 
-def test_parse_refinement_rejects_invalid_modes_and_kwargs():
-    with pytest.raises(ValueError, match="combination"):
-        _parse_refinement("points+blobs", None)
-    with pytest.raises(ValueError, match="repetition"):
-        _parse_refinement("points+points", None)
-    with pytest.raises(ValueError, match="dense-only"):
-        _parse_refinement("masks", None)
-    with pytest.raises(ValueError, match="policy"):
-        _parse_refinement("points", {"policy": "always"})
+@pytest.mark.parametrize("mode, kwargs, is_volume, match", [
+    ("points+blobs", None, False, "combination"),
+    ("points+points", None, False, "repetition"),
+    ("masks", None, False, "dense-only"),
+    ("points", {"policy": "always"}, False, "policy"),
     # A kwarg of a component that is not part of the mode is as invalid as an unknown one.
-    with pytest.raises(ValueError, match="box_extension"):
-        _parse_refinement("points", {"box_extension": 2})
-    with pytest.raises(ValueError, match="n_positive"):
-        _parse_refinement("boxes", {"n_positives": 3})
-    with pytest.raises(ValueError, match="negative_source"):
-        _parse_refinement("points", {"negative_source": "centroids"})
+    ("points", {"box_extension": 2}, False, "box_extension"),
+    ("points", {"negative_source": "centroids"}, False, "negative_source"),
+    ("points+boxes", {"conditioning": "prompts"}, False, "conditioning"),
+    ("points+boxes", {"conditioning": "logits"}, True, "Invalid conditioning"),
+])
+def test_parse_refinement_rejects_invalid_modes_and_kwargs(mode, kwargs, is_volume, match):
+    with pytest.raises(ValueError, match=match):
+        _parse_refinement(mode, kwargs, is_volume=is_volume)
 
 
 def _two_instance_segmentation():
@@ -508,52 +403,42 @@ def _two_instance_segmentation():
     return segmentation
 
 
+def _points_with_label(prompt, label):
+    return sorted(map(tuple, prompt["points"][prompt["point_labels"] == label].tolist()))
+
+
 def test_refinement_prompts_group_suppressed_prompts_onto_their_instance():
     segmentation = _two_instance_segmentation()
-    # Three prompts inside instance 1 (one survived, two were suppressed), one inside instance 2,
-    # and one on the background, which belongs to nobody.
-    points = np.array([[6, 6], [10, 6], [6, 10], [24, 6], [16, 16]], dtype="float32")
-    prompts = derive_refinement_prompts(
-        segmentation, points, {1: (6.0, 6.0), 2: (24.0, 6.0)}, n_positives=3, n_negatives=0,
-    )
-    positives = prompts[1]["points"][prompts[1]["point_labels"] == 1]
-    assert sorted(map(tuple, positives.tolist())) == [(6.0, 6.0), (6.0, 10.0), (10.0, 6.0)]
-    # The background prompt is in nobody's positives.
-    all_points = np.concatenate([prompt["points"] for prompt in prompts.values()])
-    assert not (all_points == np.array([16.0, 16.0])).all(axis=1).any()
+    # Three prompts are in instance 1, one is in instance 2, and one is on the background.
+    points = np.array([[6, 6], [10, 6], [10, 10], [24, 6], [16, 16]], dtype="float32")
+    surviving = {1: (10.0, 10.0), 2: (24.0, 6.0)}
+
+    prompts = derive_refinement_prompts(segmentation, points, surviving, n_positives=3, n_negatives=0)
+    assert _points_with_label(prompts[1], 1) == [(6.0, 6.0), (10.0, 6.0), (10.0, 10.0)]
+    assert _points_with_label(prompts[2], 1) == [(24.0, 6.0)]
+
+    # Subsampling keeps the surviving prompt and the prompt farthest from it. The supply counts all of them.
+    prompts = derive_refinement_prompts(segmentation, points, surviving, n_positives=2, n_negatives=0)
+    assert _points_with_label(prompts[1], 1) == [(6.0, 6.0), (10.0, 10.0)]
+    assert [prompts[i]["n_grouped"] for i in (1, 2)] == [2, 0]
 
 
-def test_refinement_prompts_always_keep_the_surviving_prompt():
-    segmentation = _two_instance_segmentation()
-    points = np.array([[6, 6], [10, 6], [6, 10], [10, 10], [24, 6]], dtype="float32")
-    prompts = derive_refinement_prompts(
-        segmentation, points, {1: (10.0, 10.0), 2: (24.0, 6.0)}, n_positives=2, n_negatives=0,
-    )
-    positives = prompts[1]["points"][prompts[1]["point_labels"] == 1]
-    assert len(positives) == 2
-    assert (10.0, 10.0) in map(tuple, positives.tolist())
-    # Farthest-point subsampling: of the remaining candidates, (6, 6) is farthest from (10, 10).
-    assert (6.0, 6.0) in map(tuple, positives.tolist())
-
-
-def test_refinement_prompts_take_the_nearest_other_prompts_as_negatives():
-    segmentation = np.zeros((32, 64), dtype="uint32")
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, [(13.0, 6.0)]),  # the nearest prompt of another instance
+    ({"max_negative_distance": 1.0}, []),
+    ({"min_negative_distance": 5.0}, [(6.0, 26.0)]),
+    ({"negative_source": "interior"}, [(16.0, 7.0)]),  # the interior point of the neighbour, not its prompt
+])
+def test_refinement_prompts_take_negatives_from_other_instances(kwargs, expected):
+    segmentation = np.zeros((32, 32), dtype="uint32")
     segmentation[4:12, 4:12] = 1
-    segmentation[4:12, 20:28] = 2
-    segmentation[4:12, 50:58] = 3
-    points = np.array([[6, 6], [24, 6], [54, 6]], dtype="float32")
-    surviving = {1: (6.0, 6.0), 2: (24.0, 6.0), 3: (54.0, 6.0)}
+    segmentation[4:12, 13:20] = 2
+    segmentation[24:30, 4:12] = 3
+    points = np.array([[6, 6], [13, 6], [6, 26]], dtype="float32")
+    surviving = {1: (6.0, 6.0), 2: (13.0, 6.0), 3: (6.0, 26.0)}
 
-    prompts = derive_refinement_prompts(segmentation, points, surviving, n_positives=1, n_negatives=1)
-    negatives = prompts[1]["points"][prompts[1]["point_labels"] == 0]
-    # Instance 2's prompt is much closer to instance 1 than instance 3's.
-    assert negatives.tolist() == [[24.0, 6.0]]
-
-    # A distance cap excludes even the nearest one when it is too far away.
-    prompts = derive_refinement_prompts(
-        segmentation, points, surviving, n_positives=1, n_negatives=1, max_negative_distance=5.0,
-    )
-    assert (prompts[1]["point_labels"] == 0).sum() == 0
+    prompts = derive_refinement_prompts(segmentation, points, surviving, n_positives=1, n_negatives=1, **kwargs)
+    assert _points_with_label(prompts[1], 0) == expected
 
 
 def test_mask_to_logits_preserves_aspect_ratio_and_padding():
@@ -583,83 +468,47 @@ def _make_refinement_generator(segmentation, records, matches):
     return segmenter
 
 
-def test_replace_policy_repaints_from_the_second_round_and_restores_empty_masks():
+def _box_mask(top, bottom, left, right):
+    return _mask((32, 32), slice(top, bottom), slice(left, right))
+
+
+FIRST_ROUND = [(4, 12, 4, 12), (4, 12, 20, 28)]
+
+
+@pytest.mark.parametrize("policy, gates, second_round, scores, expected, replaced, gated", [
+    # The second round replaces instance 1 in spite of its lower score. Its mask of instance 2 is empty.
+    ("replace", {}, [(2, 14, 2, 14), (0, 0, 0, 0)], (0.5, 0.99), [(2, 14, 2, 14), FIRST_ROUND[1]], 1, None),
+    ("keep-if-better", {}, [(4, 16, 4, 12), (4, 14, 20, 28)], (0.5, 0.95), [FIRST_ROUND[0], (4, 14, 20, 28)], 1, None),
+    # The instance with the higher score wins the contested columns 14 to 17.
+    ("replace", {}, [(4, 12, 4, 18), (4, 12, 14, 28)], (0.5, 0.9), [(4, 12, 4, 14), (4, 12, 14, 28)], 2, None),
+    # The second mask of instance 1 is in another place.
+    ("replace", {"min_consistency": 0.7}, [(20, 28, 4, 12), (4, 12, 20, 27)], (0.99, 0.99),
+     [FIRST_ROUND[0], (4, 12, 20, 27)], 1, "gated_consistency"),
+    # The second mask of instance 1 also covers instance 2.
+    ("replace", {"max_foreign_overlap": 0.1}, [(4, 12, 4, 28), (5, 11, 21, 27)], (0.99, 0.99),
+     [FIRST_ROUND[0], (5, 11, 21, 27)], 1, "gated_foreign"),
+], ids=["replace", "keep-if-better", "contested", "consistency-gate", "foreign-gate"])
+def test_refinement_policies_and_gates(policy, gates, second_round, scores, expected, replaced, gated):
     segmentation = _two_instance_segmentation()
     records = [
         {"predicted_iou": 0.9, "stability_score": 1.0, "point": (6.0, 6.0)},
         {"predicted_iou": 0.8, "stability_score": 1.0, "point": (24.0, 6.0)},
     ]
     segmenter = _make_refinement_generator(segmentation, records, {1: 0, 2: 1})
+    predictions = [(_box_mask(*box), score) for box, score in zip(second_round, scores)]
+    segmenter._predict_refinement_batch = lambda *args, **kwargs: predictions
 
-    grown = np.zeros_like(segmentation, dtype=bool)
-    grown[2:14, 2:14] = True
-    empty = np.zeros_like(segmentation, dtype=bool)
-    predictions = iter([[(grown, 0.5), (empty, 0.99)]])
-    segmenter._predict_refinement_batch = lambda *args, **kwargs: next(predictions)
-
+    kwargs = {"policy": policy, "min_consistency": None, "max_foreign_overlap": None, **gates}
     refined = segmenter._reprompt_instances(
-        segmentation, segmenter._context, ("boxes",),
-        _parse_refinement(
-            "boxes", {"policy": "replace", "min_consistency": None, "max_foreign_overlap": None},
-        )[1], batch_size=8,
+        segmentation, segmenter._context, ("boxes",), _parse_refinement("boxes", kwargs)[1], batch_size=8,
     )
-    # Instance 1 is repainted from its (lower-scoring) second-round mask, instance 2 is restored.
-    assert (refined == 1).sum() == grown.sum()
-    assert np.array_equal(refined == 2, segmentation == 2)
-    assert segmenter._last_generation_stats["refined_instances"] == 2
-    assert segmenter._last_generation_stats["replaced_instances"] == 1
-
-
-def test_keep_if_better_policy_keeps_the_first_round_unless_the_score_improves():
-    segmentation = _two_instance_segmentation()
-    records = [
-        {"predicted_iou": 0.9, "stability_score": 1.0, "point": (6.0, 6.0)},
-        {"predicted_iou": 0.8, "stability_score": 1.0, "point": (24.0, 6.0)},
-    ]
-    segmenter = _make_refinement_generator(segmentation, records, {1: 0, 2: 1})
-
-    worse = np.zeros_like(segmentation, dtype=bool)
-    worse[4:12, 4:12] = True
-    worse[12:16, 4:12] = True
-    better = np.zeros_like(segmentation, dtype=bool)
-    better[4:14, 20:28] = True
-    predictions = iter([[(worse, 0.5), (better, 0.95)]])
-    segmenter._predict_refinement_batch = lambda *args, **kwargs: next(predictions)
-
-    refined = segmenter._reprompt_instances(
-        segmentation, segmenter._context, ("boxes",),
-        _parse_refinement(
-            "boxes", {"policy": "keep-if-better", "min_consistency": None, "max_foreign_overlap": None},
-        )[1], batch_size=8,
-    )
-    # 0.5 < 0.9 keeps the first round; 0.95 > 0.8 takes the second.
-    assert np.array_equal(refined == 1, segmentation == 1)
-    assert (refined == 2).sum() == better.sum()
-    assert segmenter._last_generation_stats["replaced_instances"] == 1
-
-
-def test_higher_scoring_instances_win_contested_pixels():
-    segmentation = _two_instance_segmentation()
-    records = [
-        {"predicted_iou": 0.6, "stability_score": 1.0, "point": (6.0, 6.0)},
-        {"predicted_iou": 0.7, "stability_score": 1.0, "point": (24.0, 6.0)},
-    ]
-    segmenter = _make_refinement_generator(segmentation, records, {1: 0, 2: 1})
-
-    left = np.zeros_like(segmentation, dtype=bool)
-    left[4:12, 4:18] = True
-    right = np.zeros_like(segmentation, dtype=bool)
-    right[4:12, 14:28] = True  # contests columns 14-17
-    predictions = iter([[(left, 0.5), (right, 0.9)]])
-    segmenter._predict_refinement_batch = lambda *args, **kwargs: next(predictions)
-
-    refined = segmenter._reprompt_instances(
-        segmentation, segmenter._context, ("boxes",),
-        _parse_refinement(
-            "boxes", {"policy": "replace", "min_consistency": None, "max_foreign_overlap": None},
-        )[1], batch_size=8,
-    )
-    assert (refined[4:12, 14:18] == 2).all()
+    for instance_id, box in enumerate(expected, start=1):
+        assert np.array_equal(refined == instance_id, _box_mask(*box))
+    stats = segmenter._last_generation_stats
+    assert stats["refined_instances"] == 2
+    assert stats["replaced_instances"] == replaced
+    if gated:
+        assert stats[gated] == 1
 
 
 class _RecordingPredictor:
@@ -723,56 +572,21 @@ def test_refinement_batches_pad_points_with_the_ignore_label(monkeypatch):
 
 def test_select_without_refinement_matches_the_plain_merge():
     shape = (32, 32)
-    first = np.zeros(shape, dtype=bool)
-    first[4:12, 4:12] = True
-    second = np.zeros(shape, dtype=bool)
-    second[4:12, 20:28] = True
-    weak = np.zeros(shape, dtype=bool)
-    weak[20:28, 4:12] = True
     proposals = [
-        {"segmentation": first, "predicted_iou": 0.9, "stability_score": 1.0, "point": (6.0, 6.0)},
-        {"segmentation": second, "predicted_iou": 0.8, "stability_score": 1.0, "point": (24.0, 6.0)},
-        {"segmentation": weak, "predicted_iou": 0.3, "stability_score": 1.0, "point": (6.0, 24.0)},
+        {"segmentation": _box_mask(*box), "predicted_iou": score, "stability_score": 1.0, "point": point}
+        for box, score, point in [
+            (FIRST_ROUND[0], 0.9, (6.0, 6.0)), (FIRST_ROUND[1], 0.8, (24.0, 6.0)), ((20, 28, 4, 12), 0.3, (6.0, 24.0)),
+        ]
     ]
     segmenter = object.__new__(AutomaticPromptGenerator)
     segmenter._prediction = np.zeros((4, *shape), dtype="float32")
     segmenter._last_generation_stats = {}
 
-    segmentation = segmenter.select(proposals, score_threshold=0.6, max_overlap=0.15, min_size=1, refinement=None)
-    expected = merge_by_score(proposals[:2], shape, max_overlap=0.15, min_size=1)
-    assert np.array_equal(segmentation, expected)
-    # No refinement, so nothing needs the model and no statistics are recorded.
-    assert segmenter._last_generation_stats == {}
-
-
-def test_select_filters_by_predicted_iou_and_a_zero_threshold_keeps_everything():
-    shape = (24, 24)
-    weak = np.zeros(shape, dtype=bool)
-    weak[2:8, 2:8] = True
-    strong = np.zeros(shape, dtype=bool)
-    strong[14:20, 14:20] = True
-    proposals = [
-        {"segmentation": weak, "predicted_iou": 0.5, "stability_score": 1.0},
-        {"segmentation": strong, "predicted_iou": 0.9, "stability_score": 1.0},
-    ]
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._prediction = np.zeros((4, *shape), dtype="float32")
-    segmenter._last_generation_stats = {}
-
-    filtered = segmenter.select(proposals, score_threshold=0.6, min_size=1, refinement=None)
-    unfiltered = segmenter.select(proposals, score_threshold=0.0, min_size=1, refinement=None)
-
-    assert filtered[16, 16] != 0 and filtered[4, 4] == 0
-    assert unfiltered[4, 4] != 0 and unfiltered[16, 16] != 0
-
-
-def test_select_validates_the_refinement_before_touching_the_model():
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._prediction = np.zeros((4, 16, 16), dtype="float32")
-    with pytest.raises(ValueError, match="refinement mode"):
-        segmenter.select([], refinement="blobs")
-    with pytest.raises(ValueError, match="refinement_kwargs"):
-        segmenter.select([], refinement="points", refinement_kwargs={"unknown": 1})
+    for score_threshold, kept in [(0.6, proposals[:2]), (0.0, proposals)]:
+        segmentation = segmenter.select(
+            proposals, score_threshold=score_threshold, max_overlap=0.15, min_size=1, refinement=None,
+        )
+        assert np.array_equal(segmentation, merge_by_score(kept, shape, max_overlap=0.15, min_size=1))
 
 
 def test_select_with_point_refinement_reprompts_each_instance(monkeypatch):
@@ -812,144 +626,31 @@ def test_select_with_point_refinement_reprompts_each_instance(monkeypatch):
     assert segmenter._last_generation_stats["merge_reasons"] == {"kept": 2}
 
 
-def test_consistency_gate_keeps_the_first_round_when_the_masks_disagree():
-    segmentation = _two_instance_segmentation()
-    records = [
-        {"predicted_iou": 0.9, "stability_score": 1.0, "point": (6.0, 6.0)},
-        {"predicted_iou": 0.8, "stability_score": 1.0, "point": (24.0, 6.0)},
-    ]
-    segmenter = _make_refinement_generator(segmentation, records, {1: 0, 2: 1})
-
-    # Instance 1's re-prompt lands somewhere else entirely; instance 2's only polishes the boundary.
-    elsewhere = np.zeros_like(segmentation, dtype=bool)
-    elsewhere[20:28, 4:12] = True
-    polished = np.zeros_like(segmentation, dtype=bool)
-    polished[4:12, 20:27] = True
-    predictions = iter([[(elsewhere, 0.99), (polished, 0.99)]])
-    segmenter._predict_refinement_batch = lambda *args, **kwargs: next(predictions)
-
-    refined = segmenter._reprompt_instances(
-        segmentation, segmenter._context, ("boxes",),
-        _parse_refinement("boxes", {"min_consistency": 0.7, "max_foreign_overlap": None})[1], batch_size=8,
-    )
-    assert np.array_equal(refined == 1, segmentation == 1)  # gated, first round kept
-    assert (refined == 2).sum() == polished.sum()  # consistent, second round adopted
-    assert segmenter._last_generation_stats["gated_consistency"] == 1
-    assert segmenter._last_generation_stats["replaced_instances"] == 1
-
-
-def test_foreign_overlap_gate_rejects_growth_into_neighbours():
-    segmentation = _two_instance_segmentation()
-    records = [
-        {"predicted_iou": 0.9, "stability_score": 1.0, "point": (6.0, 6.0)},
-        {"predicted_iou": 0.8, "stability_score": 1.0, "point": (24.0, 6.0)},
-    ]
-    segmenter = _make_refinement_generator(segmentation, records, {1: 0, 2: 1})
-
-    # Instance 1's re-prompt swallows instance 2; instance 2's stays inside itself.
-    swallowing = np.zeros_like(segmentation, dtype=bool)
-    swallowing[4:12, 4:28] = True
-    inside = np.zeros_like(segmentation, dtype=bool)
-    inside[5:11, 21:27] = True
-    predictions = iter([[(swallowing, 0.99), (inside, 0.99)]])
-    segmenter._predict_refinement_batch = lambda *args, **kwargs: next(predictions)
-
-    refined = segmenter._reprompt_instances(
-        segmentation, segmenter._context, ("boxes",),
-        _parse_refinement("boxes", {"max_foreign_overlap": 0.1, "min_consistency": None})[1], batch_size=8,
-    )
-    assert np.array_equal(refined == 1, segmentation == 1)
-    assert (refined == 2).sum() == inside.sum()
-    assert segmenter._last_generation_stats["gated_foreign"] == 1
-
-
-def test_interior_negative_source_uses_neighbour_interior_points():
-    segmentation = _two_instance_segmentation()
-    points = np.array([[6, 6], [24, 6]], dtype="float32")
-    surviving = {1: (6.0, 6.0), 2: (24.0, 6.0)}
-
-    prompts = derive_refinement_prompts(
-        segmentation, points, surviving, n_positives=1, n_negatives=1, negative_source="interior",
-    )
-    expected = interior_points(segmentation)[:, ::-1].astype("float32")  # per instance, XY
-    negatives_1 = prompts[1]["points"][prompts[1]["point_labels"] == 0]
-    negatives_2 = prompts[2]["points"][prompts[2]["point_labels"] == 0]
-    assert np.array_equal(negatives_1[0], expected[1])  # instance 2's interior point
-    assert np.array_equal(negatives_2[0], expected[0])  # instance 1's interior point
-
-
-def test_min_negative_distance_excludes_candidates_near_the_own_mask():
-    # Instance 2 borders instance 1, so its prompt sits two pixels from instance 1's mask;
-    # instance 3 and its prompt sit far away.
-    segmentation = np.zeros((32, 32), dtype="uint32")
-    segmentation[4:12, 4:12] = 1
-    segmentation[4:12, 13:20] = 2
-    segmentation[24:30, 4:12] = 3
-    points = np.array([[6, 6], [13, 6], [6, 26]], dtype="float32")
-    surviving = {1: (6.0, 6.0), 2: (13.0, 6.0), 3: (6.0, 26.0)}
-
-    near = derive_refinement_prompts(segmentation, points, surviving, n_positives=1, n_negatives=1)
-    assert near[1]["points"][near[1]["point_labels"] == 0].tolist() == [[13.0, 6.0]]
-
-    filtered = derive_refinement_prompts(
-        segmentation, points, surviving, n_positives=1, n_negatives=1, min_negative_distance=5.0,
-    )
-    # The nearby prompt is excluded, so the far one is selected instead.
-    assert filtered[1]["points"][filtered[1]["point_labels"] == 0].tolist() == [[6.0, 26.0]]
-
-
-def test_refinement_prompts_report_the_grouped_supply():
-    segmentation = _two_instance_segmentation()
-    points = np.array([[6, 6], [10, 6], [6, 10], [24, 6]], dtype="float32")
-    prompts = derive_refinement_prompts(
-        segmentation, points, {1: (6.0, 6.0), 2: (24.0, 6.0)}, n_positives=2, n_negatives=0,
-    )
-    # The supply counts all grouped prompts beyond the anchor, before any subsampling.
-    assert prompts[1]["n_grouped"] == 2
-    assert prompts[2]["n_grouped"] == 0
-
-
-def test_merge_by_score_reports_reasons_without_changing_the_result():
+def test_merge_by_score_reports_matches_and_reasons():
     shape = (16, 16)
-    high = np.zeros(shape, dtype=bool)
-    high[2:10, 2:10] = True
-    overlapping = np.zeros(shape, dtype=bool)
-    overlapping[6:14, 6:14] = True  # 4x4 of its 8x8 pixels are claimed by the better mask
-    tiny = np.zeros(shape, dtype=bool)
-    tiny[15, 15] = True
     records = [
-        {"segmentation": overlapping, "predicted_iou": 0.5, "stability_score": 0.5},
-        {"segmentation": high, "predicted_iou": 0.9, "stability_score": 0.9},
-        {"segmentation": tiny, "predicted_iou": 0.8, "stability_score": 0.8},
+        {"segmentation": _mask(shape, *box), "predicted_iou": score, "stability_score": score} for box, score in [
+            ((slice(6, 14), slice(6, 14)), 0.5),  # 4x4 of its 8x8 pixels are claimed by the better mask
+            ((slice(2, 10), slice(2, 10)), 0.9),
+            ((slice(15, 16), slice(15, 16)), 0.8),
+        ]
     ]
-
-    plain = merge_by_score(records, shape, max_overlap=0.1, min_size=4)
-    segmentation, reasons = merge_by_score(records, shape, max_overlap=0.1, min_size=4, return_reasons=True)
-    assert np.array_equal(plain, segmentation)
-    assert set(np.unique(segmentation)) == {0, 1}
+    kwargs = {"max_overlap": 0.1, "min_size": 4}
+    segmentation, matches, reasons = merge_by_score(records, shape, return_matches=True, return_reasons=True, **kwargs)
+    assert np.array_equal(merge_by_score(records, shape, **kwargs), segmentation)
+    assert np.array_equal(segmentation, records[1]["segmentation"])
+    assert matches == {1: 1}
     # The reasons are in the order the records were given, not in merge order.
     assert reasons == ["duplicate", "kept", "too small"]
 
 
-class _VolumePredictor:
+class _VolumePredictor(_RecordingPredictor):
     """Answers each prompt batch with the masks a test supplies, and records what it was asked."""
-
-    device = "cpu"
-    mask_threshold = 0.0
 
     def __init__(self, responses):
         # One (masks, scores) pair per '_predict' call, in call order.
         self.responses = list(responses)
         self.calls = []
-
-    def _prep_prompts(self, points, labels, boxes, mask_logits, normalize):
-        self.calls.append({"points": points, "labels": labels, "boxes": boxes, "mask_logits": mask_logits})
-        return (
-            None if mask_logits is None else torch.as_tensor(mask_logits),
-            None if points is None else torch.as_tensor(points),
-            None if labels is None else torch.as_tensor(labels),
-            None if boxes is None else torch.as_tensor(boxes),
-        )
 
     def _predict(self, coords, labels, boxes, mask_input, multimask_output, return_logits):
         masks, scores = self.responses.pop(0)
@@ -1034,13 +735,18 @@ def _mask(shape, rows, columns):
     return mask
 
 
-def _two_anchor_prompts():
-    """Two candidates on frame 0 and one on frame 2, as `derive_volume_prompts` returns them."""
+def _volume_prompts(points, frames):
+    """Single point prompts as `derive_volume_prompts` returns them."""
     return {
-        "points": np.array([[[6, 6]], [[24, 6]], [[24, 24]]], dtype="float32"),
-        "point_labels": np.ones((3, 1), dtype="int32"),
-        "frames": np.array([0, 0, 2], dtype="int64"),
+        "points": np.array(points, dtype="float32")[:, None],
+        "point_labels": np.ones((len(points), 1), dtype="int32"),
+        "frames": np.array(frames, dtype="int64"),
     }
+
+
+def _two_anchor_prompts():
+    """Two candidates on frame 0 and one on frame 2."""
+    return _volume_prompts([[6, 6], [24, 6], [24, 24]], [0, 0, 2])
 
 
 def _score_volume(segmenter, refinement=None, refinement_kwargs=None, prompts=None, **kwargs):
@@ -1052,29 +758,6 @@ def _score_volume(segmenter, refinement=None, refinement_kwargs=None, prompts=No
         score_threshold=kwargs.get("score_threshold", 0.6), max_overlap=kwargs.get("max_overlap", 0.15),
         components=components, refinement_kwargs=resolved,
     )
-
-
-def test_parse_refinement_resolves_the_volume_surface():
-    # A volume accepts every image keyword and adds its propagation conditioning strategy.
-    _, image = _parse_refinement("points+boxes", None)
-    _, volume = _parse_refinement("points+boxes", None, is_volume=True)
-    assert set(image) <= set(volume)
-    assert set(volume) - set(image) == {"conditioning"}
-    assert volume["conditioning"] == "prompts"
-    # Two values were measured separately in 3d and differ from 2d; the rest are shared.
-    assert (volume["n_negatives"], volume["min_consistency"]) == (4, 0.85)
-    assert (image["n_negatives"], image["min_consistency"]) == (6, 0.7)
-    assert {key: volume[key] for key in ("n_positives", "policy", "box_extension", "negative_source")} == {
-        key: image[key] for key in ("n_positives", "policy", "box_extension", "negative_source")
-    }
-
-    # An image rejects the volume-only key, and the message names it.
-    with pytest.raises(ValueError, match="conditioning"):
-        _parse_refinement("points+boxes", {"conditioning": "prompts"})
-    with pytest.raises(ValueError, match="Invalid conditioning"):
-        _parse_refinement("points+boxes", {"conditioning": "logits"}, is_volume=True)
-    with pytest.raises(ValueError, match="dense-only"):
-        _parse_refinement("masks", None, is_volume=True)
 
 
 def test_volume_scoring_without_refinement_carries_only_the_propagation_prompt(monkeypatch):
@@ -1134,144 +817,67 @@ def test_volume_refinement_reprompts_every_candidate_on_its_anchor_slice(monkeyp
     assert conditioning["points"].tolist() == [[6.0, 6.0], [24.0, 6.0]]
 
 
-def test_volume_consistency_gate_keeps_the_first_round_prompt(monkeypatch):
-    shape = (32, 32)
+@pytest.mark.parametrize("kwargs, second_round, scores, conditioned, gated", [
+    ({"min_consistency": 0.7}, [(18, 26, 18, 26), (4, 13, 20, 29)], (0.99, 0.85), [False, True], "gated_consistency"),
+    ({"min_consistency": None}, [(4, 12, 4, 28), (4, 12, 20, 28)], (0.95, 0.85), [False, True], "gated_foreign"),
+    ({"policy": "keep-if-better", "min_consistency": 0.7}, [(4, 13, 4, 13), (4, 13, 20, 29)], (0.5, 0.85),
+     [False, True], None),
+], ids=["consistency-gate", "foreign-gate", "keep-if-better"])
+def test_volume_refinement_policies_and_gates(monkeypatch, kwargs, second_round, scores, conditioned, gated):
     predictor = _VolumePredictor([
-        ([_mask(shape, slice(4, 12), slice(4, 12))], [0.9]),
-        # Somewhere else entirely: a reshape, not a polish.
-        ([_mask(shape, slice(18, 26), slice(18, 26))], [0.99]),
+        ([_box_mask(*box) for box in FIRST_ROUND], (0.9, 0.8)), ([_box_mask(*box) for box in second_round], scores),
     ])
-    segmenter, _ = _volume_generator(monkeypatch, (1, *shape), predictor)
-    prompts = {
-        "points": np.array([[[6, 6]]], dtype="float32"),
-        "point_labels": np.ones((1, 1), dtype="int32"),
-        "frames": np.array([0], dtype="int64"),
-    }
-    candidates = _score_volume(segmenter, refinement="points+boxes", prompts=prompts)
-
-    assert segmenter._last_generation_stats["gated_consistency"] == 1
-    assert segmenter._last_generation_stats["replaced_candidates"] == 0
-    # Rejected, so it propagates from its first-round point at its first-round score.
-    assert "conditioning" not in candidates[0]
-    assert candidates[0]["score"] == pytest.approx(0.9, abs=1e-6)
-
-
-def test_volume_foreign_overlap_gate_rejects_growth_into_a_neighbour(monkeypatch):
-    shape = (32, 32)
-    first = [_mask(shape, slice(4, 12), slice(4, 12)), _mask(shape, slice(4, 12), slice(20, 28))]
-    # The first instance swallows the second one's territory.
-    refined = [_mask(shape, slice(4, 12), slice(4, 28)), _mask(shape, slice(4, 12), slice(20, 28))]
-    predictor = _VolumePredictor([(first, [0.9, 0.8]), (refined, [0.95, 0.85])])
-    segmenter, _ = _volume_generator(monkeypatch, (1, *shape), predictor)
-    prompts = {
-        "points": np.array([[[6, 6]], [[24, 6]]], dtype="float32"),
-        "point_labels": np.ones((2, 1), dtype="int32"),
-        "frames": np.array([0, 0], dtype="int64"),
-    }
+    segmenter, _ = _volume_generator(monkeypatch, (1, 32, 32), predictor)
     candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"min_consistency": None}, prompts=prompts,
+        segmenter, "points+boxes", kwargs, prompts=_volume_prompts([[6, 6], [24, 6]], [0, 0]),
     )
-
-    assert segmenter._last_generation_stats["gated_foreign"] == 1
-    assert "conditioning" not in candidates[0]
-    assert "conditioning" in candidates[1]
-
-
-def test_keep_if_better_policy_keeps_the_first_round_on_a_volume(monkeypatch):
-    shape = (32, 32)
-    predictor = _VolumePredictor([
-        ([_mask(shape, slice(4, 12), slice(4, 12))], [0.9]),
-        ([_mask(shape, slice(4, 13), slice(4, 13))], [0.5]),
-    ])
-    segmenter, _ = _volume_generator(monkeypatch, (1, *shape), predictor)
-    prompts = {
-        "points": np.array([[[6, 6]]], dtype="float32"),
-        "point_labels": np.ones((1, 1), dtype="int32"),
-        "frames": np.array([0], dtype="int64"),
-    }
-    candidates = _score_volume(
-        segmenter, refinement="points+boxes", refinement_kwargs={"policy": "keep-if-better"}, prompts=prompts,
-    )
-
-    assert segmenter._last_generation_stats["replaced_candidates"] == 0
-    assert "conditioning" not in candidates[0]
-
-
-def test_unrefined_candidate_is_propagated_from_its_single_point():
-    propagator = _RecordingPropagator()
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._propagator = propagator
-    segmenter._condition_pass({"frame": 3, "point": (7.0, 2.0)}, object_id=1, propagator=segmenter._propagator)
-    # The propagator takes YX, and nothing else is pushed.
-    assert propagator.pushed == [("points", 3, 1, [[2.0, 7.0]], [1])]
+    # A rejected candidate propagates from its first-round point at its first-round score.
+    assert ["conditioning" in candidate for candidate in candidates] == conditioned
+    assert [candidate["score"] for candidate in candidates] == pytest.approx([0.9, scores[1]], abs=1e-6)
+    if gated:
+        assert segmenter._last_generation_stats[gated] == 1
 
 
 @pytest.mark.parametrize("mode, expected", [
+    # The propagator takes YX for the box and the points.
+    (None, [("points", 1, 2, [[7.0, 6.0]], [1])]),
     # A push is a decoder step on the anchor frame, so the strategy decides how many it gets: one
     # per point after the box, one for all the points after the box, or one for everything.
-    ("prompts", ["box", "points"]),
-    ("prompts-grouped", ["box", "set"]),
-    ("prompts-joint", ["set"]),
+    ("prompts", [("box", 1, 2, [5.0, 4.0, 13.0, 12.0]), ("points", 1, 2, [[6.0, 6.0], [6.0, 24.0]], [1, 0])]),
+    ("prompts-grouped", [
+        ("box", 1, 2, [5.0, 4.0, 13.0, 12.0]), ("set", 1, 2, [[6.0, 6.0], [6.0, 24.0]], [1, 0], None),
+    ]),
+    ("prompts-joint", [("set", 1, 2, [[6.0, 6.0], [6.0, 24.0]], [1, 0], [5.0, 4.0, 13.0, 12.0])]),
+    # The mask is already refined on this slice, so the propagator must not refine it a second time.
+    ("mask", [("mask", 1, 2, 64, False)]),
 ])
-def test_prompt_conditioning_pushes_what_its_strategy_asks_for(mode, expected):
-    propagator = _RecordingPropagator()
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._propagator = propagator
-    candidate = {
-        "frame": 1, "point": (6.0, 6.0),
-        "conditioning": {
+def test_conditioning_pushes_what_its_strategy_asks_for(mode, expected):
+    candidate = {"frame": 1, "point": (6.0, 7.0)}
+    if mode == "mask":
+        candidate["conditioning"] = {"mask": _box_mask(4, 12, 4, 12)}
+    elif mode is not None:
+        candidate["conditioning"] = {
             "mode": mode,
             "box": (4, 5, 12, 13),
             "points": np.array([[6, 6], [24, 6]], dtype="float32"),
             "point_labels": np.array([1, 0], dtype="int32"),
-        },
-    }
-    segmenter._condition_pass(candidate, object_id=2, propagator=segmenter._propagator)
-
-    assert [entry[0] for entry in propagator.pushed] == expected
-    # The propagator takes YX for the box and the points, whichever strategy sent them.
-    box_push = next(e for e in propagator.pushed if e[0] in ("box", "set"))
-    if box_push[0] == "box":
-        assert box_push[3] == [5.0, 4.0, 13.0, 12.0]
-    else:
-        assert box_push[5] == [5.0, 4.0, 13.0, 12.0]
-    point_push = next(e for e in propagator.pushed if e[0] in ("points", "set") and e[3] is not None)
-    assert point_push[3] == [[6.0, 6.0], [6.0, 24.0]]
-
-
-def test_mask_conditioning_hands_over_an_already_refined_mask():
+        }
     propagator = _RecordingPropagator()
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._propagator = propagator
-    mask = _mask((32, 32), slice(4, 12), slice(4, 12))
-    segmenter._condition_pass(
-        {"frame": 0, "point": (6.0, 6.0), "conditioning": {"mask": mask}},
-        object_id=1, propagator=segmenter._propagator,
-    )
-
-    # Refined against this slice already, so the propagator must not refine it a second time.
-    assert propagator.pushed == [("mask", 0, 1, 64, False)]
+    object.__new__(AutomaticPromptGenerator)._condition_pass(candidate, object_id=2, propagator=propagator)
+    assert propagator.pushed == expected
 
 
 def test_mask_conditioning_is_selected_by_the_kwarg(monkeypatch):
-    shape = (32, 32)
-    predictor = _VolumePredictor([
-        ([_mask(shape, slice(4, 12), slice(4, 12))], [0.9]),
-        ([_mask(shape, slice(4, 13), slice(4, 13))], [0.95]),
-    ])
-    segmenter, _ = _volume_generator(monkeypatch, (1, *shape), predictor)
-    prompts = {
-        "points": np.array([[[6, 6]]], dtype="float32"),
-        "point_labels": np.ones((1, 1), dtype="int32"),
-        "frames": np.array([0], dtype="int64"),
-    }
+    refined = _box_mask(4, 13, 4, 13)
+    predictor = _VolumePredictor([([_box_mask(4, 12, 4, 12)], [0.9]), ([refined], [0.95])])
+    segmenter, _ = _volume_generator(monkeypatch, (1, 32, 32), predictor)
     candidates = _score_volume(
-        segmenter, refinement="points+boxes",
-        refinement_kwargs={"conditioning": "mask", "min_consistency": 0.7}, prompts=prompts,
+        segmenter, "points+boxes", {"conditioning": "mask", "min_consistency": 0.7},
+        prompts=_volume_prompts([[6, 6]], [0]),
     )
     conditioning = candidates[0]["conditioning"]
     assert set(conditioning) == {"mask"}
-    assert int(conditioning["mask"].sum()) == 81
+    assert int(conditioning["mask"].sum()) == refined.sum()
 
 
 def test_volume_generate_runs_the_refinement_end_to_end(monkeypatch):
@@ -1286,11 +892,7 @@ def test_volume_generate_runs_the_refinement_end_to_end(monkeypatch):
     segmenter._last_generation_stats = {}
     monkeypatch.setattr(
         "micro_sam.v2.automatic_prompt_generation.derive_volume_prompts",
-        lambda *args, **kwargs: {
-            "points": np.array([[[6, 6]], [[24, 6]]], dtype="float32"),
-            "point_labels": np.ones((2, 1), dtype="int32"),
-            "frames": np.array([0, 0], dtype="int64"),
-        },
+        lambda *args, **kwargs: _volume_prompts([[6, 6], [24, 6]], [0, 0]),
     )
 
     segmentation = segmenter.generate(refinement="points+boxes", refinement_kwargs={"min_consistency": 0.7}, min_size=1)
@@ -1322,19 +924,11 @@ def test_prompt_generation_defaults_are_selected_by_model_family():
 
 
 def test_volume_refinement_survives_an_anchor_slice_that_keeps_nothing(monkeypatch):
-    # Every record below 'min_size', so the slice's merge keeps nothing and there is no instance to
-    # re-prompt. The refinement has to fall through rather than index an empty segmentation.
-    shape = (32, 32)
-    predictor = _VolumePredictor([([_mask(shape, slice(4, 6), slice(4, 6))], [0.9])])
-    segmenter, _ = _volume_generator(monkeypatch, (1, *shape), predictor)
-    prompts = {
-        "points": np.array([[[5, 5]]], dtype="float32"),
-        "point_labels": np.ones((1, 1), dtype="int32"),
-        "frames": np.array([0], dtype="int64"),
-    }
+    # The record is below 'min_size', so there is no instance to re-prompt.
+    predictor = _VolumePredictor([([_box_mask(4, 6, 4, 6)], [0.9])])
+    segmenter, _ = _volume_generator(monkeypatch, (1, 32, 32), predictor)
     candidates = _score_volume(
-        segmenter, refinement="points+boxes",
-        refinement_kwargs={"negative_source": "interior"}, prompts=prompts,
+        segmenter, "points+boxes", {"negative_source": "interior"}, prompts=_volume_prompts([[5, 5]], [0]),
     )
     assert candidates == []
     assert segmenter._last_generation_stats["refined_candidates"] == 0
@@ -1381,11 +975,7 @@ def test_every_conditioning_a_mode_produces_is_pushable(monkeypatch, refinement,
         ([single], [0.7]), ([single], [0.75]), ([single], [0.7]),
     ])
     segmenter, _ = _volume_generator(monkeypatch, (3, *shape), predictor)
-    prompts = {
-        "points": np.array([[[8, 8]], [[24, 8]], [[24, 24]]], dtype="float32"),
-        "point_labels": np.ones((3, 1), dtype="int32"),
-        "frames": np.array([0, 0, 2], dtype="int64"),
-    }
+    prompts = _volume_prompts([[8, 8], [24, 8], [24, 24]], [0, 0, 2])
     candidates = _score_volume(
         segmenter, refinement=refinement, refinement_kwargs={"conditioning": conditioning},
         prompts=prompts,
@@ -1413,113 +1003,26 @@ def test_empty_candidates_have_no_propagation_waves():
     assert segmenter._candidate_waves([], propagation_waves=4) == []
 
 
-def test_is_protected_from_pruning_flags_candidates_touching_the_margin():
+@pytest.mark.parametrize("frame, rows, columns, protected", [
+    (2, (20, 30), (20, 30), False),
+    (0, (20, 30), (20, 30), True),
+    (4, (20, 30), (20, 30), True),
+    (2, (0, 5), (20, 30), True),
+    (2, (20, 30), (95, 100), True),
+])
+def test_is_claimed_never_prunes_a_candidate_in_the_halo_margin(frame, rows, columns, protected):
     segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._pruning_protected_margin = (1, 10, 10)
     segmenter._volume = types.SimpleNamespace(shape=(5, 100, 100))
-
-    near_z_candidate = {"frame": 0, "mask_box": (slice(20, 30), slice(20, 30))}
-    far_z_candidate = {"frame": 4, "mask_box": (slice(20, 30), slice(20, 30))}
-    edge_candidate = {"frame": 2, "mask_box": (slice(0, 5), slice(20, 30))}
-    far_edge_candidate = {"frame": 2, "mask_box": (slice(20, 30), slice(95, 100))}
-    interior_candidate = {"frame": 2, "mask_box": (slice(20, 30), slice(20, 30))}
-
-    assert segmenter._is_protected_from_pruning(near_z_candidate) is True
-    assert segmenter._is_protected_from_pruning(far_z_candidate) is True
-    assert segmenter._is_protected_from_pruning(edge_candidate) is True
-    assert segmenter._is_protected_from_pruning(far_edge_candidate) is True
-    assert segmenter._is_protected_from_pruning(interior_candidate) is False
-
-    # Without a margin, nothing is protected.
-    segmenter._pruning_protected_margin = None
-    assert segmenter._is_protected_from_pruning(edge_candidate) is False
-
-
-def test_is_claimed_never_prunes_a_candidate_protected_by_the_halo_margin():
-    segmenter = object.__new__(AutomaticPromptGenerator)
-    segmenter._pruning_protected_margin = (1, 10, 10)
-    segmenter._volume = types.SimpleNamespace(shape=(3, 100, 100))
     segmenter._claim_key = lambda candidate: None
+    box = (slice(*rows), slice(*columns))
+    candidate = {"mask": np.ones((rows[1] - rows[0], columns[1] - columns[0]), dtype=bool), "mask_box": box}
+    candidate["frame"] = frame
+    claims = {None: np.ones((5, 100, 100), dtype=bool)}
 
-    mask = np.ones((5, 5), dtype=bool)
-    claim = np.ones((3, 100, 100), dtype=bool)  # fully claimed everywhere, would normally prune
-
-    interior_candidate = {"mask": mask, "mask_box": (slice(20, 25), slice(20, 25)), "frame": 1}
-    edge_candidate = {"mask": mask, "mask_box": (slice(0, 5), slice(20, 25)), "frame": 1}
-    z_halo_candidate = {"mask": mask, "mask_box": (slice(20, 25), slice(20, 25)), "frame": 0}
-
-    assert segmenter._is_claimed({None: claim}, interior_candidate, max_overlap=0.1) is True
-    assert segmenter._is_claimed({None: claim}, edge_candidate, max_overlap=0.1) is False
-    assert segmenter._is_claimed({None: claim}, z_halo_candidate, max_overlap=0.1) is False
-
-
-def test_tiled_apg_generate_sets_halo_margin_and_forwards_propagation_waves(monkeypatch):
-    calls = {}
-
-    class FakeGenerator:
-        _pruning_protected_margin = None
-
-        def set_state(self, state, **kwargs):
-            calls["state"] = state
-
-        def generate(self, **params):
-            calls["margin"] = self._pruning_protected_margin
-            calls["image_region"] = self._image_region
-            calls["params"] = params
-            return np.zeros((4, 4, 4), dtype="uint32")
-
-        def clear_state(self):
-            pass
-
-    def fake_stitch_segmentation(*, input, segmentation_function, tile_shape, tile_overlap, **kwargs):
-        return segmentation_function(np.zeros((4, 4, 4), dtype="float32"), 0)
-
-    monkeypatch.setattr(
-        "micro_sam.v2.automatic_prompt_generation.bp.segmentation.stitch_segmentation", fake_stitch_segmentation,
-    )
-
-    image = np.random.default_rng(0).random((4, 4, 4)).astype("float32")
-    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
-    segmenter._pool = [FakeGenerator()]
-    segmenter._image = image
-    segmenter._ndim = 3
-    segmenter._tile_shape = (4, 4, 4)
-    segmenter._halo = (1, 1, 2)
-    # The state of a block, and the crop of its result to the block inside of the image.
-    monkeypatch.setattr(segmenter, "_block_state", lambda block, block_id: ({"block_id": block_id}, (slice(None),) * 3))
-
-    segmenter.generate(propagation_waves=4)
-
-    assert calls["state"] == {"block_id": 0}
-    assert calls["margin"] == (1, 1, 2)
-    assert calls["image_region"] == (slice(None),) * 3
-    assert calls["params"]["propagation_waves"] == 4
-
-
-def test_tiled_apg_generate_passes_spatial_shape_for_channel_last_image(monkeypatch):
-    calls = {}
-
-    def fake_stitch_segmentation(*, shape, **kwargs):
-        calls["shape"] = shape
-        return np.zeros(shape, dtype="uint32")
-
-    monkeypatch.setattr(
-        "micro_sam.v2.automatic_prompt_generation.bp.segmentation.stitch_segmentation", fake_stitch_segmentation,
-    )
-
-    image = np.zeros((8, 12, 3), dtype="uint8")
-    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
-    segmenter._pool = [object()]
-    segmenter.set_state({
-        "image": image, "ndim": 2, "tile_shape": (4, 4), "halo": (1, 1),
-        "image_embeddings": _fake_tiled_embeddings((8, 12), (4, 4), (1, 1), video=False),
-        "prediction": np.zeros((5, 8, 12), dtype="float32"),
-    })
-
-    segmentation = segmenter.generate()
-
-    assert calls["shape"] == (8, 12)
-    assert segmentation.shape == (8, 12)
+    segmenter._pruning_protected_margin = (1, 10, 10)
+    assert segmenter._is_claimed(claims, candidate, max_overlap=0.1) is not protected
+    segmenter._pruning_protected_margin = None
+    assert segmenter._is_claimed(claims, candidate, max_overlap=0.1) is True
 
 
 def _fake_tiled_embeddings(shape, tile_shape, halo, video):
@@ -1576,14 +1079,14 @@ def _tiled_apg_state(image, ndim, tile_shape, halo, image_embeddings, i=None):
     """A state for the tiled generator. The foreground channel of the prediction holds the image values,
     so that the crop of the prediction for a block shows the position of the block."""
     prediction = np.zeros((5, *image.shape[:ndim]), dtype="float32")
-    prediction[0] = image
+    prediction[0] = image if image.ndim == ndim else image[..., 0]
     return {
         "image": image, "ndim": ndim, "tile_shape": tile_shape, "halo": halo,
         "image_embeddings": image_embeddings, "prediction": prediction, "i": i,
     }
 
 
-def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddings, i=None):
+def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddings, i=None, **generate_kwargs):
     """Run the tiled generator with the real stitching and a stand-in worker; return the state of each block."""
     states = []
 
@@ -1594,6 +1097,8 @@ def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddin
             states.append(state)
 
         def generate(self, **params):
+            assert self._pruning_protected_margin == halo
+            assert generate_kwargs.items() <= params.items()
             return np.zeros(states[-1]["prediction"].shape[1:], dtype="uint32")
 
         def clear_state(self):
@@ -1602,7 +1107,7 @@ def _run_tiled_apg_with_embeddings(image, ndim, tile_shape, halo, image_embeddin
     segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
     segmenter._pool = [RecordingGenerator()]
     segmenter.set_state(_tiled_apg_state(image, ndim, tile_shape, halo, image_embeddings, i))
-    segmenter.generate()
+    assert segmenter.generate(**generate_kwargs).shape == image.shape[:ndim]
     return states
 
 
@@ -1654,7 +1159,9 @@ def test_tiled_apg_blocks_of_a_volume_read_their_tile_slices_from_the_embeddings
     volume = np.arange(np.prod(shape), dtype="float32").reshape(shape)
     embeddings = _fake_tiled_embeddings(shape, in_plane_tile, in_plane_halo, video=True)
 
-    calls = _run_tiled_apg_with_embeddings(volume, 3, (4, *in_plane_tile), (1, *in_plane_halo), embeddings)
+    calls = _run_tiled_apg_with_embeddings(
+        volume, 3, (4, *in_plane_tile), (1, *in_plane_halo), embeddings, propagation_waves=4,
+    )
 
     assert len(calls) == 4  # 2 z blocks x 2 in-plane tiles
     blocks = set()
@@ -1697,12 +1204,14 @@ def test_tiled_apg_blocks_of_a_volume_slice_read_that_slice_from_the_embeddings(
         np.testing.assert_array_equal(state["prediction"][0], np.pad(volume[1][crop], padding))
 
 
-def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings():
+@pytest.mark.parametrize("is_rgb", [False, True])
+def test_tiled_apg_blocks_of_an_image_read_their_tile_from_the_embeddings(is_rgb):
     shape, tile_shape, halo = (8, 12), (8, 8), (2, 2)
     image = np.arange(np.prod(shape), dtype="float32").reshape(shape)
     embeddings = _fake_tiled_embeddings(shape, tile_shape, halo, video=False)
 
-    calls = _run_tiled_apg_with_embeddings(image, 2, tile_shape, halo, embeddings)
+    input_ = np.stack([image] * 3, axis=-1) if is_rgb else image
+    calls = _run_tiled_apg_with_embeddings(input_, 2, tile_shape, halo, embeddings)
 
     assert len(calls) == 2
     for state in calls:

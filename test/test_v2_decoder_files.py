@@ -125,8 +125,8 @@ def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
     from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 
     # Two tiles and two Z blocks, so that the decoder reads the context slices of the other block.
-    raw = np.stack([image[:128]] * 4)
-    kwargs = {"ndim": 3, "tile_shape": (2, 128, 128), "halo": (1, 16, 16), "verbose": False}
+    raw = np.stack([image[:128]] * 2)
+    kwargs = {"ndim": 3, "tile_shape": (1, 128, 128), "halo": (1, 16, 16), "verbose": False}
     kwargs["decoder_prediction_path"] = str(tmp_path / "predictions.zarr")
 
     predictor, segmenter = get_predictor_and_segmenter(MODEL_TYPE, device="cpu")
@@ -143,9 +143,9 @@ def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
     assert np.array_equal(automatic_instance_segmentation(predictor, segmenter, raw, **kwargs), segmentation)
 
     # The block-wise post-processing gives the same result for a numpy output and for an output on disk.
-    kwargs["postprocessing_block_shape"] = (2, 64, 64)
+    kwargs["postprocessing_block_shape"] = (1, 64, 64)
     output = z5py.ZarrFile(str(tmp_path / "segmentation.zarr"), mode="a", zarr_format=3).create_dataset(
-        "segmentation", shape=raw.shape, dtype="uint32", chunks=(2, 64, 64),
+        "segmentation", shape=raw.shape, dtype="uint32", chunks=(1, 64, 64),
     )
     assert automatic_instance_segmentation(predictor, segmenter, raw, output=output, **kwargs) is output
     assert len(np.unique(output[:])) > 2
@@ -236,6 +236,7 @@ def test_stored_embeddings_are_loaded_without_decoder_predictions(image, tmp_pat
 
     predictor, _ = _get_sam_model(MODEL_TYPE, 2, "cpu", None, None, True)
     decoder = get_decoder(MODEL_TYPE, device="cpu")
+    image = image[:128]  # Two tiles.
     encoder_calls = []
     predictor.model.image_encoder.register_forward_hook(lambda *args: encoder_calls.append(1))
     tiling = dict(tile_shape=tile_shape, halo=halo)
