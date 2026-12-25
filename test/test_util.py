@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+import warnings
 from shutil import rmtree
 from unittest import mock
 from urllib.parse import urlparse
@@ -37,7 +38,7 @@ class TestUtil(unittest.TestCase):
     def tearDown(self):
         rmtree(self.tmp_folder)
 
-    # Check that the URLs for all models are valid.
+    # Check that all models can be downloaded.
     @pytest.mark.v1
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="The URLs do not depend on the platform.")
     def test_model_registry(self):
@@ -48,33 +49,34 @@ class TestUtil(unittest.TestCase):
         session = requests.Session()
         session.mount("https://", HTTPAdapter(max_retries=retries))
 
-        # The test fails only for a client error, for example HTTP 404 for a wrong URL.
-        # A host that does not respond is not an error in the registry, so the test is skipped then.
-        invalid_urls, unchecked_urls, unavailable_hosts = [], [], set()
-        registry = models()
-        for name in registry.registry.keys():
-            url = registry.get_url(name)
+        unavailable_hosts = set()
+
+        def is_available(url):
             host = urlparse(url).netloc
             if host in unavailable_hosts:
-                unchecked_urls.append(f"{name}: {url} (host unavailable)")
-                continue
+                return False
             try:
                 # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
                 with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
                     status_code = response.status_code
-            except requests.RequestException as e:
+            except requests.RequestException:
+                status_code = None
+            if status_code is None or status_code >= 500:
                 unavailable_hosts.add(host)
-                unchecked_urls.append(f"{name}: {url} ({type(e).__name__})")
-                continue
-            if status_code >= 500:
-                unavailable_hosts.add(host)
-                unchecked_urls.append(f"{name}: {url} (HTTP {status_code})")
-            elif status_code >= 400:
-                invalid_urls.append(f"{name}: {url} (HTTP {status_code})")
+                return False
+            self.assertLess(status_code, 400, f"The URL {url} returned HTTP {status_code}.")
+            return True
 
-        self.assertEqual(invalid_urls, [], "The registry contains invalid model URLs.")
-        if unchecked_urls:
-            self.skipTest("Could not check all model URLs:\n" + "\n".join(unchecked_urls))
+        registry = models()
+        for name in registry.registry.keys():
+            urls = [registry.get_url(name)]
+            # The models on Hypha have a copy on HuggingFace, see 'fetch_model_file'.
+            if urls[0].startswith("https://hypha.aicell.io/"):
+                urls.append(f"{MICRO_SAM_URL}/micro_sam/{name}.pt")
+            unavailable_urls = [url for url in urls if not is_available(url)]
+            self.assertLess(len(unavailable_urls), len(urls), f"The model '{name}' is not available: {urls}")
+            if unavailable_urls:
+                warnings.warn(f"The model '{name}' is not available from {unavailable_urls}.")
 
     @pytest.mark.v1
     def test_fetch_model_file_fallback(self):
