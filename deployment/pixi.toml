@@ -39,6 +39,7 @@ s3fs = "*"
 sam-2 = ">=1.0.0.20241215"
 segment-anything = ">=1.0.1"
 tensordict = "*"
+tifffile = ">=2026.5.2"
 timm = "*"
 torch_em = ">=0.11.2"
 torchvision = "*"
@@ -47,7 +48,7 @@ trackastra = ">=0.5.3"
 transformers = ">=4.56"
 xarray = "*"
 z5py = ">=3"
-zarr = ">=3"
+zarr = ">=3.2"
 
 [feature.cpu]
 platforms = ["win-64-cpu", "linux-64-cpu", "linux-aarch64-cpu", "osx-64-cpu", "osx-arm64-cpu"]
