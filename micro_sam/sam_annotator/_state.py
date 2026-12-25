@@ -143,7 +143,7 @@ class AnnotatorState(metaclass=Singleton):
         decoder_path=None,
         tile_shape=None,
         halo=None,
-        batch_size=1,  # None lets the SAM2 backend choose it per device from the free VRAM.
+        batch_size=None,  # None lets the SAM2 backend choose it per device from the free VRAM.
         precompute_autoseg_state=False,
         prefer_decoder=True,
         pbar_init=None,
@@ -236,6 +236,12 @@ class AnnotatorState(metaclass=Singleton):
             # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
             # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
             # their predictions here: the automatic segmentation computes them on its first run.
+            #
+            # None for 'precompute_autoseg_state' selects the rule of the annotation tools: the predictions are
+            # computed for an image. A slice and the full volume use different predictions, so the automatic
+            # segmentation computes the predictions of a volume or a time series when it needs them.
+            if precompute_autoseg_state is None:
+                precompute_autoseg_state = ndim == 2
             with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
             needs_disk_cache = self.is_sam2 and (ndim >= 3 or tile_shape is not None or with_predictions)
             # The temporary decoder predictions belong to the embeddings that are replaced now.

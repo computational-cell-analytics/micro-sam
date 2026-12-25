@@ -301,9 +301,10 @@ def _interactive_options(f):
     help="The number of spatial dimensions (2 or 3). If not given, auto-detected from the image shape."
 )
 @click.option(
-    "--precompute_autoseg_state",
-    "precompute_autoseg_state", is_flag=True, default=False,
-    help="Whether to precompute the state for automatic instance segmentation (longer start-up, faster first run)."
+    "--precompute_autoseg_state/--no_precompute_autoseg_state", default=None,
+    help="Whether to compute the automatic segmentation state (the decoder predictions) together with the "
+    "embeddings. This needs a model with a decoder. By default the tool computes it for a 2d image and not for "
+    "a volume."
 )
 @click.option(
     "--prefer_decoder/--no_prefer_decoder", default=True,

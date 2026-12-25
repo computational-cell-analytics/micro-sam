@@ -2345,20 +2345,15 @@ class EmbeddingWidget(_WidgetBase):
             model_type: The model type that the embeddings were computed with.
             custom_weights: The path to the custom weights that the embeddings were computed with, or None.
         """
-        _model_type = state.predictor.model_type if custom_weights else model_type
-
         # Show the settings of the computed embeddings. The embedding file, or a change of the user during
         # the job, can make them differ from the widget.
-        vutil._sync_embedding_widget(
-            self,
-            model_type=_model_type,
-            save_path=self.embeddings_save_path,
-            checkpoint_path=custom_weights,
+        tiling_on = self.tiling == "yes"
+        _model_type = vutil._sync_widgets_after_embeddings(
+            state, model_type, save_path=self.embeddings_save_path, checkpoint_path=custom_weights,
             device=self.device,
-            # Only forward tiling params when tiling is actually enabled. Otherwise '_sync_embedding_widget'
-            # would force the tiling dropdown to "yes" using the (always-nonzero) default tile values.
-            tile_shape=[self.tile_x, self.tile_y] if self.tiling == "yes" else None,
-            halo=[self.halo_x, self.halo_y] if self.tiling == "yes" else None,
+            tile_shape=[self.tile_x, self.tile_y] if tiling_on else None,
+            halo=[self.halo_x, self.halo_y] if tiling_on else None,
+            embedding_widget=self,
         )
 
         # Provide a detailed message for the model family and model size per chosen combination.
@@ -2371,27 +2366,6 @@ class EmbeddingWidget(_WidgetBase):
         else:
             msg += f"the '{self.model_family}' model of size '{self.model_size}'."
         show_info(msg)
-
-        # Set the default settings for this model in the autosegment widget if it is part of
-        # the currently used plugin.
-        if "autosegment" in state.widgets:
-            with_decoder = state.decoder is not None
-            vutil._sync_autosegment_widget(
-                state.widgets["autosegment"],
-                _model_type,
-                custom_weights,
-                update_decoder=with_decoder,
-            )
-
-        # Now that the embeddings exist, refresh the 'Batched' control on the segment/track widgets.
-        for widget in state.widgets.values():
-            update_batched = getattr(widget, "_update_batched_visibility", None)
-            if callable(update_batched):
-                update_batched()
-            # The cached volume segmentation comes from the previous embeddings.
-            segment_widget = getattr(widget, "_segment_widget", None)
-            if segment_widget is not None:
-                segment_widget.reset_last_volume_run()
 
     def _create_settings_widget(self):
         setting_values = QtWidgets.QWidget()
@@ -2975,7 +2949,7 @@ class EmbeddingWidget(_WidgetBase):
         # segmentation and stored then. The predictions of a volume or a time
         # series are computed when the automatic segmentation needs them, because a slice and the full
         # volume use different predictions.
-        precompute_autoseg_state = self.cache_state and ndim == 2
+        precompute_autoseg_state = None if self.cache_state else False
 
         # The first use of a model downloads it. The download has its own progress bar.
         download = None if self.custom_weights else _download_model(self.model_type)

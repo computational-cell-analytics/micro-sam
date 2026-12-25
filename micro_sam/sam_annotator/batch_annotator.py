@@ -20,7 +20,7 @@ from ._titles import get_dock_title
 from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from .._io import get_image_shape, get_input_paths
-from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
+from .util import _sync_tiling_widget, _sync_widgets_after_embeddings, _validate_sam2_model_type
 from ._batch import (
     BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
 )
@@ -42,7 +42,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
     def __init__(
         self, *, ndim, model_type, embedding_path, tile_shape, halo,
         precompute_autoseg_state, checkpoint_path, device, prefer_decoder,
-        initial_segmentations, segmentation_key=None, batch_size=1,
+        initial_segmentations, segmentation_key=None, batch_size=None,
     ):
         _validate_sam2_model_type(model_type, "segmentation")
         self.ndim = ndim
@@ -99,15 +99,10 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         state.image_shape = image.shape[:self.ndim]
         # Resolve the tiling per image, since the shapes can differ across the batch.
         tile_shape, halo = resolve_default_tiling(state.image_shape, self.tile_shape, self.halo, embedding_path)
-        # The default is the rule of the annotator: a slice and the full volume use different predictions,
-        # so the automatic segmentation computes the predictions of a volume when it needs them.
-        precompute_autoseg_state = self.precompute_autoseg_state
-        if precompute_autoseg_state is None:
-            precompute_autoseg_state = self.ndim == 2
         state.initialize_predictor(
             image, model_type=self.model_type, save_path=embedding_path, halo=halo, tile_shape=tile_shape,
             ndim=self.ndim,
-            precompute_autoseg_state=precompute_autoseg_state,
+            precompute_autoseg_state=self.precompute_autoseg_state,
             checkpoint_path=self.checkpoint_path, batch_size=self.batch_size,
             device=self.device, use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
@@ -126,11 +121,10 @@ class SegmentationBatchTask(BatchAnnotatorTask):
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=get_dock_title("batch_segmentation"))
-        _sync_embedding_widget(
-            widget=state.widgets["embeddings"],
-            model_type=self.model_type if self.checkpoint_path is None else state.predictor.model_type,
-            save_path=self.embedding_path, checkpoint_path=self.checkpoint_path,
+        _sync_widgets_after_embeddings(
+            state, self.model_type, save_path=self.embedding_path, checkpoint_path=self.checkpoint_path,
             device=self.device, tile_shape=tile_shape, halo=halo,
+            cache_state=False if self.precompute_autoseg_state is False else None,
         )
         return annotator
 
@@ -172,7 +166,7 @@ def batch_annotator(
     device: Optional[Union[str, torch.device]] = None,
     prefer_decoder: bool = True,
     skip_segmented: bool = True,
-    batch_size: Optional[int] = 1,
+    batch_size: Optional[int] = None,
     precompute_all: Optional[bool] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Run the segmentation annotation tool for a batch of images (2d or 3d).
@@ -207,8 +201,8 @@ def batch_annotator(
             the model used has an additional decoder for instance segmentation.
             By default, set to 'True'.
         batch_size: The number of tiles / slices per model call when computing the embeddings.
-            Only has an effect on a GPU. Pass None to select it per device from the free VRAM
-            (SAM2 only). By default a single tile / slice is used.
+            Only has an effect on a GPU. By default, it is selected per device from the free VRAM
+            (SAM2 only). Other models use a single tile / slice.
         skip_segmented: Whether existing output files mark images as completed. If True, resume at
             the first image without an output and skip any later completed images. If False, start
             at the first image and load existing segmentations into the 'committed_objects' layer.

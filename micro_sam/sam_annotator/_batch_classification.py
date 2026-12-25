@@ -20,7 +20,7 @@ from napari.utils.notifications import show_warning
 from ._titles import PLUGIN_NAME
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
-from .util import _sync_embedding_widget, _sync_tiling_widget
+from .util import _sync_tiling_widget, _sync_widgets_after_embeddings
 from ..v2.util import ImageEmbeddings, resolve_default_tiling
 from ._batch import BatchAnnotatorTask, get_entry_name, load_batch_image, write_label_image
 
@@ -41,7 +41,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def __init__(
         self, *, ndim, model_type, embedding_paths=None, tile_shape=None, halo=None,
-        checkpoint_path=None, device=None, batch_size=1, image_key=None,
+        checkpoint_path=None, device=None, batch_size=None, image_key=None,
     ):
         self.ndim = ndim
         self.image_key = image_key
@@ -213,10 +213,8 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=self.dock_name)
-        _sync_embedding_widget(
-            widget=state.widgets["embeddings"],
-            model_type=self.model_type if self.checkpoint_path is None else state.predictor.model_type,
-            save_path=embedding_path, checkpoint_path=self.checkpoint_path,
+        _sync_widgets_after_embeddings(
+            state, self.model_type, save_path=embedding_path, checkpoint_path=self.checkpoint_path,
             device=self.device, tile_shape=tile_shape, halo=halo,
         )
         self._recover_legacy_training_data(annotator)

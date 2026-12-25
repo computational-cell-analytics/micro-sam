@@ -14,7 +14,7 @@ from ._state import AnnotatorState
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from .util import _sync_embedding_widget, _validate_sam2_model_type
+from .util import _sync_widgets_after_embeddings, _validate_sam2_model_type
 
 
 def detect_ndim_from_viewer(viewer: "napari.viewer.Viewer") -> int:
@@ -337,7 +337,7 @@ def annotator(
     halo: Optional[Tuple[int, int]] = None,
     return_viewer: bool = False,
     viewer: Optional["napari.viewer.Viewer"] = None,
-    precompute_autoseg_state: bool = False,
+    precompute_autoseg_state: Optional[bool] = None,
     checkpoint_path: Optional[str] = None,
     decoder_path: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
@@ -365,10 +365,11 @@ def annotator(
             By default, does not return the napari viewer.
         viewer: The viewer to which the Segment Anything functionality should be added.
             This enables using a pre-initialized viewer.
-        precompute_autoseg_state: Whether to precompute the automatic segmentation state (the decoder
-            predictions). It is ignored for a model without a decoder. Without an embedding path, the
-            state is kept in a temporary file. This will take more time when precomputing embeddings, but will then
-            make automatic segmentation much faster. By default, set to 'False'.
+        precompute_autoseg_state: Whether to compute the automatic segmentation state (the decoder
+            predictions) together with the embeddings. The automatic segmentation then does not run
+            the image encoder again. It is ignored for a model without a decoder. Without an embedding path,
+            the state is kept in a temporary file. By default, the state is computed for a 2d image and
+            not for a volume, as in the napari plugin.
         checkpoint_path: Path to a custom checkpoint from which to load the SAM model.
         decoder_path: Path to a custom decoder checkpoint from which to load the `micro-sam` decoder.
         device: The computational device to use for the SAM model.
@@ -434,18 +435,9 @@ def annotator(
 
     # Add the annotator widget to the viewer and sync widgets.
     viewer.window.add_dock_widget(annotator_instance, name=get_dock_title("segmentation"))
-    _sync_embedding_widget(
-        widget=state.widgets["embeddings"],
-        model_type=(
-            model_type
-            if checkpoint_path is None
-            else state.predictor.model_type
-        ),
-        save_path=embedding_path,
-        checkpoint_path=checkpoint_path,
-        device=device,
-        tile_shape=tile_shape,
-        halo=halo,
+    _sync_widgets_after_embeddings(
+        state, model_type, save_path=embedding_path, checkpoint_path=checkpoint_path, device=device,
+        tile_shape=tile_shape, halo=halo, cache_state=False if precompute_autoseg_state is False else None,
     )
 
     # Add the layers last, so that the annotator does not use them as its image. Move them under the annotation layers.

@@ -21,7 +21,7 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
 from ._batch import load_batch_image, run_batch
-from .util import _add_image_layer, _sync_embedding_widget
+from .util import _add_image_layer, _sync_widgets_after_embeddings
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES
@@ -334,14 +334,9 @@ def object_classifier(
 
     # Add the annotator widget to the viewer and sync widgets.
     viewer.window.add_dock_widget(annotator, name=get_dock_title("object_classification"))
-    _sync_embedding_widget(
-        widget=state.widgets["embeddings"],
-        model_type=model_type if checkpoint_path is None else state.predictor.model_type,
-        save_path=embedding_path,
-        checkpoint_path=checkpoint_path,
-        device=device,
-        tile_shape=tile_shape,
-        halo=halo,
+    _sync_widgets_after_embeddings(
+        state, model_type, save_path=embedding_path, checkpoint_path=checkpoint_path, device=device,
+        tile_shape=tile_shape, halo=halo,
     )
 
     if return_viewer:
@@ -428,7 +423,7 @@ def batch_object_classifier(
     viewer: Optional["napari.viewer.Viewer"] = None,
     return_viewer: bool = False,
     skip_done: bool = False,
-    batch_size: Optional[int] = 1,
+    batch_size: Optional[int] = None,
     precompute_all: Optional[bool] = None,
     key: Optional[str] = None,
     segmentation_key: Optional[str] = None,
@@ -458,8 +453,8 @@ def batch_object_classifier(
         viewer: The viewer to which the functionality should be added.
         return_viewer: Whether to return the napari viewer instead of starting the event loop.
         batch_size: The number of tiles / slices per model call when computing the embeddings.
-            Only has an effect on a GPU. Pass None to select it per device from the free VRAM
-            (SAM2 only). By default a single tile / slice is used.
+            Only has an effect on a GPU. By default, it is selected per device from the free VRAM
+            (SAM2 only). Other models use a single tile / slice.
         skip_done: Whether to skip images whose prediction already exists in `output_folder`.
         precompute_all: Whether to compute the embeddings of all images before the annotation starts.
             Otherwise the tool computes the embeddings of an image when it loads the image. This needs
