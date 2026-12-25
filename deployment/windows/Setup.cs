@@ -166,7 +166,7 @@ class Installer
                 + "--disable-pip-version-check --no-warn-script-location " + Quote(wheel);
             if (Run(python, pipArguments) != 0) throw new SetupException("micro-sam could not be installed.");
 
-            Status("Step 3 of 3: Check");
+            Status("Step 3 of 3: Check (this can take a few minutes)");
             OnProgress(0.8);
             if (Run(python, "-I -X utf8 " + Quote(Launcher) + " --check") != 0)
                 throw new SetupException("μSAM2 was installed, but it does not start.");

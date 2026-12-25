@@ -77,8 +77,9 @@ download_size() {
 }
 
 run_pixi() {
+    # '-q' hides the warning about post-link scripts, which users should ignore. It keeps the progress and the errors.
     PIXI_HOME="$root/tools" PIXI_CACHE_DIR="$root/cache" RATTLER_CACHE_DIR="$root/cache" "$root/tools/pixi" install \
-        --frozen --no-config --environment "$1" --manifest-path "$root/pixi.toml"
+        -q --frozen --no-config --environment "$1" --manifest-path "$root/pixi.toml"
 }
 
 install_environment() {
@@ -223,7 +224,7 @@ main() {
     python="$root/.pixi/envs/$environment/bin/python"
     "$python" -I -m pip install --isolated --no-deps --no-index --force-reinstall --disable-pip-version-check \
         "$root/$(setting wheel)" >> "$root/install.log" 2>&1 || fail "micro-sam could not be installed."
-    echo "Step 3 of 3: Check"
+    echo "Step 3 of 3: Check (this can take a few minutes)"
     "$python" -I -X utf8 "$root/usam2_launcher.py" --check >> "$root/install.log" 2>&1 || fail "μSAM2 was installed, but it does not start."
     tail -n 1 "$root/install.log"
 
