@@ -261,8 +261,7 @@ DEFAULT_NORM_PERCENTILES = {
 }
 
 # Defaults per model family and backbone, see `micro_sam.v2.automatic_prompt_generation.default_prompt_generation`.
-# The values are from the 2026-12 search with the Hiera-U decoders, except the 3D values of the 'em_mito' model, which
-# are from the 2026-10 searches.
+# The values are from the 2026-12 search with the Hiera-U decoders.
 DEFAULT_PROMPT_GENERATION_PARAMETERS = {
     "cells": {
         "hvit_t": {
@@ -310,8 +309,8 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
                 "refinement": "boxes",
             },
             "3d": {
-                "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (2.0, 10.0), "sigma": 1.0,
-                "min_candidate_size": 1, "score_threshold": 0.7, "max_overlap": 0.15, "min_size": 25,
+                "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (0.25, 1.0, 5.0), "sigma": 1.0,
+                "min_candidate_size": 4, "score_threshold": 0.6, "max_overlap": 0.15, "min_size": 25,
                 "refinement": None,
             },
         },
