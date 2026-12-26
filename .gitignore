@@ -207,6 +207,7 @@ clf-test-data
 data/
 embeddings/
 *.zarr
+*.h5
 
 # Trained classifier exports.
 *.joblib
