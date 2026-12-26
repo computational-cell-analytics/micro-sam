@@ -39,7 +39,7 @@ def _start_batch(task, images, output_folder, viewer):
 def test_batch_uses_its_own_image_layer(
     make_napari_viewer_proxy, fake_embeddings, wait_for_job, tmp_path, task, name, shape
 ):
-    """The batch tools do not read, change or depend on an image layer that the viewer already contains."""
+    """The batch tools do not read, change or depend on the layers that the viewer already contains."""
     images = [binary_blobs(256, rng=seed).astype("float32") for seed in range(2)]
     if task == "tracking":
         images = [np.stack(3 * [image]) for image in images]
@@ -47,6 +47,7 @@ def test_batch_uses_its_own_image_layer(
     viewer = make_napari_viewer_proxy()
     user_data = np.random.default_rng(42).random(shape).astype("float32")
     user_layer = viewer.add_image(user_data.copy(), name=name)
+    user_labels = viewer.add_labels(np.full(shape, 7, dtype="uint32"), name="segmentation")
     _start_batch(task, images, str(tmp_path), viewer)
 
     state = AnnotatorState()
@@ -59,6 +60,10 @@ def test_batch_uses_its_own_image_layer(
         assert image_selection.get_value().name == layer.name
         np.testing.assert_array_equal(layer.data, images[index])
         np.testing.assert_array_equal(user_layer.data, user_data)
+        assert (user_labels.data == 7).all()
+        if task == "object_classification":
+            segmentation = state.segmentation_selection.get_value().data
+            np.testing.assert_array_equal(segmentation, images[index].astype("uint32"))
 
     _check_layers(0)
     if "committed_objects" in viewer.layers:
@@ -104,27 +109,5 @@ def test_tool_selects_its_own_layers(make_napari_viewer_proxy, fake_embeddings, 
     assert name in [layer.name for layer in image_selection.choices]
     if tool is object_classifier:
         np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentation)
-
-    viewer.close()
-
-
-def test_object_classification_batch_keeps_segmentation_layer(
-    make_napari_viewer_proxy, fake_embeddings, wait_for_job, tmp_path
-):
-    """The batch does not write its segmentations into a segmentation layer that the viewer already contains."""
-    images = [binary_blobs(256, rng=seed).astype("float32") for seed in range(2)]
-    segmentations = [image.astype("uint32") for image in images]
-    viewer = make_napari_viewer_proxy()
-    user_layer = viewer.add_labels(np.full((256, 256), 7, dtype="uint32"), name="segmentation")
-    batch_object_classifier(
-        images, segmentations, str(tmp_path), model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True,
-    )
-
-    state = AnnotatorState()
-    np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentations[0])
-    state.widgets["batch_next"]()
-    wait_for_job()
-    np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentations[1])
-    assert (user_layer.data == 7).all()
 
     viewer.close()

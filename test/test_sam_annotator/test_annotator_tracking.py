@@ -1,4 +1,5 @@
 import platform
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -282,9 +283,7 @@ def test_update_lineage_seeds_daughters(make_napari_viewer_proxy):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("layer_name", ["point_prompts", "prompts"])
-@pytest.mark.parametrize("track_id, track_state", [("1", "division"), ("2", "track"), ("2", "division")])
-def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy, layer_name, track_id, track_state):
+def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy):
     from micro_sam.sam_annotator._state import AnnotatorState
     from micro_sam.sam_annotator._widgets import _update_lineage
 
@@ -292,33 +291,35 @@ def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy, layer
     viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
     annotator = AnnotatorTracking(viewer)
     state = AnnotatorState()
-    state.lineage, state.current_track_id = {1: []}, 1
-    _update_lineage(viewer, mother=1)
     _, state_menu, track_id_menu = annotator._tracking_widget
-    state_menu.value, track_id_menu.value = track_state, track_id
+    interactive = annotator._widgets["interactive"]
+    interactive._on_apply_to_volume_changed(True)
 
-    layer = viewer.layers[layer_name]
-    viewer.layers.selection.active = layer
-
-    def add_prompt(frame):
-        if layer_name == "point_prompts":
+    def add_prompt(layer, frame):
+        if layer.name == "point_prompts":
             layer.add(np.array([[frame, 4, 4]]))
         else:
             layer.add(_box(frame), shape_type="rectangle")
 
-    # All prompts have the same properties, so the menus follow their selection.
-    add_prompt(0)
-    add_prompt(1)
-    interactive = annotator._widgets["interactive"]
-    interactive._on_apply_to_volume_changed(True)
-    interactive.clear()
+    menu_values = [("1", "division"), ("2", "track"), ("2", "division")]
+    for layer_name, (track_id, track_state) in product(["point_prompts", "prompts"], menu_values):
+        state.lineage, state.current_track_id = {1: []}, 1
+        _update_lineage(viewer, mother=1)
+        state_menu.value, track_id_menu.value = track_state, track_id
+        layer = viewer.layers[layer_name]
+        viewer.layers.selection.active = layer
 
-    assert len(layer.data) == 0
-    assert (state_menu.value, track_id_menu.value, track_id_menu.choices) == ("track", "1", ("1",))
-    assert (state.current_track_id, state.lineage) == (1, {1: []})
+        # All prompts have the same properties, so the menus follow their selection.
+        add_prompt(layer, 0)
+        add_prompt(layer, 1)
+        interactive.clear()
+        assert len(layer.data) == 0
+        assert (state_menu.value, track_id_menu.value, track_id_menu.choices) == ("track", "1", ("1",))
+        assert (state.current_track_id, state.lineage) == (1, {1: []})
 
-    add_prompt(0)
-    assert (layer.properties["state"][0], layer.properties["track_id"][0]) == ("track", "1")
+        add_prompt(layer, 0)
+        assert (layer.properties["state"][0], layer.properties["track_id"][0]) == ("track", "1")
+        interactive.clear()
     viewer.close()
 
 

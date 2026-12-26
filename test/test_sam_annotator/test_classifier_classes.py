@@ -26,7 +26,7 @@ def annotator(make_napari_viewer_proxy, request):
     state = AnnotatorState()
     state.batch_training_data, state.batch_item = {}, None
     viewer = make_napari_viewer_proxy()
-    annotator = request.param(viewer)
+    annotator = getattr(request, "param", PixelClassifier)(viewer)
     # The classifier is kept in the state, so a classifier of an earlier test must not leak into this one.
     annotator._set_rf(None)
     yield annotator, viewer
@@ -41,6 +41,7 @@ def _row_ids(annotator):
     return [int(row.layout().itemAt(0).widget().text()) for row in rows]
 
 
+# The code for the classes is the same for both classifiers, so most tests use only the pixel classifier.
 both = pytest.mark.parametrize("annotator", [PixelClassifier, ObjectClassifier], indirect=True)
 
 
@@ -89,7 +90,6 @@ def test_class_rows_and_selection(annotator):
     assert 7 in _row_ids(annotator)
 
 
-@both
 def test_remove_class(annotator, monkeypatch):
     annotator, viewer = annotator
     layer = viewer.layers["annotations"]
@@ -119,40 +119,40 @@ def test_remove_class(annotator, monkeypatch):
     assert messages == ["error"] and 4 in _row_ids(annotator)
 
 
-@both
-@pytest.mark.parametrize("remaining_labels", ["current", "batch", "none"])
-def test_remove_class_updates_prediction_mode(annotator, remaining_labels, tmp_path, monkeypatch):
+def test_remove_class_updates_prediction_mode(annotator, tmp_path, monkeypatch):
     annotator, viewer = annotator
     layer = viewer.layers["annotations"]
-    data = np.zeros_like(layer.data)
-    data[:4, :4] = 2
-    if remaining_labels == "current":
-        data[4:8, 4:8] = 1
-    layer.data = data
-
-    if remaining_labels == "batch":
-        state = AnnotatorState()
-        state.batch_item = "00001"
-        state.batch_training_data = {"00000": (np.zeros((1, 4)), np.array([1]), annotator._feature_settings())}
-
+    state = AnnotatorState()
     actions = []
     monkeypatch.setattr(annotator, "_run_predict", lambda *args: actions.append("predict"))
     monkeypatch.setattr(annotator, "_run_train_and_predict", lambda *args: actions.append("train"))
     monkeypatch.setattr(widgets, "_generate_message", lambda *args: False)
     classifier_path = tmp_path / "classifier.joblib"
     dump({"rf": SimpleNamespace(classes_=np.array([1, 2]))}, classifier_path)
-    annotator._load_rf(classifier_path)
-    assert annotator._train_button.text == "Predict [Shift + T]"
 
-    annotator._class_rows[2][0].findChild(QtWidgets.QToolButton).click()
-    assert not (layer.data == 2).any()
-    can_train = remaining_labels != "none"
-    assert annotator._train_button.text == ("Train and Predict [Shift + T]" if can_train else "Predict [Shift + T]")
-    annotator._train_button.native.click()
-    assert actions == ["predict", "train" if can_train else "predict"]
+    for remaining_labels in ("current", "batch", "none"):
+        data = np.zeros_like(layer.data)
+        data[:4, :4] = 2
+        if remaining_labels == "current":
+            data[4:8, 4:8] = 1
+        layer.data = data
+        state.batch_item, state.batch_training_data = None, {}
+        if remaining_labels == "batch":
+            state.batch_item = "00001"
+            state.batch_training_data = {"00000": (np.zeros((1, 4)), np.array([1]), annotator._feature_settings())}
+        actions.clear()
+        annotator._load_rf(classifier_path)
+        assert annotator._train_button.text == "Predict [Shift + T]"
+
+        annotator._class_rows[2][0].findChild(QtWidgets.QToolButton).click()
+        assert not (layer.data == 2).any()
+        action = "predict" if remaining_labels == "none" else "train"
+        text = "Predict [Shift + T]" if action == "predict" else "Train and Predict [Shift + T]"
+        assert annotator._train_button.text == text, remaining_labels
+        annotator._train_button.native.click()
+        assert actions == ["predict", action]
 
 
-@both
 def test_other_training_data(annotator, monkeypatch):
     """The classifier uses the training data of the other images only for the same feature settings."""
     annotator, viewer = annotator
@@ -264,7 +264,6 @@ def test_loaded_classifier_keeps_batch_checkpoint(annotator, tmp_path, monkeypat
     assert state.batch_training_data["current"][2] == settings
 
 
-@both
 def test_classifier_classes(annotator, monkeypatch):
     annotator, viewer = annotator
     annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2, 6])))
@@ -295,7 +294,6 @@ def test_classifier_classes(annotator, monkeypatch):
     assert _row_ids(annotator) == [1, 2] and len(infos) == 1
 
 
-@both
 def test_class_names(annotator):
     annotator, viewer = annotator
     annotator._select_class(2)

@@ -30,8 +30,8 @@ def _images(n, size=256):
 
 def _pixel_annotations():
     ann = np.zeros((256, 256), dtype="uint32")
-    ann[10:60, 10:60] = 1
-    ann[120:170, 120:170] = 2
+    ann[10:30, 10:30] = 1
+    ann[120:140, 120:140] = 2
     return ann
 
 
@@ -237,7 +237,7 @@ def test_object_classifier_go_back(make_napari_viewer_proxy, fake_embeddings, wa
 
 
 def test_pixel_classifier_go_back(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
-    """Going back in the pixel classifier restores the annotations and predicts on the image again."""
+    """Leaving an image retrains the classifier if a setting changed. Going back restores the annotations."""
     images = _images(2)
     ann = _pixel_annotations()
 
@@ -250,11 +250,16 @@ def test_pixel_classifier_go_back(make_napari_viewer_proxy, fake_embeddings, wai
         viewer.layers["annotations"].data = ann
         state.annotator._run_train_and_predict(True)
         wait_for_job()
+        assert not state.annotator.is_prediction_stale()
 
+        # Reduce the features to 8 PCA components without retraining.
+        state.annotator._set_options(True, 8, "interpolation")
+        assert state.annotator.is_prediction_stale()
         state.widgets["batch_next"]()
         wait_for_job()
-        for name in ("prediction_00000.tif", "rf.joblib", "training_data.joblib"):
+        for name in ("prediction_00000.tif", "training_data.joblib"):
             assert os.path.exists(os.path.join(output_folder, name))
+        assert load(os.path.join(output_folder, "rf.joblib"))["rf"].named_steps["pca"].n_components == 8
         np.testing.assert_array_equal(viewer.layers["image"].data, images[1])
         n_rows = state.batch_training_data["00000"][1].shape[0]
         state.widgets["batch_previous"]()
@@ -303,37 +308,9 @@ def test_classifier_saves_on_close(make_napari_viewer_proxy, fake_embeddings):
         viewer.close()
 
 
-def test_classifier_retrains_on_changed_settings(make_napari_viewer_proxy, fake_embeddings, wait_for_job):
-    """Changing a training setting after the last training run retrains the classifier when leaving the image."""
-    images = _images(2)
-    ann = _pixel_annotations()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        viewer = make_napari_viewer_proxy()
-        viewer = batch_pixel_classifier(
-            images, os.path.join(tmpdir, "results"), model_type=MODEL_TYPE, viewer=viewer, return_viewer=True,
-        )
-        state = AnnotatorState()
-        viewer.layers["annotations"].data = ann
-        state.annotator._run_train_and_predict(True)
-        wait_for_job()
-        assert not state.annotator.is_prediction_stale()
-
-        # Reduce the features to 8 PCA components without retraining.
-        state.annotator._set_options(True, 8, "interpolation")
-        assert state.annotator.is_prediction_stale()
-        state.widgets["batch_next"]()
-        wait_for_job()
-        assert load(os.path.join(tmpdir, "results", "rf.joblib"))["rf"].named_steps["pca"].n_components == 8
-
-        viewer.close()
-
-
-@pytest.mark.parametrize("classifier, old_cache", [("pixel", None), ("pixel", "incomplete"), ("object", "widget_path")])
-def test_classifier_resumes_training_data(make_napari_viewer_proxy, request, wait_for_job, classifier, old_cache):
-    """A later session with the same output folder trains on the training data of the earlier session."""
-    if old_cache is None:  # An old cache is recovered with the model.
-        request.getfixturevalue("fake_embeddings")
+@pytest.mark.parametrize("classifier", ["pixel", "object"])
+def test_classifier_resumes_training_data(make_napari_viewer_proxy, wait_for_job, classifier):
+    """A later session trains on the training data of the earlier session, also with old settings."""
     images = _images(3)
     ann = _pixel_annotations()
 
@@ -359,14 +336,13 @@ def test_classifier_resumes_training_data(make_napari_viewer_proxy, request, wai
 
         training_data = load(training_path)
         features, labels, settings = training_data["00000"]
-        if old_cache is not None:
-            if old_cache == "incomplete":
-                old_settings = {key: settings[key] for key in ("model_type", "upsampling")}
-            else:
-                old_settings = {key: value for key, value in settings.items() if key != "model_weights"}
-                old_settings["custom_weights"] = os.path.join(tmpdir, "another-checkpoint.pt")
-            training_data["00000"] = (np.full_like(features, -1), labels, old_settings)
-            dump(training_data, training_path)
+        if classifier == "pixel":
+            old_settings = {key: settings[key] for key in ("model_type", "upsampling")}
+        else:
+            old_settings = {key: value for key, value in settings.items() if key != "model_weights"}
+            old_settings["custom_weights"] = os.path.join(tmpdir, "another-checkpoint.pt")
+        training_data["00000"] = (np.full_like(features, -1), labels, old_settings)
+        dump(training_data, training_path)
 
         # The new session skips image 0. It trains on the saved data of image 0 and predicts on image 1.
         viewer = make_napari_viewer_proxy()

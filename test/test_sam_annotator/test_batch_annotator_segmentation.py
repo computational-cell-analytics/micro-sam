@@ -162,19 +162,29 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
     """Go forward and back in a segmentation batch.
 
     Each step saves the current image and loads the next or the previous image.
+    The batch computes the embeddings of an image when it opens the image. It keeps the loaded model.
     """
     n_images = 3
-    model_type = DEFAULT_TEST_MODEL
 
     with tempfile.TemporaryDirectory() as tmpdir:
         image_paths = _create_images(tmpdir, n_images)
         output_folder = os.path.join(tmpdir, "segmentation_results")
 
         viewer = make_napari_viewer_proxy()
-        viewer = batch_annotator(image_paths, output_folder, model_type=model_type, viewer=viewer, return_viewer=True)
+        viewer = batch_annotator(
+            image_paths, output_folder, model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True,
+            embedding_path=os.path.join(tmpdir, "embeddings"), precompute_all=False,
+        )
 
         check_layer_initialization(viewer, (512, 512))
         state = AnnotatorState()
+        predictor = state.predictor
+        assert predictor is not None
+
+        def _has_embeddings():
+            return [os.path.exists(os.path.join(tmpdir, "embeddings", f"image-{i}.zarr")) for i in range(n_images)]
+
+        assert _has_embeddings() == [True, False, False]
         next_image = state.widgets["batch_next"]
         previous_image = state.widgets["batch_previous"]
 
@@ -196,6 +206,8 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
         wait_for_job()
         assert os.path.exists(_result_path(0))
         np.testing.assert_array_equal(imageio.imread(_result_path(0)), seg0)
+        assert _has_embeddings() == [True, True, False]
+        assert state.predictor is predictor
         # The freshly loaded item starts from a cleared committed layer.
         assert viewer.layers["committed_objects"].data.sum() == 0
 
@@ -226,75 +238,6 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
         wait_for_job()
         np.testing.assert_array_equal(viewer.layers["committed_objects"].data, seg0)
 
-        viewer.close()  # must close the viewer at the end of tests
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_batch_lazy_embeddings(make_napari_viewer_proxy, wait_for_job):
-    """The segmentation batch computes embeddings lazily per item (saved to a per-item zarr) and
-    reuses the loaded model across items, rather than precomputing everything up front.
-    """
-    model_type = "hvit_t"
-    n_images = 3
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        image_paths = _create_images(tmpdir, n_images)
-        output_folder = os.path.join(tmpdir, "seg")
-        embedding_folder = os.path.join(tmpdir, "emb")
-
-        viewer = make_napari_viewer_proxy()
-        viewer = batch_annotator(
-            image_paths, output_folder, model_type=model_type,
-            embedding_path=embedding_folder, viewer=viewer, return_viewer=True, precompute_all=False,
-        )
-
-        def _zarr(index):
-            stem = os.path.splitext(os.path.basename(image_paths[index]))[0]
-            return os.path.join(embedding_folder, stem + ".zarr")
-
-        state = AnnotatorState()
-        # Only the first item's embeddings are computed at launch (lazy), not the whole batch.
-        assert os.path.exists(_zarr(0))
-        assert not os.path.exists(_zarr(1))
-
-        predictor = state.predictor
-        assert predictor is not None
-
-        # Advancing computes the next item's embeddings now, reusing the already-loaded model.
-        viewer.layers["committed_objects"].data = np.ones((512, 512), dtype="uint32")
-        state.widgets["batch_next"]()
-        wait_for_job()
-        assert os.path.exists(_zarr(1))
-        assert state.predictor is predictor
-
-        viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_image_folder_annotator(make_napari_viewer_proxy):
-    """Integration test for `image_folder_annotator`.
-    """
-    n_images = 3
-    model_type = DEFAULT_TEST_MODEL
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        _create_images(tmpdir, n_images)
-        output_folder = os.path.join(tmpdir, "segmentation_results")
-
-        viewer = make_napari_viewer_proxy()
-        # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = image_folder_annotator(
-            tmpdir,
-            output_folder,
-            pattern="*.png",
-            model_type=model_type,
-            viewer=viewer,
-            return_viewer=True,
-        )
-
-        check_layer_initialization(viewer, (512, 512))
         viewer.close()  # must close the viewer at the end of tests
 
 
@@ -356,8 +299,8 @@ def test_batch_annotator_continue_or_restart(make_napari_viewer_proxy):
 
         # Restart mode begins at image 0 and loads its saved segmentation for review or editing.
         viewer = make_napari_viewer_proxy()
-        viewer = batch_annotator(
-            image_paths, output_folder, model_type=DEFAULT_TEST_MODEL,
+        viewer = image_folder_annotator(
+            tmpdir, output_folder, pattern="*.png", model_type=DEFAULT_TEST_MODEL,
             viewer=viewer, return_viewer=True, skip_segmented=False,
         )
         np.testing.assert_array_equal(viewer.layers["image"].data, imageio.imread(image_paths[0]))

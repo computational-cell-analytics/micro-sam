@@ -1,22 +1,22 @@
-import os
 import platform
-import tempfile
 import importlib
 
 import pytest
 import numpy as np
 import imageio.v3 as imageio
-from skimage.data import binary_blobs
+
+from qtpy import QtWidgets
 
 from micro_sam.sam_annotator._widgets import JobCancelled
 from micro_sam.sam_annotator.batch_annotator import BatchAnnotator, TASKS
+
+# The package exports a function with the name of the module.
+batch_module = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_launcher_expands_to_dock_height(make_napari_viewer_proxy):
-    from qtpy import QtWidgets
-
     viewer = make_napari_viewer_proxy()
     widget = BatchAnnotator(viewer)
     viewer.window.add_dock_widget(widget, name="Batch Annotator")
@@ -70,6 +70,14 @@ def test_launcher_embedding_widget_swaps_per_task(make_napari_viewer_proxy):
     viewer = make_napari_viewer_proxy()
     widget = BatchAnnotator(viewer)
 
+    def _check_model_dropdown():
+        # The model dropdown of the current embedding widget is in the model row above the task.
+        dropdown = widget._embedding_widget.model_family_dropdown
+        assert widget._relocated_model_dropdown is dropdown
+        assert widget._model_row.indexOf(dropdown) >= 0
+
+    _check_model_dropdown()
+
     # Segmentation: a plain embedding widget with the image-dimensions dropdown, no 'Advanced Models'.
     assert isinstance(widget._embedding_widget, EmbeddingWidget)
     assert not isinstance(widget._embedding_widget, ClassificationEmbeddingWidget)
@@ -83,6 +91,7 @@ def test_launcher_embedding_widget_swaps_per_task(make_napari_viewer_proxy):
     widget.task_dropdown.setCurrentText("Object Classification")
     assert isinstance(widget._embedding_widget, ClassificationEmbeddingWidget)
     assert hasattr(widget._embedding_widget, "advanced_checkbox")
+    _check_model_dropdown()
 
     # Tracking: the timeseries widget (no image-dimensions dropdown, always 3d).
     widget.task_dropdown.setCurrentText("Tracking")
@@ -90,28 +99,6 @@ def test_launcher_embedding_widget_swaps_per_task(make_napari_viewer_proxy):
     assert not isinstance(widget._embedding_widget, ClassificationEmbeddingWidget)
     assert widget._embedding_widget.is_timeseries
     assert not widget._embedding_widget.ndim_choice
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_model_dropdown_above_task(make_napari_viewer_proxy):
-    # The model dropdown is relocated out of the embedding widget into the model row (above Task), and
-    # re-relocated (pointing at the new widget's dropdown) whenever the task changes and the widget is
-    # rebuilt.
-    viewer = make_napari_viewer_proxy()
-    widget = BatchAnnotator(viewer)
-
-    def _row_widgets():
-        row = widget._model_row
-        return [row.itemAt(i).widget() for i in range(row.count()) if row.itemAt(i).widget() is not None]
-
-    assert widget._relocated_model_dropdown is widget._embedding_widget.model_family_dropdown
-    assert widget._relocated_model_dropdown in _row_widgets()
-
-    # After switching tasks (which rebuilds the embedding widget), the row tracks the new dropdown.
-    widget.task_dropdown.setCurrentText("Pixel Classification")
-    assert widget._relocated_model_dropdown is widget._embedding_widget.model_family_dropdown
-    assert widget._relocated_model_dropdown in _row_widgets()
 
 
 # Each task must dispatch to its batch function. The launcher imports these lazily from their home
@@ -124,123 +111,80 @@ DISPATCH = [
 ]
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("task, module_path, func_name", DISPATCH)
-def test_launcher_dispatches_to_the_selected_task(
-    make_napari_viewer_proxy, monkeypatch, task, module_path, func_name
-):
-    module = importlib.import_module(module_path)
+def _create_launcher(viewer, tmp_path, n_images=1):
+    folder = tmp_path / "images"
+    folder.mkdir(exist_ok=True)
+    for i in range(n_images):
+        imageio.imwrite(folder / f"image-{i}.tif", np.zeros((32, 32), dtype="uint8"))
+    widget = BatchAnnotator(viewer)
+    widget.folder, widget.output_folder, widget.pattern = str(folder), str(tmp_path / "out"), "*.tif"
+    return widget
+
+
+def _record_launches(monkeypatch, module=batch_module, name="image_folder_annotator"):
     calls = []
 
     def launch(*args, **kwargs):
         calls.append((args, kwargs))
         return kwargs["viewer"]
 
-    monkeypatch.setattr(module, func_name, launch)
+    monkeypatch.setattr(module, name, launch)
+    return calls
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for i in range(2):
-            imageio.imwrite(os.path.join(tmpdir, f"image-{i}.tif"), binary_blobs(64).astype(np.uint8) * 255)
 
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
-        widget.folder = tmpdir
-        widget.output_folder = os.path.join(tmpdir, "out")
-        widget.pattern = "*.tif"
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_launcher_dispatches_to_the_selected_task(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    viewer = make_napari_viewer_proxy()
+    for task, module_path, func_name in DISPATCH:
+        calls = _record_launches(monkeypatch, importlib.import_module(module_path), func_name)
+        widget = _create_launcher(viewer, tmp_path, n_images=2)
         widget.task_dropdown.setCurrentText(task)
-
         widget(skip_validate=True)
 
         assert len(calls) == 1, f"expected exactly one dispatch for task '{task}'"
         # The output folder is forwarded to the selected batch function (positionally or by keyword).
         args, kwargs = calls[0]
         assert widget.output_folder in args or widget.output_folder in kwargs.values()
-        if task == "Segmentation":
-            assert kwargs["skip_segmented"] is True
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_can_restart_segmentation_from_first_image(make_napari_viewer_proxy, monkeypatch):
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
-    calls = []
+def test_launcher_forwards_the_settings(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    calls = _record_launches(monkeypatch)
+    widget = _create_launcher(make_napari_viewer_proxy(), tmp_path)
 
-    def launch(*args, **kwargs):
-        calls.append((args, kwargs))
-        return kwargs["viewer"]
+    # None for the state caching selects the default of the batch annotator.
+    widget(skip_validate=True)
+    expected = {"skip_segmented": True, "initial_segmentation_folder": None, "precompute_autoseg_state": None}
+    assert {key: calls[-1][1][key] for key in expected} == expected
 
-    monkeypatch.setattr(isa, "image_folder_annotator", launch)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        imageio.imwrite(os.path.join(tmpdir, "image.tif"), binary_blobs(64).astype(np.uint8) * 255)
-
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
-        widget.folder = tmpdir
-        widget.output_folder = os.path.join(tmpdir, "out")
-        widget.pattern = "*.tif"
-        widget.continue_annotation_checkbox.setChecked(False)
-
-        widget(skip_validate=True)
-
-        assert not widget.continue_annotation
-        assert len(calls) == 1
-        assert calls[0][1]["skip_segmented"] is False
+    widget.continue_annotation_checkbox.setChecked(False)
+    widget.segmentation_folder = str(tmp_path / "seg")
+    widget._embedding_widget.cache_state_checkbox.setChecked(False)
+    widget(skip_validate=True)
+    expected = {
+        "skip_segmented": False, "initial_segmentation_folder": str(tmp_path / "seg"),
+        "initial_segmentation_pattern": "*", "precompute_autoseg_state": False,
+    }
+    assert {key: calls[-1][1][key] for key in expected} == expected
+    assert len(calls) == 2
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_forwards_segmentation_folder(make_napari_viewer_proxy, monkeypatch):
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
-    calls = []
-
-    def launch(*args, **kwargs):
-        calls.append(kwargs)
-        return kwargs["viewer"]
-
-    monkeypatch.setattr(isa, "image_folder_annotator", launch)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
-        widget.folder = tmpdir
-        widget.output_folder = os.path.join(tmpdir, "out")
-
-        # Without a segmentation folder, the launcher passes no initial segmentations.
-        widget(skip_validate=True)
-        assert calls[-1]["initial_segmentation_folder"] is None
-
-        seg_folder = os.path.join(tmpdir, "seg")
-        widget.segmentation_folder = seg_folder
-        widget(skip_validate=True)
-        assert calls[-1]["initial_segmentation_folder"] == seg_folder
-        assert calls[-1]["initial_segmentation_pattern"] == "*"
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("task", ["Segmentation", "Object Classification"])
-def test_launcher_rejects_segmentation_count_mismatch(make_napari_viewer_proxy, monkeypatch, task):
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+def test_launcher_rejects_segmentation_count_mismatch(make_napari_viewer_proxy, monkeypatch, tmp_path):
     messages = []
-    monkeypatch.setattr(isa.widgets, "_generate_message", lambda *args: messages.append(args))
+    monkeypatch.setattr(batch_module.widgets, "_generate_message", lambda *args: messages.append(args))
+    widget = _create_launcher(make_napari_viewer_proxy(), tmp_path, n_images=2)
+    seg_folder = tmp_path / "seg"
+    seg_folder.mkdir()
+    imageio.imwrite(seg_folder / "image-0.tif", np.zeros((32, 32), dtype="uint32"))
+    widget.segmentation_folder = str(seg_folder)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        image_folder, seg_folder = os.path.join(tmpdir, "images"), os.path.join(tmpdir, "seg")
-        os.makedirs(image_folder)
-        os.makedirs(seg_folder)
-        for i in range(2):
-            imageio.imwrite(os.path.join(image_folder, f"image-{i}.tif"), np.zeros((32, 32), dtype="uint8"))
-        imageio.imwrite(os.path.join(seg_folder, "image-0.tif"), np.zeros((32, 32), dtype="uint32"))
-
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
+    for task in ("Segmentation", "Object Classification"):
+        messages.clear()
         widget.task_dropdown.setCurrentText(task)
-        widget.folder = image_folder
-        widget.output_folder = os.path.join(tmpdir, "out")
-        widget.segmentation_folder = seg_folder
-
         widget._validate_inputs()
         assert len(messages) == 1
         assert messages[0][0] == "error"
@@ -249,76 +193,40 @@ def test_launcher_rejects_segmentation_count_mismatch(make_napari_viewer_proxy, 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_removes_itself_after_launch(make_napari_viewer_proxy, monkeypatch):
-    # Once the task + settings are locked in and a launch happens, the console dock removes itself so
-    # the annotator has the screen to itself.
-    from qtpy.QtWidgets import QApplication
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
+def test_launcher_removes_itself_only_after_a_launch(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    messages = []
+    monkeypatch.setattr(batch_module.widgets, "_generate_message", lambda *args: messages.append(args))
+    viewer = make_napari_viewer_proxy()
+    widget = _create_launcher(viewer, tmp_path)
+    viewer.window.add_dock_widget(widget, name="Batch Annotator")
+    removed_widgets = []
+    monkeypatch.setattr(viewer.window, "remove_dock_widget", removed_widgets.append)
 
-    def launch(*args, **kwargs):
-        return kwargs["viewer"]
-
-    monkeypatch.setattr(isa, "image_folder_annotator", launch)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for i in range(2):
-            imageio.imwrite(os.path.join(tmpdir, f"image-{i}.tif"), binary_blobs(64).astype(np.uint8) * 255)
-
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
-        widget.folder = tmpdir
-        widget.output_folder = os.path.join(tmpdir, "out")
-        widget.pattern = "*.tif"
-        viewer.window.add_dock_widget(widget, name="Batch Annotator")
-        removed_widgets = []
-        monkeypatch.setattr(viewer.window, "remove_dock_widget", removed_widgets.append)
-
+    def launch():
         widget(skip_validate=True)
         # The removal is deferred to the event loop. Flush it.
         for _ in range(3):
-            QApplication.processEvents()
+            QtWidgets.QApplication.processEvents()
 
-        assert removed_widgets == [widget]
+    # The batch does not open if all images have a result already.
+    monkeypatch.setattr(batch_module, "image_folder_annotator", lambda *args, **kwargs: None)
+    launch()
+    assert removed_widgets == []
+    assert len(messages) == 1
+    assert messages[0][0] == "info"
+    assert "All images have already been annotated" in messages[0][1]
+    assert "Continue Annotation" in messages[0][1]
 
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_stays_open_when_all_images_are_annotated(make_napari_viewer_proxy, monkeypatch):
-    from qtpy.QtWidgets import QApplication
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
-    messages = []
-    monkeypatch.setattr(isa, "image_folder_annotator", lambda *args, **kwargs: None)
-    monkeypatch.setattr(isa.widgets, "_generate_message", lambda *args: messages.append(args))
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        imageio.imwrite(os.path.join(tmpdir, "image.tif"), binary_blobs(64).astype(np.uint8) * 255)
-
-        viewer = make_napari_viewer_proxy()
-        widget = BatchAnnotator(viewer)
-        widget.folder = tmpdir
-        widget.output_folder = os.path.join(tmpdir, "out")
-        widget.pattern = "*.tif"
-        viewer.window.add_dock_widget(widget, name="Batch Annotator")
-        removed_widgets = []
-        monkeypatch.setattr(viewer.window, "remove_dock_widget", removed_widgets.append)
-
-        widget(skip_validate=True)
-        for _ in range(3):
-            QApplication.processEvents()
-
-        assert removed_widgets == []
-        assert len(messages) == 1
-        assert messages[0][0] == "info"
-        assert "All images have already been annotated" in messages[0][1]
-        assert "Continue Annotation" in messages[0][1]
+    _record_launches(monkeypatch)
+    launch()
+    assert removed_widgets == [widget]
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_launcher_ignores_a_second_click(make_napari_viewer_proxy, monkeypatch, tmp_path):
     # The progress bars process the Qt events, so a click can arrive while the batch computes the embeddings.
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
-    monkeypatch.setattr(isa.widgets, "_generate_message", lambda *args: None)
+    monkeypatch.setattr(batch_module.widgets, "_generate_message", lambda *args: None)
     widget = BatchAnnotator(make_napari_viewer_proxy())
     widget.folder = widget.output_folder = str(tmp_path)
     results = [None, JobCancelled(), ValueError("failed")]
@@ -333,7 +241,7 @@ def test_launcher_ignores_a_second_click(make_napari_viewer_proxy, monkeypatch, 
             raise result
         return result
 
-    monkeypatch.setattr(isa, "image_folder_annotator", launch)
+    monkeypatch.setattr(batch_module, "image_folder_annotator", launch)
 
     # The button works again if the batch does not open.
     widget(skip_validate=True)
@@ -343,26 +251,3 @@ def test_launcher_ignores_a_second_click(make_napari_viewer_proxy, monkeypatch, 
     with pytest.raises(ValueError, match="failed"):
         widget(skip_validate=True)
     assert len(calls) == 3 and widget.run_button.isEnabled()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_launcher_forwards_the_state_caching(make_napari_viewer_proxy, monkeypatch, tmp_path):
-    isa = importlib.import_module("micro_sam.sam_annotator.batch_annotator")
-    calls = []
-
-    def launch(*args, **kwargs):
-        calls.append(kwargs)
-        return kwargs["viewer"]
-
-    monkeypatch.setattr(isa, "image_folder_annotator", launch)
-    widget = BatchAnnotator(make_napari_viewer_proxy())
-    widget.folder = widget.output_folder = str(tmp_path)
-
-    # None selects the default of the batch annotator.
-    widget(skip_validate=True)
-    assert calls[-1]["precompute_autoseg_state"] is None
-
-    widget._embedding_widget.cache_state_checkbox.setChecked(False)
-    widget(skip_validate=True)
-    assert calls[-1]["precompute_autoseg_state"] is False

@@ -163,8 +163,7 @@ def test_train_button_follows_feature_settings(make_napari_viewer_proxy, monkeyp
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("change_settings", [False, True])
-def test_job_does_not_cache_outdated_features(make_napari_viewer_proxy, wait_for_job, monkeypatch, change_settings):
+def test_job_does_not_cache_outdated_features(make_napari_viewer_proxy, wait_for_job, monkeypatch):
     """A job stores its features only if the feature settings did not change while it ran."""
     state = AnnotatorState()
     monkeypatch.setattr(state, "image_shape", (64, 64))
@@ -176,49 +175,41 @@ def test_job_does_not_cache_outdated_features(make_napari_viewer_proxy, wait_for
     annotator = PixelClassifier(viewer)
     annotator._update_image()
     annotator._set_rf(SimpleNamespace(classes_=np.array([1, 2])))
-    started, release = threading.Event(), threading.Event()
     # A job without pixels stops before the prediction, but it still stores the features.
     features = np.zeros((0, 4), dtype="float32")
 
-    def compute():
-        started.set()
-        release.wait(10)
-        return features, (8, 8)
+    for change_settings in (False, True):
+        state.pixel_features = None
+        started, release = threading.Event(), threading.Event()
 
-    monkeypatch.setattr(annotator, "_prepare_features", lambda: compute)
-    annotator._run_predict()
-    started.wait(10)
-    if change_settings:
-        annotator._set_options(False, None, "anyup")
-    release.set()
-    wait_for_job()
+        def compute():
+            started.set()
+            release.wait(10)
+            return features, (8, 8)
 
-    if change_settings:
-        assert state.pixel_features is None
-    else:
-        assert state.pixel_features is features
+        monkeypatch.setattr(annotator, "_prepare_features", lambda: compute)
+        annotator._run_predict()
+        started.wait(10)
+        if change_settings:
+            annotator._set_options(False, None, "anyup")
+        release.set()
+        wait_for_job()
+        assert state.pixel_features is (None if change_settings else features)
     annotator._set_rf(None)
     viewer.close()
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("tiny_object", [False, True])
-def test_object_prediction_reports_no_objects(
-    make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch, tiny_object
-):
+def test_object_prediction_reports_no_objects(make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch):
     shape = (512, 512)
-    segmentation = np.zeros(shape, dtype="uint32")
-    if tiny_object:
-        segmentation[0, 0] = 1  # This object disappears when the segmentation is resized.
-
     state = AnnotatorState()
     state.image_shape, state.ndim = shape, 2
     state.image_embeddings = {
         "features": np.zeros((1, 3, 8, 8), dtype="float32"), "input_size": shape, "original_size": shape,
     }
     viewer = make_napari_viewer_proxy()
-    viewer.add_labels(segmentation, name="segmentation")
+    layer = viewer.add_labels(np.zeros(shape, dtype="uint32"), name="segmentation")
     annotator = ObjectClassifier(viewer)
     annotator._update_image()
 
@@ -227,12 +218,20 @@ def test_object_prediction_reports_no_objects(
     dump({"rf": rf}, model_path)
     messages = []
     monkeypatch.setattr(widgets, "_generate_message", lambda kind, message: messages.append((kind, message)))
-    annotator._load_rf(model_path)
-    wait_for_job()
 
-    assert state.object_features.shape == (0, rf.n_features_in_)
-    assert messages == [("error", "There are no objects to classify.")]
-    assert not viewer.layers["prediction"].data.any()
+    # The object with one pixel disappears when the segmentation is resized.
+    tiny_object = np.zeros(shape, dtype="uint32")
+    tiny_object[0, 0] = 1
+    for segmentation in (np.zeros_like(tiny_object), tiny_object):
+        layer.data = segmentation
+        state.object_features = None
+        messages.clear()
+        annotator._load_rf(model_path)
+        wait_for_job()
+
+        assert state.object_features.shape == (0, rf.n_features_in_)
+        assert messages == [("error", "There are no objects to classify.")]
+        assert not viewer.layers["prediction"].data.any()
     viewer.close()
 
 
