@@ -14,15 +14,17 @@ You can find more information on the installation and how to troubleshoot it in 
 The installer sets up everything that you need for the annotation tools, including python. Download the file for your system from [the latest release](https://github.com/computational-cell-analytics/micro-sam/releases/latest):
 - Windows: `uSAM2-Windows.exe`. Double-click the file and click on `Install`. If Windows shows the message "Windows protected your PC", click on `More info` and then on `Run anyway`.
 - Mac: `uSAM2-macOS.dmg`. Open the file and double-click `Install μSAM2`. If macOS blocks it, open `System Settings`, go to `Privacy & Security` and click on `Open Anyway`.
-- Linux (x86_64 or aarch64): `uSAM2-Linux.sh`. Open a terminal in the download folder and run `bash uSAM2-Linux.sh`. To install it on another disk, add the option `--prefix <folder>`, and use the same option to update or remove it.
+- Ubuntu and Debian: `uSAM2-Ubuntu.deb`. Double-click the file and click on `Install`, which needs an administrator password. Then open `Install μSAM2` in your applications.
+- Other Linux systems, or without an administrator password (x86_64 or aarch64): `uSAM2-Linux.sh`. Open a terminal in the download folder and run `bash uSAM2-Linux.sh`. To install it on another disk, add the option `--prefix <folder>`, and use the same option to update or remove it.
 
 Then start the annotation tool with the `μSAM2` icon on your desktop. The first start can take a minute.
 
-The installer finds out if your computer has an NVIDIA GPU with a driver for CUDA 12 or newer and installs the matching version. It downloads about 1 GB for computers without an NVIDIA GPU and about 5 GB for computers with one. It does not need administrator rights and does not change other python installations.
+The installer finds out if your computer has an NVIDIA GPU with a driver for CUDA 12 or newer and installs the matching version. It downloads about 1 GB for computers without an NVIDIA GPU and about 5 GB for computers with one. Only the Ubuntu package needs administrator rights. The installer does not change other python installations.
 
 To update `micro_sam`, download the new installer and run it again. To remove it:
 - Windows: open `Settings`, go to `Apps` and uninstall `μSAM2`.
-- Mac and Linux: run the installer with the option `--uninstall`, e.g. `bash uSAM2-Linux.sh --uninstall`. On a Mac, open the `.dmg` file, type `bash ` in a terminal, drag `Install μSAM2` into it, and add ` --uninstall`.
+- Ubuntu and Debian: right-click `Install μSAM2` in your applications and click on `Uninstall μSAM2`. Then remove the package `usam2-installer`.
+- Mac and other Linux systems: run the installer with the option `--uninstall`, e.g. `bash uSAM2-Linux.sh --uninstall`. On a Mac, open the `.dmg` file, type `bash ` in a terminal, drag `Install μSAM2` into it, and add ` --uninstall`.
 
 The models that you have downloaded stay on your computer.
 

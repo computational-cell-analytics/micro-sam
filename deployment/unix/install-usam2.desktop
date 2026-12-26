@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Install μSAM2
+Comment=Install or update μSAM2, Segment Anything for Microscopy
+Exec=bash -c "bash /usr/share/usam2/uSAM2-Linux.sh; read -rp 'Press Enter to close this window.'"
+Icon=/usr/share/usam2/logo.png
+Terminal=true
+Categories=Science;Biology;
+Keywords=usam;usam2;microsam;micro-sam;segment anything;
+Actions=uninstall;
+
+[Desktop Action uninstall]
+Name=Uninstall μSAM2
+Exec=bash -c "bash /usr/share/usam2/uSAM2-Linux.sh --uninstall; read -rp 'Press Enter to close this window.'"

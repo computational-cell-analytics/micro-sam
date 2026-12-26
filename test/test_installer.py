@@ -1,8 +1,11 @@
 import os
 import re
+import sys
 import tomllib
+import importlib.util
 
 import yaml
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -36,3 +39,18 @@ def test_installer_lock_covers_all_platforms():
         for platform, urls in packages.items():
             torch = [url["conda"] for url in urls if re.search(r"/pytorch-\d", url["conda"])]
             assert len(torch) == 1 and (("cuda" in torch[0]) == (feature == "gpu")), platform
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(sys.prefix, "lib", "libxcb.so.1")), reason="Needs the libxcb of conda."
+)
+def test_launcher_detects_an_unreachable_display(monkeypatch):
+    spec = importlib.util.spec_from_file_location("launcher", os.path.join(ROOT, "deployment", "usam2_launcher.py"))
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    assert not launcher.has_display()
+    monkeypatch.setenv("DISPLAY", ":54321")
+    assert not launcher.has_display()

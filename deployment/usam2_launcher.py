@@ -140,16 +140,37 @@ def create_viewer(show=True, splash=None):
     return viewer
 
 
+def has_display():
+    """Check that Linux can open a window. In a remote session, 'DISPLAY' can be set although there is no display."""
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    if not os.environ.get("DISPLAY"):
+        return False
+    import ctypes
+
+    xcb = ctypes.CDLL(os.path.join(sys.prefix, "lib", "libxcb.so.1"))
+    xcb.xcb_connect.argtypes, xcb.xcb_connect.restype = [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_void_p
+    xcb.xcb_connection_has_error.argtypes = xcb.xcb_disconnect.argtypes = [ctypes.c_void_p]
+    connection = xcb.xcb_connect(None, None)
+    connected = xcb.xcb_connection_has_error(connection) == 0
+    xcb.xcb_disconnect(connection)
+    return connected
+
+
 def check_installation():
     """Open the annotator without showing it and print the device. This also makes the first start faster."""
     import torch
 
     from micro_sam.util import get_device
 
-    if sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if sys.platform == "linux" and not has_display():
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
     create_viewer(show=False)
-    print(f"μSAM2 works. PyTorch {torch.__version__} uses the device '{get_device()}'.", flush=True)
+    # The installer shows only the last line.
+    message = f"μSAM2 works. PyTorch {torch.__version__} uses the device '{get_device()}'."
+    if torch.version.cuda is not None and not torch.cuda.is_available():
+        message += " It cannot use the NVIDIA GPU. Please update the NVIDIA driver and restart the computer."
+    print(message, flush=True)
     # Qt can crash when python destroys the hidden window.
     os._exit(0)
 

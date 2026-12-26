@@ -30,7 +30,7 @@ jobs:
           - os: windows-latest
             artifact: uSAM2-Windows.exe
           - os: ubuntu-latest
-            artifact: uSAM2-Linux.sh
+            artifact: uSAM2-Linux
           - os: ubuntu-24.04-arm
           - os: macos-latest
             artifact: uSAM2-macOS.dmg
@@ -95,12 +95,21 @@ jobs:
           bash "$installer" --uninstall
           test ! -e "$root" && test ! -e "$icon"
 
+      - name: Install and remove the package for Ubuntu
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get install -y desktop-file-utils ./dist/uSAM2-Ubuntu.deb
+          desktop-file-validate /usr/share/applications/install-usam2.desktop
+          cmp /usr/share/usam2/uSAM2-Linux.sh dist/uSAM2-Linux.sh
+          sudo apt-get remove -y usam2-installer
+          test ! -e /usr/share/usam2
+
       - name: Upload the installer
         if: matrix.artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/*
 
   release:
     name: add to the release

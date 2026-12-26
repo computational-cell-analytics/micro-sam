@@ -119,6 +119,7 @@ Exec="$python" -I -X utf8 "$root/usam2_launcher.py"
 Icon=$root/logo.png
 Terminal=false
 Categories=Science;Biology;
+Keywords=usam;usam2;microsam;micro-sam;segment anything;
 END
     chmod +x "$applications/uSAM2.desktop"
     desktop=$(xdg-user-dir DESKTOP 2> /dev/null || echo "$HOME/Desktop")

@@ -39,6 +39,19 @@ PIXI_FILES = {
     ),
 }
 
+# Qt needs the OpenGL libraries, and the installer needs the other packages.
+DEB_CONTROL = """Package: usam2-installer
+Version: {version}
+Architecture: all
+Maintainer: Anwai Archit <https://github.com/computational-cell-analytics/micro-sam>
+Depends: bash, ca-certificates, curl, procps, libegl1, libgl1, libopengl0
+Section: science
+Priority: optional
+Homepage: https://github.com/computational-cell-analytics/micro-sam
+Description: Installer for uSAM2, Segment Anything for Microscopy
+ Open 'Install uSAM2' in the applications to download and install uSAM2.
+"""
+
 
 def build_wheel(output_folder):
     """Build the micro_sam wheel from a copy of the sources, so that old files in 'build' do not end up in it."""
@@ -86,7 +99,7 @@ def create_square_logo(output_path):
 
 
 def create_payload(folder):
-    """Collect all files that the installers contain."""
+    """Collect all files that the installers contain and return the version of micro_sam."""
     wheel = build_wheel(folder)
     for name in ("pixi.toml", "pixi.lock", "usam2_launcher.py", "usam2_splash.py", "hippo.json"):
         shutil.copy(os.path.join(INSTALLER_ROOT, name), folder)
@@ -94,6 +107,7 @@ def create_payload(folder):
         shutil.copy(os.path.join(LOGO_ROOT, name), folder)
     create_square_logo(os.path.join(folder, "logo_square.png"))
     write_settings(folder, wheel)
+    return wheel.split("-")[1]
 
 
 def build_windows(payload, output_folder):
@@ -131,6 +145,27 @@ def build_unix(payload, output_path):
     return output_path
 
 
+def build_deb(installer, version, output_folder):
+    """Build a package for Ubuntu and Debian, so that users do not have to type a command.
+
+    It adds the entry 'Install μSAM2' to the applications, which runs the installer script in a terminal.
+    """
+    output_path = os.path.join(output_folder, "uSAM2-Ubuntu.deb")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.join(tmp, "root")
+        for folder in ("DEBIAN", "usr/share/usam2", "usr/share/applications"):
+            os.makedirs(os.path.join(root, folder))
+        shutil.copy(installer, os.path.join(root, "usr/share/usam2"))
+        shutil.copy(os.path.join(LOGO_ROOT, "logo.png"), os.path.join(root, "usr/share/usam2"))
+        shutil.copy(
+            os.path.join(INSTALLER_ROOT, "unix", "install-usam2.desktop"), os.path.join(root, "usr/share/applications")
+        )
+        with open(os.path.join(root, "DEBIAN", "control"), "w", encoding="utf-8") as f:
+            f.write(DEB_CONTROL.format(version=version))
+        subprocess.check_call(["dpkg-deb", "--build", "--root-owner-group", root, output_path])
+    return output_path
+
+
 def build_macos(payload, output_folder):
     """Build a disk image with the installer, since a downloaded script is not executable."""
     output_path = os.path.join(output_folder, "uSAM2-macOS.dmg")
@@ -152,11 +187,13 @@ def main():
     output_folder = os.path.abspath(args.output)
     os.makedirs(output_folder, exist_ok=True)
     with tempfile.TemporaryDirectory() as payload:
-        create_payload(payload)
+        version = create_payload(payload)
         if args.system == "windows":
             output_path = build_windows(payload, output_folder)
         elif args.system == "linux":
             output_path = build_unix(payload, os.path.join(output_folder, "uSAM2-Linux.sh"))
+            if shutil.which("dpkg-deb"):
+                build_deb(output_path, version, output_folder)
         else:
             output_path = build_macos(payload, output_folder)
     print(f"{output_path}: {os.path.getsize(output_path) / 1e6:.1f} MB")
