@@ -5,54 +5,10 @@ import pytest
 import numpy as np
 from skimage.data import binary_blobs
 
-
 from micro_sam.sam_annotator._tooltips import get_tooltip
 from micro_sam._test_util import DEFAULT_TEST_MODEL, check_layer_initialization
 from micro_sam.sam_annotator.annotator import annotator, Annotator
 from micro_sam.v2.util import DEFAULT_MODEL, DEFAULT_TILE_SHAPE, DEFAULT_HALO
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize(
-    "shape, ndim, options, expected_tile, expected_halo",
-    [
-        ((2048, 2048, 3), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
-        ((3, 2048, 1024), 2, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
-        ((768, 768), 2, [], None, None),
-        ((4, 128, 2048), 3, [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
-        ((2048, 2048), 2, ["--tile_shape", "416", "416", "--overlap", "64", "64"], (416, 416), (64, 64)),
-    ],
-)
-def test_cli_annotator_default_tiling(
-    make_napari_viewer_proxy, monkeypatch, shape, ndim, options, expected_tile, expected_halo,
-):
-    """CLI startup must resolve tiling before computing embeddings and show the same settings."""
-    from click.testing import CliRunner
-    from micro_sam._cli import cli
-    from micro_sam import util
-    from micro_sam.sam_annotator._state import AnnotatorState
-    import napari
-
-    image = np.zeros(shape, dtype="uint8")
-    viewer = make_napari_viewer_proxy()
-    captured = {}
-    monkeypatch.setattr(util, "load_image_data", lambda *args, **kwargs: image)
-    monkeypatch.setattr(napari, "Viewer", lambda: viewer)
-    monkeypatch.setattr(napari, "run", lambda: None)
-    monkeypatch.setattr(AnnotatorState, "initialize_predictor", lambda self, image, **kwargs: captured.update(kwargs))
-    monkeypatch.setattr(Annotator, "_update_image", lambda *args, **kwargs: None)
-
-    result = CliRunner().invoke(cli, ["annotator", "segmentation", "-i", "image.tif", "--ndim", str(ndim), *options])
-    assert result.exit_code == 0, result.output or repr(result.exception)
-    assert captured["tile_shape"] == expected_tile
-    assert captured["halo"] == expected_halo
-    widget = AnnotatorState().widgets["embeddings"]
-    assert widget.tiling == ("no" if expected_tile is None else "yes")
-    if expected_tile is not None:
-        assert (widget.tile_x, widget.tile_y) == expected_tile
-        assert (widget.halo_x, widget.halo_y) == expected_halo
-    viewer.close()
 
 
 def _run_annotator_cli(make_napari_viewer_proxy, monkeypatch, tool, image, options=()):
@@ -84,43 +40,43 @@ def _run_annotator_cli(make_napari_viewer_proxy, monkeypatch, tool, image, optio
     return captured, AnnotatorState().widgets["embeddings"], viewer
 
 
-# The tracking annotator is always 3d, the other tools take the dimensionality from the CLI.
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 @pytest.mark.parametrize(
-    "tool, options",
+    "tool, shape, options, expected_tile, expected_halo",
     [
-        ("segmentation", ["--ndim", "2"]),
-        ("pixel-classification", ["--ndim", "2"]),
-        ("object-classification", ["--ndim", "2"]),
-        ("tracking", []),
+        ("segmentation", (2048, 2048, 3), ["--ndim", "2"], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
+        ("segmentation", (3, 2048, 1024), ["--ndim", "2"], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
+        ("segmentation", (768, 768), ["--ndim", "2"], None, None),
+        ("segmentation", (4, 128, 2048), ["--ndim", "3"], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
+        (
+            "segmentation", (2048, 2048), ["--ndim", "2", "--tile_shape", "416", "416", "--overlap", "64", "64"],
+            (416, 416), (64, 64),
+        ),
+        ("pixel-classification", (2048, 2048), ["--ndim", "2"], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
+        ("object-classification", (2048, 2048), ["--ndim", "2"], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
+        ("tracking", (2, 2048, 2048), [], DEFAULT_TILE_SHAPE, DEFAULT_HALO),
     ],
 )
-def test_cli_default_tiling_is_the_same_for_all_tools(make_napari_viewer_proxy, monkeypatch, tool, options):
-    """Every annotator must compute the embeddings with the same default tiling for a large image."""
-    image = np.zeros((2, 2048, 2048) if tool == "tracking" else (2048, 2048), dtype="uint8")
+def test_cli_default_tiling(
+    make_napari_viewer_proxy, monkeypatch, tool, shape, options, expected_tile, expected_halo,
+):
+    """Every tool uses the same default tiling for the embeddings, and its widget shows this tiling."""
+    image = np.zeros(shape, dtype="uint8")
     captured, widget, viewer = _run_annotator_cli(make_napari_viewer_proxy, monkeypatch, tool, image, options)
 
-    assert captured["tile_shape"] == DEFAULT_TILE_SHAPE
-    assert captured["halo"] == DEFAULT_HALO
-    # The tool must also show the settings it used, so the GUI does not claim a different tiling.
-    assert widget.tiling == "yes"
-    assert (widget.tile_x, widget.tile_y) == DEFAULT_TILE_SHAPE
-    assert (widget.halo_x, widget.halo_y) == DEFAULT_HALO
+    assert (captured["tile_shape"], captured["halo"]) == (expected_tile, expected_halo)
+    assert widget.tiling == ("no" if expected_tile is None else "yes")
+    if expected_tile is not None:
+        assert (widget.tile_x, widget.tile_y) == expected_tile
+        assert (widget.halo_x, widget.halo_y) == expected_halo
     viewer.close()
 
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize(
-    "tool, options",
-    [
-        ("segmentation", ["--ndim", "2"]),
-        ("pixel-classification", ["--ndim", "2"]),
-        ("object-classification", ["--ndim", "2"]),
-    ],
-)
-def test_cli_reuses_cached_embeddings(make_napari_viewer_proxy, monkeypatch, tmp_path, tool, options):
+@pytest.mark.parametrize("tool", ("segmentation", "pixel-classification", "object-classification"))
+def test_cli_reuses_cached_embeddings(make_napari_viewer_proxy, monkeypatch, tmp_path, tool):
     """Passing an embedding path must reuse the cache instead of recomputing it with another tiling."""
     from types import SimpleNamespace
     from micro_sam.util import _open_embeddings, _write_embedding_signature
@@ -135,7 +91,7 @@ def test_cli_reuses_cached_embeddings(make_napari_viewer_proxy, monkeypatch, tmp
     getattr(f, "file", f).close()
 
     captured, widget, viewer = _run_annotator_cli(
-        make_napari_viewer_proxy, monkeypatch, tool, image, [*options, "-e", embedding_path],
+        make_napari_viewer_proxy, monkeypatch, tool, image, ["--ndim", "2", "-e", embedding_path],
     )
     assert captured["save_path"] == embedding_path
     assert captured["tile_shape"] == (420, 420)
@@ -209,17 +165,10 @@ class TestLoadBatchImage:
             load_batch_image(np.zeros((4, 5, 64, 64), dtype="uint8"))
 
 
-class TestAnnotatorApiNdimOverride:
-    """The annotator() API / CLI threads the ndim override into normalization (no GUI needed: these
-    raise at the first line, before any model compute)."""
-
-    def test_forcing_3d_on_2d_image_raises(self):
-        with pytest.raises(ValueError, match="3D volume"):
-            annotator(np.zeros((64, 64), dtype="uint8"), ndim=3)
-
-    def test_invalid_ndim_raises(self):
-        with pytest.raises(ValueError, match="Invalid ndim override"):
-            annotator(np.zeros((64, 64), dtype="uint8"), ndim=5)
+@pytest.mark.parametrize("ndim, message", ((3, "3D volume"), (5, "Invalid ndim override")))
+def test_annotator_rejects_an_invalid_ndim(ndim, message):
+    with pytest.raises(ValueError, match=message):
+        annotator(np.zeros((64, 64), dtype="uint8"), ndim=ndim)
 
 
 @pytest.mark.gui
@@ -296,14 +245,6 @@ class TestAnnotatorClass:
         np.testing.assert_array_equal(shapes.properties["label"], ["positive"])
         viewer.close()
 
-    def test_widget_detects_ndim_from_loaded_image(self, make_napari_viewer_proxy):
-        # When an image is loaded before opening the widget, ndim is detected from it.
-        viewer = make_napari_viewer_proxy()
-        viewer.add_image(np.stack(4 * [binary_blobs(128)]), name="volume")
-        widget = Annotator(viewer)
-        assert widget._ndim == 3
-        viewer.close()
-
     def test_widget_rebuilds_when_3d_image_loaded_after_open(self, make_napari_viewer_proxy):
         # Open the widget without an image (defaults to 2D), then load a 3D image.
         # Selecting it as input rebuilds the annotator for 3D.
@@ -318,17 +259,6 @@ class TestAnnotatorClass:
         assert viewer.layers["point_prompts"].ndim == 3
         assert viewer.layers["prompts"].ndim == 3
         viewer.close()
-
-    def test_annotator_3d(self, make_napari_viewer_proxy):
-        image = np.stack(2 * [binary_blobs(512)])
-        model_type = DEFAULT_TEST_MODEL
-
-        viewer = make_napari_viewer_proxy()
-        # test generating image embedding, then adding micro-sam dock widgets to the GUI
-        viewer = annotator(image, model_type=model_type, viewer=viewer, return_viewer=True)
-
-        check_layer_initialization(viewer, image.shape)
-        viewer.close()  # must close the viewer at the end of tests
 
     def test_tiling_defaults_and_not_force_enabled(self, make_napari_viewer_proxy):
         # Regression for the tiling-criterion bugs: the embedding widget uses the centralized tiling
@@ -420,56 +350,29 @@ class TestAnnotatorClass:
         assert ew.batch_size_param.value() == recommended
 
     @pytest.mark.parametrize("ndim", [2, 3])
-    def test_batched_checkbox_shown_when_tiled(self, make_napari_viewer_proxy, ndim):
-        # Batched prompting works with tiling, so the 'Batched' checkbox stays shown and checked.
+    def test_batched_checkbox_is_disabled_only_with_scribbles(self, make_napari_viewer_proxy, ndim):
+        """Batched mode works with and without tiling. It is off while the prompt layer contains a scribble."""
         from micro_sam.sam_annotator._state import AnnotatorState
 
-        image = binary_blobs(256) if ndim == 2 else np.stack(4 * [binary_blobs(256)])
         shape = (256, 256) if ndim == 2 else (4, 256, 256)
-
         viewer = make_napari_viewer_proxy()
-        viewer.add_image(image, name="image")
+        viewer.add_image(np.zeros(shape, dtype="float32"), name="image")
         widget = Annotator(viewer)
         assert widget._ndim == ndim
         interactive = widget._widgets["interactive"]
-
-        interactive.batched_checkbox.setChecked(True)
-        AnnotatorState().image_embeddings = {"input_size": None, "original_size": shape, "features": None}
-        interactive._update_batched_visibility()
-        assert not interactive.batched_checkbox.isHidden()
-        assert interactive.batched
-
-        viewer.close()
-
-    @pytest.mark.parametrize("ndim", [2, 3])
-    def test_batched_checkbox_disabled_with_scribbles(self, make_napari_viewer_proxy, ndim):
-        """Batched mode is unavailable exactly while the prompt layer contains a scribble."""
-        from micro_sam.sam_annotator._state import AnnotatorState
-
-        image = binary_blobs(256) if ndim == 2 else np.stack(4 * [binary_blobs(256)])
-        shape = (256, 256) if ndim == 2 else (4, 256, 256)
-        scribble = (
-            np.array([[1, 1], [7, 7]])
-            if ndim == 2 else np.array([[1, 1, 1], [1, 7, 7]])
-        )
-
-        viewer = make_napari_viewer_proxy()
-        viewer.add_image(image, name="image")
-        widget = Annotator(viewer)
-        interactive = widget._widgets["interactive"]
         prompt_layer = viewer.layers["prompts"]
 
-        # Start in the normal, non-tiled state and enable batched mode.
-        AnnotatorState().image_embeddings = {
-            "input_size": (256, 256), "original_size": shape, "features": None,
-        }
-        interactive._update_batched_visibility()
-        assert interactive.batched_checkbox.isEnabled()
-        normal_tooltip = interactive.batched_checkbox.toolTip()
         interactive.batched_checkbox.setChecked(True)
+        for input_size in (None, (256, 256)):  # Tiled embeddings have no input size.
+            AnnotatorState().image_embeddings = {"input_size": input_size, "original_size": shape, "features": None}
+            interactive._update_batched_visibility()
+            assert not interactive.batched_checkbox.isHidden()
+            assert interactive.batched_checkbox.isEnabled()
+            assert interactive.batched
+        normal_tooltip = interactive.batched_checkbox.toolTip()
 
-        # Adding a scribble immediately resets and disables batched mode.
-        prompt_layer.add_paths(scribble)
+        # A new scribble resets and disables batched mode.
+        prompt_layer.add_paths(np.array([[1, 1], [7, 7]]) if ndim == 2 else np.array([[1, 1, 1], [1, 7, 7]]))
         assert not interactive.batched_checkbox.isChecked()
         assert not interactive.batched_checkbox.isEnabled()
         assert not interactive.batched
@@ -477,7 +380,7 @@ class TestAnnotatorClass:
         if ndim == 3:
             assert not interactive._segment_widget.batched
 
-        # Removing the last scribble restores normal batched availability.
+        # Batched mode is available again after the last scribble is gone.
         prompt_layer.selected_data = {0}
         prompt_layer.remove_selected()
         assert interactive.batched_checkbox.isEnabled()
@@ -491,35 +394,13 @@ class TestAnnotatorClass:
 class TestNdimOverride:
     """Multi-channel handling via the 'image dimensions' (ndim) override dropdown."""
 
-    def test_dropdown_only_in_segmentation_annotator(self, make_napari_viewer_proxy):
+    def test_tracking_annotator_has_no_dropdown(self, make_napari_viewer_proxy):
         from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
 
         viewer = make_napari_viewer_proxy()
-        seg = Annotator(viewer)
-        assert seg._embedding_widget.ndim_choice is True
-        assert hasattr(seg._embedding_widget, "image_ndim_dropdown")
-        viewer.close()
-
-        viewer = make_napari_viewer_proxy()
-        track = AnnotatorTracking(viewer)
-        assert track._embedding_widget.ndim_choice is False
-        assert not hasattr(track._embedding_widget, "image_ndim_dropdown")
-        viewer.close()
-
-    def test_channels_first_forced_2d(self, make_napari_viewer_proxy):
-        # A channels-first (C, H, W) array is auto-detected as a volume. Forcing '2d' reads it as a
-        # 2d multi-channel image (mapped to RGB) and rebuilds the annotator for 2d.
-        viewer = make_napari_viewer_proxy()
-        viewer.add_image(np.zeros((4, 64, 64), dtype="uint8"), name="image")
-        widget = Annotator(viewer)
-        assert widget._ndim == 3  # auto: channels-first -> volume
-
-        widget._embedding_widget.image_ndim_dropdown.setCurrentText("2d")
-        assert widget._ndim == 2
-        assert viewer.layers["image"].rgb is True
-        assert tuple(viewer.layers["image"].data.shape) == (64, 64, 3)
-        assert viewer.layers["point_prompts"].ndim == 2
-        assert viewer.layers["prompts"].ndim == 2
+        embedding_widget = AnnotatorTracking(viewer)._embedding_widget
+        assert embedding_widget.ndim_choice is False
+        assert not hasattr(embedding_widget, "image_ndim_dropdown")
         viewer.close()
 
     def test_channels_last_two_channel_auto(self, make_napari_viewer_proxy):
@@ -532,23 +413,21 @@ class TestNdimOverride:
         assert tuple(viewer.layers["image"].data.shape) == (64, 64, 3)
         viewer.close()
 
-    def test_ndim_override_round_trip_re_derives_from_original(self, make_napari_viewer_proxy):
-        # (3, 64, 64): auto -> 3-slice volume; force '2d' -> RGB; force '3d' -> back to the original
-        # 3-slice volume (re-derived from the stored original, not the reduced RGB layer).
+    def test_channels_first_round_trip(self, make_napari_viewer_proxy):
+        # The annotator reads a (C, H, W) array as a volume. The choice '2d' maps it to an RGB image.
+        # The choice '3d' gets the volume from the original data and not from the RGB layer.
+        data = np.random.default_rng(0).integers(0, 255, size=(4, 64, 64), dtype="uint8")
         viewer = make_napari_viewer_proxy()
-        viewer.add_image(np.zeros((3, 64, 64), dtype="uint8"), name="image")
+        viewer.add_image(data, name="image")
         widget = Annotator(viewer)
-        assert widget._ndim == 3
 
-        widget._embedding_widget.image_ndim_dropdown.setCurrentText("2d")
-        assert widget._ndim == 2
-        assert tuple(viewer.layers["image"].data.shape) == (64, 64, 3)
-        assert viewer.layers["image"].rgb is True
-
-        widget._embedding_widget.image_ndim_dropdown.setCurrentText("3d")
-        assert widget._ndim == 3
-        assert tuple(viewer.layers["image"].data.shape) == (3, 64, 64)
-        assert viewer.layers["image"].rgb is False
+        for choice, ndim, shape in (("auto", 3, data.shape), ("2d", 2, (64, 64, 3)), ("3d", 3, data.shape)):
+            widget._embedding_widget.image_ndim_dropdown.setCurrentText(choice)
+            assert widget._ndim == ndim
+            assert viewer.layers["image"].data.shape == shape
+            assert viewer.layers["image"].rgb is (choice == "2d")
+            assert viewer.layers["point_prompts"].ndim == viewer.layers["prompts"].ndim == ndim
+        np.testing.assert_array_equal(viewer.layers["image"].data, data)
         viewer.close()
 
     def test_force_3d_on_2d_image_warns_and_reverts_to_auto(self, make_napari_viewer_proxy, monkeypatch):
@@ -579,58 +458,33 @@ class TestCommitLayerSelection:
 
     def test_commit_layer_follows_last_segmentation(self, make_napari_viewer_proxy, monkeypatch):
         from micro_sam.sam_annotator import _widgets
+        from micro_sam.sam_annotator._state import AnnotatorState
         monkeypatch.setattr(_widgets, "_segment_object_2d", lambda viewer, batched=False: None)
 
         viewer = make_napari_viewer_proxy()
         widget = Annotator(viewer, ndim=2)
         commit = widget._widgets["commit"]
         assert commit.layer.value == "current_object"
-
         widget._widgets["autosegment"].segmentation_finished.emit()
         assert commit.layer.value == "auto_segmentation"
-
         widget._widgets["interactive"].segment()
         assert commit.layer.value == "current_object"
-        viewer.close()
 
-    def test_commit_layer_selection_after_rebuild(self, make_napari_viewer_proxy):
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
+        # The rebuild makes new widgets, which need the same connections.
         widget._rebuild_for_ndim(3)
-
         commit = widget._widgets["commit"]
         assert commit.layer.value == "current_object"
         widget._widgets["autosegment"].segmentation_finished.emit()
         assert commit.layer.value == "auto_segmentation"
         widget._widgets["interactive"].segment_requested.emit()
         assert commit.layer.value == "current_object"
-        viewer.close()
 
-    def test_image_change_resets_commit_layer(self, make_napari_viewer_proxy):
-        from micro_sam.sam_annotator._state import AnnotatorState
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        commit = widget._widgets["commit"]
+        # A new image resets the commit layer.
         commit.layer.value = "auto_segmentation"
-
         state = AnnotatorState()
-        state.image_shape = (64, 64)
-        state.image_scale = (1.0, 1.0)
+        state.image_shape, state.image_scale = (4, 64, 64), (1.0, 1.0, 1.0)
         widget._update_image()
         assert commit.layer.value == "current_object"
-        viewer.close()
-
-    def test_failed_autosegmentation_keeps_commit_layer(self, make_napari_viewer_proxy, monkeypatch):
-        from micro_sam.sam_annotator import _widgets
-        monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: None)
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        autoseg = widget._widgets["autosegment"]
-        autoseg.with_decoder = False  # The run stops before segmentation.
-        autoseg()
-        assert widget._widgets["commit"].layer.value == "current_object"
         viewer.close()
 
 
@@ -641,12 +495,12 @@ def test_commit_keeps_edits_outside_the_segmented_slices(make_napari_viewer_prox
     """Manual edits are committed in all slices, not only in the slices that were segmented (issue #995)."""
     from micro_sam.sam_annotator._state import AnnotatorState
 
-    volume = np.zeros((8, 256, 256), dtype="float32")
+    volume = np.zeros((6, 256, 256), dtype="float32")
     volume[:, 48:88, 48:88] = 1.0
     viewer = annotator(
-        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", ndim=3,
-        return_viewer=True,
+        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(), device="cpu", return_viewer=True,
     )
+    check_layer_initialization(viewer, volume.shape)
     widgets = AnnotatorState().widgets
     interactive = widgets["interactive"]
     interactive.apply_to_volume_checkbox.setChecked(True)
@@ -663,30 +517,14 @@ def test_commit_keeps_edits_outside_the_segmented_slices(make_napari_viewer_prox
     # Extend the object inside and outside the segmented slices, and erase a part of it.
     object_id = int(layer.data.max())
     layer.paint((3, 150, 150), object_id)
-    layer.paint((6, 150, 150), object_id)
+    layer.paint((5, 150, 150), object_id)
     layer.paint((3, 68, 68), 0)
     edited = layer.data != 0
-    assert edited[6].any() and not edited[3, 68, 68]
+    assert edited[5].any() and not edited[3, 68, 68]
 
     widgets["commit"](viewer)
     np.testing.assert_array_equal(viewer.layers["committed_objects"].data != 0, edited)
     viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-class TestZTilingControls:
-    """The tools have no Z block controls. A stored decoder prediction belongs to one Z blocking of the decoder."""
-
-    @pytest.mark.parametrize("ndim", [2, 3])
-    def test_no_z_block_controls(self, make_napari_viewer_proxy, ndim):
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=ndim)
-        autoseg = widget._widgets["autosegment"]
-        assert autoseg.volumetric is (ndim == 3)
-        for tool in (widget._embedding_widget, autoseg):
-            assert not hasattr(tool, "tile_z_param") and not hasattr(tool, "halo_z_param")
-        viewer.close()
 
 
 @pytest.mark.usefixtures("run_jobs_inline")
@@ -756,18 +594,11 @@ class TestAutoSegVolumeDispatch:
         ]
         return calls
 
-    def test_apply_to_volume_off_runs_current_slice_only(self, monkeypatch):
-        calls = self._dispatch(monkeypatch, apply_to_volume=False, current_slice=2)
-        assert calls["ndim"] == 2  # a single 2d slice, not the whole volume
-        assert calls["z"] == 2  # the currently viewed slice
-        # The run gets the volume, because the prediction of a slice uses the preprocessing of the volume.
-        assert calls["raw_shape"] == (5, 16, 16)
-
-    def test_apply_to_volume_on_runs_whole_volume(self, monkeypatch):
-        calls = self._dispatch(monkeypatch, apply_to_volume=True)
-        assert calls["ndim"] == 3  # the whole volume, segmented slice by slice
-        assert calls["z"] is None
-        assert calls["raw_shape"] == (5, 16, 16)
+    @pytest.mark.parametrize("apply_to_volume, ndim, z", ((False, 2, 2), (True, 3, None)))
+    def test_apply_to_volume_selects_the_slice_or_the_volume(self, monkeypatch, apply_to_volume, ndim, z):
+        calls = self._dispatch(monkeypatch, apply_to_volume=apply_to_volume, current_slice=2)
+        # A slice run also gets the volume, because its prediction uses the preprocessing of the volume.
+        assert calls == {"ndim": ndim, "z": z, "raw_shape": (5, 16, 16)}
 
 
 class _Decoder:
@@ -860,16 +691,30 @@ class TestAutoSegStatePersistence:
 class TestAutoSegDefaultMode:
     """The default automatic-segmentation mode reflects the default model's decoder availability."""
 
-    def test_autoseg_default_for_decoder_model(self, make_napari_viewer_proxy):
+    def test_autoseg_default_for_decoder_model(self, make_napari_viewer_proxy, monkeypatch):
+        from micro_sam.sam_annotator import _widgets
+        from micro_sam.sam_annotator._state import AnnotatorState
+
+        messages = []
+        monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: messages.append((kind, msg)))
+
         viewer = make_napari_viewer_proxy()
         widget = Annotator(viewer, ndim=2)
         autoseg = widget._widgets["autosegment"]
         assert autoseg.with_decoder is True
+        assert autoseg.volumetric is False
         assert autoseg.mode == "sparse"
         assert autoseg.mode_dropdown.currentText() == "sparse"
         choices = [autoseg.mode_dropdown.itemText(i) for i in range(autoseg.mode_dropdown.count())]
         assert choices == ["sparse", "dense"]
         assert hasattr(autoseg, "density_threshold_param")
+
+        # A run without a loaded decoder gives the reason. It does not change the layer to commit.
+        assert AnnotatorState().decoder is None
+        autoseg()
+        (kind, msg), = messages
+        assert kind == "error" and "decoder" in msg
+        assert widget._widgets["commit"].layer.value == "current_object"
         viewer.close()
 
     def test_autoseg_is_disabled_without_a_decoder(self, make_napari_viewer_proxy):
@@ -912,33 +757,13 @@ class TestAutoSegDefaultMode:
             assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
         viewer.close()
 
-    def test_running_without_a_decoder_reports_the_reason(self, make_napari_viewer_proxy, monkeypatch):
-        # Clicking run anyway (the button can be enabled from a stale decoder state) explains why
-        # nothing happens rather than falling back to another method.
-        from micro_sam.sam_annotator import _widgets
-        from micro_sam.sam_annotator._state import AnnotatorState
-
-        messages = []
-        monkeypatch.setattr(_widgets, "_generate_message", lambda kind, msg: messages.append((kind, msg)))
-
-        viewer = make_napari_viewer_proxy()
-        widget = Annotator(viewer, ndim=2)
-        autoseg = widget._widgets["autosegment"]
-        assert AnnotatorState().decoder is None  # no embeddings computed yet
-        autoseg()
-
-        assert len(messages) == 1
-        kind, msg = messages[0]
-        assert kind == "error"
-        assert "decoder" in msg
-        viewer.close()
-
     def test_apply_to_volume_switches_between_slice_and_volume_parameters(self, make_napari_viewer_proxy):
         """A slice run and a volume run start from their own defaults and keep their own edits."""
         from micro_sam.v2.postprocessing import default_postprocessing
 
         viewer = make_napari_viewer_proxy()
         autoseg = Annotator(viewer, ndim=3)._widgets["autosegment"]
+        assert autoseg.volumetric is True
         assert autoseg.mode == "sparse"
         defaults_2d = default_postprocessing(DEFAULT_MODEL, "sparse", is_volume=False)
         defaults_3d = default_postprocessing(DEFAULT_MODEL, "sparse", is_volume=True)
@@ -994,9 +819,7 @@ class TestAutoSegDefaultMode:
         viewer.close()
 
     def test_embedding_recompute_clears_cached_prediction(self):
-        from types import SimpleNamespace
-
-        from types import MethodType
+        from types import MethodType, SimpleNamespace
 
         from micro_sam.sam_annotator._widgets import AutoSegmentWidget, EmbeddingWidget
 
