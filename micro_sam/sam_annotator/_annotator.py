@@ -310,17 +310,11 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         if data.shape == tuple(image_layer.data.shape) and bool(image_layer.rgb) == rgb:
             return image_layer, detected_ndim
 
-        name = image_layer.name
-        scale = image_layer.scale
-        # Carry over the scale only when it still matches the normalized dimensionality.
-        keep_scale = len(scale) == (data.ndim - 1 if rgb else data.ndim)
-
         self._suppress_selection_rebuild = True
         try:
-            del self._viewer.layers[name]
-            new_layer = self._viewer.add_image(data, name=name, rgb=rgb)
-            if keep_scale:
-                new_layer.scale = scale
+            new_layer = vutil._replace_image_layer(self._viewer, image_layer, data, rgb)
+            # The removal of the old layer selects another image, if there is one.
+            self._embedding_widget.image_selection.value = new_layer
             # Remember the original so a later ndim-override change re-derives from it.
             new_layer.metadata["micro_sam_original_data"] = source
         finally:

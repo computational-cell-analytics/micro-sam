@@ -72,6 +72,37 @@ def _add_image_layer(viewer, image, rgb):
     return layer
 
 
+def _replace_image_layer(viewer, image_layer, data, rgb):
+    """Replace an image layer with a layer that holds the prepared data.
+
+    The new layer has the name, the position and the scale of the old layer. The active layer stays the same.
+
+    Args:
+        viewer: The napari viewer.
+        image_layer: The image layer to replace.
+        data: The prepared image data, see `prepare_annotation_image`.
+        rgb: Whether the last axis of the data is a color axis.
+
+    Returns:
+        The new image layer.
+    """
+    name, index = image_layer.name, viewer.layers.index(image_layer.name)
+    ndim = data.ndim - 1 if rgb else data.ndim
+    scale = tuple(image_layer.scale)
+    if len(scale) != ndim:  # The prepared data does not have the singleton axes of the layer.
+        scale = tuple(value for value, size in zip(scale, image_layer.data.shape) if size != 1)
+    if len(scale) != ndim:
+        scale = None
+
+    active = viewer.layers.selection.active
+    del viewer.layers[name]
+    new_layer = viewer.add_image(data, name=name, rgb=rgb, scale=scale)
+    viewer.layers.move(len(viewer.layers) - 1, index)
+    viewer.layers.selection.active = new_layer if active is image_layer else active
+    viewer.reset_view()
+    return new_layer
+
+
 def _set_current_property(layer, name, value):
     """Set the value of a property for the next prompt. The selected prompts keep their values."""
     current_properties = layer.current_properties
