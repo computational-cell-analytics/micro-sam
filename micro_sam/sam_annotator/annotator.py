@@ -3,6 +3,7 @@ from typing import Optional, Tuple, Union
 import numpy as np
 
 import napari
+from qtpy import QtCore
 from napari.utils.notifications import show_info
 
 import torch
@@ -224,10 +225,13 @@ class Annotator(_AnnotatorBase):
         # so the image, segmentation and prompt layers all stay aligned. The 'image dimensions'
         # override (auto/2d/3d) disambiguates multi-channel inputs. Unsupported inputs (e.g. 3D
         # volumes with a channel axis) are reported instead of crashing the widget.
+        ndim = self._embedding_widget._ndim_override()
         try:
-            image_layer, ndim = self._maybe_normalize_image_layer(
-                image_layer, ndim=self._embedding_widget._ndim_override()
-            )
+            # The viewer fails if the layer is replaced while it is inserted.
+            if self._inserting_layer and self._normalize_image(image_layer, ndim=ndim)[-1]:
+                QtCore.QTimer.singleShot(0, self._on_image_selection_changed)
+                return
+            image_layer, ndim = self._maybe_normalize_image_layer(image_layer, ndim=ndim)
         except ValueError as e:
             show_info(str(e))
             return

@@ -43,6 +43,29 @@ def _is_annotated_image(annotated_signature, layers):
     return all(layer.data.shape == shape for layer in layers)
 
 
+def _connect_first_image(viewer):
+    """Show the first image below the annotation layers and adjust the view to it.
+
+    This is needed if the annotator is opened before the image. Otherwise the image hides the annotation
+    layers, and the view shows the area of the placeholder layers.
+
+    Args:
+        viewer: The napari viewer.
+    """
+    def show_image(image_layer):
+        if image_layer in viewer.layers:
+            viewer.layers.move(viewer.layers.index(image_layer), 0)
+            viewer.reset_view()
+
+    def on_inserted(event):
+        image_layers = [layer for layer in viewer.layers if isinstance(layer, napari.layers.Image)]
+        if len(image_layers) == 1 and image_layers[0] is event.value:
+            # The layers cannot be moved before all callbacks for the new layer have run.
+            QtCore.QTimer.singleShot(0, lambda: show_image(event.value))
+
+    viewer.layers.events.inserted.connect(on_inserted)
+
+
 class _AnnotatorBase(QtWidgets.QScrollArea):
     """Base class for micro_sam annotation plugins.
 
@@ -158,7 +181,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Create the embedding widget and connect all events related to it.
         self._embedding_widget = self._create_embedding_widget()
         # Connect events for the image selection box.
-        self._viewer.layers.events.inserted.connect(self._embedding_widget.image_selection.reset_choices)
+        self._viewer.layers.events.inserted.connect(self._on_layer_inserted)
+        _connect_first_image(self._viewer)
         self._viewer.layers.events.removed.connect(self._embedding_widget.image_selection.reset_choices)
         # Update the layers once new embeddings are available.
         self._embedding_widget.embeddings_computed.connect(self._on_embeddings_computed)
@@ -241,6 +265,8 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Guard against re-entrant image-selection handling while we replace the image
         # layer during normalization (the replacement itself fires selection events).
         self._suppress_selection_rebuild = False
+        # Whether the viewer is inserting a layer, which must not be replaced during that time.
+        self._inserting_layer = False
 
         # Add the layers for prompts and segmented obejcts.
         # Initialize with a dummy shape, which is reset to the correct shape once an image is set.
@@ -287,6 +313,24 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         # Replacing the inner widget deletes the previous one (and its now-orphaned children).
         self.setWidget(self._annotator_widget)
 
+    def _on_layer_inserted(self, event):
+        """Update the image selection while the viewer inserts a layer."""
+        previous = self._inserting_layer
+        self._inserting_layer = True
+        try:
+            self._embedding_widget.image_selection.reset_choices(event)
+        finally:
+            self._inserting_layer = previous
+
+    def _normalize_image(self, image_layer, ndim=None):
+        """Get the normalized image, its dimensionality, whether it is rgb, and whether it differs from the layer."""
+        # Re-derive from the original (pre-normalization) data when available, so toggling the ndim
+        # override reinterprets the raw image instead of an already-reduced one.
+        source = image_layer.metadata.get("micro_sam_original_data", image_layer.data)
+        data, detected_ndim, rgb = vutil.prepare_annotation_image(source, ndim=ndim)
+        changed = data.shape != tuple(image_layer.data.shape) or bool(image_layer.rgb) != rgb
+        return data, detected_ndim, rgb, changed
+
     def _maybe_normalize_image_layer(self, image_layer, ndim=None):
         """Normalize the selected image layer in place so all layers stay aligned.
 
@@ -301,15 +345,11 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
             ndim: Optional image-dimensionality override forwarded to ``prepare_annotation_image``
                 (``None`` = auto-detect, else 2 or 3).
         """
-        # Re-derive from the original (pre-normalization) data when available, so toggling the ndim
-        # override reinterprets the raw image instead of an already-reduced one.
-        source = image_layer.metadata.get("micro_sam_original_data", image_layer.data)
-        data, detected_ndim, rgb = vutil.prepare_annotation_image(source, ndim=ndim)
-
-        # Nothing changed: keep the existing layer.
-        if data.shape == tuple(image_layer.data.shape) and bool(image_layer.rgb) == rgb:
+        data, detected_ndim, rgb, changed = self._normalize_image(image_layer, ndim=ndim)
+        if not changed:
             return image_layer, detected_ndim
 
+        source = image_layer.metadata.get("micro_sam_original_data", image_layer.data)
         name = image_layer.name
         scale = image_layer.scale
         # Carry over the scale only when it still matches the normalized dimensionality.
@@ -1254,6 +1294,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # Create the embedding widget and connect all events related to it.
         self._embedding_widget = widgets.ClassificationEmbeddingWidget()
         self._viewer.layers.events.inserted.connect(self._embedding_widget.image_selection.reset_choices)
+        _connect_first_image(self._viewer)
         self._viewer.layers.events.removed.connect(self._embedding_widget.image_selection.reset_choices)
         self._embedding_widget.embeddings_computed.connect(self._on_embeddings_computed)
 

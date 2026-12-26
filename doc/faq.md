@@ -25,13 +25,16 @@ If you have any troubles in the aforementioned steps, remember to first check th
 
 
 ### 1. How to install `micro_sam`?
-The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in three ways: [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), and [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source).
-We recommend installation from pip or conda for most users.
+The [installation](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation) for `micro_sam` is supported in four ways: [from installer](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-installer), [from pip](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-pip), [from conda](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-conda), and [from source](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#from-source).
+We recommend the installer if you only want to use the annotation tools, and the installation from pip or conda if you also want to use the python library or the command line.
 Check out our [tutorial video](https://youtu.be/gcv0fa84mCc) to get started with `micro_sam`, briefly walking you through the installation process and how to start the tool.
 
 
 ### 2. I cannot install `micro_sam` using the installer, I am getting some errors.
-The old installers contain an outdated version of `micro_sam`. Install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
+Run the installer again first: it continues where it stopped, for example after a problem with the internet connection. If this does not help, please open an issue and attach the file `install.log`. If the installation works, but `μSAM2` does not start, please attach the file `uSAM2.log`. Both files are in the installation folder:
+- Windows: `%LOCALAPPDATA%\uSAM2`
+- Mac: `~/Library/uSAM2`
+- Linux: `~/.local/share/uSAM2`
 
 
 ### 3. What is the minimum system requirement for `micro_sam`?
