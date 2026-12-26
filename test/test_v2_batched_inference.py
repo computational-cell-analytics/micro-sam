@@ -43,6 +43,9 @@ class FakeVideoBackbone(torch.nn.Module):
         self.channels = channels
         self.levels = levels
         self.forward_calls = 0
+        self.image_size = 8
+        self.model_type = self.model_name = "hvit_t"
+        self.device = "cpu"
 
     def forward_image(self, batch):
         self.forward_calls += 1
@@ -58,26 +61,17 @@ class FakeVideoBackbone(torch.nn.Module):
 
 
 class TestVolumeNormalization(unittest.TestCase):
-    def test_rgb_bounds_are_channelwise_and_loadable(self):
+    def test_bounds_are_channelwise_and_loadable(self):
         from micro_sam.v2.normalization import compute_percentile_bounds
         from micro_sam.v2.models._video_predictor import _load_frame_as_tensor
 
         volume = np.random.default_rng(0).random((3, 4, 8, 3)).astype("float32")
-        bounds = batched_inference._volume_normalization_bounds(volume)
-        expected = compute_percentile_bounds(volume, axis=(0, 1, 2))
-
-        for bound, expected_bound in zip(bounds, expected):
-            self.assertEqual(bound.shape, (1, 1, 3))
-            np.testing.assert_array_equal(bound, expected_bound[0])
-
-        frame = _load_frame_as_tensor(volume[0], image_size=8, bounds=bounds)
-        self.assertEqual(frame.shape, (3, 8, 8))
-
-    def test_grayscale_bounds_keep_their_frame_compatible_shape(self):
-        volume = np.arange(3 * 4 * 8, dtype="float32").reshape(3, 4, 8)
-        bounds = batched_inference._volume_normalization_bounds(volume)
-
-        self.assertEqual(tuple(bound.shape for bound in bounds), ((1, 1, 1), (1, 1, 1)))
+        for data, axis, shape in ((volume, (0, 1, 2), (1, 1, 3)), (volume[..., 0], None, (1, 1, 1))):
+            bounds = batched_inference._volume_normalization_bounds(data)
+            for bound, expected in zip(bounds, compute_percentile_bounds(data, axis=axis)):
+                self.assertEqual(bound.shape, shape)
+                np.testing.assert_array_equal(bound, expected.reshape(shape))
+            self.assertEqual(_load_frame_as_tensor(data[0], image_size=8, bounds=bounds).shape, (3, 8, 8))
 
     def test_custom_normalization_replaces_the_percentiles(self):
         from micro_sam.v2.normalization import to_image
@@ -104,13 +98,12 @@ class TestVolumeNormalization(unittest.TestCase):
         np.testing.assert_array_equal(image, np.round(expected * 255).astype("uint8"))
         self.assertEqual(calls, [(8, 8, 3), (8, 8), (8, 8, 3)])
 
-    def test_custom_normalization_must_keep_the_shape(self):
+    def test_invalid_custom_normalization(self):
         from micro_sam.v2.normalization import apply_normalization
 
         with self.assertRaisesRegex(ValueError, "keep the shape"):
             apply_normalization(lambda data: data[..., 0], np.zeros((4, 4, 3), dtype="float32"))
-
-    def test_embeddings_are_not_stored_with_a_custom_normalization(self):
+        # Embeddings with a custom normalization are not stored.
         with self.assertRaisesRegex(ValueError, "custom normalization"):
             batched_inference._compute_embeddings(
                 np.zeros((8, 8), dtype="float32"), None, 2, None, None, Group(), None, False, None, None,
@@ -121,29 +114,22 @@ class TestVolumeNormalization(unittest.TestCase):
         from micro_sam.v2.util import precompute_image_embeddings
 
         predictor = FakeVideoBackbone()
-        predictor.image_size = 8
-        predictor.model_type = "hvit_t"
-        predictor.model_name = "hvit_t"
-        predictor.device = "cpu"
         volume = np.linspace(0.0, 1.0, 2 * 4 * 8, dtype="float32").reshape(2, 4, 8)
-        bounds = (np.array([[[0.0]]], dtype="float32"), np.array([[[1.0]]], dtype="float32"))
-        other_bounds = (np.array([[[0.0]]], dtype="float32"), np.array([[[2.0]]], dtype="float32"))
+
+        def compute(upper):
+            bounds = (np.array([[[0.0]]], dtype="float32"), np.array([[[upper]]], dtype="float32"))
+            features = precompute_image_embeddings(
+                predictor, volume, save_path=save_path, ndim=3, batch_size=2, norm_bounds=bounds, verbose=False,
+            )["features"].copy()
+            return features, predictor.forward_calls
 
         with tempfile.TemporaryDirectory() as tmpdir:
             save_path = os.path.join(tmpdir, "embeddings.zarr")
-            first = precompute_image_embeddings(
-                predictor, volume, save_path=save_path, ndim=3, batch_size=2, norm_bounds=bounds, verbose=False,
-            )["features"].copy()
-            first_calls = predictor.forward_calls
-            cached = precompute_image_embeddings(
-                predictor, volume, save_path=save_path, ndim=3, batch_size=2, norm_bounds=bounds, verbose=False,
-            )["features"].copy()
-            changed = precompute_image_embeddings(
-                predictor, volume, save_path=save_path, ndim=3, batch_size=2,
-                norm_bounds=other_bounds, verbose=False,
-            )["features"].copy()
+            first, first_calls = compute(1.0)
+            cached, cached_calls = compute(1.0)
+            changed, changed_calls = compute(2.0)
 
-        self.assertEqual(predictor.forward_calls, first_calls + 1)
+        self.assertEqual((cached_calls, changed_calls), (first_calls, first_calls + 1))
         np.testing.assert_array_equal(cached, first)
         self.assertFalse(np.array_equal(changed, first))
 
@@ -155,9 +141,6 @@ class TestVolumeNormalization(unittest.TestCase):
             return _open_embeddings(embeddings.path, mode="r").attrs["data_signature"]
 
         predictor = FakeVideoBackbone()
-        predictor.image_size = 8
-        predictor.model_type = predictor.model_name = "hvit_t"
-        predictor.device = "cpu"
         volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
         kwargs = dict(ndim=3, tile_shape=(2, 8, 8), halo=(0, 0, 0), batch_size=2, verbose=False)
 
@@ -178,9 +161,6 @@ class TestVolumeNormalization(unittest.TestCase):
         from micro_sam.v2.util import precompute_image_embeddings
 
         predictor = FakeVideoBackbone()
-        predictor.image_size = 8
-        predictor.model_type = predictor.model_name = "hvit_t"
-        predictor.device = "cpu"
         volume = np.random.default_rng(0).random((2, 16, 16)).astype("float32")
         mask = np.zeros(volume.shape, dtype=bool)
         mask[1, :4, :4] = True
@@ -234,169 +214,108 @@ class TestSharedPositionalEncoding(unittest.TestCase):
         self.assertEqual(_shared_pos_enc(level).shape, (1, 2, 3, 4))
 
 
+def _run_pipeline(jobs, batch_size, predict=None, write=None, model=3, **kwargs):
+    """Run the pipeline on the CPU. By default, the prediction for the job `i` is `2 * i + model`."""
+    outputs = {}
+    _run_batched_pipeline(
+        jobs=jobs, model_devices=[(model, torch.device("cpu"))], batch_sizes=[batch_size],
+        load_fn=lambda value: 2 * value,
+        predict_fn=predict or (lambda model, items, device: [value + model for value in items]),
+        write_fn=write or outputs.__setitem__, **kwargs,
+    )
+    return outputs
+
+
 class TestBatchedPipeline(unittest.TestCase):
     def test_pipeline_batches_and_writes_all_jobs(self):
-        outputs = {}
         progress = []
-        progress_threads = []
+        batches = []
 
         def predict(model, items, device):
             self.assertEqual(device, torch.device("cpu"))
+            batches.append(len(items))
             return [value + model for value in items]
 
-        def update_progress(update):
-            progress.append(update)
-            progress_threads.append(threading.get_ident())
-
-        _run_batched_pipeline(
-            jobs=range(7),
-            model_devices=[(3, torch.device("cpu"))],
-            batch_sizes=[3],
-            load_fn=lambda value: 2 * value,
-            predict_fn=predict,
-            write_fn=outputs.__setitem__,
-            num_prefetch_workers=2,
-            update_progress=update_progress,
+        outputs = _run_pipeline(
+            range(7), 3, predict, num_prefetch_workers=2,
+            update_progress=lambda update: progress.append((update, threading.get_ident())),
         )
 
         self.assertEqual(outputs, {index: 2 * index + 3 for index in range(7)})
-        self.assertEqual(sum(progress), 7)
-        self.assertEqual(set(progress_threads), {threading.get_ident()})
+        self.assertLessEqual(max(batches), 3)
+        self.assertEqual(sum(update for update, _ in progress), 7)
+        self.assertEqual({thread for _, thread in progress}, {threading.get_ident()})
 
     def test_pipeline_writes_with_multiple_workers(self):
         outputs = {}
         writer_threads = set()
         lock = threading.Lock()
 
-        def predict(model, items, device):
-            return [value + model for value in items]
-
         def write(job, prediction):
-            # Slow writes so the queue actually spreads over the writers.
-            time.sleep(0.01)
+            time.sleep(0.01)  # The queue fills up, so that several writers get a job.
             with lock:
                 outputs[job] = prediction
                 writer_threads.add(threading.get_ident())
 
-        _run_batched_pipeline(
-            jobs=range(16),
-            model_devices=[(3, torch.device("cpu"))],
-            batch_sizes=[2],
-            load_fn=lambda value: 2 * value,
-            predict_fn=predict,
-            write_fn=write,
-            num_prefetch_workers=2,
-            num_write_workers=3,
-        )
+        _run_pipeline(range(16), 2, write=write, num_prefetch_workers=2, num_write_workers=3)
 
         self.assertEqual(outputs, {index: 2 * index + 3 for index in range(16)})
         self.assertGreater(len(writer_threads), 1)
         self.assertLessEqual(len(writer_threads), 3)
         self.assertNotIn(threading.get_ident(), writer_threads)
 
-    def test_pipeline_does_not_deadlock_when_prediction_fails(self):
-        # Regression: the sentinels were sent with a blocking put. A consumer that failed while the
-        # input queue was full left nobody to drain it, so the producer (and the join) hung forever.
-        def predict(model, items, device):
-            time.sleep(0.3)  # let the producers reach their sentinel put with a full queue
-            raise RuntimeError("synthetic prediction failure")
+    def test_pipeline_does_not_deadlock_after_a_failure(self):
+        # A failed worker no longer empties its queue. The workers before it must still stop.
+        def fail(*args):
+            time.sleep(0.3)  # The producers fill the queue in this time.
+            raise RuntimeError("synthetic failure")
 
-        errors = []
+        for kwargs in (
+            {"jobs": range(3), "predict": fail},
+            {"jobs": range(12), "write": fail, "num_write_workers": 4},
+        ):
+            errors = []
 
-        def run():
-            try:
-                _run_batched_pipeline(
-                    jobs=range(3),
-                    model_devices=[(3, torch.device("cpu"))],
-                    batch_sizes=[1],
-                    load_fn=lambda value: value,
-                    predict_fn=predict,
-                    write_fn=lambda job, prediction: None,
-                    num_prefetch_workers=3,
-                )
-            except Exception as exc:  # noqa
-                errors.append(exc)
+            def run():
+                try:
+                    _run_pipeline(batch_size=1, num_prefetch_workers=3, **kwargs)
+                except Exception as exc:  # noqa
+                    errors.append(str(exc))
 
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        thread.join(timeout=30)
-
-        self.assertFalse(thread.is_alive(), "the pipeline deadlocked after a worker failure")
-        self.assertEqual([str(error) for error in errors], ["synthetic prediction failure"])
-
-    def test_pipeline_does_not_deadlock_when_a_write_fails(self):
-        # The symmetric case: the consumers' sentinels go to the writers, which can already be dead.
-        def write(job, prediction):
-            time.sleep(0.02)
-            raise RuntimeError("synthetic write failure")
-
-        errors = []
-
-        def run():
-            try:
-                _run_batched_pipeline(
-                    jobs=range(12),
-                    model_devices=[(1, torch.device("cpu"))],
-                    batch_sizes=[1],
-                    load_fn=lambda value: value,
-                    predict_fn=lambda model, items, device: list(items),
-                    write_fn=write,
-                    num_prefetch_workers=3,
-                    num_write_workers=4,
-                )
-            except Exception as exc:  # noqa
-                errors.append(exc)
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        thread.join(timeout=30)
-
-        self.assertFalse(thread.is_alive(), "the pipeline deadlocked after a write failure")
-        self.assertEqual([str(error) for error in errors], ["synthetic write failure"])
+            with self.subTest(failure=list(kwargs)[1]):
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive(), "The pipeline is in a deadlock.")
+                self.assertEqual(errors, ["synthetic failure"])
 
     def test_pipeline_retries_ooming_batches(self):
-        outputs = {}
-        attempted_batch_sizes = []
+        batches = []
 
         def predict(model, items, device):
-            attempted_batch_sizes.append(len(items))
+            batches.append(len(items))
             if len(items) > 2:
                 raise torch.cuda.OutOfMemoryError("synthetic test OOM")
             return [value + model for value in items]
 
         with self.assertWarnsRegex(RuntimeWarning, "retrying with smaller batches"):
-            _run_batched_pipeline(
-                jobs=range(7),
-                model_devices=[(3, torch.device("cpu"))],
-                batch_sizes=[4],
-                load_fn=lambda value: 2 * value,
-                predict_fn=predict,
-                write_fn=outputs.__setitem__,
-                num_prefetch_workers=2,
-            )
+            outputs = _run_pipeline(range(7), 4, predict, num_prefetch_workers=2)
 
         self.assertEqual(outputs, {index: 2 * index + 3 for index in range(7)})
-        self.assertEqual(attempted_batch_sizes[0], 4)
-        self.assertTrue(all(batch_size <= 2 for batch_size in attempted_batch_sizes[1:]))
+        self.assertEqual(batches[0], 4)
+        self.assertLessEqual(max(batches[1:]), 2)
 
     def test_pipeline_retries_singleton_after_cache_release(self):
-        outputs = {}
-        attempts = 0
+        batches = []
 
         def predict(model, items, device):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
+            batches.append(len(items))
+            if len(batches) == 1:
                 raise torch.cuda.OutOfMemoryError("synthetic fragmented-cache OOM")
             return [value + model for value in items]
 
-        _run_batched_pipeline(
-            jobs=[0], model_devices=[(3, torch.device("cpu"))], batch_sizes=[1],
-            load_fn=lambda value: 2 * value, predict_fn=predict, write_fn=outputs.__setitem__,
-        )
-
-        self.assertEqual(outputs, {0: 3})
-        self.assertEqual(attempts, 2)
+        self.assertEqual(_run_pipeline([0], 1, predict), {0: 3})
+        self.assertEqual(batches, [1, 1])
 
 
 class TestEncoderBatchSizes(unittest.TestCase):
@@ -576,30 +495,21 @@ class TestPredictionTarget(unittest.TestCase):
 class TestPaddedTiles(unittest.TestCase):
     """The image encoder gets each tile in its full size. Prompts and masks refer to the tile inside of the image."""
 
-    def test_tile_size_crop_and_tile_with_halo(self):
+    def test_each_tile_is_padded_to_the_full_size(self):
         from micro_sam.v2.transforms.resize import TileSize
 
-        shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
-        tiling = Blocking([0, 0], list(shape), list(tile_shape))
-        image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
-        for tile_id in range(tiling.number_of_blocks):
-            outer, padding, _, _ = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
-            self.assertEqual(batched_inference.tile_with_halo(tiling, halo, tile_id), outer)
-            size = TileSize(image[outer].shape, padding)
-            self.assertEqual(size.padded, (320, 320))
-            # The crop of the padded tile is the tile inside of the image.
-            np.testing.assert_array_equal(batched_inference.pad_tile(image[outer], padding)[size.crop], image[outer])
-
-    def test_each_tile_is_padded_to_the_full_size(self):
         shape, tile_shape, halo = (300, 500), (256, 256), (32, 32)
         tiling = Blocking([0, 0], list(shape), list(tile_shape))
         image = np.arange(shape[0] * shape[1], dtype="float32").reshape(shape)
         covered = np.zeros(shape, dtype=int)
         for tile_id in range(tiling.number_of_blocks):
             outer, padding, inner, local = batched_inference.padded_tile(tiling, tile_shape, halo, tile_id)
+            self.assertEqual(batched_inference.tile_with_halo(tiling, halo, tile_id), outer)
             tile = batched_inference.pad_tile(image[outer], padding)
-            self.assertEqual(tile.shape, (320, 320))
-            # The inner block of the padded tile is the inner block of the image.
+            size = TileSize(image[outer].shape, padding)
+            self.assertEqual((tile.shape, size.padded), ((320, 320), (320, 320)))
+            # The crop is the tile inside of the image, and the inner block is the inner block of the image.
+            np.testing.assert_array_equal(tile[size.crop], image[outer])
             np.testing.assert_array_equal(tile[local], image[inner])
             covered[inner] += 1
         self.assertTrue((covered == 1).all())
@@ -659,65 +569,44 @@ class TestPaddedTiles(unittest.TestCase):
 
 
 class TestResolveDevices(unittest.TestCase):
-    def test_fans_out_over_all_visible_cuda_devices(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(batched_inference, "_model_device", return_value=torch.device("cuda", 0)), \
-                mock.patch.object(torch.cuda, "device_count", return_value=2), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, None)
-        self.assertEqual(devices, [torch.device("cuda", 0), torch.device("cuda", 1)])
+    def _resolve(self, devices, source="cpu", n_gpus=2):
+        gpus = {"is_available": lambda: n_gpus > 0, "device_count": lambda: n_gpus, "current_device": lambda: 1}
+        source_patch = mock.patch.object(batched_inference, "_model_device", return_value=torch.device(source))
+        with source_patch, mock.patch.multiple(torch.cuda, **gpus):
+            return [str(device) for device in batched_inference._resolve_devices(torch.nn.Linear(1, 1), devices)]
 
-    def test_cpu_model_stays_single_device(self):
-        model = torch.nn.Linear(1, 1)
-        self.assertEqual(batched_inference._resolve_devices(model, None), [torch.device("cpu")])
+    def test_resolve_devices(self):
+        # A model on a GPU uses all GPUs by default.
+        self.assertEqual(self._resolve(None, source="cuda:0"), ["cuda:0", "cuda:1"])
+        self.assertEqual(self._resolve(None), ["cpu"])
+        self.assertEqual(self._resolve(["cuda:0", "cuda:1"]), ["cuda:0", "cuda:1"])
+        # The choice 'cuda' in the GUI must not use a GPU that the user did not select.
+        self.assertEqual(self._resolve("cuda"), ["cuda:1"])
 
-    def test_explicit_devices_are_used(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, ["cuda:0", "cuda:1"])
-        self.assertEqual(devices, [torch.device("cuda", 0), torch.device("cuda", 1)])
-
-    def test_bare_cuda_pins_to_the_current_device(self):
-        """The GUI's explicit CUDA choice must not allocate on GPUs the user did not select."""
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(torch.cuda, "device_count", return_value=2), \
-                mock.patch.object(torch.cuda, "current_device", return_value=1), \
-                mock.patch.object(torch.cuda, "is_available", return_value=True):
-            devices = batched_inference._resolve_devices(model, "cuda")
-        self.assertEqual(devices, [torch.device("cuda", 1)])
-
-    def test_bare_cuda_without_cuda_reports_the_missing_backend(self):
-        model = torch.nn.Linear(1, 1)
-        with mock.patch.object(torch.cuda, "device_count", return_value=0), \
-                mock.patch.object(torch.cuda, "is_available", return_value=False):
-            with self.assertRaises(RuntimeError):
-                batched_inference._resolve_devices(model, "cuda")
-
-    def test_rejects_empty_and_duplicate_devices(self):
-        model = torch.nn.Linear(1, 1)
-        with self.assertRaises(ValueError):
-            batched_inference._resolve_devices(model, [])
-        with self.assertRaises(ValueError):
-            batched_inference._resolve_devices(model, ["cpu", "cpu"])
+    def test_invalid_devices(self):
+        with self.assertRaises(RuntimeError):
+            self._resolve("cuda", n_gpus=0)
+        for devices in ([], ["cpu", "cpu"]):
+            with self.assertRaises(ValueError):
+                self._resolve(devices)
 
 
 class TestReleaseModelReplicas(unittest.TestCase):
-    def test_empties_the_mps_cache(self):
-        pairs = [(torch.nn.Linear(1, 1), torch.device("mps"))]
-        with mock.patch.object(torch.mps, "empty_cache") as mps_empty, \
-                mock.patch.object(torch.cuda, "empty_cache") as cuda_empty:
-            batched_inference._release_model_replicas(pairs)
-        self.assertEqual(pairs, [])
-        mps_empty.assert_called_once()
-        cuda_empty.assert_not_called()
-
-    def test_leaves_the_caches_alone_on_cpu(self):
-        pairs = [(torch.nn.Linear(1, 1), torch.device("cpu"))]
-        with mock.patch.object(torch.mps, "empty_cache") as mps_empty, \
-                mock.patch.object(torch.cuda, "empty_cache") as cuda_empty:
-            batched_inference._release_model_replicas(pairs)
-        mps_empty.assert_not_called()
-        cuda_empty.assert_not_called()
+    def test_empties_only_the_cache_of_the_device(self):
+        model, replica = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
+        # On CUDA, the cache is kept if the original model is the only one.
+        for device, released, source_model, expected in (
+            ("mps", model, None, (1, 0)),
+            ("cpu", model, None, (0, 0)),
+            ("cuda:0", model, model, (0, 0)),
+            ("cuda:0", replica, model, (0, 1)),
+            ("cuda:0", model, None, (0, 1)),
+        ):
+            pairs = [(released, torch.device(device))]
+            with mock.patch("torch.mps.empty_cache") as mps, mock.patch("torch.cuda.empty_cache") as cuda:
+                batched_inference._release_model_replicas(pairs, source_model=source_model)
+            self.assertEqual(pairs, [])
+            self.assertEqual((mps.call_count, cuda.call_count), expected)
 
     def test_collects_garbage_only_for_replicas(self):
         model, cpu = torch.nn.Linear(1, 1), torch.device("cpu")
@@ -736,15 +625,6 @@ class TestReleaseModelReplicas(unittest.TestCase):
             # Without the source model, the garbage collection always runs.
             batched_inference._release_model_replicas([(model, cpu)])
             self.assertEqual(collect.call_count, 3)
-
-    def test_clears_the_cuda_cache_only_for_replicas(self):
-        model, cuda = torch.nn.Linear(1, 1), torch.device("cuda:0")
-        with mock.patch.object(torch.cuda, "empty_cache") as empty_cache:
-            batched_inference._release_model_replicas([(model, cuda)], source_model=model)
-            empty_cache.assert_not_called()
-            batched_inference._release_model_replicas([(torch.nn.Linear(1, 1), cuda)], source_model=model)
-            batched_inference._release_model_replicas([(model, cuda)])
-            self.assertEqual(empty_cache.call_count, 2)
 
 
 class TestPrepareModels(unittest.TestCase):
