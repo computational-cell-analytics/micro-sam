@@ -117,13 +117,20 @@ class ObjectClassifier(_ClassifierBase):
     def _classical_features_use_channels(features):
         return any(feature in INTENSITY_FEATURES for feature in features or ())
 
-    def _get_selected_segmentation_layer(self):
+    def _get_selected_segmentation(self):
         state = AnnotatorState()
         segmentation_layer = None if state.segmentation_selection is None else state.segmentation_selection.get_value()
         if segmentation_layer is None:
             widgets._generate_message("error", "You have to select a segmentation labels layer.")
             return None
-        return segmentation_layer
+        if state.image_shape is None:
+            return segmentation_layer.data
+        # The image does not have singleton axes, but the segmentation layer can have them.
+        try:
+            return util.match_image_shape(segmentation_layer.data, state.image_shape)
+        except ValueError as e:
+            widgets._generate_message("error", str(e))
+            return None
 
     def _prepare_features(self):
         # The aux of the object features is the id of each object.
@@ -133,13 +140,12 @@ class ObjectClassifier(_ClassifierBase):
             return lambda: (features, seg_ids)
         if widgets._validate_embeddings(self._viewer):
             return None
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
         image, upsampler, classical_features, ok = self._resolve_feature_inputs()
         if not ok:
             return None
-        segmentation = segmentation_layer.data
 
         def compute():
             seg_ids, features = compute_object_features(
@@ -150,10 +156,10 @@ class ObjectClassifier(_ClassifierBase):
         return compute
 
     def _prepare_training_labels(self):
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
-        segmentation, annotations = segmentation_layer.data, self._viewer.layers["annotations"].data.copy()
+        annotations = self._viewer.layers["annotations"].data.copy()
         return lambda seg_ids: _accumulate_labels(segmentation, annotations, seg_ids)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
@@ -168,10 +174,9 @@ class ObjectClassifier(_ClassifierBase):
 
     def _prepare_predict(self):
         # The background job must not read the segmentation-layer selector, so read it here.
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
-        segmentation = segmentation_layer.data
         return lambda rf, features, aux: project_prediction_to_segmentation(segmentation, rf.predict(features), aux)
 
     #

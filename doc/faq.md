@@ -31,7 +31,7 @@ Check out our [tutorial video](https://youtu.be/gcv0fa84mCc) to get started with
 
 
 ### 2. I cannot install `micro_sam` using the installer, I am getting some errors.
-The old installers contain an outdated version of `micro_sam`. Install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
+The old installers contain an outdated version of `micro_sam`. New installers are [coming soon](#from-installer-coming-soon). Until then, install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
 
 
 ### 3. What is the minimum system requirement for `micro_sam`?
@@ -266,6 +266,16 @@ This can have multiple reasons that you can address by choosing the best setting
 - If your image contains very small objects that you want to segment then decrease the minimum object size by passing a low value (e.g. 10) for `min_size` to the CLI / python function you are using.
 
 If none of these steps help then the available `micro_sam` models are likely not well suited for your data. Note that you can still use `micro_sam` for your segmentation problem, but you will have to fine-tune your own model (see the next section).
+
+
+### 21. How can I open CZI, LIF, ND2 or other microscopy formats in the annotation tools?
+The annotation tools work with the image layers in napari. To open your format, use a napari plugin that can read it:
+- Install [ndevio](https://pypi.org/project/ndevio) and the [bioio](https://github.com/bioio-devs/bioio) reader for your format, for example `bioio-czi`, `bioio-lif` or `bioio-nd2`.
+- Open the image in napari.
+- Select the image layer in the `micro_sam` widget.
+
+These formats often contain axes of size 1. The annotation tools remove these axes.
+The command line tools do not read these formats. To use them, convert the images to tif or OME-Zarr first.
 
 
 ## Fine-tuning questions

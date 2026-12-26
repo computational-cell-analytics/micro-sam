@@ -2540,11 +2540,16 @@ class EmbeddingWidget(_WidgetBase):
 
     def _selected_image_shape(self):
         # Spatial shape of the currently selected image layer (any channel axis removed), or None if
-        # no image is selected.
+        # no image is selected. For more than 3 axes, it is the shape after '_prepare_selected_image'.
         image = self.image_selection.get_value()
         if image is None:
             return None
-        return image.data.shape[:-1] if image.rgb else image.data.shape
+        shape = image.data.shape[:-1] if image.rgb else image.data.shape
+        if len(shape) > 3:
+            shape = tuple(size for size in shape if size != 1)
+            if len(shape) == 4 and not image.rgb and shape[-1] in (2, 3, 4):
+                shape = shape[:-1]
+        return shape
 
     def _selected_image_ndim(self):
         # Spatial dimensionality of the currently selected image layer (2 or 3), or None if no image.
@@ -2858,6 +2863,39 @@ class EmbeddingWidget(_WidgetBase):
             "info", "Embeddings have already been precomputed. Press OK to recompute the embeddings."
         )
 
+    def _prepare_selected_image(self):
+        """Squeeze the singleton axes and map the channels to RGB, for an image with more than 3 axes.
+
+        The segmentation annotator already does this when the user selects the image.
+
+        Returns:
+            Whether to stop, because the tool does not support the image.
+        """
+        image = self.image_selection.get_value()
+        if image is None or image.ndim <= 3:
+            return False
+
+        shape = self._selected_image_shape()
+        if len(shape) not in ((3, 4) if self.is_timeseries else (2, 3, 4)):
+            expected = "a timeseries" if self.is_timeseries else "a 2d or 3d image"
+            return _generate_message(
+                "error", f"This tool does not support the image shape {image.data.shape}. Select {expected}."
+            )
+
+        if len(shape) == 4:  # A 3d timeseries, which only the tracking annotator supports.
+            data, rgb = image.data, image.rgb
+            if 1 in data.shape:
+                data = np.squeeze(data)
+        else:
+            data, _, rgb = vutil.prepare_annotation_image(image.data, ndim=len(shape))
+        if data.shape == image.data.shape and rgb == image.rgb:
+            return False
+
+        # The settings already match the prepared shape, so the new layer must not reset them.
+        with self.image_selection.changed.blocked():
+            self.image_selection.value = vutil._replace_image_layer(napari.current_viewer(), image, data, rgb)
+        return False
+
     @staticmethod
     def _clear_autosegment_cache(state):
         """Discard predictions derived from the embeddings that were just replaced."""
@@ -2885,6 +2923,9 @@ class EmbeddingWidget(_WidgetBase):
 
         # For gated advanced (DINO / UNI) models, check the backend package + HuggingFace access.
         if self._validate_vfm_requirements():
+            return
+
+        if self._prepare_selected_image():
             return
 
         # Validate user inputs.
