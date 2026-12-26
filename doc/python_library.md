@@ -108,6 +108,8 @@ It needs the checkpoint of your finetuned model. The number of classes is read f
 
 To share your model, export it to the [BioImage.IO](https://bioimage.io) model format with `micro_sam.v2.bioimageio.export_sam2_model`, see [the export example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/bioimageio/export_model_for_bioimageio.py). The exported model does interactive segmentation and, if it has a decoder, automatic segmentation.
 
+To run the model for automatic segmentation (AIS) with ONNX Runtime, export it to ONNX with `micro_sam.v2.bioimageio.onnx_export.export_ais_to_onnx`. The ONNX model holds the image encoder and the segmentation decoder. Export it with `ndim=2` for images or with `ndim=3` for volumes. The watershed is not part of it. It runs on the prediction of the ONNX model, see [the ONNX example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/bioimageio/export_ais_to_onnx.py). The export needs the package `onnx`.
+
 Check out [the finetuning notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) and [the finetuning examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for more details.
 The training needs a GPU for reasonable training times. The number of objects per image (`max_num_objects`), the batch size, the patch shape and the model size have a strong impact on the GPU memory that is needed. If the training runs out of memory, reduce them. You can find further information on model training in the [FAQ section](#fine-tuning-questions).
 
