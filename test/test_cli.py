@@ -43,7 +43,7 @@ class TestCLI(unittest.TestCase):
         for cmd in [
             ["annotator", "segmentation"], ["annotator", "tracking"], ["annotator", "batch"],
             ["annotator", "pixel-classification"], ["annotator", "object-classification"],
-            ["inference", "segmentation"], ["inference", "tracking"],
+            ["inference", "segmentation"], ["inference", "semantic-segmentation"], ["inference", "tracking"],
             ["inference", "pixel-classification"], ["inference", "object-classification"],
             ["precompute-embeddings"], ["train"], ["train-generalist"], ["info"],
         ]:

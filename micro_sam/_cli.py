@@ -25,6 +25,10 @@ Examples:
   micro_sam inference segmentation -i image.tif -o segmentation.tif --mask mask.tif
 
 \b
+  # Semantic segmentation with a model that you finetuned with 'micro_sam train --mode semantic'
+  micro_sam inference semantic-segmentation -i image.tif -o classes.tif -c checkpoints/sam2_semantic/best.pt
+
+\b
   # Precompute and cache embeddings so they can be reused across sessions
   micro_sam precompute-embeddings -i image.tif -e embeddings.zarr
 
@@ -852,7 +856,6 @@ def inference_segmentation(
     from tqdm import tqdm
 
     from .v2.util import DEFAULT_MODEL
-    from .v2.instance_segmentation import NoDecoderError
     from ._io import get_input_name, get_input_paths, load_output
     from .util import _get_mask_paths, make_temp_embedding_path
 
@@ -911,7 +914,7 @@ def inference_segmentation(
                     model_type=model_type, checkpoint=checkpoint_path, device=device,
                     segmentation_mode=engine, is_tiled=tile_shape is not None, ndim=input_ndim,
                 )
-            except NoDecoderError as e:
+            except ValueError as e:
                 raise click.ClickException(str(e))
             segmenter_ndim = input_ndim
 
@@ -1085,6 +1088,102 @@ def _classifier_predictor(rf_path, model_type, checkpoint_path, tile_shape, halo
     upsampler = get_upsampler(spec.get("upsampling") or "interpolation", device=device)
 
     return predictor, upsampler, spec.get("classical_features"), model_type, tile_shape, halo
+
+
+@inference_group.command("semantic-segmentation")
+@click.option(
+    "-i", "--input", "input_path", required=True, multiple=True,
+    help=f"The image data: {INPUTS_HELP}."
+)
+@click.option("-o", "--output", "output_path", required=True, help=OUTPUT_HELP)
+@click.option(
+    "-c", "--checkpoint", "checkpoint_path", required=True, type=click.Path(exists=True, dir_okay=False),
+    help="The model that you finetuned for semantic segmentation: the 'best.pt' file of "
+    "'micro_sam train --mode semantic'. The model size and the number of classes are read from it. "
+    "The pretrained models do not support semantic segmentation."
+)
+@click.option("--label_name", default=None, help=LABEL_NAME_HELP)
+@click.option("--overwrite", is_flag=True, default=False, help=OVERWRITE_HELP)
+@click.option("--pattern", default=None, help=PATTERN_HELP)
+@click.option("-k", "--key", default=None, help=KEY_HELP)
+@_select_option
+@_tiling_options(
+    "By default 512,512, with 4 slices for a volume. The tile shape plus the overlap on both sides should be close "
+    "to the '--patch_shape' of the training.",
+    "By default 128,128, with 2 slices for a volume.",
+    n_entries=(2, 3),
+)
+@click.option(
+    "-n", "--ndim", type=int, default=None,
+    help="The number of spatial dimensions. By default, the tool detects it from the image shape. "
+    "It reads a trailing axis of size 3 as RGB channels."
+)
+@click.option(
+    "-d", "--device", default=None,
+    help="The device for the model: 'cuda', 'cpu' or 'mps'. By default the best available is used."
+)
+@click.option("-v", "--verbose", is_flag=True, default=False, help="Whether to print verbose output.")
+def inference_semantic_segmentation(
+    input_path, output_path, checkpoint_path, label_name, overwrite, pattern, key, select, tile_shape, halo, ndim,
+    device, verbose,
+):
+    """Run semantic segmentation with a model that you finetuned for it.
+
+    The result holds one class id per pixel. A model for a single class gives a foreground mask.
+
+    \b
+    Example:
+      micro_sam train -i images/ --image_key '*.tif' -l labels/ --label_key '*.tif' \\
+        --mode semantic --num_classes 3 --name my_model
+      micro_sam inference semantic-segmentation -i image.tif -o classes.tif -c checkpoints/my_model/best.pt
+    """
+    from tqdm import tqdm
+
+    from ._io import get_input_paths, is_ome_zarr_path, write_segmentation
+    from ._provenance import image_reference, local_reference, make_step, timestamp
+    from .util import load_input
+    from .v2.semantic_segmentation import get_semantic_model, semantic_segmentation
+
+    input_paths = get_input_paths(list(input_path), pattern)
+    if len(input_paths) == 0:
+        raise click.UsageError("'micro_sam' could not find any image data (quote '--pattern' for folders).")
+    selection = _parse_select(select)
+    outputs, _, selections = _outputs_to_compute(
+        input_paths, output_path, key, label_name, overwrite, suffix="semantic_segmentation", selection=selection,
+    )
+    if not outputs:
+        return
+
+    _warn_on_cpu(device, _input_shapes([input_paths[i] for i, _, _ in outputs], key, selection), tile_shape)
+    try:
+        model = get_semantic_model(checkpoint_path=checkpoint_path, device=device)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
+    for i, output_fpath, name in tqdm(outputs, desc="Run semantic segmentation"):
+        started = timestamp()
+        raw, input_ndim, is_rgb, resolved = load_input(input_paths[i], key, selections[i], ndim)
+        segmentation = semantic_segmentation(
+            model, raw, tile_shape=tile_shape, halo=halo, verbose=verbose, with_channels=is_rgb,
+        )
+        steps = None
+        if is_ome_zarr_path(output_fpath):
+            steps = [make_step(
+                name="Semantic segmentation", category="Segmentation",
+                entry_point="micro_sam inference semantic-segmentation",
+                parameters=dict(
+                    model_type=model.model_type, num_classes=model.out_channels, tile_shape=tile_shape, halo=halo,
+                    ndim=input_ndim,
+                ),
+                inputs=[
+                    image_reference(input_paths[i], key, output_fpath, selection=resolved),
+                    local_reference(checkpoint_path, "model", with_checksum=True),
+                ],
+                started=started,
+            )]
+        write_segmentation(
+            output_fpath, segmentation, label_name=name, overwrite=overwrite, provenance=steps, selection=resolved,
+        )
 
 
 def _classifier_common_options(f):

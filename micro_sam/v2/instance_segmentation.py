@@ -776,7 +776,8 @@ def get_decoder(model_type, checkpoint=None, device=None):
     if entries["decoder_task"] != "instance":
         raise ValueError(
             f"'{checkpoint}' holds a decoder for semantic segmentation. "
-            "Load the model with 'micro_sam.v2.semantic_segmentation.get_semantic_model'."
+            "Use it with 'micro_sam inference semantic-segmentation' in the command line, or load it with "
+            "'micro_sam.v2.semantic_segmentation.get_semantic_model' in python."
         )
 
     decoder = SegmentationDecoder(model_type, entries["encoder_model_type"], entries["decoder_config"])

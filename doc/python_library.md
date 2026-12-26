@@ -100,6 +100,12 @@ Run `micro_sam train --help` for all options.
 
 The trained model is saved as `checkpoints/<NAME>/best.pt`. You can use it in the annotation tools and the automatic segmentation with the `checkpoint_path` argument in python, or with `-c` in the command line. The model size is read from the checkpoint.
 
+A model trained in the `semantic` mode is used with its own command, or in python with `micro_sam.v2.semantic_segmentation`:
+```bash
+micro_sam inference semantic-segmentation -i image.tif -o classes.tif -c checkpoints/sam2_semantic/best.pt
+```
+It needs the checkpoint of your finetuned model. The number of classes is read from it. The model sees the objects at the scale of the training if the tile shape plus the overlap on both sides matches the `--patch_shape` of the training, e.g. `--tile_shape 256,256 --overlap 128,128` for `512,512`.
+
 To share your model, export it to the [BioImage.IO](https://bioimage.io) model format with `micro_sam.v2.bioimageio.export_sam2_model`, see [the export example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/bioimageio/export_model_for_bioimageio.py). The exported model does interactive segmentation and, if it has a decoder, automatic segmentation.
 
 Check out [the finetuning notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) and [the finetuning examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for more details.
