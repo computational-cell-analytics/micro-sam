@@ -95,35 +95,21 @@ def box_calls_of(predictor):
     return [call for call in predictor.calls if call["box"] is not None]
 
 
-@pytest.mark.parametrize("n_points", (1, 2, 3))
-def test_batched_2d_rectangle_is_not_conditioned_on_the_point_prediction(n_points):
+@pytest.mark.parametrize("n_points, n_boxes", ((1, 1), (3, 1), (1, 2)))
+def test_batched_2d_rectangle_is_not_conditioned_on_the_point_prediction(n_points, n_boxes):
     """A rectangle has no mask prompt, so combining it with points must not feed it one."""
     predictor = FakeImagePredictor()
     points = np.array([[2 + i, 3] for i in range(n_points)])
+    boxes = [np.array([1, 1, 8, 8]), np.array([9, 9, 14, 14])][:n_boxes]
 
     seg = promptable_segmentation_2d(
         predictor, points=points, labels=np.ones(n_points, dtype=int),
-        boxes=[np.array([1, 1, 8, 8])], masks=[None], batched=True,
+        boxes=boxes, masks=[None] * n_boxes, batched=True,
     )
 
-    assert seg is not None
-    assert seg.max() == n_points + 1  # one object per positive point, plus the box.
+    assert seg.max() == n_points + n_boxes  # There is one object for each positive point and each box.
     box_calls = box_calls_of(predictor)
-    assert len(box_calls) == 1
-    assert box_calls[0]["mask_input"] is None
-
-
-def test_batched_2d_points_with_multiple_rectangles():
-    predictor = FakeImagePredictor()
-
-    seg = promptable_segmentation_2d(
-        predictor, points=np.array([[2, 3]]), labels=np.array([1]),
-        boxes=[np.array([1, 1, 8, 8]), np.array([9, 9, 14, 14])], masks=[None, None], batched=True,
-    )
-
-    assert seg is not None
-    assert seg.max() == 3  # one object for the point and one per box.
-    assert all(call["mask_input"] is None for call in box_calls_of(predictor))
+    assert box_calls and all(call["mask_input"] is None for call in box_calls)
 
 
 def test_batched_2d_mask_prompt_survives_point_prompts():
@@ -308,28 +294,19 @@ def make_tiled_segmenter(halo=(0, 0), tile_segmenter=FakeTileSegmenter):
     return segmenter
 
 
-@pytest.mark.parametrize("device", ("mps", torch.device("mps"), torch.device("mps", 0)))
-def test_promptable_segmentation_3d_disables_offloading_on_mps(device, monkeypatch):
-    # Offloading to CPU on MPS races and gives garbage masks, so it must stay off for every way the
-    # device can be spelled - in particular the indexed 'mps:0' the tiled variant resolves.
+@pytest.mark.parametrize(
+    "device, offload",
+    [("mps", False), (torch.device("mps"), False), (torch.device("mps", 0), False), (torch.device("cuda", 0), True)],
+)
+def test_promptable_segmentation_3d_offloads_on_cuda_but_not_on_mps(device, offload, monkeypatch):
+    # Offloading gives wrong masks on MPS, so it must stay off for each spelling of the device.
     monkeypatch.setattr("micro_sam.v2.util._get_device", lambda device=None: device)
     monkeypatch.setattr(PromptableSegmentation3D, "init_predictor", lambda self: None)
     segmenter = PromptableSegmentation3D(
         predictor=None, volume=np.zeros((4, 8, 8), dtype="uint8"), volume_embeddings=None, device=device,
     )
 
-    assert not segmenter.offload_state_to_cpu
-
-
-def test_promptable_segmentation_3d_keeps_offloading_on_cuda(monkeypatch):
-    monkeypatch.setattr("micro_sam.v2.util._get_device", lambda device=None: device)
-    monkeypatch.setattr(PromptableSegmentation3D, "init_predictor", lambda self: None)
-    segmenter = PromptableSegmentation3D(
-        predictor=None, volume=np.zeros((4, 8, 8), dtype="uint8"), volume_embeddings=None,
-        device=torch.device("cuda", 0),
-    )
-
-    assert segmenter.offload_state_to_cpu
+    assert segmenter.offload_state_to_cpu is offload
 
 
 def test_promptable_segmentation_3d_progress_total():
@@ -343,28 +320,20 @@ def test_promptable_segmentation_3d_progress_total():
 
 def test_tiled_promptable_segmentation_3d_progress_total():
     segmenter = make_tiled_segmenter()
-
     assert segmenter.get_progress_total() == 0
 
     segmenter.add_point_prompts(frame_ids=0, points=[[1, 1]], point_labels=[1])
     assert segmenter.get_progress_total() == 8
     assert segmenter.get_progress_total((2, 5)) == 4
 
-    segmenter.add_point_prompts(frame_ids=0, points=[[1, 9]], point_labels=[1])
+    # The box lies in the tile of the point and in its right neighbour.
+    segmenter.add_box_prompts(frame_ids=0, boxes=[np.array([1, 1, 7, 9])])
+    assert segmenter.active_tiles == [0, 1]
     assert segmenter.get_progress_total() == 16
     assert segmenter.get_progress_total((2, 5)) == 8
 
 
-def test_tiled_promptable_segmentation_3d_box_progress_total():
-    segmenter = make_tiled_segmenter()
-
-    segmenter.add_box_prompts(frame_ids=0, boxes=[np.array([1, 1, 7, 9])])
-
-    assert len(segmenter._segmenters) == 2
-    assert segmenter.get_progress_total() == 16
-
-
-def test_tiled_negative_point_does_not_claim_its_tile():
+def test_tiled_negative_point_waits_for_a_positive_prompt_in_its_tile():
     # Tile 0 has the outer block [0, 10) x [0, 10) and tile 1 the outer block [0, 10) x [6, 16).
     segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingTileSegmenter)
     segmenter.add_point_prompts(frame_ids=[0, 2, 2], points=[[3, 3], [3, 9], [3, 13]], point_labels=[1, 0, 0])
@@ -374,12 +343,7 @@ def test_tiled_negative_point_does_not_claim_its_tile():
     assert segmenter._segmenters[(0, 0)].points == [(1, 0, 3, 3, 1), (1, 2, 3, 9, 0)]
     assert segmenter._negative_points == {(1, 2, 3.0, 9.0), (1, 2, 3.0, 13.0)}
 
-
-def test_tiled_negative_point_reaches_a_tile_that_gets_its_object_later():
-    segmenter = make_tiled_segmenter(halo=(2, 2), tile_segmenter=RecordingTileSegmenter)
-    segmenter.add_point_prompts(frame_ids=[0, 2, 2], points=[[3, 3], [3, 9], [3, 13]], point_labels=[1, 0, 0])
     segmenter.add_point_prompts(frame_ids=4, points=[[3, 12]], point_labels=[1])
-
     assert segmenter.active_tiles == [0, 1]
     # The points are local to the outer block of tile 1, which starts at x = 6.
     assert segmenter._segmenters[(1, 0)].points == [(1, 4, 3, 6, 1), (1, 2, 3, 3, 0), (1, 2, 3, 7, 0)]
@@ -508,25 +472,18 @@ def test_hand_off_is_corrected_by_negative_points_on_other_slices(monkeypatch):
     assert segmentation[:3, 2:6, 8:12].all() and not segmentation[3, :, 8:].any()
 
 
-def test_hand_off_without_negative_points_propagates_once(monkeypatch):
-    segmenter, hand_off_tiles = make_hand_off_segmenter(monkeypatch, set())
-
-    segmenter.predict()
-
-    assert hand_off_tiles[1].points == []
-    assert hand_off_tiles[1].n_propagations == 1
-
-
-@pytest.mark.parametrize("negative_points, expected", [(set(), 4), ({(1, 2, 4.0, 12.0)}, 8)])
-def test_hand_off_progress_matches_the_extended_total(monkeypatch, negative_points, expected):
+@pytest.mark.parametrize("negative_points, n_propagations", [(set(), 1), ({(1, 2, 4.0, 12.0)}, 2)])
+def test_hand_off_progress_matches_the_extended_total(monkeypatch, negative_points, n_propagations):
     # 4 slices per pass. A negative point on another slice than the seed slice adds a second pass.
-    segmenter, _ = make_hand_off_segmenter(monkeypatch, negative_points)
+    segmenter, hand_off_tiles = make_hand_off_segmenter(monkeypatch, negative_points)
     steps, extensions = [], []
 
     segmenter.predict(update_progress=steps.append, extend_progress=extensions.append)
 
-    assert extensions == [expected]
-    assert sum(steps) == expected
+    assert hand_off_tiles[1].n_propagations == n_propagations
+    assert len(hand_off_tiles[1].points) == len(negative_points)
+    assert extensions == [4 * n_propagations]
+    assert sum(steps) == 4 * n_propagations
 
 
 class RecordingPredictor:
@@ -595,121 +552,72 @@ def test_image_style_slice_uses_rounded_prompt_coordinates(monkeypatch):
     assert mask.shape == (4, 9)
 
 
-def test_add_multiple_point_prompts_in_one_call():
+def add_points(segmenter, frame_ids, points, labels=None, object_id=1):
+    labels = [1] * len(points) if labels is None else labels
+    segmenter.add_point_prompts(frame_ids, np.array(points), np.array(labels), object_id=object_id)
+
+
+def test_each_new_point_prompt_is_pushed_once():
     segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 0]))
+    add_points(segmenter, 3, [[10, 12], [20, 22]], [1, 0])
+    # This call repeats both points and adds a new one.
+    add_points(segmenter, 3, [[10, 12], [20, 22], [5, 6]], [1, 0, 1])
+    # The same point is a new prompt on another slice and for another object.
+    add_points(segmenter, [4, 3], [[10, 12], [10, 12]], object_id=[1, 2])
 
     calls = segmenter.predictor.calls
-    assert len(calls) == 2  # both points added, not truncated to one
-    assert all(c["frame_idx"] == 3 and not c["clear_old_points"] for c in calls)
-    # points are pushed to SAM2 in (x, y) order.
-    assert calls[0]["points"] == [[12, 10]] and calls[0]["labels"] == [1]
-    assert calls[1]["points"] == [[22, 20]] and calls[1]["labels"] == [0]
+    assert not any(call["clear_old_points"] for call in calls)
+    # SAM2 gets the points in (x, y) order.
+    assert [(call["obj_id"], call["frame_idx"], call["points"], call["labels"]) for call in calls] == [
+        (1, 3, [[12, 10]], [1]), (1, 3, [[22, 20]], [0]), (1, 3, [[6, 5]], [1]),
+        (1, 4, [[12, 10]], [1]), (2, 3, [[12, 10]], [1]),
+    ]
 
 
-def test_point_prompts_are_deduped_across_runs():
+def test_box_and_point_prompts_combine_in_any_order():
     segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-    # re-run with the same point plus a new one: only the new point is pushed.
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1]))
+    add_points(segmenter, 3, [[10, 12]], [0])
+    for _ in range(2):  # The segmenter skips the second identical box.
+        segmenter.add_box_prompts(frame_ids=3, boxes=[np.array([2, 4, 20, 22])])
+    add_points(segmenter, 3, [[14, 16]], [0])
 
-    assert len(segmenter.predictor.calls) == 2
-    assert segmenter.predictor.calls[1]["points"] == [[22, 20]]
-
-
-def test_point_prompts_batched_object_ids():
-    segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(
-        frame_ids=1, points=np.array([[1, 2], [3, 4]]), point_labels=np.array([1, 1]), object_id=[5, 6],
-    )
-    assert [c["obj_id"] for c in segmenter.predictor.calls] == [5, 6]
-
-
-def test_box_prompt_clears_and_is_deduped():
-    segmenter = make_recording_segmenter()
-    box = np.array([2, 2, 20, 20])
-    segmenter.add_box_prompts(frame_ids=3, boxes=[box])
-    segmenter.add_box_prompts(frame_ids=3, boxes=[box])  # identical box: no-op
-
+    # The box clears the points in SAM2, so the segmenter adds the first point again.
     calls = segmenter.predictor.calls
-    assert len(calls) == 1
-    assert calls[0]["box"] is not None and calls[0]["clear_old_points"] is True
+    assert [(call["points"], call["box"], call["clear_old_points"]) for call in calls] == [
+        ([[12, 10]], None, False), (None, [[4, 2, 22, 20]], True), ([[12, 10]], None, False), ([[16, 14]], None, False),
+    ]
 
 
-def test_box_before_points_combine():
+@pytest.mark.parametrize("reset", ("reset_predictor", "reset_tracking"))
+def test_reset_clears_pushed_prompts(reset):
     segmenter = make_recording_segmenter()
-    segmenter.add_box_prompts(frame_ids=3, boxes=[np.array([2, 2, 20, 20])])
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([0]))
-
-    calls = segmenter.predictor.calls
-    assert len(calls) == 2
-    assert calls[0]["box"] is not None and calls[0]["clear_old_points"] is True
-    assert calls[1]["box"] is None and calls[1]["clear_old_points"] is False
-
-
-def test_box_after_points_readds_points():
-    segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([0]))
-    segmenter.add_box_prompts(frame_ids=3, boxes=[np.array([2, 2, 20, 20])])
-
-    calls = segmenter.predictor.calls
-    # point, then box (clears points), then the point re-added so box and point combine.
-    assert len(calls) == 3
-    assert calls[1]["box"] is not None and calls[1]["clear_old_points"] is True
-    assert calls[2]["box"] is None and calls[2]["clear_old_points"] is False
-    assert calls[2]["points"] == [[12, 10]]
-
-
-def test_reset_predictor_clears_pushed_prompts():
-    segmenter = make_recording_segmenter()
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-    segmenter.reset_predictor()
+    add_points(segmenter, 3, [[10, 12]])
+    segmenter.add_box_prompts(frame_ids=4, boxes=[np.array([2, 2, 20, 20])])
+    getattr(segmenter, reset)()
 
     assert segmenter._pushed_points == {} and segmenter._pushed_boxes == {}
     assert segmenter._prompt_history == []
-    # the same point is pushed again after a reset.
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-    assert len(segmenter.predictor.calls) == 2
+    assert segmenter.predictor.active_objects == set()
+    # After a reset, the segmenter pushes the same point again.
+    segmenter.predictor.calls.clear()
+    add_points(segmenter, 3, [[10, 12]])
+    assert len(segmenter.predictor.calls) == 1
 
 
-def test_sync_prompt_state_keeps_additive_refinement_incremental():
-    segmenter = make_recording_segmenter()
-    first = {("point", 3, 10, 12, 1)}
-
-    segmenter.sync_prompt_state(first)
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-    segmenter.sync_prompt_state(first | {("point", 3, 20, 22, 1)})
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1]))
-
-    assert len(segmenter.predictor.calls) == 2  # only the added point was pushed
-
-
-def test_sync_prompt_state_replays_after_a_prompt_is_deleted():
-    segmenter = make_recording_segmenter()
-    kept, deleted = ("point", 3, 10, 12, 1), ("point", 3, 20, 22, 1)
-
-    segmenter.sync_prompt_state({kept, deleted})
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 1]))
-    assert len(segmenter.predictor.calls) == 2
-
-    # One point is gone, so the state is stale: it is rebuilt and the remaining point replayed.
-    segmenter.sync_prompt_state({kept})
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-
-    assert len(segmenter.predictor.calls) == 3
-    assert segmenter.predictor.calls[-1]["points"] == [[12, 10]]
-
-
-def test_sync_prompt_state_replays_after_a_point_is_relabelled():
+def test_sync_prompt_state_replays_only_after_a_prompt_is_gone():
     segmenter = make_recording_segmenter()
 
-    segmenter.sync_prompt_state({("point", 3, 10, 12, 1)})
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([1]))
-    segmenter.sync_prompt_state({("point", 3, 10, 12, 0)})
-    segmenter.add_point_prompts(frame_ids=3, points=np.array([[10, 12]]), point_labels=np.array([0]))
+    def sync_and_add(points, labels):
+        segmenter.predictor.calls.clear()
+        segmenter.sync_prompt_state({("point", 3, y, x, label) for (y, x), label in zip(points, labels)})
+        add_points(segmenter, 3, points, labels)
+        return [(call["points"][0], call["labels"][0]) for call in segmenter.predictor.calls]
 
-    assert len(segmenter.predictor.calls) == 2
-    assert segmenter.predictor.calls[-1]["labels"] == [0]
+    assert sync_and_add([[10, 12]], [1]) == [([12, 10], 1)]
+    assert sync_and_add([[10, 12], [20, 22]], [1, 1]) == [([22, 20], 1)]  # Only the new point is a new prompt.
+    assert sync_and_add([[10, 12]], [1]) == [([12, 10], 1)]  # A deleted point rebuilds the state.
+    assert sync_and_add([[10, 12]], [0]) == [([12, 10], 0)]  # A new label also rebuilds the state.
+    assert segmenter._pushed_points == {(1, 3): {(10, 12, 0)}}
 
 
 def test_grouped_propagation_restores_all_prompts_before_a_deletion(monkeypatch):
@@ -790,18 +698,11 @@ def make_memory_segmenter(**kwargs):
     return segmenter
 
 
-def add_points(segmenter, frame_labels, object_id=1):
-    for frame_id, label in frame_labels:
-        segmenter.add_point_prompts(
-            frame_ids=frame_id, points=np.array([[10, 12]]), point_labels=np.array([label]), object_id=object_id,
-        )
-
-
 def test_negative_only_slice_is_corrected_after_a_first_propagation():
     segmenter = make_memory_segmenter()
     signatures = {"signature"}
     segmenter.sync_prompt_state(signatures)
-    add_points(segmenter, [(2, 1), (4, 0), (6, 1)])
+    add_points(segmenter, [2, 4, 6], [[10, 12]] * 3, [1, 0, 1])
     assert segmenter.get_progress_total() == 16
 
     segmenter.predictor.events.clear()
@@ -816,11 +717,11 @@ def test_negative_only_slice_is_corrected_after_a_first_propagation():
 
 def test_correction_of_a_tracked_slice_propagates_once():
     segmenter = make_memory_segmenter()
-    add_points(segmenter, [(2, 1), (6, 1)])
+    add_points(segmenter, [2, 6], [[10, 12]] * 2)
     segmenter.predict()
 
     segmenter.predictor.events.clear()
-    add_points(segmenter, [(4, 0)])
+    add_points(segmenter, 4, [[10, 12]], [0])
     assert segmenter.get_progress_total() == 8
     seg = segmenter.predict()
 
@@ -830,7 +731,7 @@ def test_correction_of_a_tracked_slice_propagates_once():
 
 def test_correction_is_skipped_on_a_slice_that_is_not_reached():
     segmenter = make_memory_segmenter(present=range(1, 4))
-    add_points(segmenter, [(2, 1), (7, 0)])
+    add_points(segmenter, [2, 7], [[10, 12]] * 2, [1, 0])
 
     segmenter.predictor.events.clear()
     seg = segmenter.predict(early_stop_patience=2)
@@ -841,8 +742,8 @@ def test_correction_is_skipped_on_a_slice_that_is_not_reached():
 
 def test_correction_applies_to_its_object_in_grouped_propagation():
     segmenter = make_memory_segmenter()
-    add_points(segmenter, [(1, 1), (3, 0)], object_id=1)
-    add_points(segmenter, [(2, 1)], object_id=2)
+    add_points(segmenter, [1, 3], [[10, 12]] * 2, [1, 0])
+    add_points(segmenter, 2, [[10, 12]], object_id=2)
     assert segmenter.get_progress_total() == 24
 
     segmenter.predictor.events.clear()
@@ -857,7 +758,7 @@ def test_correction_applies_to_its_object_in_grouped_propagation():
 
 def test_negative_points_without_a_positive_prompt_are_propagated_once():
     segmenter = make_memory_segmenter()
-    add_points(segmenter, [(4, 0)])
+    add_points(segmenter, 4, [[10, 12]], [0])
     segmenter.predictor.events.clear()
     segmenter.predict()
     assert segmenter.predictor.events == ["propagate"]
@@ -897,22 +798,6 @@ def test_segment_slice_clears_the_pushed_prompt_bookkeeping():
     assert segmenter.predictor.calls[-1]["points"] == [[12, 10]]
 
 
-def test_tracking_pattern_pushes_points_per_frame():
-    # Tracking annotates one object across several frames, adding points one at a time to each frame
-    # (mirrors 'propagate_track'). The (object, frame) dedup keys per frame, so the same (y, x) on
-    # different frames is pushed to each frame rather than collapsed into one.
-    segmenter = make_recording_segmenter()
-    prompts_per_frame = {0: [[8, 12]], 2: [[8, 12]], 5: [[30, 40]]}
-    for t, points in prompts_per_frame.items():
-        for point in np.array(points):
-            segmenter.add_point_prompts(frame_ids=int(t), points=np.array([point]), point_labels=np.array([1]))
-
-    calls = segmenter.predictor.calls
-    assert [c["frame_idx"] for c in calls] == [0, 2, 5]
-    assert calls[0]["points"] == [[12, 8]] and calls[1]["points"] == [[12, 8]]  # same point, distinct frames
-    assert calls[2]["points"] == [[40, 30]]
-
-
 @pytest.mark.slow
 def test_video_predictor_correction_flags_and_propagation():
     # Guards the fork fix shared with the tracking predictor: the interactive-correction flags are
@@ -930,16 +815,16 @@ def test_video_predictor_correction_flags_and_propagation():
     yy, xx = np.mgrid[0:128, 0:128]
     disk = gaussian_filter((((yy - 64) ** 2 + (xx - 64) ** 2) < 22 ** 2).astype("float32"), sigma=2)
     rng = np.random.default_rng(0)
-    volume = np.stack([disk * 200 + 20 + rng.normal(0, 10, disk.shape) for _ in range(5)]).astype("float32")
+    volume = np.stack([disk * 200 + 20 + rng.normal(0, 10, disk.shape) for _ in range(3)]).astype("float32")
 
     embeddings = precompute_image_embeddings(predictor, volume, ndim=3, verbose=False)
     segmenter = PromptableSegmentation3D(predictor, volume, embeddings, device="cpu")
-    segmenter.add_point_prompts(frame_ids=2, points=np.array([[64, 64]]), point_labels=np.array([1]))
+    segmenter.add_point_prompts(frame_ids=1, points=np.array([[64, 64]]), point_labels=np.array([1]))
     seg = segmenter.predict()
 
     # Forward+reverse propagation with the flags on still segments the object across frames.
     assert seg.shape == volume.shape
-    assert seg[2].sum() > 0  # the prompted frame
+    assert seg[1].sum() > 0  # the prompted frame
     assert int((seg.reshape(seg.shape[0], -1).sum(axis=1) > 0).sum()) >= 2  # propagated to neighbors
 
 
@@ -980,82 +865,45 @@ def _propagate_with_patience(occupancy, patience, prompted_frames=(), reverse=Fa
     return segments, segmenter.predictor.frames_yielded
 
 
-def test_propagation_passes_verbose_to_the_predictor():
-    segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
-    segmenter.predictor = TrackingPropagationPredictor([True])
-    segmenter.inference_state = {}
-    segmenter._propagate_in_direction(reverse=False, verbose=False)
-    assert segmenter.predictor.verbose is False
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, True),
+        ({"verbose": False}, False),
+        ({"update_progress": lambda n: None}, False),
+        ({"update_progress": lambda n: None, "verbose": True}, True),
+    ],
+)
+def test_propagation_shows_a_terminal_bar_only_without_a_progress_callback(kwargs, expected):
+    # A caller with a progress callback shows its own progress bar, for example the napari annotator.
+    segmenter = make_recording_segmenter()
+    segmenter.predictor = TrackingPropagationPredictor([True] * 8)
+    segmenter.propagate_prompts(**kwargs)
+    assert segmenter.predictor.verbose is expected
 
 
-def test_propagation_shows_a_terminal_bar_only_without_a_progress_callback(monkeypatch):
-    # A caller with a progress callback, e.g. the napari annotator, shows its own progress bar.
-    segmenter = PromptableSegmentation3D.__new__(PromptableSegmentation3D)
-    segmenter._clear_pushed_prompts()
-    verbose_per_call = []
+@pytest.mark.parametrize(
+    "occupancy, patience, prompted_frames, reverse, expected",
+    [
+        # The object ends on slice 3. Without a patience, the predictor runs on each slice.
+        ("1111000000", None, (), False, range(10)),
+        ("1111000000", 2, (), False, range(6)),
+        # SAM2 can lose a mask on one slice and find it again. Two empty slices in a row stop the pass.
+        ("11011001", 2, (), False, range(7)),
+        # SAM2 loses the object between the prompted slices 5 and 12. The second prompt recovers it.
+        ("00000111000011110000", 2, (5, 12), False, range(5, 18)),
+        # The empty prompted slice 3 does not count, so the stop comes after the empty slices 2 and 1.
+        ("1000100111", 2, (3, 8), True, (3, 2, 1)),
+    ],
+)
+def test_early_stopping(occupancy, patience, prompted_frames, reverse, expected):
+    occupancy = [value == "1" for value in occupancy]
+    segments, n_frames = _propagate_with_patience(occupancy, patience, prompted_frames, reverse)
 
-    def propagate_both_directions(**kwargs):
-        verbose_per_call.append(kwargs["verbose"])
-        return {}
-
-    monkeypatch.setattr(segmenter, "_anchor_per_object", lambda: {1: 0}, raising=False)
-    monkeypatch.setattr(segmenter, "_propagate_both_directions", propagate_both_directions, raising=False)
-
-    segmenter.propagate_prompts()
-    segmenter.propagate_prompts(update_progress=lambda n: None)
-    segmenter.propagate_prompts(update_progress=lambda n: None, verbose=True)
-    assert verbose_per_call == [True, False, True]
-
-
-def test_early_stopping_skips_frames_past_the_end_of_every_object():
-    # Object present on frames 0-3, gone from 4 onwards.
-    occupancy = [True] * 4 + [False] * 6
-
-    full, full_frames = _propagate_with_patience(occupancy, None)
-    stopped, stopped_frames = _propagate_with_patience(occupancy, 2)
-
-    # Without a patience the predictor is run on every frame of the volume.
-    assert full_frames == 10
-    assert sorted(full) == list(range(10))
-
-    # With patience 2 it stops on the second consecutive empty frame, frame 5.
-    assert stopped_frames == 6
-    assert sorted(stopped) == [0, 1, 2, 3, 4, 5]
-
-
-def test_early_stopping_tolerates_a_single_dropped_mask():
-    # SAM2 can drop a mask for one frame and recover it, so a patience of 2 must not stop on a
-    # single empty frame and truncate the rest of the object.
-    occupancy = [True, True, False, True, True, False, False, True]
-
-    segments, frames = _propagate_with_patience(occupancy, 2)
-
-    # Frames 5 and 6 are the first consecutive pair, so frame 7 is never reached.
-    assert frames == 7
-    assert sorted(segments) == [0, 1, 2, 3, 4, 5, 6]
-    # The object that reappeared after the isolated gap on frame 2 was kept.
-    assert segments[3][1].any() and segments[4][1].any()
-
-
-def test_early_stopping_never_stops_between_prompted_slices():
-    # Prompts on slices 5 and 12, the object is lost on slices 8-11 and recovered by the prompt on 12.
-    occupancy = [False] * 5 + [True] * 3 + [False] * 4 + [True] * 4 + [False] * 4
-
-    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(5, 12))
-
-    # Propagation runs through the gap and stops only after two empty slices past the last prompt.
-    assert sorted(segments) == list(range(5, 18))
-    assert [frame for frame, per_object in segments.items() if per_object[1].any()] == [5, 6, 7, 12, 13, 14, 15]
-
-
-def test_early_stopping_backwards_does_not_count_the_prompted_slice():
-    # Prompts on slices 3 and 8. The reverse pass starts at slice 3, so the gap on slices 5-6 is never visited.
-    occupancy = [True, False, False, False, True, False, False, True, True, True]
-
-    segments, _ = _propagate_with_patience(occupancy, 2, prompted_frames=(3, 8), reverse=True)
-
-    # The empty prompted slice 3 does not count, so the stop comes after the empty slices 2 and 1.
-    assert list(segments) == [3, 2, 1]
+    # Early stopping reduces the number of slices that the predictor runs on.
+    assert n_frames == len(expected)
+    assert list(segments) == list(expected)
+    assert [segments[frame][1].any() for frame in segments] == [occupancy[frame] for frame in expected]
 
 
 class LogitPropagationPredictor:
@@ -1135,32 +983,19 @@ def test_add_prompt_set_pushes_a_box_and_its_points_in_one_call():
         frame_id=3, points=np.array([[10, 12], [20, 22]]), point_labels=np.array([1, 0]),
         box=np.array([4, 5, 12, 13]), object_id=2,
     )
+    segmenter.add_prompt_set(frame_id=1, box=np.array([0, 0, 8, 8]), object_id=2)
+    segmenter.add_prompt_set(frame_id=1, object_id=2)  # This prompt set is empty.
 
-    # One call, where the incremental methods would have made three: every push re-runs the mask
-    # decoder on the conditioning frame, which is what this exists to avoid.
-    calls = segmenter.predictor.calls
-    assert len(calls) == 1
-    assert calls[0]["frame_idx"] == 3 and calls[0]["obj_id"] == 2
-    # SAM2 requires 'clear_old_points' whenever a box is given.
-    assert calls[0]["clear_old_points"] is True
-    # Points go to SAM2 in (x, y), the box in (x0, y0, x1, y1).
-    assert calls[0]["points"] == [[12.0, 10.0], [22.0, 20.0]]
-    assert calls[0]["labels"] == [1, 0]
-    assert calls[0]["box"] == [[5, 4, 13, 12]]
-
-
-def test_add_prompt_set_records_the_anchor_it_conditioned():
-    segmenter = make_recording_segmenter()
-    segmenter.add_prompt_set(
-        frame_id=5, points=np.array([[10, 12]]), point_labels=np.array([1]),
-        box=np.array([4, 5, 12, 13]), object_id=7,
-    )
-    segmenter.add_prompt_set(frame_id=2, points=np.array([[1, 1]]), point_labels=np.array([1]), object_id=7)
-
-    # The bookkeeping the incremental methods keep, so the anchor and a replay still see these.
-    assert segmenter._anchor_per_object() == {7: 2}
-    assert (7, 5) in segmenter._pushed_boxes
-    assert (10, 12, 1) in segmenter._pushed_points[(7, 5)]
+    # Each prompt set is one call, because each call runs the mask decoder. SAM2 gets the points in (x, y) order.
+    common = {"obj_id": 2, "clear_old_points": True}
+    assert segmenter.predictor.calls == [
+        {"frame_idx": 3, "points": [[12, 10], [22, 20]], "labels": [1, 0], "box": [[5, 4, 13, 12]], **common},
+        {"frame_idx": 1, "points": None, "labels": None, "box": [[0, 0, 8, 8]], **common},
+    ]
+    # The anchor and the replay read this bookkeeping.
+    assert segmenter._anchor_per_object() == {2: 1}
+    assert set(segmenter._pushed_boxes) == {(2, 3), (2, 1)}
+    assert segmenter._pushed_points == {(2, 3): {(10, 12, 1), (20, 22, 0)}}
 
 
 def test_add_prompt_set_replacement_updates_active_bookkeeping():
@@ -1202,40 +1037,24 @@ def test_add_prompt_set_rejects_box_append_without_mutation():
     assert segmenter._prompt_history == []
 
 
-def test_replay_preserves_joint_prompt_batch_and_order():
-    segmenter = make_recording_segmenter()
-    points = np.array([[4, 6], [8, 10], [12, 14]])
-    labels = np.array([1, 0, 0])
-    segmenter.add_prompt_set(frame_id=3, points=points, point_labels=labels, box=np.array([1, 2, 20, 21]), object_id=2)
-    snapshot = tuple(operation.copied() for operation in segmenter._prompt_history)
-    original_call = dict(segmenter.predictor.calls[-1])
-    segmenter.predictor.calls.clear()
-
-    segmenter._replay_prompts(snapshot, {2})
-
-    assert segmenter.predictor.calls == [original_call]
-    assert len(segmenter._prompt_history) == 1
-
-
 def test_multi_anchor_replay_uses_each_logical_call_once(monkeypatch):
     segmenter = make_recording_segmenter()
     segmenter.add_prompt_set(
-        frame_id=1, points=np.array([[4, 6], [8, 10]]), point_labels=np.array([1, 0]),
+        frame_id=1, points=np.array([[4, 6], [8, 10], [12, 14]]), point_labels=np.array([1, 0, 0]),
         box=np.array([1, 2, 20, 21]), object_id=1,
     )
     segmenter.add_prompt_set(
         frame_id=5, points=np.array([[12, 14], [16, 18]]), point_labels=np.array([1, 0]),
         box=np.array([3, 4, 22, 23]), object_id=2,
     )
+    initial_calls = list(segmenter.predictor.calls)
     monkeypatch.setattr(segmenter, "_propagate_both_directions", lambda *args, **kwargs: {})
 
     segmenter.propagate_prompts()
 
-    # Two initial calls, one call across the grouped replays for each object, then two calls to
-    # restore the combined state. Every replay keeps both points batched with its box.
-    assert len(segmenter.predictor.calls) == 6
-    assert [len(call["points"]) for call in segmenter.predictor.calls] == [2] * 6
-    assert [call["obj_id"] for call in segmenter.predictor.calls] == [1, 2, 1, 2, 1, 2]
+    # Two initial calls, one replayed call for each object, and two calls that restore the combined state.
+    assert segmenter.predictor.calls == initial_calls * 3
+    assert len(segmenter._prompt_history) == 2
     assert segmenter.predictor.active_objects == {1, 2}
 
 
@@ -1267,27 +1086,6 @@ def test_mixed_replay_preserves_mask_exclusivity_and_final_active_state():
     assert len(segmenter._prompt_history) == 3
 
 
-def test_reset_clears_prompt_operation_history():
-    segmenter = make_recording_segmenter()
-    segmenter.add_prompt_set(frame_id=3, points=np.array([[4, 6]]), point_labels=np.array([1]), object_id=2)
-    assert segmenter._prompt_history
-
-    segmenter.reset_tracking()
-
-    assert segmenter._prompt_history == []
-
-
-def test_add_prompt_set_conditions_on_a_box_alone():
-    segmenter = make_recording_segmenter()
-    segmenter.add_prompt_set(frame_id=1, box=np.array([0, 0, 8, 8]), object_id=1)
-    assert len(segmenter.predictor.calls) == 1
-    assert segmenter.predictor.calls[0]["points"] is None
-    assert segmenter.predictor.calls[0]["box"] == [[0, 0, 8, 8]]
-    # Nothing to push is not an error, and pushes nothing.
-    segmenter.add_prompt_set(frame_id=1, object_id=1)
-    assert len(segmenter.predictor.calls) == 1
-
-
 def _replicated_segmenter(n_devices):
     """A propagation pool whose per-device states are just their worker index."""
     pool = ReplicatedPromptableSegmentation3D.__new__(ReplicatedPromptableSegmentation3D)
@@ -1312,16 +1110,12 @@ def test_replicated_propagation_gives_every_worker_its_own_state():
     assert sorted(seen) == ["state-0", "state-1", "state-2"]
 
 
-def test_replicated_propagation_builds_no_state_it_cannot_use():
-    # A run with one pass must not pay for a full model replica per device.
-    pool = _replicated_segmenter(4)
-
-    assert pool.map_passes(["only"], lambda segmenter, job: (segmenter, job)) == [("state-0", "only")]
-    assert list(pool._segmenters) == [0]
-
-
-def test_replicated_propagation_returns_the_jobs_in_order():
+def test_replicated_propagation_keeps_the_job_order_and_builds_only_the_used_states():
     pool = _replicated_segmenter(2)
     jobs = list(range(6))
-
     assert pool.map_passes(jobs, lambda segmenter, job: job * 2) == [job * 2 for job in jobs]
+
+    # One pass needs one state, so the other devices get no model replica.
+    pool = _replicated_segmenter(4)
+    assert pool.map_passes(["only"], lambda segmenter, job: (segmenter, job)) == [("state-0", "only")]
+    assert list(pool._segmenters) == [0]

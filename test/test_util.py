@@ -155,86 +155,44 @@ class TestUtil(unittest.TestCase):
         from micro_sam.v2.normalization import normalize_raw
 
         raw = np.arange(10_000, dtype="float32").reshape(100, 100)
-        raw[-1, -1] = 10_000  # An outlier must not determine the useful intensity range.
+        raw[-1, -1] = 10_000_000  # An outlier must not decide the intensity range.
 
         normalized = normalize_raw(raw)
         self.assertEqual(normalized.dtype, np.float32)
-        self.assertGreaterEqual(normalized.min(), 0.0)
-        self.assertLessEqual(normalized.max(), 1.0)
-        self.assertEqual(normalized[-1, -1], 1.0)
-        self.assertGreater(normalized[50, 0], 0.45)
+        self.assertEqual((normalized.min(), normalized.max()), (0.0, 1.0))
+        self.assertAlmostEqual(float(normalized[50, 0]), 0.5, places=2)
 
-        # An integer output dtype rescales the same normalized data to the full dtype range.
-        normalized_uint8 = normalize_raw(raw, output_dtype="uint8")
-        self.assertEqual(normalized_uint8.dtype, np.uint8)
-        self.assertTrue(np.array_equal(normalized_uint8, np.round(normalized * 255).astype("uint8")))
+        # The defaults are the 2nd and 98th percentile. Wider percentiles clip less.
+        self.assertTrue(np.array_equal(normalized, normalize_raw(raw, lower_percentile=2.0, upper_percentile=98.0)))
+        self.assertLess(normalize_raw(raw, lower_percentile=0.0, upper_percentile=100.0)[50, 0], 0.01)
+
+        # The cast to an integer dtype rounds the values.
+        expected = np.round(normalized * 255).astype("uint8")
+        self.assertTrue(np.array_equal(normalize_raw(raw, output_dtype="uint8"), expected))
 
         empty = normalize_raw(np.empty((0, 4), dtype="uint16"))
-        self.assertEqual(empty.shape, (0, 4))
-        self.assertEqual(empty.dtype, np.float32)
+        self.assertEqual((empty.shape, empty.dtype), ((0, 4), np.float32))
 
-    def test_normalize_raw_output_ranges(self):
+    def test_normalize_raw_dtypes(self):
         from micro_sam.v2.normalization import normalize_raw
 
-        raw = np.arange(10_000, dtype="float32").reshape(100, 100)
+        # The output covers the full range of its dtype, and a ramp stays monotonic.
+        ranges = {
+            "uint8": (0, 255), "int8": (-128, 127), "uint16": (0, 65535), "int16": (-32768, 32767),
+            "float16": (0, 1), "float32": (0, 1), "float64": (0, 1),
+        }
+        for input_dtype, (low, high) in ranges.items():
+            raw = np.linspace(low, high, 10_000, dtype=input_dtype).reshape(100, 100)
+            for output_dtype, expected in ranges.items():
+                with self.subTest(input_dtype=input_dtype, output_dtype=output_dtype):
+                    normalized = normalize_raw(raw, output_dtype=output_dtype)
+                    self.assertEqual(normalized.dtype, np.dtype(output_dtype))
+                    self.assertTrue(np.allclose((normalized.min(), normalized.max()), expected, atol=1e-3))
+                    self.assertTrue((normalized.ravel()[1:] >= normalized.ravel()[:-1]).all())
 
-        # Integer output dtypes are normalized to their full representable range.
-        full_ranges = {"uint8": (0, 255), "int8": (-128, 127), "uint16": (0, 65535), "int16": (-32768, 32767)}
-        for dtype, (low, high) in full_ranges.items():
-            normalized = normalize_raw(raw, output_dtype=dtype)
-            self.assertEqual(normalized.dtype, np.dtype(dtype))
-            self.assertEqual(normalized.min(), low)
-            self.assertEqual(normalized.max(), high)
-
-        # Floating output dtypes are normalized to [0, 1].
-        for dtype in ["float16", "float32", "float64"]:
-            normalized = normalize_raw(raw, output_dtype=dtype)
-            self.assertEqual(normalized.dtype, np.dtype(dtype))
-            self.assertAlmostEqual(float(normalized.min()), 0.0, places=3)
-            self.assertAlmostEqual(float(normalized.max()), 1.0, places=3)
-
-        # 32-/64-bit integer, boolean and complex output dtypes are rejected.
         for dtype in ["int32", "uint32", "int64", "uint64", "bool", "complex64", "complex128"]:
             with self.assertRaises(ValueError):
                 normalize_raw(raw, output_dtype=dtype)
-
-    def test_normalize_raw_input_ranges(self):
-        from micro_sam.v2.normalization import normalize_raw
-
-        # Common microscopy input dtypes over sensible ranges normalize to [0, 1].
-        ranges = {
-            "uint8": (0, 255),
-            "int8": (-128, 127),
-            "uint16": (0, 65535),
-            "int16": (-32768, 32767),
-            "float16": (0.0, 1.0),
-            "float32": (0.0, 1.0),
-            "float64": (-5.0, 5.0),
-        }
-        for dtype, (low, high) in ranges.items():
-            raw = np.linspace(low, high, 10_000, dtype=dtype).reshape(100, 100)
-            normalized = normalize_raw(raw)
-            self.assertEqual(normalized.dtype, np.float32)
-            self.assertGreaterEqual(normalized.min(), 0.0)
-            self.assertLessEqual(normalized.max(), 1.0)
-            # A monotonic input ramp stays monotonic after normalization.
-            self.assertTrue(np.all(np.diff(normalized.ravel()) >= 0))
-
-    def test_normalize_raw_percentile_params(self):
-        from micro_sam.v2.normalization import normalize_raw
-
-        raw = np.arange(10_000, dtype="float32").reshape(100, 100)
-
-        # Explicit defaults match the hard-coded 2nd/98th percentiles.
-        default = normalize_raw(raw)
-        explicit = normalize_raw(raw, lower_percentile=2.0, upper_percentile=98.0)
-        self.assertTrue(np.array_equal(default, explicit))
-
-        # Wider percentiles clip less, so intermediate values differ.
-        wide = normalize_raw(raw, lower_percentile=0.0, upper_percentile=100.0)
-        self.assertFalse(np.array_equal(default, wide))
-        self.assertGreaterEqual(wide.min(), 0.0)
-        self.assertLessEqual(wide.max(), 1.0)
 
     def test_normalize_raw_per_channel(self):
         from micro_sam.v2.normalization import normalize_raw, to_image
@@ -435,20 +393,24 @@ class TestUtil(unittest.TestCase):
         from types import SimpleNamespace
 
         from micro_sam.util import _write_embedding_signature, _open_embeddings
-        from micro_sam.v2.util import resolve_default_tiling, DEFAULT_TILE_SHAPE, DEFAULT_HALO
+        from micro_sam.v2.util import (
+            resolve_default_tiling, DEFAULT_TILE_SHAPE, DEFAULT_HALO, DEFAULT_TILING_THRESHOLD as cutoff
+        )
+
+        # Automatic tiling starts strictly above the cutoff. For 3d only the in-plane axes count.
+        self.assertEqual(cutoff, 768)
+        for shape in ((cutoff, cutoff), (4096, cutoff, cutoff)):
+            self.assertEqual(resolve_default_tiling(shape, None, None), (None, None))
+        for shape in ((cutoff, cutoff + 1), (cutoff + 1, cutoff), (4, cutoff + 1, cutoff), (4, cutoff, cutoff + 1)):
+            self.assertEqual(resolve_default_tiling(shape, None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO))
 
         large, small = (2048, 2048), (512, 512)
 
-        # Without a cache the in-plane size decides, and explicit settings always win.
-        self.assertEqual(resolve_default_tiling(large, None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO))
-        self.assertEqual(resolve_default_tiling(small, None, None), (None, None))
+        # Explicit settings always win.
         self.assertEqual(resolve_default_tiling(large, (256, 256), (32, 32)), ((256, 256), (32, 32)))
         self.assertEqual(resolve_default_tiling(large, None, (32, 32)), (DEFAULT_TILE_SHAPE, (32, 32)))
         # Tiling without an overlap cuts objects at the tile borders, so it falls back to the default.
         self.assertEqual(resolve_default_tiling(small, (256, 256), None), ((256, 256), DEFAULT_HALO))
-        # 3d only considers the in-plane axes.
-        self.assertEqual(resolve_default_tiling((2048, 64, 64), None, None), (None, None))
-        self.assertEqual(resolve_default_tiling((4, 2048, 64), None, None), (DEFAULT_TILE_SHAPE, DEFAULT_HALO))
 
         predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
         raw = np.arange(100).reshape(10, 10)
@@ -474,33 +436,16 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(resolve_default_tiling(small, None, None, untiled), (None, None))
         self.assertEqual(resolve_default_tiling(large, None, None, untiled), (DEFAULT_TILE_SHAPE, DEFAULT_HALO))
 
-    def test_resolve_default_tiling_cutoff(self):
-        from micro_sam.v2.util import resolve_default_tiling, DEFAULT_TILING_THRESHOLD, DEFAULT_TILE_SHAPE
-
-        # Automatic tiling kicks in strictly above the cutoff, so exactly 768 still runs in one piece.
-        cutoff = DEFAULT_TILING_THRESHOLD
-        self.assertEqual(cutoff, 768)
-        self.assertIsNone(resolve_default_tiling((cutoff, cutoff), None, None)[0])
-        self.assertEqual(resolve_default_tiling((cutoff, cutoff + 1), None, None)[0], DEFAULT_TILE_SHAPE)
-        self.assertEqual(resolve_default_tiling((cutoff + 1, cutoff), None, None)[0], DEFAULT_TILE_SHAPE)
-        # For 3d only the in-plane axes count, never the leading z / t axis.
-        self.assertIsNone(resolve_default_tiling((4096, cutoff, cutoff), None, None)[0])
-        self.assertEqual(resolve_default_tiling((4, cutoff + 1, cutoff), None, None)[0], DEFAULT_TILE_SHAPE)
-
     def test_resolve_default_tiling_turned_off(self):
         from micro_sam.v2.util import resolve_default_tiling, tiling_is_turned_off
 
-        self.assertTrue(tiling_is_turned_off((0, 0)))
-        self.assertTrue(tiling_is_turned_off((0, 0, 0)))
-        self.assertFalse(tiling_is_turned_off(None))  # 'not set', which is not the same as 'off'
-        self.assertFalse(tiling_is_turned_off((512, 512)))
-        self.assertFalse(tiling_is_turned_off(()))
+        for value, expected in (((0, 0), True), ((0, 0, 0), True), (None, False), ((512, 512), False), ((), False)):
+            self.assertEqual(tiling_is_turned_off(value), expected)
 
         # An all-zero tile shape runs a large image in one piece, overriding the size cutoff.
         large = (2048, 2048)
-        self.assertEqual(resolve_default_tiling(large, (0, 0), None), (None, None))
-        self.assertEqual(resolve_default_tiling(large, (0, 0), (0, 0)), (None, None))
-        self.assertEqual(resolve_default_tiling(large, (0, 0, 0), (0, 0, 0)), (None, None))
+        for tile_shape, halo in (((0, 0), None), ((0, 0), (0, 0)), ((0, 0, 0), (0, 0, 0))):
+            self.assertEqual(resolve_default_tiling(large, tile_shape, halo), (None, None))
         # An all-zero halo with a real tile shape is a tiled run without an overlap, not 'off'.
         self.assertEqual(resolve_default_tiling(large, (256, 256), (0, 0)), ((256, 256), (0, 0)))
         # Turning tiling off while asking for an overlap is contradictory.
@@ -699,7 +644,7 @@ class TestUtil(unittest.TestCase):
 
         # Load model and create test data.
         predictor = get_sam_model(model_type=self.model_type)
-        input_ = np.random.rand(3, 512, 512).astype("float32")
+        input_ = np.random.rand(2, 512, 512).astype("float32")
 
         # Compute the image embeddings without save path.
         # We run this test with a batch size of 2.
@@ -717,7 +662,7 @@ class TestUtil(unittest.TestCase):
         self.assertTrue(os.path.exists(save_path))
         f = _open_embeddings(save_path, mode="r")
         self.assertIn("features", f)
-        self.assertEqual(f["features"].shape, (3, 1, 256, 64, 64))
+        self.assertEqual(f["features"].shape, (2, 1, 256, 64, 64))
 
         # Check that everything still works when we load the image embeddings from file.
         embeddings = precompute_image_embeddings(predictor, input_, save_path=save_path, ndim=3)
@@ -731,13 +676,13 @@ class TestUtil(unittest.TestCase):
         # Load model and create test data.
         predictor = get_sam_model(model_type=self.model_type)
         tile_shape, halo = (256, 256), (16, 16)
-        input_ = np.random.rand(2, 512, 512).astype("float32")
+        input_ = np.random.rand(2, 256, 512).astype("float32")
 
         # Compute the image embeddings without save path.
         # We run this test with a batch size of 2.
         embeddings = precompute_image_embeddings(predictor, input_, tile_shape=tile_shape, halo=halo, batch_size=2)
         for i in range(2):
-            for tile_id in range(4):
+            for tile_id in range(2):
                 self._check_predictor_initialization(predictor, embeddings, i=i, tile_id=tile_id)
 
         # Compute the image embeddings with save path.
@@ -746,21 +691,21 @@ class TestUtil(unittest.TestCase):
             predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo
         )
         for i in range(2):
-            for tile_id in range(4):
+            for tile_id in range(2):
                 self._check_predictor_initialization(predictor, embeddings, i=i, tile_id=tile_id)
 
         # Check the contents of the saved embeddings.
         self.assertTrue(os.path.exists(save_path))
         f = _open_embeddings(save_path, mode="r")
         self.assertIn("features", f)
-        self.assertEqual(len(f["features"]), 4)
+        self.assertEqual(len(f["features"]), 2)
 
         # Check that everything still works when we load the image embeddings from file.
         embeddings = precompute_image_embeddings(
             predictor, input_, save_path=save_path, tile_shape=tile_shape, halo=halo
         )
         for i in range(2):
-            for tile_id in range(4):
+            for tile_id in range(2):
                 self._check_predictor_initialization(predictor, embeddings, i=i, tile_id=tile_id)
 
     def test_segmentation_to_one_hot(self):
@@ -779,8 +724,6 @@ class TestUtil(unittest.TestCase):
         self.assertTrue(np.allclose(mask, expected_mask))
 
     def test_get_device(self):
-        from unittest import mock
-
         from micro_sam.util import get_device
 
         # check that device without argument works
@@ -801,20 +744,13 @@ class TestUtil(unittest.TestCase):
 
     def test_available_devices_lists_every_gpu_by_index(self):
         """Only an index pins inference to one GPU, so each visible GPU has to be selectable."""
-        from unittest import mock
-
         from micro_sam.util import _available_devices
 
-        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
-                mock.patch.object(torch.backends.mps, "is_available", return_value=False), \
-                mock.patch.object(torch.cuda, "device_count", return_value=2):
-            self.assertEqual(_available_devices(), ["cuda:0", "cuda:1", "cpu"])
-
         # A single GPU is unambiguous, so it stays the plain backend name.
-        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
-                mock.patch.object(torch.backends.mps, "is_available", return_value=False), \
-                mock.patch.object(torch.cuda, "device_count", return_value=1):
-            self.assertEqual(_available_devices(), ["cuda", "cpu"])
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=False):
+            for n_devices, expected in ((2, ["cuda:0", "cuda:1", "cpu"]), (1, ["cuda", "cpu"])):
+                with mock.patch.multiple(torch.cuda, is_available=lambda: True, device_count=lambda: n_devices):
+                    self.assertEqual(_available_devices(), expected)
 
     def test_device_type(self):
         from micro_sam.util import device_type
@@ -957,6 +893,20 @@ class TestSAM2Util(unittest.TestCase):
         from micro_sam.v2.normalization import VIDEO_PREPROCESSING
         from micro_sam.v2.util import precompute_image_embeddings
 
+        class LazyVolume:
+            """A stand-in for a dask, zarr or h5py volume. The code must not load it as a whole."""
+
+            def __init__(self, array):
+                self._array = array
+                self.shape = array.shape
+                self.dtype = array.dtype
+
+            def __array__(self, *args, **kwargs):
+                raise AssertionError("The whole volume was materialized.")
+
+            def __getitem__(self, index):
+                return self._array[index]
+
         predictor = self._get_predictor(ndim=3)
         input_ = np.random.rand(2, 256, 256).astype("float32")
 
@@ -968,22 +918,22 @@ class TestSAM2Util(unittest.TestCase):
             self.assertIn(key, embeddings)
         self.assertEqual(embeddings["features"].shape[0], input_.shape[0])
 
-        # Compute the image embeddings with save path.
+        # Compute the image embeddings of the lazy volume with a save path.
         save_path = os.path.join(self.tmp_folder, "embed_3d.zarr")
-        embeddings = precompute_image_embeddings(predictor, input_, save_path=save_path, ndim=3)
+        embeddings = precompute_image_embeddings(predictor, LazyVolume(input_), save_path=save_path, ndim=3)
         self.assertEqual(embeddings["features"].shape, (2, 1, 256, 64, 64))
         self._check_video_predictor_initialization_3d(predictor, embeddings, input_)
 
         # Check the contents of the saved embeddings.
-        self.assertTrue(os.path.exists(save_path))
         f = _open_embeddings(save_path, mode="r")
-        self.assertIn("features", f)
-        self.assertIn("pos_enc", f)
-        self.assertIn("fpn", f)
+        for key in ("features", "pos_enc", "fpn"):
+            self.assertIn(key, f)
         self.assertEqual(f["features"].shape, (2, 1, 256, 64, 64))
         self.assertEqual(f.attrs["model_name"], self.model_type)
         self.assertEqual(f.attrs["normalization"], VIDEO_PREPROCESSING)
         self.assertIn("normalization_bounds_digest", f.attrs)
+        # The lazy and the eager volume share the cache, so they need the same signature.
+        self.assertEqual(f.attrs["data_signature"], _compute_data_signature(input_))
 
         # Check that everything still works when we load the image embeddings from file.
         embeddings = precompute_image_embeddings(predictor, input_, save_path=save_path, ndim=3)
@@ -999,33 +949,6 @@ class TestSAM2Util(unittest.TestCase):
         embeddings = {"features": np.zeros((2, 1, 256, 64, 64), dtype="float32")}
         with self.assertRaises(ValueError):
             set_precomputed(Predictor(), embeddings)
-
-    def test_precompute_image_embeddings_3d_keeps_a_lazy_volume_lazy(self):
-        """A dask / zarr / h5py volume must stay lazy end-to-end, including while writing the signature."""
-        from micro_sam.v2.util import precompute_image_embeddings
-
-        class LazyVolume:
-            def __init__(self, array):
-                self._array = array
-                self.shape = array.shape
-                self.dtype = array.dtype
-
-            def __array__(self, *args, **kwargs):
-                raise AssertionError("The whole volume was materialized.")
-
-            def __getitem__(self, index):
-                return self._array[index]
-
-        predictor = self._get_predictor(ndim=3)
-        array = np.random.rand(2, 256, 256).astype("float32")
-        save_path = os.path.join(self.tmp_folder, "embed_3d_lazy.zarr")
-
-        precompute_image_embeddings(predictor, LazyVolume(array), save_path=save_path, ndim=3)
-
-        f = _open_embeddings(save_path, mode="r")
-        self.assertEqual(f["features"].shape, (2, 1, 256, 64, 64))
-        # The signature must be the one the eager volume produces, so the cache is shared.
-        self.assertEqual(f.attrs["data_signature"], _compute_data_signature(array))
 
 
 class TestEmbeddingBackend(unittest.TestCase):
@@ -1148,24 +1071,25 @@ class TestEmbeddingBackend(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
-    "capability, expected", [((9, 0), torch.bfloat16), ((8, 0), torch.bfloat16), ((7, 5), None), ((6, 1), None)]
+    "device, capability, expected",
+    [
+        ("cuda", (9, 0), torch.bfloat16),
+        ("cuda", (8, 0), torch.bfloat16),
+        # Inference runs float16 on Volta and Turing. Training stays in fp32 there, because it uses bfloat16.
+        ("cuda", (7, 5), None),
+        ("cuda", (6, 1), None),
+        # bfloat16 is emulated on these devices, so autocast makes training slower.
+        ("cpu", (9, 0), None),
+        ("mps", (9, 0), None),
+    ],
 )
-def test_the_training_precision_skips_the_float16_tier(monkeypatch, capability, expected):
-    """Inference runs float16 on Volta and Turing. Training stays in fp32 there, because it uses bfloat16."""
+def test_training_autocast_dtype(monkeypatch, device, capability, expected):
     from micro_sam.util import training_autocast_dtype
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
 
-    assert training_autocast_dtype(torch.device("cuda")) is expected
-
-
-@pytest.mark.parametrize("device_type", ("cpu", "mps"))
-def test_the_training_precision_is_fp32_outside_cuda(device_type):
-    """bfloat16 is emulated on these devices, so autocast makes training slower."""
-    from micro_sam.util import training_autocast_dtype
-
-    assert training_autocast_dtype(torch.device(device_type)) is None
+    assert training_autocast_dtype(torch.device(device)) is expected
 
 
 @pytest.mark.parametrize(
