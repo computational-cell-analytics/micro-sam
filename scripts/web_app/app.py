@@ -15,7 +15,7 @@ import gradio as gr
 import imageio.v3 as imageio
 
 import segmentation as seg
-from style import CSS, THEME
+from style import CSS, PREVIEW_FOLDER, THEME
 
 
 SEGMENTATION, TRACKING, CLASSIFICATION = "Segmentation", "Tracking", "Classification"
@@ -717,7 +717,9 @@ def main():
         preload()
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scribble.js")) as f:
         head = f"<script>{f.read()}</script>"
-    build_demo().queue(max_size=20).launch(theme=THEME, css=CSS, head=head)
+    build_demo().queue(max_size=20).launch(
+        theme=THEME, css=CSS, head=head, allowed_paths=[PREVIEW_FOLDER]
+    )
 
 
 if __name__ == "__main__":
