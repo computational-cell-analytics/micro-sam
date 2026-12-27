@@ -26,12 +26,12 @@ tags:
 
 Demo of the `micro-sam2` models from [Segment Anything for Microscopy](https://github.com/computational-cell-analytics/micro-sam).
 
-- **Segmentation** of volumes: interactive with clicks, boxes and scribbles, or automatic (AIS).
+- **Segmentation** of images and volumes: interactive with clicks, boxes and scribbles, or automatic (AIS).
 - **Tracking** of timeseries: interactive with the same prompts, or automatic (AIS and Trackastra).
 - **Classification** of the pixels or the objects in an image or a volume, from a few annotations. For the objects, upload the instance segmentation of your data.
 
 The demo uses up to 64 x 768 x 768 voxels with one channel. It crops larger data to the center.
-For larger data, segmentation of 2D images and finetuning, use the [napari plugin or the python library](https://computational-cell-analytics.github.io/micro-sam/).
+For larger data and finetuning, use the [napari plugin or the python library](https://computational-cell-analytics.github.io/micro-sam/).
 
 The sources of the example images and volumes, and of their labels, are listed in [micro-samples](https://huggingface.co/datasets/computational-cell-analytics/micro-samples).
 The segmentation of the example nuclei is a result of the `micro-sam2` model `hvit_t_cells`.

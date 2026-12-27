@@ -1,9 +1,10 @@
-"""The user interface of the micro-sam2 demo on Hugging Face Spaces."""
+"""The user interface of the micro-sam2 web app."""
 
 import os
 import json
 import shutil
 import tempfile
+import threading
 import functools
 
 # ZeroGPU needs this import before torch.
@@ -43,8 +44,8 @@ Segment, track and classify your microscopy data in the browser.<br>
 """
 
 HINTS = {
-    (SEGMENTATION, INTERACTIVE): "Mark an object with clicks, a box or scribbles. Then press *Segment Object in 3D* "
-    "and *Save Object*.",
+    (SEGMENTATION, INTERACTIVE): "Mark an object with clicks, a box or scribbles. "
+    "For a volume, press *Segment Object in 3D*. Then press *Save Object*.",
     (SEGMENTATION, AUTOMATIC): "Press *Segment All Objects*. Go to *Interactive* to correct the result.",
     (TRACKING, INTERACTIVE): "Mark an object in the first frame where it is visible, with clicks, a box or scribbles. "
     "Then press *Track Object* to follow it through all frames, and *Save Track*.<br>"
@@ -60,7 +61,8 @@ HINTS = {
 # The data that the user can upload for each tool.
 SIZE = f"{seg.MAX_SHAPE[1]} x {seg.MAX_SHAPE[2]} pixels"
 CAPTIONS = {
-    SEGMENTATION: f"A tif file with the axes (Z, Y, X) and one channel. Up to {seg.MAX_SHAPE[0]} slices of {SIZE}.",
+    SEGMENTATION: "A tif file with the axes (Y, X) or (Z, Y, X) and one channel. "
+    f"Up to {seg.MAX_SHAPE[0]} slices of {SIZE}.",
     TRACKING: f"A tif file with the axes (Time, Y, X) and one channel. Up to {seg.MAX_SHAPE[0]} frames of {SIZE}.",
     CLASSIFICATION: "A tif file with the axes (Y, X) or (Z, Y, X) and one channel. "
     f"Up to {seg.MAX_SHAPE[0]} slices of {SIZE}.",
@@ -111,12 +113,16 @@ def run_object_features(volume, model_type, embedding_path, segmentation):
 
 
 def needs_data(function):
-    """Tell the user what to do if the data is gone, for example after a restart of the demo."""
+    """Run the steps of a user one after the other, so that each step uses the result of the previous one.
+
+    This also tells the user what to do if the data is gone, for example after a restart of the demo.
+    """
     @functools.wraps(function)
     def wrapper(state, *args):
         if state is None:
             raise gr.Error("The demo was restarted, so your data is gone. Reload the page to start again.")
-        return function(state, *args)
+        with state["lock"]:
+            return function(state, *args)
     return wrapper
 
 
@@ -177,7 +183,7 @@ def set_volume(state, volume, view, example=None, full_shape=None):
         "view": view, "example": example, "volume": volume, "full_shape": full_shape or volume.shape,
         "display": seg.to_display(volume),
         "folder": tempfile.mkdtemp(prefix="micro_sam_demo_"), "annotations": np.zeros(volume.shape, dtype="uint8"),
-        "strokes": [], "pixel_prediction": None, "grid_shapes": {},
+        "strokes": [], "pixel_prediction": None, "grid_shapes": {}, "lock": threading.Lock(),
     }
     set_segmentation(state, np.zeros(volume.shape, dtype="uint32"))
     add_example_segmentation(state)
@@ -196,17 +202,15 @@ def on_tool(tool):
 
 def get_examples(tool):
     """Get the names of the examples for the tool, as pairs of the label and the value."""
-    if tool == CLASSIFICATION:
-        return [(f"2D: {name}", name) for name in seg.IMAGES] + [(f"3D: {name}", name) for name in seg.VOLUMES]
-    return [(name, name) for name in (seg.TIMESERIES if tool == TRACKING else seg.VOLUMES)]
+    if tool == TRACKING:
+        return [(name, name) for name in seg.TIMESERIES]
+    return [(f"2D: {name}", name) for name in seg.IMAGES] + [(f"3D: {name}", name) for name in seg.VOLUMES]
 
 
 def on_subtool(state, tool, subtool, z):
     """Open the workspace. It keeps the data if the tool supports it. Otherwise it loads the first example."""
     examples = get_examples(tool)
-    is_new = state is None or (state["view"][0] == TRACKING) != (tool == TRACKING)
-    # The segmentation tool is only for volumes.
-    if is_new or (tool == SEGMENTATION and len(state["volume"]) == 1):
+    if state is None or (state["view"][0] == TRACKING) != (tool == TRACKING):
         name = examples[0][1]
         return *on_example(state, name, tool, subtool), gr.Radio(choices=examples, value=name)
     state["view"] = (tool, subtool)
@@ -235,7 +239,7 @@ def get_delete_layout(is_deleting, tool, subtool, mode, class_name):
 
 def get_layout(tool, subtool, mode, class_name):
     is_tracking, is_pixels, is_objects = tool == TRACKING, subtool == PIXELS, subtool == OBJECTS
-    data_name = {SEGMENTATION: "Volume", TRACKING: "Timeseries", CLASSIFICATION: "Image or Volume"}[tool]
+    data_name = "Timeseries" if is_tracking else "Image or Volume"
     return (
         gr.Column(visible=True),
         HINTS[(tool, subtool)],
@@ -272,7 +276,7 @@ def on_example(state, name, tool, subtool):
 
 def on_upload(state, path, tool, subtool):
     try:
-        volume, full_shape = seg.load_volume(path, allow_image=tool == CLASSIFICATION)
+        volume, full_shape = seg.load_volume(path, allow_image=tool != TRACKING)
     except Exception as e:
         raise gr.Error(f"Could not load the data: {e}")
     if volume.shape != full_shape:
@@ -367,7 +371,7 @@ def add_prompts(state, model, z, new_prompts=(), box=None):
         state["object_mask"] = np.zeros(state["volume"].shape, dtype=bool)
         if state["view"][0] == TRACKING:
             gr.Info("This is a preview of one frame. Press 'Track Object' to follow the object through all frames.")
-        else:
+        elif len(state["volume"]) > 1:
             gr.Info("This is a preview of one slice. Press 'Segment Object in 3D' to segment the full object.")
     state["object_mask"][z] = mask
 
@@ -404,11 +408,13 @@ def propagate_object(state, model):
     """Follow the current object through all slices or frames, starting from its prompts."""
     if not state["boxes"] and not any(prompt[-1] == 1 for prompt in state["prompts"]):
         raise gr.Error("Mark an object first, with a click, a box or a scribble.")
-    model_type = seg.MODELS[model]
-    state["object_mask"] = run_object(
-        state["volume"], model_type, get_embedding_path(state, model_type), state["prompts"], state["boxes"],
-        state["view"][0] == TRACKING
-    )
+    # The mask of an image is already complete.
+    if len(state["volume"]) > 1:
+        model_type = seg.MODELS[model]
+        state["object_mask"] = run_object(
+            state["volume"], model_type, get_embedding_path(state, model_type), state["prompts"], state["boxes"],
+            state["view"][0] == TRACKING
+        )
     state["is_propagated"] = True
 
 
@@ -488,13 +494,14 @@ def delete_object(state, object_id):
 
 
 def get_status(state):
-    """Tell the user which daughter to track next."""
+    """Tell the user which daughter to track next, and show the button for the full object if there are more slices."""
+    propagate = gr.Button(visible=state is None or len(state["volume"]) > 1)
     if state is None or not state["daughters"]:
-        return gr.Markdown(visible=False), gr.Button(visible=False)
+        return gr.Markdown(visible=False), gr.Button(visible=False), propagate
     mother, frame = state["daughters"][-1]
     number = len(state["lineage"][mother]) + 1
     text = f"Track {mother} divides after frame {frame}. Now mark **daughter {number}** and press *Save Track*."
-    return gr.Markdown(text, visible=True), gr.Button(visible=True)
+    return gr.Markdown(text, visible=True), gr.Button(visible=True), propagate
 
 
 def get_lineages(lineage):
@@ -685,7 +692,7 @@ def build_demo():
         divided = divide.click(on_divide, [state, model, z], [*result_outputs, z])
         skipped = skip.click(on_skip, [state, z], [*result_outputs, z], show_progress="hidden")
         for event in (opened, selected, uploaded, clicked, segmented, saved, divided, skipped):
-            event.success(get_status, state, [status, skip], show_progress="hidden")
+            event.success(get_status, state, [status, skip, propagate], show_progress="hidden")
         clear.click(clear_object, [state, z], result_outputs)
         train.click(on_train, [state, model, z], result_outputs)
         reset.click(clear_annotations, [state, z], result_outputs)

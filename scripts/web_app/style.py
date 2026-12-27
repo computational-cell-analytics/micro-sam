@@ -83,7 +83,7 @@ footer {display: none !important;}
 }
 #tools label:hover {transform: translateY(-2px); border-color: #8f81c2;}
 #tools label::after {font-size: 0.92rem; font-weight: 500; opacity: 0.75;}
-#tools label:nth-of-type(1)::after {content: "Find Cells, Nuclei and Mitochondria in 3D";}
+#tools label:nth-of-type(1)::after {content: "Find Cells, Nuclei and Mitochondria in 2D and 3D";}
 #tools label:nth-of-type(2)::after {content: "Follow Cells and Their Divisions Over Time";}
 #tools label:nth-of-type(3)::after {content: "Sort Pixels or Objects Into Classes";}
 

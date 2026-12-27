@@ -29,7 +29,9 @@ from micro_sam.pixel_classification import (
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS, get_sam2_model, precompute_image_embeddings
 from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D
-from micro_sam.v2.automatic_segmentation import automatic_tracking, segment_from_prediction
+from micro_sam.v2.automatic_segmentation import (
+    automatic_instance_segmentation, automatic_tracking, segment_from_prediction
+)
 from micro_sam.v2.instance_segmentation import get_decoder, get_instance_segmentation_generator
 
 
@@ -187,8 +189,12 @@ def load_segmentation(path, full_shape):
 
 
 def segment_automatic(volume, model_type, embedding_path):
-    """Segment all objects in the volume with AIS. This also writes the embeddings for the prompts."""
+    """Segment all objects with AIS. For a volume, this also writes the embeddings for the prompts."""
     predictor, decoder, segmenter = load_model(model_type)
+    if len(volume) == 1:
+        return automatic_instance_segmentation(
+            predictor, segmenter, volume[0], ndim=2, device=get_device(), verbose=False
+        )[None]
     prediction = np.zeros((DECODER_OUTPUT_CHANNELS, *volume.shape), dtype="float32")
     with FileLock(f"{embedding_path}.lock"):
         precompute_image_embeddings(

@@ -11,7 +11,7 @@ import imageio.v3 as imageio
 from scipy.ndimage import distance_transform_edt
 
 from segmentation import (
-    EXAMPLES, IMAGES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features,
+    EXAMPLES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features,
     load_example, load_example_segmentation, load_model, render_object_classes, render_pixel_classes, render_slice,
     segment_automatic, segment_object, segment_slice, to_display, track_automatic
 )
@@ -46,7 +46,7 @@ def get_box(mask):
 def run_segmentation(volume, model_type, display, folder):
     """Compare the prompts for one object with AIS. Returns the images and the slice to show."""
     args = (volume, model_type, os.path.join(folder, "embeddings.zarr"))
-    segmentation = timed("Automatic segmentation, with the embeddings", segment_automatic, *args)
+    segmentation = timed("Automatic segmentation", segment_automatic, *args)
     print(f"Found {len(np.unique(segmentation)) - 1} objects")
     reference, click = get_click(segmentation)
     z = click[0]
@@ -55,7 +55,9 @@ def run_segmentation(volume, model_type, display, folder):
     images = [render_slice(display, z, segmentation)]
     for name, prompts in {"click": ([click], {}), "box": ([], boxes), "click and box": ([click], boxes)}.items():
         slice_mask = timed(f"Slice with a {name}", segment_slice, *args, z, *prompts)
-        object_mask = timed(f"Volume with a {name}", segment_object, *args, *prompts)
+        # The mask of an image is already complete.
+        is_image = len(volume) == 1
+        object_mask = slice_mask[None] if is_image else timed(f"Volume with a {name}", segment_object, *args, *prompts)
         slice_iou, volume_iou = compute_iou(slice_mask, reference[z]), compute_iou(object_mask, reference)
         print(f"IoU with AIS: slice {slice_iou:.2f}, volume {volume_iou:.2f}")
         images.append(render_slice(display, z, np.zeros_like(segmentation), object_mask, prompts[0], prompts[1].get(z)))
@@ -110,10 +112,7 @@ def run_example(name, model_type, output_folder):
             segmentation = load_example_segmentation(name)
             print(f"The segmentation of the example has {len(np.unique(segmentation)) - 1} objects")
             assert segmentation.shape == data.shape
-            if name in IMAGES:
-                images, z = [], 0  # The demo only classifies images, it does not segment them.
-            else:
-                images, _, z = run_segmentation(data, model_type, display, folder)
+            images, _, z = run_segmentation(data, model_type, display, folder)
             images += run_classification(data, model_type, display, folder, segmentation, z)
 
     os.makedirs(output_folder, exist_ok=True)
