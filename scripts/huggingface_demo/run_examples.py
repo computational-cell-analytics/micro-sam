@@ -1,4 +1,4 @@
-"""Run the model code of the demo on the example volumes, without the user interface."""
+"""Run the model code of the demo on the examples, without the user interface."""
 
 import os
 import time
@@ -11,9 +11,9 @@ import imageio.v3 as imageio
 from scipy.ndimage import distance_transform_edt
 
 from segmentation import (
-    EXAMPLES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features, load_example,
-    load_model, render_object_classes, render_pixel_classes, render_slice, segment_automatic, segment_object,
-    segment_slice, to_display, track_automatic
+    EXAMPLES, IMAGES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features,
+    load_example, load_example_segmentation, load_model, render_object_classes, render_pixel_classes, render_slice,
+    segment_automatic, segment_object, segment_slice, to_display, track_automatic
 )
 
 
@@ -70,7 +70,7 @@ def run_classification(volume, model_type, display, folder, segmentation, z):
     feature_path = os.path.join(folder, "features.npy")
     grid_shape = timed("Pixel features", get_pixel_features, *args, feature_path)
     pixels = timed("Pixel classification", classify_pixels, feature_path, grid_shape, annotations)
-    print(f"IoU of the pixel classification with AIS: {compute_iou(pixels == 1, foreground):.2f}")
+    print(f"IoU of the pixel classification with the example segmentation: {compute_iou(pixels == 1, foreground):.2f}")
 
     ids, sizes = np.unique(segmentation[foreground], return_counts=True)
     order = ids[np.argsort(sizes)]
@@ -107,11 +107,17 @@ def run_example(name, model_type, output_folder):
         if name in TIMESERIES:
             images = run_tracking(data, model_type, display, folder)
         else:
-            images, segmentation, z = run_segmentation(data, model_type, display, folder)
+            segmentation = load_example_segmentation(name)
+            print(f"The segmentation of the example has {len(np.unique(segmentation)) - 1} objects")
+            assert segmentation.shape == data.shape
+            if name in IMAGES:
+                images, z = [], 0  # The demo only classifies images, it does not segment them.
+            else:
+                images, _, z = run_segmentation(data, model_type, display, folder)
             images += run_classification(data, model_type, display, folder, segmentation, z)
 
     os.makedirs(output_folder, exist_ok=True)
-    fname = name.split(" ")[0].lower()
+    fname = name.lower().replace(" ", "_").replace("(", "").replace(")", "")
     imageio.imwrite(os.path.join(output_folder, f"{fname}.png"), np.concatenate(images, axis=1))
 
 

@@ -4,20 +4,23 @@ import os
 from unittest import mock
 from functools import lru_cache
 
+import pooch
 import numpy as np
 import imageio.v3 as imageio
 
 from filelock import FileLock
+from PIL import Image, ImageDraw
 from skimage.draw import disk, rectangle_perimeter
 from skimage.measure import label
 from skimage.morphology import skeletonize
-from skimage.segmentation import find_boundaries
+from skimage.segmentation import find_boundaries, relabel_sequential
 from sklearn.ensemble import RandomForestClassifier
 
 from micro_sam.util import get_cache_directory, get_device, get_model_cache_directory, load_image_data
 from micro_sam.object_classification import compute_object_features, project_prediction_to_segmentation
 from micro_sam.sample_data import (
-    fetch_3d_example_data, fetch_nucleus_3d_example_data, fetch_tracking_example_data
+    MICRO_SAMPLES_URL, fetch_3d_example_data, fetch_hela_2d_example_data, fetch_livecell_example_data,
+    fetch_nucleus_3d_example_data, fetch_tracking_example_data
 )
 from micro_sam.pixel_classification import (
     accumulate_pixel_labels, compute_pixel_features, predict_pixel_classifier, train_pixel_classifier
@@ -38,12 +41,31 @@ MODELS = {
 }
 
 # The function that downloads the data, the part of it that the demo shows and the model for it.
+IMAGES = {
+    "Cells (Phase Contrast)": (fetch_livecell_example_data, np.s_[:], "hvit_l_cells"),
+    "HeLa Cells": (fetch_hela_2d_example_data, np.s_[:], "hvit_l_cells"),
+}
 VOLUMES = {
     "Nuclei (Fluorescence)": (fetch_nucleus_3d_example_data, np.s_[:, 400:912, 400:912], "hvit_l_cells"),
     "Mitochondria (EM)": (fetch_3d_example_data, np.s_[:32, :512, :512], "hvit_s_em_mito"),
 }
 TIMESERIES = {"HeLa Cells (DIC)": (fetch_tracking_example_data, np.s_[:20], "hvit_l_cells")}
-EXAMPLES = {**VOLUMES, **TIMESERIES}
+EXAMPLES = {**IMAGES, **VOLUMES, **TIMESERIES}
+
+# The labels of the examples from the sample data, with their checksums.
+LABELS = {
+    "Cells (Phase Contrast)": (
+        "light_microscopy/livecell-2d-labels.tif", "52ae1e2c908925663d4dbe063fb134e8161f0bce0091163c0da0cff0c62346a0"
+    ),
+    "HeLa Cells": (
+        "light_microscopy/hela-2d-labels.tif", "51b97367eea3a416f108ca149d3fd7abe896f10d9320bb08e2d696286dcdb771"
+    ),
+    "Mitochondria (EM)": (
+        "electron_microscopy/lucchi-test-labels.tif", "739d41899dc529bf78771ff6a25dd9519887966202743603bba1f654b80abe84"
+    ),
+}
+# There are no 3D labels for the nuclei. This is the result of 'segment_automatic' with the model 'hvit_t_cells'.
+NUCLEI_SEGMENTATION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nuclei_segmentation.tif")
 
 # Volumes are not tiled up to this in-plane size, see 'micro_sam.v2.util.DEFAULT_TILING_THRESHOLD'.
 MAX_SHAPE = (64, 768, 768)
@@ -57,10 +79,14 @@ SCRIBBLE_SPACING, MAX_SCRIBBLE_POINTS = 32, 64
 # The size of the feature grid for the pixel classification. The default of 256 needs 4x more memory.
 FEATURE_GRID_SIZE = 128
 
-# The colors of the classes 1, 2 and 3. They are easy to distinguish for people with color blindness.
-CLASS_COLORS = [(230, 159, 0), (86, 180, 233), (204, 121, 167)]
+# The colors of the classes. They are easy to distinguish for people with color blindness.
+CLASS_COLORS = [
+    (230, 159, 0), (86, 180, 233), (204, 121, 167), (0, 158, 115), (240, 228, 66), (213, 94, 0), (0, 114, 178)
+]
 
 OBJECT_COLOR = np.array([255, 220, 0], dtype="float32")
+# The color of the objects without a class.
+UNCLASSIFIED_COLOR = np.array([190, 170, 255])
 PROMPT_COLORS = {1: (0, 220, 0), 0: (230, 0, 0)}
 
 
@@ -89,30 +115,75 @@ def download_tracking_model():
 
 
 def load_example(name):
-    """Load an example volume or timeseries and the model type for it."""
+    """Load an example and the model type for it. An image has the shape (1, Y, X)."""
     fetch, crop, model_type = EXAMPLES[name]
     path = fetch(os.path.join(get_cache_directory(), "sample_data"))
     data = load_image_data(path, "*.tif") if os.path.isdir(path) else imageio.imread(path)
-    return data[crop], model_type
+    return (data[None] if data.ndim == 2 else data[crop]), model_type
 
 
-def load_volume(path):
+def load_example_segmentation(name):
+    """Load the instance segmentation of an example image or volume."""
+    if name not in LABELS:
+        return imageio.imread(NUCLEI_SEGMENTATION).astype("uint32")
+    fname, checksum = LABELS[name]
+    path = pooch.retrieve(
+        f"{MICRO_SAMPLES_URL}/{fname}", known_hash=checksum, fname=os.path.basename(fname),
+        path=os.path.join(get_cache_directory(), "sample_data")
+    )
+    labels = imageio.imread(path)
+    labels = labels[None] if labels.ndim == 2 else labels[EXAMPLES[name][1]]
+    # The labels of the mitochondria are binary.
+    return (label(labels) if labels.max() == 1 else labels).astype("uint32")
+
+
+def get_crop(shape):
+    """Get the central part of the data that fits into the maximal shape."""
+    starts = [max(0, (size - limit) // 2) for size, limit in zip(shape, MAX_SHAPE)]
+    return tuple(slice(start, start + limit) for start, limit in zip(starts, MAX_SHAPE))
+
+
+def load_volume(path, allow_image=False):
     """Load an uploaded volume or timeseries and crop it to the maximal shape.
 
     Args:
         path: The path to a tif file with a single channel.
+        allow_image: Whether the file can also be an image (Y, X).
 
     Returns:
-        The data with shape (Z, Y, X) or (T, Y, X).
+        The data with shape (Z, Y, X) or (T, Y, X). An image has the shape (1, Y, X).
         The shape of the full data.
     """
     volume = np.squeeze(imageio.imread(path))
-    if volume.ndim != 3 or volume.shape[-1] in (3, 4):
-        raise ValueError(f"The demo needs 3D data with a single channel, got the shape {volume.shape}.")
-    full_shape = volume.shape
-    starts = [max(0, (size - limit) // 2) for size, limit in zip(full_shape, MAX_SHAPE)]
-    crop = tuple(slice(start, start + limit) for start, limit in zip(starts, MAX_SHAPE))
-    return volume[crop], full_shape
+    has_channels = volume.ndim > 2 and volume.shape[-1] in (3, 4)
+    if has_channels or volume.ndim not in ((2, 3) if allow_image else (3,)):
+        n_axes = "2 or 3" if allow_image else "3"
+        raise ValueError(f"It needs {n_axes} axes and a single channel, but it has the shape {volume.shape}.")
+    volume = volume[None] if volume.ndim == 2 else volume
+    return volume[get_crop(volume.shape)], volume.shape
+
+
+def load_segmentation(path, full_shape):
+    """Load the instance segmentation of an uploaded image or volume and crop it in the same way.
+
+    Args:
+        path: The path to a tif file with one id per object. The background is 0.
+        full_shape: The shape of the full data, see `load_volume`.
+
+    Returns:
+        The segmentation with the consecutive object ids 1, 2, ...
+    """
+    labels = np.squeeze(imageio.imread(path))
+    labels = labels[None] if labels.ndim == 2 else labels
+    if labels.shape != tuple(full_shape):
+        raise ValueError(f"It has the shape {labels.shape}, but your data has the shape {tuple(full_shape)}.")
+    labels = labels[get_crop(full_shape)]
+    if not np.array_equal(labels, labels.astype("int64")):
+        raise ValueError("The object ids must be integers.")
+    labels = labels.astype("int64")
+    if len(np.unique(labels[labels != 0])) < 2:
+        raise ValueError("It needs at least two objects. Each object must have its own id.")
+    return relabel_sequential(labels)[0].astype("uint32")
 
 
 def segment_automatic(volume, model_type, embedding_path):
@@ -248,39 +319,31 @@ def sample_points(mask):
     return np.array(points).reshape(-1, 2)
 
 
-def scribbles_to_prompts(layers, z, shape):
-    """Convert the layers of the drawing canvas to point prompts.
-
-    Args:
-        layers: The RGBA images with the scribbles. Green is positive and red is negative.
-        z: The slice of the scribbles.
-        shape: The shape of the slice.
-
-    Returns:
-        The point prompts, see `segment_slice`.
-    """
-    prompts = []
-    for layer in layers:
-        layer = np.asarray(layer).astype("int32")
-        scale = np.array(shape) / layer.shape[:2]
-        is_drawn, is_positive = layer[..., 3] > 127, layer[..., 1] > layer[..., 0]
-        for prompt_label, mask in ((1, is_drawn & is_positive), (0, is_drawn & ~is_positive)):
-            prompts.extend((z, int(y), int(x), prompt_label) for y, x in sample_points(mask) * scale)
-    return prompts
+def draw_stroke(points, shape, width):
+    """Draw a stroke with the points (x, y). Returns the boolean mask."""
+    mask = Image.new("L", shape[::-1])
+    draw = ImageDraw.Draw(mask)
+    draw.line([tuple(point) for point in points], fill=1, width=width, joint="curve")
+    radius = width / 2
+    for x, y in (points[0], points[-1]):
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=1)
+    return np.asarray(mask) > 0
 
 
-def scribbles_to_classes(layers, shape):
-    """Convert the layers of the drawing canvas to a label image with the class of each annotated pixel."""
-    annotations = np.zeros(shape, dtype="uint8")
-    for layer in layers:
-        layer = np.asarray(layer).astype("int32")
-        distances = [np.abs(layer[..., :3] - np.array(color)).sum(axis=-1) for color in CLASS_COLORS]
-        classes = np.where(layer[..., 3] > 127, np.argmin(distances, axis=0) + 1, 0).astype("uint8")
-        # The canvas can have another size than the slice.
-        ys, xs = np.nonzero(classes)
-        rows, columns = ys * shape[0] // classes.shape[0], xs * shape[1] // classes.shape[1]
-        annotations[rows, columns] = classes[ys, xs]
-    return annotations
+def stroke_to_prompts(points, z, shape, prompt_label):
+    """Convert a stroke with the points (x, y) to point prompts, see `segment_slice`."""
+    return [(z, int(y), int(x), prompt_label) for y, x in sample_points(draw_stroke(points, shape, width=3))]
+
+
+def get_stroke_objects(labels, points):
+    """Get the ids of the objects under the center line of a stroke."""
+    object_ids = np.unique(labels[draw_stroke(points, labels.shape, width=1)])
+    return [int(object_id) for object_id in object_ids if object_id > 0]
+
+
+def annotate_stroke(annotations, points, class_id):
+    """Write the class of a stroke to the annotations of a slice."""
+    annotations[draw_stroke(points, annotations.shape, width=max(3, max(annotations.shape) // 100))] = class_id
 
 
 def to_display(volume):
@@ -356,14 +419,16 @@ def render_pixel_classes(display, z, prediction, annotations):
 
 
 def render_object_classes(display, z, segmentation, prediction, object_classes):
-    """Draw the outlines of the objects, their predicted classes and the annotated objects on a slice.
+    """Draw the objects, their predicted classes and the annotated objects on a slice.
 
     The annotated objects have a stronger color and a white outline. Returns the RGB image in uint8.
     """
     image, labels = to_rgb(display, z), segmentation[z]
     boundaries = find_boundaries(labels, mode="inner")
-    image[boundaries] = 160
-    if prediction is not None:
+    if prediction is None:
+        image[labels > 0] = 0.8 * image[labels > 0] + 0.2 * UNCLASSIFIED_COLOR
+        image[boundaries] = UNCLASSIFIED_COLOR
+    else:
         draw_labels(image, prediction[z], get_class_colors(prediction[z]), alpha=0.35)
     for object_id, class_id in object_classes.items():
         mask = labels == object_id

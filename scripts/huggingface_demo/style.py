@@ -92,26 +92,32 @@ footer {display: none !important;}
 
 #hint {text-align: center; color: var(--body-text-color-subdued); margin: 2px 0 10px;}
 #hint em {font-style: normal; font-weight: 700; color: var(--body-text-color);}
+#status {padding: 10px 14px; border-radius: 12px; border: 1px solid #4b9e80;}
+#status p {font-size: 0.88rem; margin: 0;}
 #caption {margin-top: -10px;}
 #caption p {font-size: 0.82rem; color: var(--body-text-color-subdued); margin: 0;}
 
 #examples label {border-radius: 999px; padding: 7px 14px; font-size: 0.88rem;}
 #prompts .wrap {display: grid; grid-template-columns: 1fr 1fr; gap: 8px;}
+#prompts label:last-of-type {grid-column: span 2;}
 #classes .wrap {display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;}
 #prompts label, #classes label {padding: 9px 12px; gap: 8px; font-size: 0.88rem;}
 #prompts label::before, #classes label::before {
     content: ""; width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 2px rgb(255 255 255 / 0.85);
 }
 
+/* The error message is in the corner of the page. The label of Gradio blocks the image and the slider. */
+[data-testid="status-tracker"]:has(.error) {display: none !important;}
+
+/* Gradio shows hidden elements again after an update of their column, so CSS hides them. */
+.internal {display: none !important;}
+
 #sidebar {gap: 18px;}
 #sidebar button {border-radius: 12px; font-weight: 700;}
 
-#image, #canvas {border-radius: 18px; overflow: hidden; background: #0d0c12;}
-/* The buttons for the prompts and classes set the color of the brush. */
-#canvas button[aria-label="Color"] {display: none;}
-#canvas {border: 1px solid var(--border-color-primary) !important;}
-#image img {width: 100%; height: 100%; object-fit: contain; cursor: crosshair;}
+#image {border-radius: 18px; overflow: hidden; background: #0d0c12;}
+#image img {width: 100%; height: 100%; object-fit: contain; cursor: crosshair; touch-action: none;}
 """
 
-CSS += get_dots("#prompts", [*[PROMPT_COLORS[1], PROMPT_COLORS[0]] * 2, PROMPT_COLORS[1], (150, 145, 165)]) + "\n"
+CSS += get_dots("#prompts", [*[PROMPT_COLORS[1], PROMPT_COLORS[0]] * 2, PROMPT_COLORS[1]]) + "\n"
 CSS += get_dots("#classes", CLASS_COLORS)

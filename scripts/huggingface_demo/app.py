@@ -23,13 +23,12 @@ TOOLS = {
     SEGMENTATION: [INTERACTIVE, AUTOMATIC], TRACKING: [INTERACTIVE, AUTOMATIC], CLASSIFICATION: [PIXELS, OBJECTS]
 }
 
-INCLUDE, EXCLUDE, BOX = "Click: Include", "Click: Exclude", "Box: Two Corners"
-SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, DELETE = "Scribble: Include", "Scribble: Exclude", "Delete Object"
+INCLUDE, EXCLUDE, BOX = "Click: Include", "Click: Exclude", "Box"
+SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE = "Scribble: Include", "Scribble: Exclude"
 CLASSES = {f"Class {i}": i for i in range(1, len(seg.CLASS_COLORS) + 1)}
 
-# The color of the brush for each choice.
-PROMPT_BRUSHES = {SCRIBBLE_INCLUDE: seg.PROMPT_COLORS[1], SCRIBBLE_EXCLUDE: seg.PROMPT_COLORS[0]}
-CLASS_BRUSHES = {name: seg.CLASS_COLORS[class_id - 1] for name, class_id in CLASSES.items()}
+# The labels of the prompts for the scribbles.
+SCRIBBLE_LABELS = {SCRIBBLE_INCLUDE: 1, SCRIBBLE_EXCLUDE: 0}
 
 LOGO_URL = "https://raw.githubusercontent.com/computational-cell-analytics/micro-sam/main/doc/logo/v2/logo_and_text.png"
 
@@ -48,12 +47,23 @@ HINTS = {
     "and *Save Object*.",
     (SEGMENTATION, AUTOMATIC): "Press *Segment All Objects*. Go to *Interactive* to correct the result.",
     (TRACKING, INTERACTIVE): "Mark an object in the first frame where it is visible, with clicks, a box or scribbles. "
-    "Then press *Track Object* and *Save Object*.",
+    "Then press *Track Object* to follow it through all frames, and *Save Track*.<br>"
+    "If the object divides, go to the last frame before the division and press *Mark Division*.",
     (TRACKING, AUTOMATIC): "Press *Track All Objects*. Each track has its own color, also the daughters of a division.",
     (CLASSIFICATION, PIXELS): "Draw scribbles for at least two classes, in one or more slices. "
     "Then press *Train and Classify*.",
-    (CLASSIFICATION, OBJECTS): "Press *Segment All Objects*. Then choose a class and click on objects, for at least "
-    "two classes, and press *Train and Classify*. Click on an object again to remove its class.",
+    (CLASSIFICATION, OBJECTS): "Click on objects or draw over them, for at least two classes. Then press "
+    "*Train and Classify*. Click on an object again to remove its class.<br>"
+    "The examples are already segmented. For your own data, also upload its instance segmentation with the same shape.",
+}
+
+# The data that the user can upload for each tool.
+SIZE = f"{seg.MAX_SHAPE[1]} x {seg.MAX_SHAPE[2]} pixels"
+CAPTIONS = {
+    SEGMENTATION: f"A tif file with the axes (Z, Y, X) and one channel. Up to {seg.MAX_SHAPE[0]} slices of {SIZE}.",
+    TRACKING: f"A tif file with the axes (Time, Y, X) and one channel. Up to {seg.MAX_SHAPE[0]} frames of {SIZE}.",
+    CLASSIFICATION: "A tif file with the axes (Y, X) or (Z, Y, X) and one channel. "
+    f"Up to {seg.MAX_SHAPE[0]} slices of {SIZE}.",
 }
 
 
@@ -135,31 +145,48 @@ def render(state, z):
     return seg.render_slice(state["display"], z, state["segmentation"], state["object_mask"], state["prompts"], box)
 
 
-def set_segmentation(state, segmentation, lineages=None):
-    """Set a new segmentation. The classes of the previous objects are not valid for it."""
+def set_segmentation(state, segmentation, lineage=None):
+    """Set a new segmentation. The classes of the previous objects are not valid for it.
+
+    The lineage maps each track to its daughters. Without a lineage, no object has daughters.
+    """
+    if lineage is None:
+        lineage = {int(object_id): [] for object_id in np.unique(segmentation) if object_id > 0}
+        # The mother and the first frame before each daughter that the user has to track next.
+        state["daughters"] = []
     state.update(
-        segmentation=segmentation, lineages=lineages, object_classes={}, object_features={}, object_prediction=None
+        segmentation=segmentation, lineage=lineage, object_classes={}, object_features={}, object_prediction=None
     )
 
 
 def clear_object(state, z):
     if state is not None:
-        state.update(object_mask=None, prompts=[], boxes={}, corner=None)
+        state.update(object_mask=None, prompts=[], boxes={}, corner=None, is_propagated=False)
     return state, render(state, z)
 
 
-def set_volume(state, volume, view):
+def add_example_segmentation(state):
+    """Add the segmentation of the example, so that the user can directly classify the objects."""
+    if state["view"][1] == OBJECTS and state["example"] is not None and not state["segmentation"].any():
+        set_segmentation(state, seg.load_example_segmentation(state["example"]))
+
+
+def set_volume(state, volume, view, example=None, full_shape=None):
     delete_state(state)
     state = {
-        "view": view, "volume": volume, "display": seg.to_display(volume), "canvas_z": len(volume) // 2,
+        "view": view, "example": example, "volume": volume, "full_shape": full_shape or volume.shape,
+        "display": seg.to_display(volume),
         "folder": tempfile.mkdtemp(prefix="micro_sam_demo_"), "annotations": np.zeros(volume.shape, dtype="uint8"),
-        "pixel_prediction": None, "grid_shapes": {},
+        "strokes": [], "pixel_prediction": None, "grid_shapes": {},
     }
     set_segmentation(state, np.zeros(volume.shape, dtype="uint32"))
+    add_example_segmentation(state)
     # An object is tracked forward in time, so the timeseries starts at the first frame.
     z = 0 if view[0] == TRACKING else len(volume) // 2
     _, image = clear_object(state, z)
-    return state, gr.Slider(maximum=len(volume) - 1, value=z), image, gr.File(value=None, visible=False)
+    # An image has only one slice, so it needs no slider.
+    slider = gr.Slider(maximum=max(1, len(volume) - 1), value=z, visible=len(volume) > 1)
+    return state, slider, image, gr.File(value=None, visible=False)
 
 
 def on_tool(tool):
@@ -167,82 +194,111 @@ def on_tool(tool):
     return gr.Radio(choices=TOOLS[tool], value=None, visible=True), gr.Column(visible=False)
 
 
-def on_subtool(state, tool, subtool, z, canvas):
-    """Open the workspace. It keeps the data, unless the user changes between volumes and timeseries."""
-    add_annotations(state, canvas)
-    view, examples = (tool, subtool), seg.TIMESERIES if tool == TRACKING else seg.VOLUMES
-    if state is None or (state["view"][0] == TRACKING) != (tool == TRACKING):
-        name = list(examples)[0]
-        data = on_example(state, name, tool, subtool)
-        example = gr.Radio(choices=list(examples), value=name)
-    else:
-        state["view"] = view
-        data = state, gr.skip(), render(state, z), gr.File(value=None, visible=False), gr.skip()
-        example = gr.skip()
-    return *data, example
+def get_examples(tool):
+    """Get the names of the examples for the tool, as pairs of the label and the value."""
+    if tool == CLASSIFICATION:
+        return [(f"2D: {name}", name) for name in seg.IMAGES] + [(f"3D: {name}", name) for name in seg.VOLUMES]
+    return [(name, name) for name in (seg.TIMESERIES if tool == TRACKING else seg.VOLUMES)]
 
 
-def get_brush(brushes, name):
-    """Get the brush with the color for the choice. The canvas offers no other color."""
-    color = "#%02x%02x%02x" % brushes.get(name, list(brushes.values())[0])
-    return gr.Brush(default_size=5, default_color=color, colors=[color], color_mode="fixed")
+def on_subtool(state, tool, subtool, z):
+    """Open the workspace. It keeps the data if the tool supports it. Otherwise it loads the first example."""
+    examples = get_examples(tool)
+    is_new = state is None or (state["view"][0] == TRACKING) != (tool == TRACKING)
+    # The segmentation tool is only for volumes.
+    if is_new or (tool == SEGMENTATION and len(state["volume"]) == 1):
+        name = examples[0][1]
+        return *on_example(state, name, tool, subtool), gr.Radio(choices=examples, value=name)
+    state["view"] = (tool, subtool)
+    add_example_segmentation(state)
+    data = state, gr.skip(), render(state, z), gr.File(value=None, visible=False), gr.skip()
+    return *data, gr.Radio(choices=examples, value=state["example"])
+
+
+def get_brush(subtool, mode, class_name):
+    """Get the element that tells 'scribble.js' the color of the brush. Without a color, a click is a click."""
+    color, target = None, ""
+    if subtool in (PIXELS, OBJECTS):
+        color = seg.CLASS_COLORS[CLASSES[class_name] - 1]
+        target = "class-stroke" if subtool == PIXELS else "object-stroke"
+    elif subtool == INTERACTIVE and mode in SCRIBBLE_LABELS:
+        color, target = seg.PROMPT_COLORS[SCRIBBLE_LABELS[mode]], "prompt-stroke"
+    return f'<div data-color="{"" if color is None else f"rgb{color}"}" data-target="{target}"></div>'
+
+
+def get_delete_layout(is_deleting, tool, subtool, mode, class_name):
+    """Update the button to delete objects. The next click deletes an object, so there is no brush."""
+    name = "Track" if tool == TRACKING else "Object"
+    button = gr.Button(f"Click on the {name} to Delete" if is_deleting else f"Delete {name}")
+    return button, "" if is_deleting else get_brush(subtool, mode, class_name)
 
 
 def get_layout(tool, subtool, mode, class_name):
     is_tracking, is_pixels, is_objects = tool == TRACKING, subtool == PIXELS, subtool == OBJECTS
-    is_interactive, is_classification = subtool == INTERACTIVE, tool == CLASSIFICATION
-    has_canvas = is_pixels or (is_interactive and mode in PROMPT_BRUSHES)
-    has_automatic = subtool == AUTOMATIC or is_objects
+    data_name = {SEGMENTATION: "Volume", TRACKING: "Timeseries", CLASSIFICATION: "Image or Volume"}[tool]
     return (
         gr.Column(visible=True),
         HINTS[(tool, subtool)],
-        gr.UploadButton(label="Upload Your Timeseries" if is_tracking else "Upload Your Volume"),
-        gr.Button("Track All Objects" if is_tracking else "Segment All Objects", visible=has_automatic),
-        gr.Column(visible=is_interactive),
+        CAPTIONS[tool],
+        gr.UploadButton(label=f"Upload Your {data_name}"),
+        gr.Button("Track All Objects" if is_tracking else "Segment All Objects", visible=subtool == AUTOMATIC),
+        gr.UploadButton(visible=is_objects),
+        gr.Column(visible=subtool == INTERACTIVE),
         gr.Button("Track Object" if is_tracking else "Segment Object in 3D"),
-        gr.Column(visible=is_classification),
-        gr.Radio(label="Draw Scribbles For" if is_pixels else "Click on an Object to Set"),
+        gr.Button("Save Track" if is_tracking else "Save Object"),
+        gr.Button(visible=is_tracking),
+        gr.Button("Delete Track" if is_tracking else "Delete Object"),
+        False,
+        gr.Column(visible=tool == CLASSIFICATION),
+        gr.Radio(label="Draw Scribbles For" if is_pixels else "Mark Objects As"),
+        gr.Button(visible=is_pixels),
         gr.Slider(label="Frame" if is_tracking else "Slice"),
-        gr.Column(visible=not has_canvas),
-        gr.Column(visible=has_canvas),
-        gr.ImageEditor(
-            brush=get_brush(CLASS_BRUSHES, class_name) if is_pixels else get_brush(PROMPT_BRUSHES, mode),
-        ),
+        get_brush(subtool, mode, class_name),
     )
 
 
-def on_mode(mode):
-    """Show the canvas for scribbles and the image for the other prompts. The scribbles stay on the canvas."""
-    if mode not in PROMPT_BRUSHES:
-        return gr.Column(visible=True), gr.Column(visible=False), gr.skip()
-    return gr.Column(visible=False), gr.Column(visible=True), gr.ImageEditor(brush=get_brush(PROMPT_BRUSHES, mode))
-
-
-def on_class(subtool, class_name):
-    return gr.ImageEditor(brush=get_brush(CLASS_BRUSHES, class_name)) if subtool == PIXELS else gr.skip()
+def on_add_class(n_classes):
+    """Add a class and select it."""
+    n_classes = min(n_classes + 1, len(CLASSES))
+    names = list(CLASSES)[:n_classes]
+    return n_classes, gr.Radio(choices=names, value=names[-1]), gr.Button(interactive=n_classes < len(CLASSES))
 
 
 def on_example(state, name, tool, subtool):
     volume, model_type = seg.load_example(name)
     model = next(label for label, value in seg.MODELS.items() if value == model_type)
-    return *set_volume(state, volume, (tool, subtool)), model
+    return *set_volume(state, volume, (tool, subtool), name), model
 
 
 def on_upload(state, path, tool, subtool):
     try:
-        volume, full_shape = seg.load_volume(path)
+        volume, full_shape = seg.load_volume(path, allow_image=tool == CLASSIFICATION)
     except Exception as e:
         raise gr.Error(f"Could not load the data: {e}")
     if volume.shape != full_shape:
         gr.Info(f"The demo uses the central part {volume.shape} of your data with the shape {full_shape}.")
-    return set_volume(state, volume, (tool, subtool))
+    return *set_volume(state, volume, (tool, subtool), full_shape=full_shape), None
+
+
+@needs_data
+def on_upload_segmentation(state, path, z):
+    try:
+        segmentation = seg.load_segmentation(path, state["full_shape"])
+    except Exception as e:
+        raise gr.Error(f"Could not load the segmentation: {e}")
+    set_segmentation(state, segmentation)
+    gr.Info(f"Loaded {segmentation.max()} objects.")
+    return clear_object(state, z)
 
 
 @needs_data
 def on_automatic(state, model, z):
     model_type = seg.MODELS[model]
     if state["view"][0] == TRACKING:
-        set_segmentation(state, *run_tracking(state["volume"], model_type))
+        tracks, lineages = run_tracking(state["volume"], model_type)
+        lineage = {int(k): [int(i) for i in v] for lineage in lineages for k, v in lineage.items()}
+        state["daughters"] = []
+        set_segmentation(state, tracks, lineage)
     else:
         set_segmentation(state, run_automatic(state["volume"], model_type, get_embedding_path(state, model_type)))
     name = "tracks" if state["view"][0] == TRACKING else "objects"
@@ -251,30 +307,35 @@ def on_automatic(state, model, z):
 
 
 @needs_data
-def on_click(state, model, z, mode, class_name, event: gr.SelectData):
-    z, (x, y), subtool = int(z), event.index, state["view"][1]
+def on_click(state, model, z, mode, is_deleting, click):
+    z, (x, y), subtool = int(z), json.loads(click)["points"][0], state["view"][1]
     object_id = int(state["segmentation"][z, y, x])
-    if subtool == OBJECTS:
-        annotate_object(state, object_id, CLASSES[class_name])
-    elif subtool == INTERACTIVE and mode == DELETE:
-        if object_id > 0:
-            segmentation = np.where(state["segmentation"] == object_id, 0, state["segmentation"])
-            set_segmentation(state, segmentation)
+    if subtool == INTERACTIVE and is_deleting:
+        if object_id == 0:
+            gr.Info("There is no saved object here.")
+            return state, render(state, z), True
+        delete_object(state, object_id)
     elif subtool == INTERACTIVE and mode == BOX:
         add_corner(state, model, z, y, x)
-    elif subtool == INTERACTIVE:
+    elif subtool == INTERACTIVE and mode in (INCLUDE, EXCLUDE):
         add_prompts(state, model, z, [(z, y, x, int(mode == INCLUDE))])
-    return state, render(state, z)
+    return state, render(state, z), False
 
 
-def annotate_object(state, object_id, class_id):
-    """Set the class of the object. The same class again removes the annotation."""
-    if object_id == 0:
-        gr.Info("Click on an object. Press 'Segment All Objects' first if there are none.")
-    elif state["object_classes"].get(object_id) == class_id:
-        del state["object_classes"][object_id]
+@needs_data
+def on_object_stroke(state, z, class_name, stroke):
+    """Set the class of all objects under the stroke. A click on an object with the same class removes the class."""
+    z, points, class_id, classes = int(z), json.loads(stroke)["points"], CLASSES[class_name], state["object_classes"]
+    object_ids = seg.get_stroke_objects(state["segmentation"][z], points)
+    if not object_ids:
+        gr.Info("There is no object here. Upload your segmentation first if there are no objects at all.")
+    # The mouse can move a little during a click.
+    is_click = np.ptp(points, axis=0).max() <= 3
+    if is_click and len(object_ids) == 1 and classes.get(object_ids[0]) == class_id:
+        del classes[object_ids[0]]
     else:
-        state["object_classes"][object_id] = class_id
+        classes.update(dict.fromkeys(object_ids, class_id))
+    return state, render(state, z)
 
 
 def add_corner(state, model, z, y, x):
@@ -282,6 +343,7 @@ def add_corner(state, model, z, y, x):
     corner = state["corner"]
     if corner is None or corner[0] != z:
         state["corner"] = (z, y, x)
+        gr.Info("Now click on the opposite corner of the box.")
         return
     state["corner"] = None
     (y0, y1), (x0, x1) = sorted((corner[1], y)), sorted((corner[2], x))
@@ -297,59 +359,49 @@ def add_prompts(state, model, z, new_prompts=(), box=None):
         boxes[z] = box
     model_type = seg.MODELS[model]
     mask = run_slice(state["volume"], model_type, get_embedding_path(state, model_type), z, prompts, boxes)
-    state.update(prompts=prompts, boxes=boxes, corner=None)
+    state.update(prompts=prompts, boxes=boxes, corner=None, is_propagated=False)
     if mask is None:
         gr.Info("There are only negative prompts here. They apply when you segment or track the full object.")
         return
     if state["object_mask"] is None:
         state["object_mask"] = np.zeros(state["volume"].shape, dtype=bool)
+        if state["view"][0] == TRACKING:
+            gr.Info("This is a preview of one frame. Press 'Track Object' to follow the object through all frames.")
+        else:
+            gr.Info("This is a preview of one slice. Press 'Segment Object in 3D' to segment the full object.")
     state["object_mask"][z] = mask
 
 
-def show_canvas(state, z):
-    """Show the slice on an empty canvas. The state keeps the slice, so that the scribbles belong to it."""
-    if state is None:
-        return state, None
-    state["canvas_z"] = min(int(z), len(state["volume"]) - 1)
-    return state, {"background": render(state, z), "layers": [], "composite": None}
-
-
-def on_slice(state, z, canvas):
-    """Keep the scribbles of the previous slice and show the new slice."""
-    add_annotations(state, canvas)
-    return show_canvas(state, z)
-
-
-def add_annotations(state, canvas):
-    """Add the scribbles on the canvas to the annotated pixels, if the user classifies pixels."""
-    if state is None or canvas is None or state["view"][1] != PIXELS:
-        return
-    new = seg.scribbles_to_classes(canvas["layers"], state["volume"].shape[1:])
-    annotations = state["annotations"][state["canvas_z"]]
-    annotations[new > 0] = new[new > 0]
-
-
 @needs_data
-def on_stroke(state, canvas, n_strokes):
-    """Get the prompts from a new stroke. A new number of strokes starts the segmentation, see `on_scribble`."""
-    if state["view"][1] == INTERACTIVE:
-        prompts = seg.scribbles_to_prompts(canvas["layers"], state["canvas_z"], state["volume"].shape[1:])
-        # The canvas can still have a stroke that is already a prompt.
-        state["new_prompts"] = [prompt for prompt in prompts if prompt not in state["prompts"]]
-        n_strokes += len(state["new_prompts"]) > 0
-    return state, n_strokes
-
-
-@needs_data
-def on_scribble(state, model):
-    z, prompts = state["canvas_z"], state.pop("new_prompts", [])
-    if prompts:
-        add_prompts(state, model, z, prompts)
+def on_prompt_stroke(state, model, z, mode, stroke):
+    z, points = int(z), json.loads(stroke)["points"]
+    add_prompts(state, model, z, seg.stroke_to_prompts(points, z, state["volume"].shape[1:], SCRIBBLE_LABELS[mode]))
     return state, render(state, z)
 
 
 @needs_data
-def on_propagate(state, model, z):
+def on_class_stroke(state, z, class_name, stroke):
+    z, points, class_id = int(z), json.loads(stroke)["points"], CLASSES[class_name]
+    state["strokes"].append((z, points, class_id))
+    seg.annotate_stroke(state["annotations"][z], points, class_id)
+    return state, render(state, z)
+
+
+@needs_data
+def on_undo(state, z):
+    """Remove the last scribble for the pixel classification and go to its slice."""
+    if not state["strokes"]:
+        raise gr.Error("There are no scribbles.")
+    z, _, _ = state["strokes"].pop()
+    state["annotations"][z] = 0
+    for stroke_z, points, class_id in state["strokes"]:
+        if stroke_z == z:
+            seg.annotate_stroke(state["annotations"][z], points, class_id)
+    return state, render(state, z), z
+
+
+def propagate_object(state, model):
+    """Follow the current object through all slices or frames, starting from its prompts."""
     if not state["boxes"] and not any(prompt[-1] == 1 for prompt in state["prompts"]):
         raise gr.Error("Mark an object first, with a click, a box or a scribble.")
     model_type = seg.MODELS[model]
@@ -357,27 +409,116 @@ def on_propagate(state, model, z):
         state["volume"], model_type, get_embedding_path(state, model_type), state["prompts"], state["boxes"],
         state["view"][0] == TRACKING
     )
+    state["is_propagated"] = True
+
+
+@needs_data
+def on_propagate(state, model, z):
+    propagate_object(state, model)
     return state, render(state, z)
 
 
-@needs_data
-def on_save(state, z):
-    if state["object_mask"] is None:
-        raise gr.Error("Segment an object first.")
+def save_object(state, model, last_frame=None):
+    """Save the current object. If a daughter is expected, then the object becomes this daughter. Returns its id."""
+    if not state["is_propagated"]:
+        propagate_object(state, model)
+    mask, daughters = state["object_mask"].copy(), state["daughters"]
+    if daughters:
+        # A daughter starts in the frame after the division.
+        mask[:daughters[-1][1] + 1] = False
+    if last_frame is not None:
+        if not mask[last_frame].any():
+            raise gr.Error("The object is not visible in this frame. Go to the last frame before it divides.")
+        mask[last_frame + 1:] = False
     # Saved objects are not overwritten.
     segmentation = state["segmentation"].copy()
-    segmentation[state["object_mask"] & (segmentation == 0)] = segmentation.max() + 1
-    set_segmentation(state, segmentation, state["lineages"])
-    return clear_object(state, z)
+    mask &= segmentation == 0
+    if not mask.any():
+        raise gr.Error("There is nothing to save. Other objects cover this one, or a daughter ends too early.")
+    object_id = int(segmentation.max()) + 1
+    segmentation[mask] = object_id
+    lineage = {**state["lineage"], object_id: []}
+    if daughters:
+        mother = daughters.pop()[0]
+        lineage[mother] = [*lineage[mother], object_id]
+    set_segmentation(state, segmentation, lineage)
+    return object_id
+
+
+def show_next_object(state, z):
+    """Remove the prompts of the saved object. If a daughter is expected, then go to its first frame."""
+    z = state["daughters"][-1][1] + 1 if state["daughters"] else int(z)
+    return *clear_object(state, z), z
 
 
 @needs_data
-def on_train(state, model, canvas, z):
+def on_save(state, model, z):
+    save_object(state, model)
+    return show_next_object(state, z)
+
+
+@needs_data
+def on_divide(state, model, z):
+    """End the current track in this frame and expect its two daughters."""
+    z = int(z)
+    if z == len(state["volume"]) - 1:
+        raise gr.Error("This is the last frame. Go to the last frame before the object divides.")
+    mother = save_object(state, model, last_frame=z)
+    state["daughters"] += [(mother, z)] * 2
+    return show_next_object(state, z)
+
+
+@needs_data
+def on_skip(state, z):
+    """Do not expect the next daughter anymore."""
+    if state["daughters"]:
+        state["daughters"].pop()
+    return show_next_object(state, z)
+
+
+def delete_object(state, object_id):
+    """Delete a saved object and its links to the mother and the daughters."""
+    segmentation = np.where(state["segmentation"] == object_id, 0, state["segmentation"])
+    lineage = {
+        track_id: [daughter for daughter in daughters if daughter != object_id]
+        for track_id, daughters in state["lineage"].items() if track_id != object_id
+    }
+    state["daughters"] = [daughter for daughter in state["daughters"] if daughter[0] != object_id]
+    set_segmentation(state, segmentation, lineage)
+
+
+def get_status(state):
+    """Tell the user which daughter to track next."""
+    if state is None or not state["daughters"]:
+        return gr.Markdown(visible=False), gr.Button(visible=False)
+    mother, frame = state["daughters"][-1]
+    number = len(state["lineage"][mother]) + 1
+    text = f"Track {mother} divides after frame {frame}. Now mark **daughter {number}** and press *Save Track*."
+    return gr.Markdown(text, visible=True), gr.Button(visible=True)
+
+
+def get_lineages(lineage):
+    """Get one dictionary per lineage. It maps each track to its daughters, as in `automatic_tracking`."""
+    all_daughters = {daughter for daughters in lineage.values() for daughter in daughters}
+    lineages = []
+    for root in lineage:
+        if root in all_daughters:
+            continue
+        tracks, this_lineage = [root], {}
+        while tracks:
+            track_id = tracks.pop(0)
+            this_lineage[track_id] = lineage[track_id]
+            tracks.extend(lineage[track_id])
+        lineages.append(this_lineage)
+    return lineages
+
+
+@needs_data
+def on_train(state, model, z):
     model_type = seg.MODELS[model]
     args = state["volume"], model_type, get_embedding_path(state, model_type)
 
     if state["view"][1] == PIXELS:
-        add_annotations(state, canvas)
         if not has_two_classes(state["annotations"][state["annotations"] > 0]):
             return state, render(state, z)
         feature_path = os.path.join(state["folder"], f"{model_type}.npy")
@@ -408,7 +549,7 @@ def has_two_classes(annotations):
 def clear_annotations(state, z):
     if state["view"][1] == PIXELS:
         state["annotations"][:] = 0
-        state["pixel_prediction"] = None
+        state.update(strokes=[], pixel_prediction=None)
     else:
         state.update(object_classes={}, object_prediction=None)
     return state, render(state, z)
@@ -420,20 +561,20 @@ def on_export(state):
     name = {PIXELS: "pixel_prediction", OBJECTS: "object_prediction"}.get(subtool, "segmentation")
     result = state[name]
     if result is None or not result.any():
-        raise gr.Error("There is no result yet.")
+        raise gr.Error("There is no result yet." + (" Save an object first." if subtool == INTERACTIVE else ""))
+    result = result[0] if len(result) == 1 else result
     paths = [os.path.join(state["folder"], "tracks.tif" if tool == TRACKING else f"{name}.tif")]
     imageio.imwrite(paths[0], result, compression="zlib")
-    if tool == TRACKING and state["lineages"]:
+    if tool == TRACKING:
         paths.append(os.path.join(state["folder"], "lineages.json"))
-        lineages = [{int(k): [int(i) for i in v] for k, v in lineage.items()} for lineage in state["lineages"]]
         with open(paths[1], "w") as f:
-            json.dump(lineages, f)
+            json.dump(get_lineages(state["lineage"]), f)
     return gr.File(value=paths, visible=True)
 
 
 def build_demo():
     with gr.Blocks(title="Segment Anything for Microscopy 2") as demo:
-        state, n_strokes = gr.State(delete_callback=delete_state), gr.State(0)
+        state, n_classes, is_deleting = gr.State(delete_callback=delete_state), gr.State(3), gr.State(False)
         with gr.Row(elem_id="header"):
             with gr.Column(scale=4):
                 gr.Markdown(DESCRIPTION)
@@ -449,26 +590,36 @@ def build_demo():
                 with gr.Column(scale=1, min_width=300, elem_id="sidebar"):
                     example = gr.Radio(list(seg.VOLUMES), label="Example Data", elem_id="examples")
                     upload = gr.UploadButton("Upload Your Volume", file_types=[".tif", ".tiff"], size="md")
-                    gr.Markdown(
-                        f"A tif file with one channel, up to {' x '.join(map(str, seg.MAX_SHAPE))}.", elem_id="caption"
+                    upload_segmentation = gr.UploadButton(
+                        "Upload Your Segmentation", file_types=[".tif", ".tiff"], size="md", visible=False
                     )
+                    caption = gr.Markdown(elem_id="caption")
                     model = gr.Dropdown(list(seg.MODELS), value=list(seg.MODELS)[0], label="Model")
                     automatic = gr.Button("Segment All Objects", variant="primary")
 
                     with gr.Column() as prompt_group:
                         mode = gr.Radio(
-                            [INCLUDE, EXCLUDE, SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, BOX, DELETE], value=INCLUDE,
+                            [INCLUDE, EXCLUDE, SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, BOX], value=INCLUDE,
                             label="Prompt", elem_id="prompts"
                         )
+                        status = gr.Markdown(visible=False, elem_id="status")
                         propagate = gr.Button("Segment Object in 3D", variant="primary")
+                        divide = gr.Button("Mark Division", visible=False)
+                        skip = gr.Button("Skip This Daughter", visible=False)
                         with gr.Row():
                             save = gr.Button("Save Object")
                             clear = gr.Button("Clear Prompts")
+                        delete = gr.Button("Delete Object")
 
                     with gr.Column() as class_group:
-                        class_name = gr.Radio(list(CLASSES), value=list(CLASSES)[0], label="Class", elem_id="classes")
+                        class_name = gr.Radio(
+                            list(CLASSES)[:n_classes.value], value=list(CLASSES)[0], label="Class", elem_id="classes"
+                        )
+                        add_class = gr.Button("Add Class", size="sm")
                         train = gr.Button("Train and Classify", variant="primary")
-                        reset = gr.Button("Clear Annotations")
+                        with gr.Row():
+                            undo = gr.Button("Undo Scribble")
+                            reset = gr.Button("Clear Annotations")
 
                     export = gr.Button("Export Result")
                     result = gr.File(show_label=False, interactive=False, visible=False)
@@ -476,52 +627,68 @@ def build_demo():
                 with gr.Column(scale=2):
                     # Gradio checks the value against this maximum if the demo was restarted.
                     z = gr.Slider(0, seg.MAX_SHAPE[0] - 1, value=0, step=1, label="Slice")
-                    with gr.Column() as image_view:
-                        image = gr.Image(
-                            show_label=False, type="numpy", interactive=False, buttons=["fullscreen"], height=700,
-                            elem_id="image"
-                        )
-                    with gr.Column() as canvas_view:
-                        canvas = gr.ImageEditor(
-                            show_label=False, type="numpy", interactive=True, sources=[], transforms=[], layers=False,
-                            buttons=["fullscreen"], height=700, elem_id="canvas"
-                        )
+                    image = gr.Image(
+                        show_label=False, type="numpy", interactive=False, buttons=["fullscreen"], height=700,
+                        elem_id="image"
+                    )
+                    # 'scribble.js' draws on the image and writes the clicks and strokes to these text boxes.
+                    brush = gr.HTML(elem_id="brush", elem_classes="internal")
+                    click = gr.Textbox(elem_id="click", elem_classes="internal")
+                    prompt_stroke = gr.Textbox(elem_id="prompt-stroke", elem_classes="internal")
+                    class_stroke = gr.Textbox(elem_id="class-stroke", elem_classes="internal")
+                    object_stroke = gr.Textbox(elem_id="object-stroke", elem_classes="internal")
 
         layout = [
-            workspace, hint, upload, automatic, prompt_group, propagate, class_group, class_name, z, image_view,
-            canvas_view, canvas
+            workspace, hint, caption, upload, automatic, upload_segmentation, prompt_group, propagate, save, divide,
+            delete, is_deleting, class_group, class_name, undo, z, brush
         ]
-        view, volume_outputs = [tool, subtool], [state, z, image, result]
-        # Only one of them is visible, so both show the progress.
-        views = [image, canvas]
-        tool.input(on_tool, tool, [subtool, workspace], show_progress="hidden")
-        opened = subtool.input(on_subtool, [state, *view, z, canvas], [*volume_outputs, model, example])
-        opened.success(get_layout, [*view, mode, class_name], layout, show_progress="hidden").success(
-            show_canvas, [state, z], [state, canvas], show_progress="hidden"
-        )
-        mode.input(on_mode, mode, [image_view, canvas_view, canvas], show_progress="hidden")
-        class_name.input(on_class, [subtool, class_name], canvas, show_progress="hidden")
-        events = [
-            example.input(on_example, [state, example, *view], [*volume_outputs, model]),
-            upload.upload(on_upload, [state, upload, *view], volume_outputs),
-            automatic.click(on_automatic, [state, model, z], [state, image]),
-            propagate.click(on_propagate, [state, model, z], [state, image], show_progress_on=views),
-            save.click(on_save, [state, z], [state, image], show_progress_on=views),
-            clear.click(clear_object, [state, z], [state, image], show_progress_on=views),
-            train.click(on_train, [state, model, canvas, z], [state, image], show_progress_on=views),
-            reset.click(clear_annotations, [state, z], [state, image], show_progress_on=views),
-            image.select(on_click, [state, model, z, mode, class_name], [state, image]),
-            # The default mode shows the progress forever if the user draws two strokes quickly.
-            n_strokes.change(
-                on_scribble, [state, model], [state, image], show_progress_on=views, trigger_mode="multiple"
-            ),
-        ]
-        for event in [event.success for event in events]:
-            event(show_canvas, [state, z], [state, canvas], show_progress="hidden")
+        view, result_outputs = [tool, subtool], [state, image]
+        volume_outputs, brush_inputs = [state, z, image, result], [subtool, mode, class_name]
 
-        canvas.input(on_stroke, [state, canvas, n_strokes], [state, n_strokes], show_progress="hidden")
-        z.release(on_slice, [state, z, canvas], [state, canvas], show_progress="hidden")
+        tool.input(on_tool, tool, [subtool, workspace], show_progress="hidden")
+        opened = subtool.input(on_subtool, [state, *view, z], [*volume_outputs, model, example])
+        opened.success(get_layout, [*view, mode, class_name], layout, show_progress="hidden")
+        selected = example.input(on_example, [state, example, *view], [*volume_outputs, model])
+        uploaded = upload.upload(on_upload, [state, upload, *view], [*volume_outputs, example])
+        upload_segmentation.upload(on_upload_segmentation, [state, upload_segmentation, z], result_outputs)
         z.input(render, [state, z], image, show_progress="hidden", trigger_mode="always_last")
+
+        gr.on([mode.input, class_name.input], get_brush, brush_inputs, brush, show_progress="hidden")
+        add_class.click(on_add_class, n_classes, [n_classes, class_name, add_class], show_progress="hidden").success(
+            get_brush, brush_inputs, brush, show_progress="hidden"
+        )
+        clicked = click.change(
+            on_click, [state, model, z, mode, is_deleting, click], [*result_outputs, is_deleting], trigger_mode="once"
+        )
+        delete.click(lambda value: not value, is_deleting, is_deleting, show_progress="hidden")
+        mode.input(lambda: False, None, is_deleting, show_progress="hidden")
+        is_deleting.change(
+            get_delete_layout, [is_deleting, tool, *brush_inputs], [delete, brush], show_progress="hidden"
+        )
+        # The user can draw several strokes quickly, so none of them is skipped.
+        prompt_stroke.change(
+            on_prompt_stroke, [state, model, z, mode, prompt_stroke], result_outputs, trigger_mode="multiple"
+        )
+        class_stroke.change(
+            on_class_stroke, [state, z, class_name, class_stroke], result_outputs, trigger_mode="multiple",
+            show_progress="hidden"
+        )
+        object_stroke.change(
+            on_object_stroke, [state, z, class_name, object_stroke], result_outputs, trigger_mode="multiple",
+            show_progress="hidden"
+        )
+        undo.click(on_undo, [state, z], [*result_outputs, z], show_progress="hidden")
+
+        segmented = automatic.click(on_automatic, [state, model, z], result_outputs)
+        propagate.click(on_propagate, [state, model, z], result_outputs)
+        saved = save.click(on_save, [state, model, z], [*result_outputs, z])
+        divided = divide.click(on_divide, [state, model, z], [*result_outputs, z])
+        skipped = skip.click(on_skip, [state, z], [*result_outputs, z], show_progress="hidden")
+        for event in (opened, selected, uploaded, clicked, segmented, saved, divided, skipped):
+            event.success(get_status, state, [status, skip], show_progress="hidden")
+        clear.click(clear_object, [state, z], result_outputs)
+        train.click(on_train, [state, model, z], result_outputs)
+        reset.click(clear_annotations, [state, z], result_outputs)
         export.click(on_export, state, result)
 
     return demo
@@ -533,13 +700,17 @@ def preload():
         seg.load_model(model_type)
     for name in seg.EXAMPLES:
         seg.load_example(name)
+        if name not in seg.TIMESERIES:
+            seg.load_example_segmentation(name)
     seg.download_tracking_model()
 
 
 def main():
     if "SPACE_ID" in os.environ:
         preload()
-    build_demo().queue(max_size=20).launch(theme=THEME, css=CSS)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scribble.js")) as f:
+        head = f"<script>{f.read()}</script>"
+    build_demo().queue(max_size=20).launch(theme=THEME, css=CSS, head=head)
 
 
 if __name__ == "__main__":
