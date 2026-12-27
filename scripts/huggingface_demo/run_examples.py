@@ -11,7 +11,9 @@ import imageio.v3 as imageio
 from scipy.ndimage import distance_transform_edt
 
 from segmentation import (
-    EXAMPLES, load_example, load_model, render_slice, segment_automatic, segment_object, segment_slice, to_display
+    EXAMPLES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features, load_example,
+    load_model, render_object_classes, render_pixel_classes, render_slice, segment_automatic, segment_object,
+    segment_slice, to_display, track_automatic
 )
 
 
@@ -36,37 +38,81 @@ def compute_iou(mask, reference):
     return (mask & reference).sum() / max(1, (mask | reference).sum())
 
 
-def run_example(name, model_type, output_folder):
-    volume, default_model = load_example(name)
-    model_type = model_type or default_model
-    print(f"{name}: shape {volume.shape}, model {model_type}")
+def get_box(mask):
+    ys, xs = np.nonzero(mask)
+    return int(ys.min()), int(xs.min()), int(ys.max()), int(xs.max())
 
-    timed("Load model", load_model, model_type)
-    segmentation = timed("Automatic segmentation", segment_automatic, volume, model_type)
+
+def run_segmentation(volume, model_type, display, folder):
+    """Compare the prompts for one object with AIS. Returns the images and the slice to show."""
+    args = (volume, model_type, os.path.join(folder, "embeddings.zarr"))
+    segmentation = timed("Automatic segmentation, with the embeddings", segment_automatic, *args)
     print(f"Found {len(np.unique(segmentation)) - 1} objects")
-
     reference, click = get_click(segmentation)
     z = click[0]
-    with tempfile.TemporaryDirectory() as folder:
-        args = (volume, model_type, os.path.join(folder, "embeddings.zarr"))
-        slice_mask = timed("First click, with the embeddings", segment_slice, *args, z, [click])
-        timed("Next click", segment_slice, *args, z, [click])
-        object_mask = timed("Propagation", segment_object, *args, [click])
+    boxes = {z: get_box(reference[z])}
 
-    print(f"IoU of the slice with AIS: {compute_iou(slice_mask, reference[z]):.2f}")
-    print(f"IoU of the volume with AIS: {compute_iou(object_mask, reference):.2f}")
-    object_slices, reference_slices = (np.flatnonzero(m.any(axis=(1, 2))) for m in (object_mask, reference))
-    print(f"Slices of the object: {object_slices.min()} to {object_slices.max()}")
-    print(f"Slices of the object in AIS: {reference_slices.min()} to {reference_slices.max()}")
+    images = [render_slice(display, z, segmentation)]
+    for name, prompts in {"click": ([click], {}), "box": ([], boxes), "click and box": ([click], boxes)}.items():
+        slice_mask = timed(f"Slice with a {name}", segment_slice, *args, z, *prompts)
+        object_mask = timed(f"Volume with a {name}", segment_object, *args, *prompts)
+        slice_iou, volume_iou = compute_iou(slice_mask, reference[z]), compute_iou(object_mask, reference)
+        print(f"IoU with AIS: slice {slice_iou:.2f}, volume {volume_iou:.2f}")
+        images.append(render_slice(display, z, np.zeros_like(segmentation), object_mask, prompts[0], prompts[1].get(z)))
+    return images, segmentation, z
 
-    display = to_display(volume)
-    panels = [
-        render_slice(display, z), render_slice(display, z, segmentation),
-        render_slice(display, z, object_mask=object_mask, prompts=[click]),
+
+def run_classification(volume, model_type, display, folder, segmentation, z):
+    """Classify pixels as object or background, and objects by their size. Returns the images."""
+    args = (volume, model_type, os.path.join(folder, "embeddings.zarr"))
+    foreground, annotations = segmentation > 0, np.zeros(volume.shape, dtype="uint8")
+    annotations[z, ::16] = np.where(foreground[z, ::16], 1, 2)
+    feature_path = os.path.join(folder, "features.npy")
+    grid_shape = timed("Pixel features", get_pixel_features, *args, feature_path)
+    pixels = timed("Pixel classification", classify_pixels, feature_path, grid_shape, annotations)
+    print(f"IoU of the pixel classification with AIS: {compute_iou(pixels == 1, foreground):.2f}")
+
+    ids, sizes = np.unique(segmentation[foreground], return_counts=True)
+    order = ids[np.argsort(sizes)]
+    object_classes = {int(order[0]): 1, int(order[-1]): 2}
+    object_ids, features = timed("Object features", get_object_features, *args, segmentation)
+    objects = timed("Object classification", classify_objects, segmentation, object_ids, features, object_classes)
+    return [
+        render_pixel_classes(display, z, pixels, annotations),
+        render_object_classes(display, z, segmentation, objects, object_classes),
     ]
+
+
+def run_tracking(timeseries, model_type, display, folder):
+    """Compare the interactive tracking of one cell with the automatic tracking. Returns the images."""
+    tracks, lineages = timed("Automatic tracking", track_automatic, timeseries, model_type)
+    print(f"Found {len(np.unique(tracks)) - 1} tracks, {sum(any(x.values()) for x in lineages)} with divisions")
+    reference, _ = get_click(np.where(np.isin(tracks, tracks[0]), tracks, 0))
+    boxes, last = {0: get_box(reference[0])}, len(timeseries) - 1
+    embedding_path = os.path.join(folder, "embeddings.zarr")
+    track = timed("Track with a box", segment_object, timeseries, model_type, embedding_path, [], boxes, True)
+    print(f"IoU with the automatic track: {compute_iou(track, reference):.2f}")
+    images = [render_slice(display, t, tracks) for t in (0, last)]
+    return images + [render_slice(display, t, np.zeros_like(tracks), track, (), boxes.get(t)) for t in (0, last)]
+
+
+def run_example(name, model_type, output_folder):
+    data, default_model = load_example(name)
+    model_type = model_type or default_model
+    print(f"{name}: shape {data.shape}, model {model_type}")
+
+    timed("Load model", load_model, model_type)
+    display = to_display(data)
+    with tempfile.TemporaryDirectory() as folder:
+        if name in TIMESERIES:
+            images = run_tracking(data, model_type, display, folder)
+        else:
+            images, segmentation, z = run_segmentation(data, model_type, display, folder)
+            images += run_classification(data, model_type, display, folder, segmentation, z)
+
     os.makedirs(output_folder, exist_ok=True)
     fname = name.split(" ")[0].lower()
-    imageio.imwrite(os.path.join(output_folder, f"{fname}.png"), np.concatenate(panels, axis=1))
+    imageio.imwrite(os.path.join(output_folder, f"{fname}.png"), np.concatenate(images, axis=1))
 
 
 def main():

@@ -8,7 +8,7 @@ sdk_version: 6.34.0
 python_version: 3.12.12
 app_file: app.py
 license: mit
-short_description: Interactive and automatic 3D microscopy segmentation
+short_description: Segment, track and classify microscopy data
 models:
 - computational-cell-analytics/micro-sam
 datasets:
@@ -18,17 +18,22 @@ tags:
 - bioimage-analysis
 - instance-segmentation
 - interactive-segmentation
+- tracking
 - sam2
 ---
 
-# Segment Anything for Microscopy 2: segmentation in 3D
+# Segment Anything for Microscopy 2
 
 Demo of the `micro-sam2` models from [Segment Anything for Microscopy](https://github.com/computational-cell-analytics/micro-sam).
-It segments all objects in a volume automatically (AIS), or single objects from your clicks.
 
-The demo uses up to 64 x 768 x 768 voxels with one channel. A larger volume is cropped to its center.
-For larger data, 2D images, tracking and finetuning, use the [napari plugin or the python library](https://computational-cell-analytics.github.io/micro-sam/).
+- **Segmentation** of volumes: interactive with clicks, boxes and scribbles, or automatic (AIS).
+- **Tracking** of timeseries: interactive with the same prompts, or automatic (AIS and Trackastra).
+- **Classification** of the pixels or the objects in a volume, from a few annotations.
+
+The demo uses up to 64 x 768 x 768 voxels with one channel. It crops larger data to the center.
+For larger data, 2D images, cell divisions in interactive tracking, and finetuning, use the [napari plugin or the python library](https://computational-cell-analytics.github.io/micro-sam/).
 
 The sources of the example volumes are listed in [micro-samples](https://huggingface.co/datasets/computational-cell-analytics/micro-samples).
+The example timeseries is DIC-C2DH-HeLa from the [Cell Tracking Challenge](http://celltrackingchallenge.net).
 
 If you use the models, please cite [our preprint](https://doi.org/10.64898/2026.11.12.766082).
