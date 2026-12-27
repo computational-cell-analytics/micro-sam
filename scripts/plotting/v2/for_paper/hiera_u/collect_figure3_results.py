@@ -37,10 +37,11 @@ from collect_figure2_results import (
 )
 
 BASELINES = f"{FINAL}/automatic/baselines_3d/results"
-# The APG test of the decoders ('python collect_figure3_results.py --apg'): the suffix of its folder and the pattern
-# of its result files.
+# The APG test of the decoders: the suffix of its folder and the pattern of its result files.
 APG_SUFFIX = "_apg3d_winners_20261223"
 APG_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_apg_default_ckpt-([0-9a-f]+)\.csv$")
+# The folder suffix of the APG test of the datasets that APG pads, see APG_PAD_YX of 'evaluate_decoder.py'.
+APG_PADDED = {"bbbc050": "_apg3d_pad512_20261226"}
 # The test folders, below HIERA_U, with the EM neurite results of a decoder for multicut parameters that were selected
 # on the neurite tuning volumes only ('control/reselect_dense_neurites.py' of the evaluation, user 2026-12-19). The
 # parameters of the dense search are selected on eight volumes, two of which are no neurites. A later folder
@@ -156,12 +157,20 @@ def apg_rows():
     rows, missing = [], {}
     for backbone, folder in DECODERS.items():
         found = set()
-        for path in glob.glob(f"{HIERA_U}/{folder}{APG_SUFFIX}/results/*.csv"):
+        paths = [
+            path for path in glob.glob(f"{HIERA_U}/{folder}{APG_SUFFIX}/results/*.csv")
+            if not any(os.path.basename(path).startswith(f"{dataset}_micro_sam2_") for dataset in APG_PADDED)
+        ]
+        for dataset, suffix in APG_PADDED.items():
+            paths += glob.glob(f"{HIERA_U}/{folder}{suffix}/results/{dataset}_micro_sam2_*.csv")
+        for path in paths:
             match = APG_PATTERN.match(os.path.basename(path))
             if match is None or match.group(1) not in METADATA:
                 continue
             dataset, checkpoint = match.groups()
             values, parameters, scale = read_automatic(path)
+            if dataset in APG_PADDED:
+                parameters = f"{parameters}, y and x padded to 512"
             rows.append({
                 **base_row(dataset), "method": "micro-sam2", "model": backbone, "mode": "apg",
                 "ais_postprocessing": "", "backbone": backbone, **values, "checkpoint_id": checkpoint,
@@ -170,23 +179,6 @@ def apg_rows():
             found.add(dataset)
         missing[backbone] = sorted(set(PANEL) - NEURITES - found)
     return rows, missing
-
-
-def collect_apg(output):
-    """Write the table of the APG test of the decoders: 'cells_automatic_segmentation_3d_apg_results.csv'.
-
-    It is a table of its own (for Extended Data Figure 1), so that the tables of Figure 3 stay as they are. The
-    neurites have no APG.
-    """
-    rows, missing = apg_rows()
-    table = pd.DataFrame(rows).reindex(columns=AUTOMATIC_COLUMNS)
-    table = table.sort_values(["category", "structure", "domain", "dataset", "method", "mode", "model"])
-    path = os.path.join(output, "cells_automatic_segmentation_3d_apg_results.csv")
-    table.to_csv(path, index=False)
-    print(f"automatic 3d, APG: {len(table)} rows, {table.dataset.nunique()} datasets -> {path}")
-    for backbone, names in missing.items():
-        print(f"  micro-sam2 {backbone}: missing {len(names)} panel datasets"
-              + (f": {', '.join(names)}" if names else ""))
 
 
 def baseline_rows():
@@ -255,25 +247,27 @@ def interactive_table():
 
 
 def main():
-    arguments = [argument for argument in sys.argv[1:] if argument != "--apg"]
-    output = arguments[0] if arguments else HERE
-    if "--apg" in sys.argv:
-        collect_apg(output)
-        return
+    output = sys.argv[1] if len(sys.argv) > 1 else HERE
     ours, missing = decoder_rows()
+    apg, missing_apg = apg_rows()
     baselines, unknown = baseline_rows()
-    table = pd.DataFrame(ours + baselines).reindex(columns=AUTOMATIC_COLUMNS)
+    table = pd.DataFrame(ours + apg + baselines).reindex(columns=AUTOMATIC_COLUMNS)
     duplicates = table[table.duplicated(["dataset", "method", "model", "mode"], keep=False)]
     if len(duplicates):
         raise RuntimeError(f"Duplicate runs:\n{duplicates[['dataset', 'method', 'model', 'mode']]}")
     table = table.sort_values(["category", "structure", "domain", "dataset", "method", "mode", "model"])
     path = os.path.join(output, "cells_automatic_segmentation_3d_results.csv")
     table.to_csv(path, index=False)
-    print(f"automatic 3d: {len(table)} rows ({(table.method == 'micro-sam2').sum()} micro-sam2 Hiera-U AIS), "
-          f"{table.dataset.nunique()} datasets -> {path}")
+    ours_ais, ours_apg = [((table.method == "micro-sam2") & (table["mode"] == mode)).sum() for mode in ("ais", "apg")]
+    n_datasets = table.dataset.nunique()
+    print(f"automatic 3d: {len(table)} rows ({ours_ais} micro-sam2 AIS, {ours_apg} APG), {n_datasets} datasets")
+    print(f"written to {path}")
     for backbone, names in missing.items():
         print(f"  micro-sam2 {backbone}: {len(PANEL) - len(names)} of {len(PANEL)} panel datasets"
               + (f", missing: {', '.join(names)}" if names else ""))
+    for backbone, names in missing_apg.items():
+        if names:
+            print(f"micro-sam2 {backbone} APG, missing: {', '.join(names)}")
     if unknown:
         print(f"  not collected, no method matched ({len(unknown)}): {unknown[:10]}")
     interactive = interactive_table()
