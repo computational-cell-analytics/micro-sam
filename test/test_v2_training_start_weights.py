@@ -98,6 +98,114 @@ def test_interactive_training_starts_from_peft_checkpoint(tmp_path):
 
 
 @pytest.mark.slow
+def test_freeze():
+    pytest.importorskip("training.model.sam2")
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
+    from micro_sam.v2.training.util import get_sam2_train_model
+
+    model = get_sam2_train_model(model_type="hvit_t", device="cpu")
+    trainable = {name for name, param in model.named_parameters() if param.requires_grad}
+    # SAM2 itself keeps some parameters fixed, so compare with the model that nothing was frozen for.
+    prefixes = ("image_encoder.", "sam_prompt_encoder.")
+    assert any(name.startswith(prefixes) for name in trainable)
+    model = get_sam2_train_model(model_type="hvit_t", device="cpu", freeze=["image_encoder", "sam_prompt_encoder"])
+    expected = {name for name in trainable if not name.startswith(prefixes)}
+    assert {name for name, param in model.named_parameters() if param.requires_grad} == expected
+    with pytest.raises(ValueError, match="no parameter matches"):
+        get_sam2_train_model(model_type="hvit_t", device="cpu", freeze=["encoder"])
+
+    # The automatic and the semantic training.
+    for freeze in (None, ["image_encoder"]):
+        model = _build_hiera_u_model(_get_start_sam2_model("hvit_t", "cpu", freeze=freeze))
+        assert all(param.requires_grad == (freeze is None) for param in model.encoder.parameters())
+        assert all(param.requires_grad for param in model.decoder.parameters())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("components", [["mask_decoder"], ["image_encoder", "mask_decoder"]])
+def test_trainings_with_mask_decoder_peft(tmp_path, components):
+    pytest.importorskip("training.model.sam2")
+    from micro_sam.v2.util import get_sam2_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
+    from micro_sam.v2.training.util import get_sam2_train_model
+
+    peft_kwargs = {"rank": 2, "components": components}
+    freeze = None if "image_encoder" in components else ["image_encoder"]
+    model = get_sam2_train_model(model_type="hvit_t", device="cpu", freeze=freeze, peft_kwargs=peft_kwargs)
+    assert model.peft_config["components"] == components
+    with pytest.raises(ValueError, match="freeze the mask decoder"):
+        get_sam2_train_model(model_type="hvit_t", device="cpu", freeze=["sam_mask_decoder"], peft_kwargs=peft_kwargs)
+    with pytest.raises(ValueError, match="does not use the mask decoder"):
+        _get_start_sam2_model("hvit_t", "cpu", peft_kwargs=peft_kwargs)
+
+    interactive_path = os.path.join(tmp_path, "interactive.pt")
+    torch.save({"model_state": model.state_dict(), "peft_kwargs": model.peft_config}, interactive_path)
+
+    # The automatic training holds only the image encoder, so its checkpoint must load without PEFT in the mask decoder.
+    automatic = _build_hiera_u_model(_get_start_sam2_model("hvit_t", "cpu", interactive_path))
+    peft_config = getattr(automatic, "peft_config", None)
+    assert peft_config == ({**model.peft_config, "components": ["image_encoder"]} if freeze is None else None)
+    automatic_path = os.path.join(tmp_path, "automatic.pt")
+    torch.save({"model_state": automatic.state_dict(), "peft_kwargs": peft_config}, automatic_path)
+    loaded = get_sam2_model("hvit_t", device="cpu", checkpoint_path=automatic_path)
+    assert not any("w_a_linear" in name for name in loaded.sam_mask_decoder.state_dict())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("num_classes", [None, 3])
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("surgery", ["LoRASurgery", "SSFSurgery"])
+def test_automatic_and_semantic_peft_checkpoints(tmp_path, surgery, quantized, num_classes):
+    from micro_sam.v2.models import peft_sam2
+    from micro_sam.v2.semantic_segmentation import get_semantic_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
+    from micro_sam.v2.util import export_custom_qlora_sam2_model, get_sam2_model
+
+    if quantized and surgery != "LoRASurgery":
+        pytest.skip("The QLoRA export supports only LoRA.")
+
+    peft_kwargs = {"rank": 2, "peft_module": getattr(peft_sam2, surgery)}
+    if surgery == "LoRASurgery":
+        peft_kwargs["update_matrices"] = ["q", "v", "mlp"]
+    model = _build_hiera_u_model(
+        _get_start_sam2_model("hvit_t", "cpu", peft_kwargs=peft_kwargs), num_classes=num_classes
+    )
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.requires_grad:
+                param.add_(1.0)
+    expected = model.state_dict()
+
+    # A quantized model cannot be trained without CUDA, so the weights of the linear layers are made invalid instead.
+    trained_state = dict(expected)
+    if quantized:
+        for name, module in model.encoder.named_modules():
+            if isinstance(module, torch.nn.Linear) and not module.weight.requires_grad:
+                trained_state[f"encoder.{name}.weight"] = torch.zeros(1, dtype=torch.uint8)
+                trained_state[f"encoder.{name}.weight.quant_state.bitsandbytes__nf4"] = torch.zeros(1)
+    checkpoint_path = os.path.join(tmp_path, "best.pt")
+    torch.save({
+        "model_state": trained_state,
+        "peft_kwargs": {**model.peft_config, "quantize": quantized},
+        "decoder_task": "instance" if num_classes is None else "semantic",
+        "encoder_model_type": "hvit_t",
+    }, checkpoint_path)
+    if quantized:
+        exported_path = os.path.join(tmp_path, "exported.pt")
+        export_custom_qlora_sam2_model(None, checkpoint_path, "hvit_t", exported_path)
+        checkpoint_path = exported_path
+
+    if num_classes is None:
+        loaded = get_sam2_model("hvit_t", device="cpu", checkpoint_path=checkpoint_path)
+        encoder_state = {k: v for k, v in expected.items() if k.startswith("encoder.inner.")}
+        assert len(loaded.image_encoder.state_dict()) == len(encoder_state)
+        _assert_same(loaded.state_dict(), encoder_state, prefix_map=("encoder.inner.", "image_encoder."))
+    else:
+        loaded = get_semantic_model(checkpoint_path=checkpoint_path, device="cpu")
+        _assert_same(loaded.state_dict(), expected)
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "name, has_decoder",
     [("joint", True), ("automatic", True), ("pair", True), ("ddp", False), ("interactive", False)],

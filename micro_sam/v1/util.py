@@ -313,7 +313,7 @@ def get_sam_model(
     # Overwrites the SAM model by freezing the backbone and allow PEFT.
     if peft_kwargs and isinstance(peft_kwargs, dict):
         # NOTE: We bump out 'quantize' parameter, if found, as we do not quantize in inference.
-        peft_kwargs.pop("quantize", None)
+        peft_kwargs = {k: v for k, v in peft_kwargs.items() if k != "quantize"}
 
         if abbreviated_model_type == "vit_t":
             raise ValueError("'micro-sam' does not support parameter efficient finetuning for 'mobile-sam'.")
@@ -444,46 +444,22 @@ def export_custom_qlora_model(
         model_type: The Segment Anything Model type corresponding to the checkpoint.
         save_path: Where to save the exported model.
     """
+    from micro_sam.models.peft import restore_qlora_encoder
+
     # Step 1: Get the base SAM model: used to start finetuning from.
     _, sam = get_sam_model(model_type=model_type, checkpoint_path=checkpoint_path, return_sam=True)
 
     # Step 2: Load the QLoRA-style finetuned model.
     ft_state, ft_model_state = _load_checkpoint(finetuned_path)
 
-    # Step 3: Identify LoRA layers from QLoRA model.
-    # - differentiate between LoRA applied to the attention matrices and LoRA applied to the MLP layers.
-    # - then copy the LoRA layers from the QLoRA model to the new state dict
-    updated_model_state = {}
+    # Step 3: Replace the quantized image encoder weights with the weights of the base SAM model.
+    # A model trained with 'train_instance_segmentation' stores the image encoder under 'encoder.'.
+    updated_model_state = restore_qlora_encoder(ft_model_state, sam.state_dict(), ("image_encoder.", "encoder."))
 
-    modified_attn_layers = set()
-    modified_mlp_layers = set()
-
-    for k, v in ft_model_state.items():
-        if "blocks." in k:
-            layer_id = int(k.split("blocks.")[1].split(".")[0])
-        if k.find("qkv.w_a_linear") != -1 or k.find("qkv.w_b_linear") != -1:
-            modified_attn_layers.add(layer_id)
-            updated_model_state[k] = v
-        if k.find("mlp.w_a_linear") != -1 or k.find("mlp.w_b_linear") != -1:
-            modified_mlp_layers.add(layer_id)
-            updated_model_state[k] = v
-
-    # Step 4: Next, we get all the remaining parameters from the base SAM model.
-    for k, v in sam.state_dict().items():
-        if "blocks." in k:
-            layer_id = int(k.split("blocks.")[1].split(".")[0])
-        if k.find("attn.qkv.") != -1:
-            if layer_id in modified_attn_layers:  # We have LoRA in QKV layers, so we need to modify the key
-                k = k.replace("qkv", "qkv.qkv_proj")
-        elif k.find("mlp") != -1 and k.find("image_encoder") != -1:
-            if layer_id in modified_mlp_layers:  # We have LoRA in MLP layers, so we need to modify the key
-                k = k.replace("mlp.", "mlp.mlp_layer.")
-        updated_model_state[k] = v
-
-    # Step 5: Finally, we replace the old model state with the new one (to retain other relevant stuff)
+    # Step 4: Finally, we replace the old model state with the new one (to retain other relevant stuff)
     ft_state['model_state'] = updated_model_state
 
-    # Step 6: Store the new "state" to "save_path"
+    # Step 5: Store the new "state" to "save_path"
     torch.save(ft_state, save_path)
 
 

@@ -28,6 +28,7 @@ from torch_em.data.datasets.util import split_kwargs
 
 from . import sam_trainer as trainers
 from ..instance_segmentation import get_unetr
+from ..models.build_sam import _validate_model_type
 from ..models.peft_sam import ClassicalSurgery
 from . import joint_sam_trainer as joint_trainers
 from ...util import get_device, training_autocast_dtype
@@ -391,6 +392,8 @@ def export_instance_segmentation_model(
 
     The exported model will be compatible with the micro_sam functions, CLI and napari plugin.
     It should only be used for automatic segmentation and may not work well for interactive segmentation.
+    A model trained with PEFT keeps its PEFT layers, so pass the `peft_kwargs` of the training to load it.
+    Export a model trained with `quantize=True` with `micro_sam.v1.util.export_custom_qlora_model` first.
 
     Args:
         trained_model_path: The path to the checkpoint of the model trained for instance segmentation.
@@ -401,20 +404,25 @@ def export_instance_segmentation_model(
     state = torch.load(trained_model_path, weights_only=False, map_location="cpu")
     trained_state = state.get("model_state", state)
 
+    if any("quant_state" in k for k in trained_state):
+        raise ValueError("The model is quantized. Export it with 'export_custom_qlora_model' first.")
+
     # Get the state of the encoder and instance segmentation decoder from the trained checkpoint.
     encoder_state = OrderedDict([(k, v) for k, v in trained_state.items() if k.startswith("encoder")])
     decoder_state = OrderedDict([(k, v) for k, v in trained_state.items() if not k.startswith("encoder")])
 
     # Load the original state of the model that was used as the basis of instance segmentation training.
     predictor = get_sam_model(model_type=model_type, checkpoint_path=initial_checkpoint_path, device="cpu")
-    model_state = OrderedDict(predictor.model.state_dict())
+    model_state = OrderedDict(
+        [(k, v) for k, v in predictor.model.state_dict().items() if not k.startswith("image_encoder.")]
+    )
 
-    # Replace the image encoder weights with the trained ones.
+    # Add the trained image encoder weights, including PEFT layers.
     # UNETR stores the image encoder as "encoder.*"; SAM uses "image_encoder.*".
-    for k in list(model_state.keys()):
-        if k.startswith("image_encoder."):
-            encoder_key = "encoder." + k[len("image_encoder."):]
-            model_state[k] = encoder_state[encoder_key]
+    model_state.update({f"image_{k}": v for k, v in encoder_state.items()})
+    trained_model_type = _validate_model_type(model_state)
+    if trained_model_type != predictor.model_type:
+        raise ValueError(f"The trained model is a '{trained_model_type}' model, not '{predictor.model_type}'.")
 
     save_state = {"model_state": model_state, "decoder_state": decoder_state}
     torch.save(save_state, output_path)
@@ -496,6 +504,9 @@ def train_instance_segmentation(
             output dimension can be loaded; the output channels will be re-initialized.
         model_kwargs: Additional keyword arguments for the `micro_sam.v1.util.get_sam_model`.
     """
+
+    if peft_kwargs and "mask_decoder" in peft_kwargs.get("components", []):
+        raise ValueError("This training does not use the mask decoder. PEFT supports only the 'image_encoder' here.")
 
     with _filter_warnings(ignore_warnings):
         t_start = time.time()

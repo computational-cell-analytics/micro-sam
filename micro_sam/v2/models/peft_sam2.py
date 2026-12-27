@@ -3,19 +3,20 @@ from typing import List, Optional
 import torch.nn as nn
 
 from micro_sam.models.peft import (
-    MLPLoRA, AdaptFormer, FacTSurgery, AttentionLoRA, BiasSurgery, ScaleShiftLayer, ClassicalSurgery,
+    MLPLoRA, AdaptFormer, FacTSurgery, BiasSurgery, ScaleShiftLayer, ClassicalSurgery,
     AttentionSurgery, SelectiveSurgery, LayerNormSurgery, quantize_linear_layers,
+    add_attention_lora, check_peft_components, get_mask_decoder_blocks,
 )
 
 
 class LoRASurgery(nn.Module):
-    """Apply low-rank adaptation to the linear layers of a SAM2 Hiera block.
+    """Apply low-rank adaptation to the linear layers of a SAM2 Hiera block or mask decoder block.
 
     Based on https://github.com/JamesQFreeman/Sam_LoRA/.
 
     Args:
         rank: The rank of the decomposition matrices for updating weights in each block.
-        block: The chosen Hiera block for implementing LoRA.
+        block: The chosen Hiera block or mask decoder block for implementing LoRA.
         update_matrices: The matrices to update in the block. Choose "q", "k", "v", or "mlp".
     """
     def __init__(self, rank: int, block: nn.Module, update_matrices: List[str] = ["q", "v"]):
@@ -25,9 +26,10 @@ class LoRASurgery(nn.Module):
             raise ValueError(f"The update matrix names {sorted(invalid_matrices)} are not valid.")
 
         self.block = block
-        block.attn.qkv = AttentionLoRA(rank=rank, block=block.attn.qkv, update_matrices=update_matrices)
+        add_attention_lora(rank=rank, block=block, update_matrices=update_matrices)
 
-        if "mlp" in update_matrices:
+        # The final attention layer of the mask decoder has no MLP.
+        if "mlp" in update_matrices and hasattr(block, "mlp"):
             block.mlp = MLPLoRA(rank=rank, mlp_layer=block.mlp, get_layers=lambda m: (m.layers[0], m.layers[1], m.act))
 
     def forward(self, x):
@@ -54,8 +56,6 @@ class SSFSurgery(nn.Module):
             block.norm2 = ScaleShiftLayer(block.norm2, block.norm2.normalized_shape[0])
 
         elif hasattr(block, "proj"):
-            # TODO: This renames the weight of the patch embedding, so the checkpoints of a SSF finetuning
-            # cannot be loaded yet, see `micro_sam.v2.util._read_sam2_checkpoint`.
             block.proj = ScaleShiftLayer(block.proj, block.proj.out_channels)
 
     def forward(self, x):
@@ -63,9 +63,10 @@ class SSFSurgery(nn.Module):
 
 
 class PEFT_Sam2(nn.Module):
-    """Wrap the SAM2 Hiera image encoder for parameter efficient finetuning.
+    """Wrap the SAM2 model for parameter efficient finetuning.
 
-    This class freezes the pretrained encoder parameters. It then applies the PEFT method to the selected Hiera blocks.
+    This class freezes the pretrained weights of the `components` and then applies the PEFT method to them.
+    The other parts of the model stay trainable.
 
     Args:
         model: The Segment Anything 2 model.
@@ -73,6 +74,9 @@ class PEFT_Sam2(nn.Module):
         peft_module: The wrapper for the PEFT method.
         attention_layers_to_update: The blocks that use the PEFT method. The default is all blocks.
         quantize: The flag that enables 4-bit encoder precision. This option needs CUDA and bitsandbytes.
+        components: The model components that use the PEFT method, "image_encoder" and / or "mask_decoder".
+            The default is the image encoder. The mask decoder supports only LoRA.
+            Use `freeze` in the training functions to also freeze other parts of the model.
         module_kwargs: The extra arguments for the PEFT module.
     """
 
@@ -83,6 +87,7 @@ class PEFT_Sam2(nn.Module):
         peft_module: nn.Module = LoRASurgery,
         attention_layers_to_update: Optional[List[int]] = None,
         quantize: bool = False,
+        components: List[str] = ["image_encoder"],
         **module_kwargs,
     ):
         super().__init__()
@@ -93,6 +98,7 @@ class PEFT_Sam2(nn.Module):
         valid_modules = (LoRASurgery, FacTSurgery, SelectiveSurgery, SSFSurgery, AdaptFormer)
         if not issubclass(peft_module, valid_modules):
             raise ValueError(f"The PEFT module {peft_module.__name__} is not valid.")
+        check_peft_components(components, issubclass(peft_module, LoRASurgery), attention_layers_to_update)
 
         blocks = model.image_encoder.trunk.blocks
 
@@ -107,8 +113,10 @@ class PEFT_Sam2(nn.Module):
         if quantize:
             quantize_linear_layers(model.image_encoder)
 
-        for param in model.image_encoder.parameters():
-            param.requires_grad = False
+        # The quantized layers cannot be trained.
+        if "image_encoder" in components or quantize:
+            for param in model.image_encoder.parameters():
+                param.requires_grad = False
 
         if issubclass(self.peft_module, SSFSurgery):
             self.peft_blocks.append(self.peft_module(rank=rank, block=model.image_encoder.trunk.patch_embed))
@@ -120,12 +128,18 @@ class PEFT_Sam2(nn.Module):
 
         for t_layer_i, blk in enumerate(blocks):
 
-            if t_layer_i not in self.peft_layers:
+            if "image_encoder" not in components or t_layer_i not in self.peft_layers:
                 continue
 
             if issubclass(self.peft_module, SelectiveSurgery):
                 self.peft_blocks.append(self.peft_module(block=blk))
             else:
+                self.peft_blocks.append(self.peft_module(rank=rank, block=blk, **module_kwargs))
+
+        if "mask_decoder" in components:
+            for param in model.sam_mask_decoder.parameters():
+                param.requires_grad = False
+            for blk in get_mask_decoder_blocks(model.sam_mask_decoder):
                 self.peft_blocks.append(self.peft_module(rank=rank, block=blk, **module_kwargs))
 
         self.peft_blocks = nn.ModuleList(self.peft_blocks)

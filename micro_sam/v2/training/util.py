@@ -31,6 +31,34 @@ def check_start_peft(peft_kwargs: Optional[Dict], start_peft_config: Optional[Di
         )
 
 
+def freeze_parameters(
+    model: torch.nn.Module, freeze: Optional[Union[str, List[str]]], peft_kwargs: Optional[Dict] = None,
+) -> None:
+    """Freeze parts of a SAM2 model.
+
+    Args:
+        model: The SAM2 model.
+        freeze: The prefixes of the parameter names to freeze, e.g. ["image_encoder"]. None freezes nothing.
+        peft_kwargs: The PEFT settings of the training, or None. The parts with PEFT layers cannot be frozen.
+
+    Raises:
+        ValueError: If a prefix matches no parameter, or if it matches a part with PEFT layers.
+    """
+    from micro_sam.models.peft import check_peft_freeze
+
+    if freeze is None:
+        return
+    prefixes = [freeze] if isinstance(freeze, str) else freeze
+    check_peft_freeze(peft_kwargs, prefixes, {"image_encoder": "image_encoder", "mask_decoder": "sam_mask_decoder"})
+    for prefix in prefixes:
+        params = [param for name, param in model.named_parameters() if name.startswith(prefix)]
+        if not params:
+            parts = sorted({name.split(".")[0] for name, _ in model.named_parameters()})
+            raise ValueError(f"Cannot freeze '{prefix}', because no parameter matches it. The model has {parts}.")
+        for param in params:
+            param.requires_grad = False
+
+
 def read_start_weights(model_type: str, checkpoint_path: Union[str, os.PathLike]):
     """Read the SAM2 weights to start a training from.
 
@@ -280,8 +308,10 @@ def get_sam2_train_model(
         device: Target device. Auto-selects if None.
         checkpoint_path: The checkpoint to start from, see `read_start_weights`. By default the weights of
             `model_type`. The backbone of the checkpoint replaces the backbone of `model_type`.
-        freeze: Component name prefixes to freeze (e.g. ["image_encoder"]).
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
+            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         prob_to_use_pt_input: Probability of using point/box prompts (vs mask propagation).
         prob_to_use_box_input: Conditional probability of using a box instead of a click.
         num_frames_to_correct: Max number of frames per volume that receive iterative
@@ -391,13 +421,7 @@ def get_sam2_train_model(
             model = PEFT_Sam2(model, **peft_kwargs).sam.to(device)
             model.peft_config = serialize_peft_kwargs(peft_kwargs)
 
-    if freeze is not None:
-        components = [freeze] if isinstance(freeze, str) else freeze
-        if peft_kwargs and "image_encoder" in components:
-            raise ValueError("You cannot use PEFT and freeze the image encoder at the same time.")
-        for name, param in model.named_parameters():
-            if any(name.startswith(c) for c in components):
-                param.requires_grad = False
+    freeze_parameters(model, freeze, peft_kwargs)
 
     model.__class__ = sam2_train_class()
     model.bidirectional = bidirectional

@@ -802,6 +802,12 @@ def strip_wrapper_prefixes(state: dict) -> dict:
     return {_strip(key): value for key, value in state.items()}
 
 
+def _get_patch_embed_weight(model_state):
+    """Get the patch embedding weight of the Hiera trunk, or None. The PEFT method SSF renames this weight."""
+    prefix = "image_encoder.trunk.patch_embed.proj."
+    return next((model_state[prefix + k] for k in ("weight", "layer.weight") if prefix + k in model_state), None)
+
+
 def _read_sam2_checkpoint(checkpoint_path):
     """Read a SAM2 checkpoint.
 
@@ -827,16 +833,12 @@ def _read_sam2_checkpoint(checkpoint_path):
                 break
     model_state = strip_wrapper_prefixes(model_state)
 
-    # TODO: The checkpoints of a SSF finetuning cannot be loaded. `SSFSurgery` wraps the patch embedding, so
-    # the weight has the name '...patch_embed.proj.layer.weight'. This function and `detect_sam2_backbone`
-    # (also for `micro_sam.v2.semantic_segmentation.get_semantic_model`) expect '...patch_embed.proj.weight'.
-    # Support both names and add a checkpoint round-trip test for SSF before SSF is used.
-    encoder_only = "image_encoder.trunk.patch_embed.proj.weight" not in model_state
+    encoder_only = _get_patch_embed_weight(model_state) is None
     if encoder_only:
         # The Hiera-U model holds the SAM2 image encoder under 'encoder.inner'.
         prefix = "encoder.inner."
         model_state = {"image_encoder." + k[len(prefix):]: v for k, v in model_state.items() if k.startswith(prefix)}
-    if "image_encoder.trunk.patch_embed.proj.weight" not in model_state:
+    if _get_patch_embed_weight(model_state) is None:
         raise ValueError(f"'{checkpoint_path}' holds no SAM2 model.")
     return state, model_state, encoder_only
 
@@ -853,7 +855,7 @@ def detect_sam2_backbone(model_state: dict) -> str:
     Raises:
         ValueError: If the trunk matches no known backbone.
     """
-    embed_dim = int(model_state["image_encoder.trunk.patch_embed.proj.weight"].shape[0])
+    embed_dim = int(_get_patch_embed_weight(model_state).shape[0])
     prefix = "image_encoder.trunk.blocks."
     n_blocks = 1 + max(int(k[len(prefix):].split(".")[0]) for k in model_state if k.startswith(prefix))
     backbone = BACKBONE_SIGNATURES.get((embed_dim, n_blocks))
@@ -989,6 +991,7 @@ def export_custom_qlora_sam2_model(
     sam = get_sam2_model(model_type=model_type, checkpoint_path=checkpoint_path, device="cpu")
 
     from ..util import load_checkpoint
+    from ..models.peft import restore_qlora_encoder
 
     ft_state = load_checkpoint(finetuned_path)
     if isinstance(ft_state, dict) and "model_state" in ft_state:
@@ -999,31 +1002,9 @@ def export_custom_qlora_sam2_model(
         ft_model_state = ft_state
     ft_model_state = strip_wrapper_prefixes(ft_model_state)
 
-    updated_model_state = {k: v for k, v in ft_model_state.items() if not k.startswith("image_encoder.")}
-    modified_attn_layers = set()
-    modified_mlp_layers = set()
-    for k, v in ft_model_state.items():
-        if not k.startswith("image_encoder."):
-            continue
-        layer_id = int(k.split("blocks.")[1].split(".")[0]) if "blocks." in k else None
-        if "qkv.w_a_linear" in k or "qkv.w_b_linear" in k:
-            modified_attn_layers.add(layer_id)
-            updated_model_state[k] = v
-        if "mlp.w_a_linear" in k or "mlp.w_b_linear" in k:
-            modified_mlp_layers.add(layer_id)
-            updated_model_state[k] = v
-
-    for k, v in sam.state_dict().items():
-        if not k.startswith("image_encoder."):
-            continue
-        layer_id = int(k.split("blocks.")[1].split(".")[0]) if "blocks." in k else None
-        if "attn.qkv." in k:
-            if layer_id in modified_attn_layers:
-                k = k.replace("qkv", "qkv.qkv_proj")
-        elif "mlp" in k and "image_encoder" in k:
-            if layer_id in modified_mlp_layers:
-                k = k.replace("mlp.", "mlp.mlp_layer.")
-        updated_model_state[k] = v
+    # The automatic and semantic trainings store the image encoder under 'encoder.inner.'.
+    prefixes = ("image_encoder.", "encoder.inner.")
+    updated_model_state = restore_qlora_encoder(ft_model_state, sam.state_dict(), prefixes)
 
     if isinstance(ft_state, dict) and "model_state" in ft_state:
         ft_state["model_state"] = updated_model_state
