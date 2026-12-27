@@ -19,7 +19,7 @@ from sklearn.ensemble import RandomForestClassifier
 from micro_sam.util import get_cache_directory, get_device, get_model_cache_directory, load_image_data
 from micro_sam.object_classification import compute_object_features, project_prediction_to_segmentation
 from micro_sam.sample_data import (
-    MICRO_SAMPLES_URL, fetch_3d_example_data, fetch_hela_2d_example_data, fetch_livecell_example_data,
+    fetch_3d_example_data, fetch_hela_2d_example_data, fetch_livecell_example_data,
     fetch_nucleus_3d_example_data, fetch_tracking_example_data
 )
 from micro_sam.pixel_classification import (
@@ -54,7 +54,8 @@ VOLUMES = {
 TIMESERIES = {"HeLa Cells (DIC)": (fetch_tracking_example_data, np.s_[:20], "hvit_l_cells")}
 EXAMPLES = {**IMAGES, **VOLUMES, **TIMESERIES}
 
-# The labels of the examples from the sample data, with their checksums.
+# The segmentations of the examples from the sample data, with their checksums.
+LABELS_URL = "https://huggingface.co/datasets/computational-cell-analytics/micro-samples/resolve/2026.12.2"
 LABELS = {
     "Cells (Phase Contrast)": (
         "light_microscopy/livecell-2d-labels.tif", "52ae1e2c908925663d4dbe063fb134e8161f0bce0091163c0da0cff0c62346a0"
@@ -62,12 +63,14 @@ LABELS = {
     "HeLa Cells": (
         "light_microscopy/hela-2d-labels.tif", "51b97367eea3a416f108ca149d3fd7abe896f10d9320bb08e2d696286dcdb771"
     ),
+    "Nuclei (Fluorescence)": (
+        "light_microscopy/3d-nucleus-segmentation.tif",
+        "a3de3afa4b8d4c03744f01ccf38b39516662c4b0bfc1869af3bb5c39df6f8165"
+    ),
     "Mitochondria (EM)": (
         "electron_microscopy/lucchi-test-labels.tif", "739d41899dc529bf78771ff6a25dd9519887966202743603bba1f654b80abe84"
     ),
 }
-# There are no 3D labels for the nuclei. This is the result of 'segment_automatic' with the model 'hvit_t_cells'.
-NUCLEI_SEGMENTATION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nuclei_segmentation.tif")
 
 # Volumes are not tiled up to this in-plane size, see 'micro_sam.v2.util.DEFAULT_TILING_THRESHOLD'.
 MAX_SHAPE = (64, 768, 768)
@@ -126,11 +129,9 @@ def load_example(name):
 
 def load_example_segmentation(name):
     """Load the instance segmentation of an example image or volume."""
-    if name not in LABELS:
-        return imageio.imread(NUCLEI_SEGMENTATION).astype("uint32")
     fname, checksum = LABELS[name]
     path = pooch.retrieve(
-        f"{MICRO_SAMPLES_URL}/{fname}", known_hash=checksum, fname=os.path.basename(fname),
+        f"{LABELS_URL}/{fname}", known_hash=checksum, fname=os.path.basename(fname),
         path=os.path.join(get_cache_directory(), "sample_data")
     )
     labels = imageio.imread(path)

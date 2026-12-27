@@ -34,7 +34,6 @@ The demo uses up to 64 x 768 x 768 voxels with one channel. It crops larger data
 For larger data and finetuning, use the [napari plugin or the python library](https://computational-cell-analytics.github.io/micro-sam/).
 
 The sources of the example images and volumes, and of their labels, are listed in [micro-samples](https://huggingface.co/datasets/computational-cell-analytics/micro-samples).
-The segmentation of the example nuclei is a result of the `micro-sam2` model `hvit_t_cells`.
 The example timeseries is DIC-C2DH-HeLa from the [Cell Tracking Challenge](http://celltrackingchallenge.net).
 
 If you use the models, please cite [our preprint](https://doi.org/10.64898/2026.11.12.766082).
