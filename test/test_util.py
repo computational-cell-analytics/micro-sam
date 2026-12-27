@@ -45,25 +45,34 @@ class TestUtil(unittest.TestCase):
         from micro_sam.v1.util import models
 
         # The model hosts can respond slowly or drop connections under load, so the requests are retried.
-        retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+        retries = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504), raise_on_status=False)
         session = requests.Session()
         session.mount("https://", HTTPAdapter(max_retries=retries))
 
-        unavailable_hosts = set()
+        limited_hosts = set()
+        unavailable_hosts = {}  # The reason for each host.
 
         def is_available(url):
             host = urlparse(url).netloc
+            if host in limited_hosts:
+                return True
             if host in unavailable_hosts:
                 return False
             try:
                 # Hypha rejects HEAD requests with HTTP 405. A streamed GET request fetches only the headers.
                 with session.get(url, stream=True, allow_redirects=True, timeout=60) as response:
                     status_code = response.status_code
-            except requests.RequestException:
-                status_code = None
-            if status_code is None or status_code >= 500:
-                unavailable_hosts.add(host)
+            except requests.RequestException as e:
+                unavailable_hosts[host] = repr(e)
                 return False
+            if status_code >= 500:
+                unavailable_hosts[host] = f"HTTP {status_code}"
+                return False
+            # The host works, but it limits the requests, for example of the shared CI runners.
+            if status_code == 429:
+                limited_hosts.add(host)
+                warnings.warn(f"The URLs of {host} are not checked, because it limits the number of requests.")
+                return True
             self.assertLess(status_code, 400, f"The URL {url} returned HTTP {status_code}.")
             return True
 
@@ -74,7 +83,7 @@ class TestUtil(unittest.TestCase):
             if urls[0].startswith("https://hypha.aicell.io/"):
                 urls.append(f"{MICRO_SAM_URL}/micro_sam/{name}.pt")
             unavailable_urls = [url for url in urls if not is_available(url)]
-            self.assertLess(len(unavailable_urls), len(urls), f"The model '{name}' is not available: {urls}")
+            self.assertLess(len(unavailable_urls), len(urls), f"'{name}' is not available: {unavailable_hosts}")
             if unavailable_urls:
                 warnings.warn(f"The model '{name}' is not available from {unavailable_urls}.")
 

@@ -90,7 +90,9 @@ def get_semantic_model(
         if checkpoint.get("peft_kwargs") is not None:
             from micro_sam.models.peft import deserialize_peft_kwargs
             from micro_sam.v2.models.peft_sam2 import PEFT_MODULES, PEFT_Sam2
-            sam2_model = PEFT_Sam2(sam2_model, **deserialize_peft_kwargs(checkpoint["peft_kwargs"], PEFT_MODULES)).sam
+            peft_kwargs = deserialize_peft_kwargs(checkpoint["peft_kwargs"], PEFT_MODULES)
+            peft_kwargs.pop("quantize", None)  # The model is not quantized for inference.
+            sam2_model = PEFT_Sam2(sam2_model, **peft_kwargs).sam
         encoder = sam2_model.image_encoder
 
     model = HieraUSAM2(encoder=encoder, out_channels=num_classes, semantic=True, model_type=model_type).to(device)

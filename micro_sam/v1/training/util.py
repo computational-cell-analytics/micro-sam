@@ -16,6 +16,7 @@ from torch_em.data.datasets.light_microscopy.neurips_cell_seg import to_rgb
 from ..util import get_sam_model
 from .. import models as custom_models
 from .trainable_sam import TrainableSAM
+from ...models.peft import check_peft_freeze
 from ...prompt_generators import PointAndBoxPromptGenerator
 from ...util import (
     get_centers_and_bounding_boxes, get_device,
@@ -129,17 +130,14 @@ def get_trainable_sam_model(
     # - we would be able to freeze the choice of encoder/decoder blocks, yet be able to add components to the network
     #   (for e.g. encoder blocks to "image_encoder")
     if freeze is not None:
-        for name, param in sam.named_parameters():
-            if not isinstance(freeze, list):
-                # we "freeze" only for one specific component when passed a "particular" part
-                freeze = [freeze]
+        if not isinstance(freeze, list):
+            # we "freeze" only for one specific component when passed a "particular" part
+            freeze = [freeze]
+        check_peft_freeze(peft_kwargs, freeze, {"image_encoder": "image_encoder", "mask_decoder": "mask_decoder"})
 
+        for name, param in sam.named_parameters():
             # we would want to "freeze" all the components in the model if passed a list of parts
             for l_item in freeze:
-                # in case PEFT is switched on, we cannot freeze the image encoder
-                if (peft_kwargs and peft_kwargs.get('rank') is not None) and (l_item == "image_encoder"):
-                    raise ValueError("You cannot use PEFT & freeze the image encoder at the same time.")
-
                 if name.startswith(f"{l_item}"):
                     param.requires_grad = False
 

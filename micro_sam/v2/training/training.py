@@ -122,6 +122,7 @@ def train_sam2(
     early_stopping: Optional[int] = 10,
     max_num_objects: int = 20,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
+    freeze: Optional[List[str]] = None,
     peft_kwargs: Optional[Dict] = None,
     device: Optional[Union[str, torch.device]] = None,
     lr: float = 1e-5,
@@ -171,7 +172,10 @@ def train_sam2(
         early_stopping: Stop after this many epochs without improvement (None = off).
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: Custom checkpoint path. Downloads default weights if None.
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         device: Training device. Auto-selects if None.
         lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
@@ -226,6 +230,7 @@ def train_sam2(
         model_type=model_type,
         device=device,
         checkpoint_path=checkpoint_path,
+        freeze=freeze,
         peft_kwargs=peft_kwargs,
         prob_to_use_pt_input=prob_to_use_pt_input,
         prob_to_use_box_input=prob_to_use_box_input,
@@ -292,6 +297,7 @@ def _train_sam2_rank(
     early_stopping: Optional[int],
     max_num_objects: int,
     checkpoint_path,
+    freeze,
     peft_kwargs,
     lr: float,
     save_root,
@@ -375,6 +381,7 @@ def _train_sam2_rank(
         model_type=model_type,
         device=device,
         checkpoint_path=checkpoint_path,
+        freeze=freeze,
         peft_kwargs=peft_kwargs,
         prob_to_use_pt_input=prob_to_use_pt_input,
         prob_to_use_box_input=prob_to_use_box_input,
@@ -459,6 +466,7 @@ def train_sam2_multi_gpu(
     early_stopping: Optional[int] = 10,
     max_num_objects: int = 20,
     checkpoint_path=None,
+    freeze: Optional[List[str]] = None,
     peft_kwargs: Optional[Dict] = None,
     lr: float = 1e-5,
     vision_lr: Optional[float] = None,
@@ -510,7 +518,10 @@ def train_sam2_multi_gpu(
         early_stopping: Stop after this many epochs without improvement.
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
         vision_lr: Separate LR for the image encoder. If None, uses lr for all parameters.
             The original SAM2 training uses 6e-6 for the tiny model.
@@ -555,6 +566,7 @@ def train_sam2_multi_gpu(
         early_stopping=early_stopping,
         max_num_objects=max_num_objects,
         checkpoint_path=checkpoint_path,
+        freeze=freeze,
         peft_kwargs=peft_kwargs,
         lr=lr,
         save_root=save_root,
@@ -589,7 +601,7 @@ def train_sam2_multi_gpu(
     )
 
 
-def _get_start_sam2_model(model_type, device, checkpoint_path=None, peft_kwargs=None):
+def _get_start_sam2_model(model_type, device, checkpoint_path=None, peft_kwargs=None, freeze=None):
     """Build the SAM2 image model to start a training from, with the PEFT layers of the training.
 
     Args:
@@ -598,12 +610,16 @@ def _get_start_sam2_model(model_type, device, checkpoint_path=None, peft_kwargs=
         checkpoint_path: The checkpoint to start from, see `micro_sam.v2.training.util.read_start_weights`.
             By default the weights of `model_type`.
         peft_kwargs: The arguments for `PEFT_Sam2`, or None. A checkpoint with PEFT layers keeps its layers.
+        freeze: The parts of the SAM2 model to freeze, see `micro_sam.v2.training.util.freeze_parameters`.
 
     Returns:
         The SAM2 model. Its 'peft_config' holds the PEFT settings, if the model has PEFT layers.
     """
     from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.training.util import check_start_peft
+    from micro_sam.v2.training.util import check_start_peft, freeze_parameters
+
+    if peft_kwargs and "mask_decoder" in peft_kwargs.get("components", []):
+        raise ValueError("This training does not use the mask decoder. PEFT supports only the 'image_encoder' here.")
 
     sam2_model = get_sam2_model(
         model_type=model_type, input_type="images", device=device, checkpoint_path=checkpoint_path,
@@ -616,6 +632,7 @@ def _get_start_sam2_model(model_type, device, checkpoint_path=None, peft_kwargs=
 
         sam2_model = PEFT_Sam2(sam2_model, **peft_kwargs).sam
         sam2_model.peft_config = serialize_peft_kwargs(peft_kwargs)
+    freeze_parameters(sam2_model, freeze, peft_kwargs)
     return sam2_model
 
 
@@ -638,6 +655,7 @@ def _build_hiera_u_model(sam2_model, checkpoint_path=None, num_classes=None, per
         The Hiera-U model on the device of the SAM2 model.
     """
     from micro_sam.v2.models.hiera_u import HieraUSAM2
+    from micro_sam.models.peft import get_encoder_peft_config
 
     semantic = num_classes is not None
     model = HieraUSAM2(
@@ -650,7 +668,8 @@ def _build_hiera_u_model(sam2_model, checkpoint_path=None, num_classes=None, per
     if checkpoint_path is not None or has_registered_decoder(sam2_model.model_type):
         _init_decoder(model, sam2_model.model_type, checkpoint_path=checkpoint_path)
 
-    peft_config = getattr(sam2_model, "peft_config", None)
+    # The Hiera-U model has no mask decoder, so its checkpoint must not ask for PEFT layers there.
+    peft_config = get_encoder_peft_config(getattr(sam2_model, "peft_config", None))
     if peft_config is not None:
         model.peft_config = peft_config
     return model.to(next(sam2_model.parameters()).device)
@@ -669,6 +688,7 @@ def train_automatic(
     save_root: Optional[Union[str, os.PathLike]] = None,
     save_every_kth_epoch: Optional[int] = None,
     overwrite_training: bool = True,
+    freeze: Optional[List[str]] = None,
     peft_kwargs: Optional[Dict] = None,
     load_from_checkpoint: Optional[Union[str, os.PathLike]] = None,
     boundary_dice_weight: float = 1.0,
@@ -698,7 +718,10 @@ def train_automatic(
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a separate checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder during decoder training.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. This training uses only
+            the image encoder, so pass ["image_encoder"] to train only the decoder. By default nothing is frozen.
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         load_from_checkpoint: Trainer checkpoint to resume from, restoring the model, optimizer,
             scheduler, epoch and iteration. Either a file path, or the name of a checkpoint of this
             training, e.g. 'latest'. `n_epochs` or `n_iterations` is then the length of the added training.
@@ -711,7 +734,7 @@ def train_automatic(
     import torch_em
 
     device = get_device(device)
-    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
+    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs, freeze)
     model = _build_hiera_u_model(sam2_model, checkpoint_path)
 
     scheduler_kwargs = {"mode": "min", "factor": 0.9, "patience": 10}
@@ -770,6 +793,7 @@ def _train_automatic_rank(
     n_workers: int,
     find_unused_parameters: bool,
     boundary_dice_weight: float,
+    freeze=None,
     peft_kwargs=None,
     checkpoint_path=None,
 ):
@@ -820,7 +844,7 @@ def _train_automatic_rank(
     )
     val_loader.shuffle = False
 
-    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
+    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs, freeze)
     model = _build_hiera_u_model(sam2_model, checkpoint_path)
     ddp_model = DDP(model, device_ids=[local_rank], find_unused_parameters=find_unused_parameters)
 
@@ -878,6 +902,7 @@ def train_automatic_multi_gpu(
     overwrite_training: bool = True,
     load_from_checkpoint: Optional[Union[str, os.PathLike]] = None,
     find_unused_parameters: bool = True,
+    freeze: Optional[List[str]] = None,
     peft_kwargs: Optional[Dict] = None,
     boundary_dice_weight: float = 1.0,
     checkpoint_path: Optional[Union[str, os.PathLike]] = None,
@@ -910,7 +935,10 @@ def train_automatic_multi_gpu(
             training, e.g. 'latest'. `n_epochs` or `n_iterations` is then the length of the added training.
             This is distinct from checkpoint_path, which supplies the weights to start from.
         find_unused_parameters: Passed to DistributedDataParallel.
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. This training uses only
+            the image encoder, so pass ["image_encoder"] to train only the decoder. By default nothing is frozen.
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         boundary_dice_weight: The Dice weight for the boundary channel. One selects Dice only. Zero selects BCE only.
         checkpoint_path: The checkpoint to start from, for example the 'best.pt' of an earlier training. It
             replaces the weights of `model_type`. Its decoder, or the decoder file next to it, initializes the
@@ -950,6 +978,7 @@ def train_automatic_multi_gpu(
         n_workers=n_workers,
         find_unused_parameters=find_unused_parameters,
         boundary_dice_weight=boundary_dice_weight,
+        freeze=freeze,
         peft_kwargs=peft_kwargs,
         checkpoint_path=checkpoint_path,
     )
@@ -1073,6 +1102,7 @@ def train_semantic(
     save_root: Optional[Union[str, os.PathLike]] = None,
     save_every_kth_epoch: Optional[int] = None,
     overwrite_training: bool = True,
+    freeze: Optional[List[str]] = None,
     peft_kwargs: Optional[Dict] = None,
     load_from_checkpoint: Optional[Union[str, os.PathLike]] = None,
     dice_weight: float = 0.5,
@@ -1115,7 +1145,10 @@ def train_semantic(
         save_root: Root directory for checkpoints and logs.
         save_every_kth_epoch: Save a separate checkpoint every k-th epoch.
         overwrite_training: Overwrite an existing checkpoint at the same path.
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder during decoder training.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. This training uses only
+            the image encoder, so pass ["image_encoder"] to train only the decoder. By default nothing is frozen.
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         load_from_checkpoint: Trainer checkpoint to resume from, restoring the model, optimizer,
             scheduler, epoch and iteration. Either a file path, or the name of a checkpoint of this
             training, e.g. 'latest'. `n_epochs` or `n_iterations` is then the length of the added training.
@@ -1132,7 +1165,7 @@ def train_semantic(
     import torch_em
 
     device = get_device(device)
-    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs)
+    sam2_model = _get_start_sam2_model(model_type, device, checkpoint_path, peft_kwargs, freeze)
     model = _build_hiera_u_model(sam2_model, checkpoint_path, num_classes=num_classes)
     compile = _check_compile(compile)
     if "loss" in compile:
@@ -1258,8 +1291,10 @@ def train_joint_sam2(
         early_stopping: Stop after this many epochs without improvement (None = off).
         max_num_objects: Max objects per interactive step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        freeze: Component name prefixes to freeze (e.g. ["image_encoder"]).
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         device: Training device. Auto-selects if None.
         lr: Learning rate.
         save_root: Root directory for checkpoints and logs.
@@ -1626,8 +1661,10 @@ def train_joint_sam2_multi_gpu(
         early_stopping: Stop after this many epochs without improvement.
         max_num_objects: Max objects per interactive step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        freeze: Component name prefixes to freeze (e.g. ["image_encoder"]).
-        peft_kwargs: The arguments for `PEFT_Sam2`. These arguments freeze the encoder and apply the PEFT method.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
+        peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
+            by default the image encoder.
         lr: Learning rate.
         save_root: Root directory for checkpoints and logs.
         scheduler_kwargs: ReduceLROnPlateau kwargs. Defaults to patience=10.
