@@ -28,8 +28,8 @@ from torch_em.data.datasets.util import split_kwargs
 
 from . import sam_trainer as trainers
 from ..instance_segmentation import get_unetr
-from ..models.build_sam import _validate_model_type
 from ..models.peft_sam import ClassicalSurgery
+from ..models.build_sam import _validate_model_type
 from . import joint_sam_trainer as joint_trainers
 from ...util import get_device, training_autocast_dtype
 from ..util import get_model_names, export_custom_sam_model, get_sam_model

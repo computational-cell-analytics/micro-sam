@@ -8,14 +8,14 @@ from glob import glob
 
 import torch
 
+from micro_sam.v2.semantic_segmentation import get_semantic_model
+from micro_sam.v1.util import export_custom_qlora_model, get_sam_model
 from micro_sam.v1.instance_segmentation import get_predictor_and_decoder
+from micro_sam.v2.util import export_custom_qlora_sam2_model, get_sam2_model
+from micro_sam.v2.training import default_sam2_loader, train_automatic, train_sam2, train_semantic
 from micro_sam.v1.training import (
     default_sam_loader, export_instance_segmentation_model, train_instance_segmentation, train_sam
 )
-from micro_sam.v1.util import export_custom_qlora_model, get_sam_model
-from micro_sam.v2.training import default_sam2_loader, train_automatic, train_sam2, train_semantic
-from micro_sam.v2.semantic_segmentation import get_semantic_model
-from micro_sam.v2.util import export_custom_qlora_sam2_model, get_sam2_model
 
 PEFT_KWARGS = {"rank": 4, "quantize": True}
 
@@ -81,9 +81,7 @@ def check_sam1(args):
     )
 
     name = "qlora_sam1_interactive"
-    loaders = get_loaders(
-        default_sam_loader, args, {"is_train": False}, with_segmentation_decoder=False, batch_size=1
-    )
+    loaders = get_loaders(default_sam_loader, args, {"is_train": False}, with_segmentation_decoder=False, batch_size=1)
     train_sam(
         name=name, n_objects_per_batch=3, n_sub_iteration=2, with_segmentation_decoder=False,
         verify_n_labels_in_loader=None, **loaders, **train_kwargs,

@@ -5,7 +5,7 @@ import torch.nn as nn
 from micro_sam.models.peft import (
     MLPLoRA, AdaptFormer, FacTSurgery, BiasSurgery, ScaleShiftLayer, ClassicalSurgery,
     AttentionSurgery, SelectiveSurgery, LayerNormSurgery, quantize_linear_layers,
-    add_attention_lora, check_peft_components, get_mask_decoder_blocks,
+    add_attention_lora, add_mask_decoder_ssf, check_peft_components, get_mask_decoder_blocks,
 )
 
 
@@ -37,11 +37,11 @@ class LoRASurgery(nn.Module):
 
 
 class SSFSurgery(nn.Module):
-    """Add scale and shift parameters to each sublayer of a SAM2 Hiera block.
+    """Add scale and shift parameters to each sublayer of a SAM2 Hiera block or mask decoder block.
 
     Args:
         rank: The unused rank. This argument keeps the PEFT module signatures consistent.
-        block: The Hiera block or PatchEmbed to change.
+        block: The Hiera block, PatchEmbed or mask decoder block to change.
     """
     def __init__(self, rank: int, block: nn.Module):
         super().__init__()
@@ -57,6 +57,9 @@ class SSFSurgery(nn.Module):
 
         elif hasattr(block, "proj"):
             block.proj = ScaleShiftLayer(block.proj, block.proj.out_channels)
+
+        else:
+            add_mask_decoder_ssf(block)
 
     def forward(self, x):
         return x
@@ -75,7 +78,7 @@ class PEFT_Sam2(nn.Module):
         attention_layers_to_update: The blocks that use the PEFT method. The default is all blocks.
         quantize: The flag that enables 4-bit encoder precision. This option needs CUDA and bitsandbytes.
         components: The model components that use the PEFT method, "image_encoder" and / or "mask_decoder".
-            The default is the image encoder. The mask decoder supports only LoRA.
+            The default is the image encoder.
             Use `freeze` in the training functions to also freeze other parts of the model.
         module_kwargs: The extra arguments for the PEFT module.
     """
@@ -98,14 +101,14 @@ class PEFT_Sam2(nn.Module):
         valid_modules = (LoRASurgery, FacTSurgery, SelectiveSurgery, SSFSurgery, AdaptFormer)
         if not issubclass(peft_module, valid_modules):
             raise ValueError(f"The PEFT module {peft_module.__name__} is not valid.")
-        check_peft_components(components, issubclass(peft_module, LoRASurgery), attention_layers_to_update)
+        check_peft_components(components, attention_layers_to_update)
 
-        blocks = model.image_encoder.trunk.blocks
+        encoder_blocks = model.image_encoder.trunk.blocks
 
         if attention_layers_to_update:
             self.peft_layers = attention_layers_to_update
         else:
-            self.peft_layers = list(range(len(blocks)))
+            self.peft_layers = list(range(len(encoder_blocks)))
 
         self.peft_module = peft_module
         self.peft_blocks = []
@@ -118,28 +121,30 @@ class PEFT_Sam2(nn.Module):
             for param in model.image_encoder.parameters():
                 param.requires_grad = False
 
-        if issubclass(self.peft_module, SSFSurgery):
+        if issubclass(self.peft_module, SSFSurgery) and "image_encoder" in components:
             self.peft_blocks.append(self.peft_module(rank=rank, block=model.image_encoder.trunk.patch_embed))
 
-        if attention_layers_to_update and (set(attention_layers_to_update) - set(list(range(len(blocks))))):
+        if attention_layers_to_update and (set(attention_layers_to_update) - set(list(range(len(encoder_blocks))))):
             raise ValueError(
-                f"The Hiera block ids {attention_layers_to_update} are not valid for a model with {len(blocks)} blocks."
+                f"The Hiera block ids {attention_layers_to_update} are not valid "
+                f"for a model with {len(encoder_blocks)} blocks."
             )
 
-        for t_layer_i, blk in enumerate(blocks):
-
-            if "image_encoder" not in components or t_layer_i not in self.peft_layers:
-                continue
-
-            if issubclass(self.peft_module, SelectiveSurgery):
-                self.peft_blocks.append(self.peft_module(block=blk))
-            else:
-                self.peft_blocks.append(self.peft_module(rank=rank, block=blk, **module_kwargs))
+        blocks = []
+        if "image_encoder" in components:  # Only the chosen layers.
+            blocks.extend(blk for i, blk in enumerate(encoder_blocks) if i in self.peft_layers)
 
         if "mask_decoder" in components:
             for param in model.sam_mask_decoder.parameters():
                 param.requires_grad = False
-            for blk in get_mask_decoder_blocks(model.sam_mask_decoder):
+            # The final attention layer has no MLP, which AdaptFormer needs.
+            with_final_attention = not issubclass(self.peft_module, AdaptFormer)
+            blocks.extend(get_mask_decoder_blocks(model.sam_mask_decoder, with_final_attention))
+
+        for blk in blocks:
+            if issubclass(self.peft_module, SelectiveSurgery):
+                self.peft_blocks.append(self.peft_module(block=blk))
+            else:
                 self.peft_blocks.append(self.peft_module(rank=rank, block=blk, **module_kwargs))
 
         self.peft_blocks = nn.ModuleList(self.peft_blocks)

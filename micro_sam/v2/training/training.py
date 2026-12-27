@@ -172,8 +172,8 @@ def train_sam2(
         early_stopping: Stop after this many epochs without improvement (None = off).
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: Custom checkpoint path. Downloads default weights if None.
-        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
-            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
         peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
             by default the image encoder.
         device: Training device. Auto-selects if None.
@@ -518,8 +518,8 @@ def train_sam2_multi_gpu(
         early_stopping: Stop after this many epochs without improvement.
         max_num_objects: Max objects sampled per image/volume per step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
-            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
         peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
             by default the image encoder.
         lr: Learning rate. The original SAM2 training uses 1e-5 for the tiny model.
@@ -654,8 +654,8 @@ def _build_hiera_u_model(sam2_model, checkpoint_path=None, num_classes=None, per
     Returns:
         The Hiera-U model on the device of the SAM2 model.
     """
-    from micro_sam.models.peft import get_encoder_peft_config
     from micro_sam.v2.models.hiera_u import HieraUSAM2
+    from micro_sam.models.peft import get_encoder_peft_config
 
     semantic = num_classes is not None
     model = HieraUSAM2(
@@ -1291,8 +1291,8 @@ def train_joint_sam2(
         early_stopping: Stop after this many epochs without improvement (None = off).
         max_num_objects: Max objects per interactive step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
-            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
         peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
             by default the image encoder.
         device: Training device. Auto-selects if None.
@@ -1661,8 +1661,8 @@ def train_joint_sam2_multi_gpu(
         early_stopping: Stop after this many epochs without improvement.
         max_num_objects: Max objects per interactive step.
         checkpoint_path: SAM2 checkpoint path. Downloads default if None.
-        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
-            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
         peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
             by default the image encoder.
         lr: Learning rate.

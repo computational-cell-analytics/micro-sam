@@ -133,9 +133,7 @@ def get_trainable_sam_model(
         if not isinstance(freeze, list):
             # we "freeze" only for one specific component when passed a "particular" part
             freeze = [freeze]
-        check_peft_freeze(
-            peft_kwargs, freeze, {"image_encoder": "image_encoder", "mask_decoder": "mask_decoder"}
-        )
+        check_peft_freeze(peft_kwargs, freeze, {"image_encoder": "image_encoder", "mask_decoder": "mask_decoder"})
 
         for name, param in sam.named_parameters():
             # we would want to "freeze" all the components in the model if passed a list of parts

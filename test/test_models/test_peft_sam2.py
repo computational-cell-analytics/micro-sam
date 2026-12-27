@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 
+import pytest
 import numpy as np
 
 import torch
@@ -163,8 +164,8 @@ class TestPEFTSam2(unittest.TestCase):
         return predictor.predict(point_coords=np.array([[128, 128]]), point_labels=np.array([1]), return_logits=True)[0]
 
     def test_mask_decoder_lora_sam2(self):
-        from micro_sam.models.peft import serialize_peft_kwargs
         from micro_sam.v2.models.peft_sam2 import PEFT_Sam2
+        from micro_sam.models.peft import serialize_peft_kwargs
 
         image = np.random.default_rng(0).integers(0, 255, (256, 256, 3), dtype="uint8")
         reference = self._predict(self._get_model(), image)
@@ -208,13 +209,11 @@ class TestPEFTSam2(unittest.TestCase):
                         np.testing.assert_allclose(self._predict(loaded, image), expected, atol=1e-4)
 
     def test_invalid_components_sam2(self):
-        from micro_sam.v2.models.peft_sam2 import PEFT_Sam2, SSFSurgery
+        from micro_sam.v2.models.peft_sam2 import PEFT_Sam2
 
         model = self._get_model()
         with self.assertRaisesRegex(ValueError, "components"):
             PEFT_Sam2(model, rank=2, components=["sam_mask_decoder"])
-        with self.assertRaisesRegex(ValueError, "Only LoRA"):
-            PEFT_Sam2(model, peft_module=SSFSurgery, components=["mask_decoder"])
 
     def _make_lora_checkpoint(self, tmpdir, include_config):
         """Build a LoRA model with random weights and save its checkpoint."""
@@ -262,10 +261,63 @@ class TestPEFTSam2(unittest.TestCase):
             self.assertTrue(all(torch.equal(src_sd[k], load_sd[k]) for k in lora_keys))
 
 
+# The methods, whether they keep the predictions before training, and the number of their trainable decoder tensors.
+DECODER_METHODS = [
+    ("FacTSurgery", True, 28),
+    ("AdaptFormer", True, 10),
+    ("SSFSurgery", False, 80),
+    ("AttentionSurgery", True, 56),
+    ("LayerNormSurgery", True, 16),
+    ("BiasSurgery", True, 40),
+    ("ClassicalSurgery", True, 80),
+]
+
+
+@pytest.mark.parametrize("surgery, keeps_predictions, n_trainable", DECODER_METHODS)
+def test_mask_decoder_peft_methods_sam2(surgery, keeps_predictions, n_trainable, tmp_path):
+    from micro_sam.v2.models import peft_sam2
+    from micro_sam.models.peft import serialize_peft_kwargs
+
+    embeddings, prompts = torch.randn(1, 256, 16, 16), torch.randn(1, 2, 256)
+    position, features = torch.randn(1, 256, 16, 16), [torch.randn(1, 32, 64, 64), torch.randn(1, 64, 32, 32)]
+
+    def run(sam):
+        outputs = sam.sam_mask_decoder(
+            image_embeddings=embeddings, image_pe=position, sparse_prompt_embeddings=prompts,
+            dense_prompt_embeddings=torch.zeros_like(embeddings), multimask_output=True, repeat_image=False,
+            high_res_features=features,
+        )
+        return torch.cat([output.flatten() for output in outputs])
+
+    peft_kwargs = {"rank": 2, "peft_module": getattr(peft_sam2, surgery), "components": ["mask_decoder"]}
+    sam = get_sam2_model("hvit_t", device="cpu")
+    encoder_shapes = {k: v.shape for k, v in sam.image_encoder.state_dict().items()}
+    expected = run(sam)
+    sam = peft_sam2.PEFT_Sam2(sam, **peft_kwargs).sam.eval()
+    if keeps_predictions:
+        torch.testing.assert_close(run(sam), expected)
+
+    # The PEFT method must change only the mask decoder, and all of its parameters must be trained.
+    assert {k: v.shape for k, v in sam.image_encoder.state_dict().items()} == encoder_shapes
+    assert all(p.requires_grad for p in sam.image_encoder.parameters())
+    trainable = [p for p in sam.sam_mask_decoder.parameters() if p.requires_grad]
+    assert len(trainable) == n_trainable
+    run(sam).pow(2).sum().backward()
+    assert all(p.grad is not None for p in trainable)
+    assert all(p.grad is None for p in sam.sam_mask_decoder.parameters() if not p.requires_grad)
+
+    with torch.no_grad():
+        for param in trainable:
+            param.add_(0.01)
+    checkpoint_path = tmp_path / "peft.pt"
+    torch.save({"model_state": sam.state_dict(), "peft_kwargs": serialize_peft_kwargs(peft_kwargs)}, checkpoint_path)
+    loaded = get_sam2_model("hvit_t", device="cpu", checkpoint_path=checkpoint_path)
+    torch.testing.assert_close(run(loaded), run(sam))
+
+
 def test_ssf_load_auto_detect(tmp_path):
     from micro_sam.models.peft import serialize_peft_kwargs
     from micro_sam.v2.models.peft_sam2 import PEFT_Sam2, SSFSurgery
-    from micro_sam.v2.util import get_sam2_model
 
     peft_kwargs = {"peft_module": SSFSurgery}
     sam = PEFT_Sam2(get_sam2_model("hvit_t", device="cpu"), **peft_kwargs).sam

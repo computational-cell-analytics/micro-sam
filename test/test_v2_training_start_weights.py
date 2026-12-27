@@ -100,8 +100,8 @@ def test_interactive_training_starts_from_peft_checkpoint(tmp_path):
 @pytest.mark.slow
 def test_freeze():
     pytest.importorskip("training.model.sam2")
-    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
     from micro_sam.v2.training.util import get_sam2_train_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
 
     model = get_sam2_train_model(model_type="hvit_t", device="cpu")
     trainable = {name for name, param in model.named_parameters() if param.requires_grad}
@@ -126,8 +126,8 @@ def test_freeze():
 def test_trainings_with_mask_decoder_peft(tmp_path, components):
     pytest.importorskip("training.model.sam2")
     from micro_sam.v2.util import get_sam2_model
-    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
     from micro_sam.v2.training.util import get_sam2_train_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
 
     peft_kwargs = {"rank": 2, "components": components}
     freeze = None if "image_encoder" in components else ["image_encoder"]
@@ -158,8 +158,8 @@ def test_trainings_with_mask_decoder_peft(tmp_path, components):
 def test_automatic_and_semantic_peft_checkpoints(tmp_path, surgery, quantized, num_classes):
     from micro_sam.v2.models import peft_sam2
     from micro_sam.v2.semantic_segmentation import get_semantic_model
-    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
     from micro_sam.v2.util import export_custom_qlora_sam2_model, get_sam2_model
+    from micro_sam.v2.training.training import _build_hiera_u_model, _get_start_sam2_model
 
     if quantized and surgery != "LoRASurgery":
         pytest.skip("The QLoRA export supports only LoRA.")

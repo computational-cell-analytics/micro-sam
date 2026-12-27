@@ -126,11 +126,24 @@ class LinearLoRA(nn.Module):
         return self.linear_proj(x) + self.w_b_linear(self.w_a_linear(x))
 
 
+def get_mask_decoder_attention(block: nn.Module) -> List[nn.Module]:
+    """Get the attention layers of a mask decoder block. They have the same names in SAM and SAM2.
+
+    Args:
+        block: The mask decoder block or the final attention layer of the mask decoder.
+
+    Returns:
+        The attention layers, with the projections 'q_proj', 'k_proj', 'v_proj' and 'out_proj'.
+    """
+    if hasattr(block, "q_proj"):  # The final attention layer of the mask decoder.
+        return [block]
+    return [block.self_attn, block.cross_attn_token_to_image, block.cross_attn_image_to_token]
+
+
 def add_attention_lora(rank: int, block: nn.Module, update_matrices: List[str]) -> None:
     """Add LoRA to the attention layers of an image encoder block or of a mask decoder block.
 
-    The blocks of the image encoder have one fused qkv projection. The mask decoder has separate projections,
-    with the same names in SAM and SAM2.
+    The blocks of the image encoder have one fused qkv projection. The mask decoder has separate projections.
 
     Args:
         rank: The rank of the decomposition matrices.
@@ -141,29 +154,25 @@ def add_attention_lora(rank: int, block: nn.Module, update_matrices: List[str]) 
         block.attn.qkv = AttentionLoRA(rank=rank, block=block.attn.qkv, update_matrices=update_matrices)
         return
 
-    if hasattr(block, "q_proj"):  # The final attention layer of the mask decoder.
-        attention_layers = [block]
-    else:
-        attention_layers = [block.self_attn, block.cross_attn_token_to_image, block.cross_attn_image_to_token]
-
-    for attention in attention_layers:
+    for attention in get_mask_decoder_attention(block):
         for matrix in ("q", "k", "v"):
             if matrix in update_matrices:
                 name = f"{matrix}_proj"
                 setattr(attention, name, LinearLoRA(rank=rank, layer=getattr(attention, name)))
 
 
-def get_mask_decoder_blocks(mask_decoder: nn.Module) -> List[nn.Module]:
+def get_mask_decoder_blocks(mask_decoder: nn.Module, with_final_attention: bool = True) -> List[nn.Module]:
     """Get the blocks of a SAM or SAM2 mask decoder that PEFT methods can change.
 
     Args:
         mask_decoder: The mask decoder.
+        with_final_attention: The flag that includes the final attention layer. This layer has no MLP.
 
     Returns:
         The transformer blocks and the final attention layer.
     """
     transformer = mask_decoder.transformer
-    return [*transformer.layers, transformer.final_attn_token_to_image]
+    return [*transformer.layers, *([transformer.final_attn_token_to_image] if with_final_attention else [])]
 
 
 class MLPLoRA(nn.Module):
@@ -227,6 +236,30 @@ class ScaleShiftLayer(nn.Module):
             )
 
 
+def add_mask_decoder_ssf(block: nn.Module) -> None:
+    """Add scale and shift parameters to each sublayer of a SAM or SAM2 mask decoder block.
+
+    Args:
+        block: The mask decoder block or the final attention layer of the mask decoder.
+    """
+    for attention in get_mask_decoder_attention(block):
+        for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
+            layer = getattr(attention, name)
+            setattr(attention, name, ScaleShiftLayer(layer, layer.out_features))
+
+    if not hasattr(block, "mlp"):  # The final attention layer has no other sublayers.
+        return
+
+    # SAM and SAM2 use different attributes for the MLP layers.
+    mlp, names = (block.mlp, ("lin1", "lin2")) if hasattr(block.mlp, "lin1") else (block.mlp.layers, ("0", "1"))
+    for name in names:
+        layer = getattr(mlp, name)
+        setattr(mlp, name, ScaleShiftLayer(layer, layer.out_features))
+    for name in ("norm1", "norm2", "norm3", "norm4"):
+        layer = getattr(block, name)
+        setattr(block, name, ScaleShiftLayer(layer, layer.normalized_shape[0]))
+
+
 class SelectiveSurgery(nn.Module):
     """Allow gradient updates for selected parameters."""
     def __init__(self, block: nn.Module):
@@ -267,7 +300,10 @@ class AttentionSurgery(SelectiveSurgery):
 
     def __init__(self, block: nn.Module):
         super().__init__(block=block)
-        self.allow_gradient_update_for_parameters(prefix=["attn"])
+        # The image encoder uses "attn". The mask decoder uses the other names.
+        self.allow_gradient_update_for_parameters(
+            prefix=["attn", "self_attn", "cross_attn", "q_proj", "k_proj", "v_proj", "out_proj"]
+        )
 
 
 class BiasSurgery(SelectiveSurgery):
@@ -283,7 +319,7 @@ class LayerNormSurgery(SelectiveSurgery):
 
     def __init__(self, block: nn.Module):
         super().__init__(block=block)
-        self.allow_gradient_update_for_parameters(infix=["norm1", "norm2"])
+        self.allow_gradient_update_for_parameters(infix=["norm1", "norm2", "norm3", "norm4"])
 
 
 class ClassicalSurgery(SelectiveSurgery):
@@ -300,20 +336,20 @@ class ClassicalSurgery(SelectiveSurgery):
         return x
 
 
-class FacTSurgery(nn.Module):
-    """Apply factorized attention to attention layers.
+class AttentionFacT(nn.Module):
+    """Factorized attention on a fused qkv projection.
 
     Based on https://github.com/cchen-cc/MA-SAM/blob/main/MA-SAM/sam_fact_tt_image_encoder.py.
     This module supports the symmetric SAM projection and the asymmetric SAM2 Hiera projection.
 
     Args:
         rank: The rank of the decomposition matrices for updating weights in each attention layer.
-        block: The chosen attention block for implementing fact.
+        block: The chosen qkv projection layer for implementing FacT.
         dropout: The dropout rate for the factorized attention.
     """
     def __init__(self, rank: int, block: nn.Module, dropout: Optional[float] = 0.1):
         super().__init__()
-        self.qkv_proj = block.attn.qkv
+        self.qkv_proj = block
         self.in_dim = self.qkv_proj.in_features
         self.out_dim = self.qkv_proj.out_features // 3
 
@@ -328,8 +364,6 @@ class FacTSurgery(nn.Module):
         self.FacTu = nn.Linear(self.in_dim, rank, bias=False)
         self.FacTv = nn.Linear(rank, self.out_dim, bias=False)
         nn.init.zeros_(self.FacTv.weight)
-
-        block.attn.qkv = self
 
     def forward(self, x):
         qkv = self.qkv_proj(x)
@@ -349,6 +383,55 @@ class FacTSurgery(nn.Module):
         qkv = torch.cat([qkv[..., :d] + new_q, qkv[..., d:2 * d], qkv[..., 2 * d:] + new_v], dim=-1)
 
         return qkv
+
+
+class LinearFacT(nn.Module):
+    """Factorized update of a single linear layer.
+
+    Args:
+        layer: The linear layer for implementing FacT.
+        FacTu: The first factor. The query and value projections of an attention layer share it.
+        FacTv: The last factor. The query and value projections of an attention layer share it.
+        dropout: The dropout rate for the factorized update.
+    """
+    def __init__(self, layer: nn.Module, FacTu: nn.Linear, FacTv: nn.Linear, dropout: Optional[float] = 0.1):
+        super().__init__()
+        rank = FacTu.out_features
+        self.linear_proj = layer
+        self.FacTu = FacTu
+        self.FacTs = nn.Linear(rank, rank, bias=False)
+        self.FacTv = FacTv
+        self.dp = nn.Identity() if dropout is None else nn.Dropout(dropout)
+
+    def forward(self, x):
+        return self.linear_proj(x) + self.FacTv(self.dp(self.FacTs(self.FacTu(x))))
+
+
+class FacTSurgery(nn.Module):
+    """Apply factorized attention to the attention layers of an image encoder block or of a mask decoder block.
+
+    Args:
+        rank: The rank of the decomposition matrices for updating weights in each attention layer.
+        block: The image encoder block, the mask decoder block or the final attention layer of the mask decoder.
+        dropout: The dropout rate for the factorized attention.
+    """
+    def __init__(self, rank: int, block: nn.Module, dropout: Optional[float] = 0.1):
+        super().__init__()
+        self.block = block
+
+        if hasattr(block, "attn"):
+            block.attn.qkv = AttentionFacT(rank=rank, block=block.attn.qkv, dropout=dropout)
+            return
+
+        for attention in get_mask_decoder_attention(block):
+            FacTu = nn.Linear(attention.q_proj.in_features, rank, bias=False)
+            FacTv = nn.Linear(rank, attention.q_proj.out_features, bias=False)
+            nn.init.zeros_(FacTv.weight)
+            attention.q_proj = LinearFacT(attention.q_proj, FacTu, FacTv, dropout)
+            attention.v_proj = LinearFacT(attention.v_proj, FacTu, FacTv, dropout)
+
+    def forward(self, x):
+        return x
 
 
 class AdaptFormer(nn.Module):
@@ -413,23 +496,18 @@ class AdaptFormer(nn.Module):
         return output
 
 
-def check_peft_components(
-    components: List[str], supports_mask_decoder: bool, attention_layers_to_update: Optional[List[int]] = None,
-) -> None:
+def check_peft_components(components: List[str], attention_layers_to_update: Optional[List[int]] = None) -> None:
     """Check the model components that a PEFT method is applied to.
 
     Args:
         components: The component names, a subset of `PEFT_COMPONENTS`.
-        supports_mask_decoder: Whether the PEFT method supports the mask decoder.
         attention_layers_to_update: The selected image encoder blocks, or None.
 
     Raises:
-        ValueError: If the components are not valid for the PEFT method.
+        ValueError: If the components are not valid.
     """
     if not components or set(components) - set(PEFT_COMPONENTS):
         raise ValueError(f"The PEFT components {components} are not valid. Choose from {list(PEFT_COMPONENTS)}.")
-    if "mask_decoder" in components and not supports_mask_decoder:
-        raise ValueError("Only LoRA supports the mask decoder.")
     if attention_layers_to_update and "image_encoder" not in components:
         raise ValueError("'attention_layers_to_update' selects image encoder blocks, so it needs 'image_encoder'.")
 

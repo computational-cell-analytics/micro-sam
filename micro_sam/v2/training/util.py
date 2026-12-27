@@ -38,7 +38,7 @@ def freeze_parameters(
 
     Args:
         model: The SAM2 model.
-        freeze: The prefixes of the parameter names to freeze, e.g. ["image_encoder"]. None freezes nothing.
+        freeze: The prefixes of the parameter names to freeze, for example ["image_encoder"]. None freezes nothing.
         peft_kwargs: The PEFT settings of the training, or None. The parts with PEFT layers cannot be frozen.
 
     Raises:
@@ -308,8 +308,8 @@ def get_sam2_train_model(
         device: Target device. Auto-selects if None.
         checkpoint_path: The checkpoint to start from, see `read_start_weights`. By default the weights of
             `model_type`. The backbone of the checkpoint replaces the backbone of `model_type`.
-        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names, e.g. ["image_encoder"] or
-            ["image_encoder", "sam_prompt_encoder"]. By default nothing is frozen.
+        freeze: The parts of the SAM2 model to freeze, as prefixes of the parameter names. By default nothing is frozen.
+            For example, pass ["image_encoder", "sam_prompt_encoder"].
         peft_kwargs: The arguments for `PEFT_Sam2`. The PEFT method freezes the pretrained weights that it adapts,
             by default the image encoder.
         prob_to_use_pt_input: Probability of using point/box prompts (vs mask propagation).
