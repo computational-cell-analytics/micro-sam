@@ -12,7 +12,6 @@ from typing import Any, Tuple
 from dataclasses import dataclass
 
 import numpy as np
-import imageio.v3 as imageio
 
 import napari
 from napari.utils.notifications import show_info, show_warning
@@ -75,18 +74,6 @@ def load_batch_image(entry, ndim=None, key=None):
         image = entry if isinstance(entry, np.ndarray) else load_image_data(entry, key=key)
     image, ndim, _ = prepare_annotation_image(image, ndim=ndim)
     return image, ndim
-
-
-def write_label_image(path, labels):
-    """Save a label image as a tif file with one page per slice or frame.
-
-    Without the explicit photometric tag, tifffile stores a stack with three or four slices as one RGB image.
-
-    Args:
-        path: The path of the tif file.
-        labels: The label image.
-    """
-    imageio.imwrite(path, labels, compression="zlib", photometric="minisblack")
 
 
 def _hide_embedding_widget(annotator):

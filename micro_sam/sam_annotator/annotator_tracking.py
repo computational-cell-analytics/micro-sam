@@ -17,9 +17,10 @@ from ._state import AnnotatorState
 from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _AnnotatorBase
+from .._io import write_label_image
 from ..util import prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling, tiling_is_turned_off
-from ._batch import BatchAnnotatorTask, get_entry_name, run_batch, write_label_image
+from ._batch import BatchAnnotatorTask, get_entry_name, run_batch
 
 # Cyan (track) and Magenta (division)
 STATE_COLOR_CYCLE = [

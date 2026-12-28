@@ -19,11 +19,9 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from .._io import get_image_shape, get_input_paths, iter_input_shapes
+from .._io import get_image_shape, get_input_paths, iter_input_shapes, write_label_image
 from .util import _sync_tiling_widget, _sync_widgets_after_embeddings, _validate_sam2_model_type
-from ._batch import (
-    BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
-)
+from ._batch import BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
