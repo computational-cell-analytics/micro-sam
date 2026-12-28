@@ -11,9 +11,10 @@ import imageio.v3 as imageio
 from scipy.ndimage import distance_transform_edt
 
 from segmentation import (
-    EXAMPLES, TIMESERIES, classify_objects, classify_pixels, get_object_features, get_pixel_features,
-    load_example, load_example_segmentation, load_model, render_object_classes, render_pixel_classes, render_slice,
-    segment_automatic, segment_object, segment_slice, to_display, track_automatic
+    EXAMPLES, TIMESERIES, classify_objects, classify_pixels, compute_embeddings, get_object_features,
+    get_pixel_features, load_example, load_example_segmentation, load_model, render_object_classes,
+    render_pixel_classes, render_slice, segment_automatic, segment_objects, segment_slice, to_display,
+    track_automatic
 )
 
 
@@ -50,6 +51,7 @@ def run_segmentation(volume, model_type, display, folder):
     print(f"Found {len(np.unique(segmentation)) - 1} objects")
     reference, click = get_click(segmentation)
     z = click[0]
+    timed("Embeddings", compute_embeddings, *args)
     boxes = {z: get_box(reference[z])}
 
     images = [render_slice(display, z, segmentation)]
@@ -57,10 +59,14 @@ def run_segmentation(volume, model_type, display, folder):
         slice_mask = timed(f"Slice with a {name}", segment_slice, *args, z, *prompts)
         # The mask of an image is already complete.
         is_image = len(volume) == 1
-        object_mask = slice_mask[None] if is_image else timed(f"Volume with a {name}", segment_object, *args, *prompts)
+        if is_image:
+            object_mask = slice_mask[None]
+        else:
+            object_mask = timed(f"Volume with a {name}", segment_objects, *args, [prompts]) > 0
         slice_iou, volume_iou = compute_iou(slice_mask, reference[z]), compute_iou(object_mask, reference)
         print(f"IoU with AIS: slice {slice_iou:.2f}, volume {volume_iou:.2f}")
-        images.append(render_slice(display, z, np.zeros_like(segmentation), object_mask, prompts[0], prompts[1].get(z)))
+        empty = np.zeros_like(segmentation)
+        images.append(render_slice(display, z, empty, object_mask, prompts[0], prompts[1].values()))
     return images, segmentation, z
 
 
@@ -92,10 +98,11 @@ def run_tracking(timeseries, model_type, display, folder):
     reference, _ = get_click(np.where(np.isin(tracks, tracks[0]), tracks, 0))
     boxes, last = {0: get_box(reference[0])}, len(timeseries) - 1
     embedding_path = os.path.join(folder, "embeddings.zarr")
-    track = timed("Track with a box", segment_object, timeseries, model_type, embedding_path, [], boxes, True)
+    track = timed("Track with a box", segment_objects, timeseries, model_type, embedding_path, [([], boxes)], True)
     print(f"IoU with the automatic track: {compute_iou(track, reference):.2f}")
     images = [render_slice(display, t, tracks) for t in (0, last)]
-    return images + [render_slice(display, t, np.zeros_like(tracks), track, (), boxes.get(t)) for t in (0, last)]
+    empty = np.zeros_like(tracks)
+    return images + [render_slice(display, t, empty, track, (), [boxes[t]] if t in boxes else []) for t in (0, last)]
 
 
 def run_example(name, model_type, output_folder):

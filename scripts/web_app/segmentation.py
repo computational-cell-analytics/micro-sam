@@ -28,7 +28,7 @@ from micro_sam.pixel_classification import (
 
 from micro_sam.v2.normalization import normalize_raw
 from micro_sam.v2.util import DECODER_OUTPUT_CHANNELS, get_sam2_model, precompute_image_embeddings
-from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D
+from micro_sam.v2.prompt_based_segmentation import PromptableSegmentation3D, assign_negative_points
 from micro_sam.v2.automatic_segmentation import (
     automatic_instance_segmentation, automatic_tracking, segment_from_prediction
 )
@@ -111,6 +111,13 @@ def load_model(model_type):
         model=predictor, decoder=decoder, segmentation_mode="ais", device=device, ndim=3
     )
     return predictor, decoder, segmenter
+
+
+@lru_cache(maxsize=None)
+def load_cpu_predictor(model_type):
+    """Load the predictor on the CPU. It is fast enough for a click if the image embeddings exist already."""
+    with mock.patch("torch.cuda.is_available", return_value=False):
+        return get_sam2_model(model_type, device="cpu", input_type="videos")
 
 
 def download_tracking_model():
@@ -211,9 +218,8 @@ def track_automatic(timeseries, model_type):
     return automatic_tracking(predictor, segmenter, timeseries, device=get_device(), verbose=False)
 
 
-def get_embeddings(volume, model_type, embedding_path):
+def get_embeddings(predictor, volume, embedding_path):
     """Get the image embeddings. The first call for a volume writes them to 'embedding_path'."""
-    predictor, _, _ = load_model(model_type)
     # The user can start two steps at the same time. The second one waits for the embeddings of the first one.
     with FileLock(f"{embedding_path}.lock"):
         return precompute_image_embeddings(
@@ -221,15 +227,40 @@ def get_embeddings(volume, model_type, embedding_path):
         )
 
 
-def get_interactive_segmenter(volume, model_type, embedding_path):
-    """Get the segmenter for prompts."""
-    predictor, _, _ = load_model(model_type)
-    embeddings = get_embeddings(volume, model_type, embedding_path)
-    return PromptableSegmentation3D(predictor, volume, embeddings, device=get_device())
+def compute_embeddings(volume, model_type, embedding_path):
+    """Compute the image embeddings on the GPU. Clicks and the classification only need the CPU after this step."""
+    get_embeddings(load_model(model_type)[0], volume, embedding_path)
+
+
+def split_objects(prompts, boxes, shape):
+    """Split the prompts of the batched mode, as in the annotation tool. Each positive point and each box is an object.
+
+    Args:
+        prompts: The point prompts, a list of (z, y, x, label).
+        boxes: The box prompts, a list of (z, (y0, x0, y1, x1)).
+        shape: The shape of a slice.
+
+    Returns:
+        The prompts and the boxes of each object, see `segment_slice`. A negative point belongs to the near objects.
+    """
+    objects = []
+    for z in sorted({prompt[0] for prompt in prompts} | {box[0] for box in boxes}):
+        positives, negatives = [[p for p in prompts if p[0] == z and p[-1] == label] for label in (1, 0)]
+        slice_boxes = [box for box_z, box in boxes if box_z == z]
+        assigned = assign_negative_points(
+            [p[1:3] for p in negatives], [p[1:3] for p in positives], slice_boxes, shape
+        )
+        for i, points in enumerate(assigned):
+            points = [(z, int(y), int(x), 0) for y, x in points]
+            is_point = i < len(positives)
+            objects.append(
+                ([positives[i], *points], {}) if is_point else (points, {z: slice_boxes[i - len(positives)]})
+            )
+    return objects
 
 
 def segment_slice(volume, model_type, embedding_path, z, prompts, boxes):
-    """Segment the object in one slice.
+    """Segment the object in one slice on the CPU. This needs the result of `compute_embeddings`.
 
     Args:
         volume: The volume with shape (Z, Y, X).
@@ -246,29 +277,39 @@ def segment_slice(volume, model_type, embedding_path, z, prompts, boxes):
     points, labels = in_slice[:, :2], in_slice[:, 2]
     if z not in boxes and not np.any(labels == 1):
         return None
-    segmenter = get_interactive_segmenter(volume, model_type, embedding_path)
+    predictor = load_cpu_predictor(model_type)
+    embeddings = get_embeddings(predictor, volume, embedding_path)
+    segmenter = PromptableSegmentation3D(predictor, volume, embeddings, device="cpu")
     # This function takes the points and boxes in (x, y) order.
     slice_boxes = [np.array(boxes[z])[[1, 0, 3, 2]]] if z in boxes else None
     mask = segmenter.segment_slice(frame_idx=z, points=points[:, ::-1].copy(), labels=labels, boxes=slice_boxes)
     return mask.astype(bool)
 
 
-def segment_object(volume, model_type, embedding_path, prompts, boxes, is_tracking=False):
-    """Propagate the prompts of one object through the data. Returns the boolean mask of the data.
+def segment_objects(volume, model_type, embedding_path, objects, is_tracking=False):
+    """Propagate the prompts of one or more objects through the data. Returns the labels, in the order of the objects.
 
-    Tracking only goes forward in time, as in the annotation tool.
+    Each object has prompts and boxes, see `segment_slice`. Tracking only goes forward in time, as in the annotation
+    tool.
     """
-    segmenter = get_interactive_segmenter(volume, model_type, embedding_path)
-    prompts = np.array(prompts, dtype="int64").reshape(-1, 4)
-    segmenter.add_box_prompts(frame_ids=list(boxes), boxes=list(boxes.values()))
-    segmenter.add_point_prompts(frame_ids=prompts[:, 0], points=prompts[:, 1:3], point_labels=prompts[:, 3])
-    z_range = (int(min([*prompts[:, 0], *boxes])), len(volume) - 1) if is_tracking else None
-    return segmenter.predict(early_stop_patience=EARLY_STOP_PATIENCE, z_range=z_range) == 1
+    predictor, _, _ = load_model(model_type)
+    embeddings = get_embeddings(predictor, volume, embedding_path)
+    segmenter = PromptableSegmentation3D(predictor, volume, embeddings, device=get_device())
+    first = len(volume) - 1
+    for object_id, (prompts, boxes) in enumerate(objects, 1):
+        prompts = np.array(prompts, dtype="int64").reshape(-1, 4)
+        segmenter.add_box_prompts(frame_ids=list(boxes), boxes=list(boxes.values()), object_id=object_id)
+        segmenter.add_point_prompts(
+            frame_ids=prompts[:, 0], points=prompts[:, 1:3], point_labels=prompts[:, 3], object_id=object_id
+        )
+        first = int(min([first, *prompts[:, 0], *boxes]))
+    z_range = (first, len(volume) - 1) if is_tracking else None
+    return segmenter.predict(early_stop_patience=EARLY_STOP_PATIENCE, z_range=z_range).astype("uint32")
 
 
 def get_pixel_features(volume, model_type, embedding_path, feature_path):
     """Compute the features for the pixel classification and write them to 'feature_path'. Returns the grid shape."""
-    embeddings = get_embeddings(volume, model_type, embedding_path)
+    embeddings = get_embeddings(load_cpu_predictor(model_type), volume, embedding_path)
     features, grid_shape = compute_pixel_features(
         embeddings, volume.shape, grid_size=FEATURE_GRID_SIZE, verbose=False
     )
@@ -285,7 +326,7 @@ def classify_pixels(feature_path, grid_shape, annotations):
 
 def get_object_features(volume, model_type, embedding_path, segmentation):
     """Compute the features for the object classification. Returns the object ids and their features."""
-    embeddings = get_embeddings(volume, model_type, embedding_path)
+    embeddings = get_embeddings(load_cpu_predictor(model_type), volume, embedding_path)
     return compute_object_features(embeddings, segmentation, verbose=False)
 
 
@@ -379,16 +420,16 @@ def to_rgb(display, z):
     return np.repeat(display[z][..., None], 3, axis=-1).astype("float32")
 
 
-def render_slice(display, z, segmentation, object_mask=None, prompts=(), box=None):
-    """Draw the segmentation, the current object and its prompts on a slice.
+def render_slice(display, z, segmentation, objects=None, prompts=(), boxes=()):
+    """Draw the segmentation, the current objects and their prompts on a slice.
 
     Args:
         display: The volume from `to_display`.
         z: The slice.
         segmentation: The label volume.
-        object_mask: The boolean mask volume of the current object.
-        prompts: The point prompts of the current object, see `segment_slice`.
-        box: The box prompt of the slice (y0, x0, y1, x1).
+        objects: The label volume of the current objects. In the batched mode, there can be more than one.
+        prompts: The point prompts of the current objects, see `segment_slice`.
+        boxes: The box prompts of the slice, a list of (y0, x0, y1, x1).
 
     Returns:
         The RGB image in uint8.
@@ -396,12 +437,12 @@ def render_slice(display, z, segmentation, object_mask=None, prompts=(), box=Non
     image = to_rgb(display, z)
     draw_labels(image, segmentation[z], get_colors(segmentation[z]), alpha=0.35)
 
-    if object_mask is not None:
-        mask = object_mask[z]
+    if objects is not None:
+        mask = objects[z] > 0
         image[mask] = 0.5 * image[mask] + 0.5 * OBJECT_COLOR
-        image[find_boundaries(mask, mode="inner")] = OBJECT_COLOR
+        image[find_boundaries(objects[z], mode="inner")] = OBJECT_COLOR
 
-    if box is not None:
+    for box in boxes:
         for offset in range(2):
             start, end = np.array(box[:2]) + offset, np.array(box[2:]) - offset
             image[rectangle_perimeter(start, end, shape=image.shape[:2], clip=True)] = PROMPT_COLORS[1]

@@ -29,6 +29,7 @@ SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE = "Scribble: Include", "Scribble: Exclude"
 CLASSES = {f"Class {i}": i for i in range(1, len(seg.CLASS_COLORS) + 1)}
 
 # The labels of the prompts for the scribbles.
+PROMPTS = [INCLUDE, EXCLUDE, SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, BOX]
 SCRIBBLE_LABELS = {SCRIBBLE_INCLUDE: 1, SCRIBBLE_EXCLUDE: 0}
 
 LOGO_URL = "https://raw.githubusercontent.com/computational-cell-analytics/micro-sam/main/doc/logo/v2/logo_and_text.png"
@@ -45,8 +46,9 @@ Segment, track and classify your microscopy data in the browser.<br>
 
 HINTS = {
     (SEGMENTATION, INTERACTIVE): "Mark an object with clicks, a box or scribbles. "
-    "For a volume, press *Segment Object in 3D*. Then press *Save Object*.",
-    (SEGMENTATION, AUTOMATIC): "Press *Segment All Objects*. Go to *Interactive* to correct the result.",
+    "For a volume, press *Segment Object in 3D*. Then press *Save Object*.<br>"
+    "To mark many objects at once, select *Batched*. Each click or box is then one object.",
+    (SEGMENTATION, AUTOMATIC): "Press *Segment All Objects*.",
     (TRACKING, INTERACTIVE): "Mark an object in the first frame where it is visible, with clicks, a box or scribbles. "
     "Then press *Track Object* to follow it through all frames, and *Save Track*.<br>"
     "If the object divides, go to the last frame before the division and press *Mark Division*.",
@@ -69,6 +71,13 @@ CAPTIONS = {
 }
 
 
+# Each mode has its own values for these entries of the state.
+RESULT_KEYS = (
+    "segmentation", "lineage", "daughters", "object_classes", "object_features", "object_prediction", "objects",
+    "prompts", "boxes", "corner", "is_propagated", "is_batched", "slice_masks"
+)
+
+
 def get_duration(volume, *args):
     """Get the GPU time to reserve in seconds. A short time saves quota and waiting time."""
     return 20 + len(volume) // 2
@@ -78,8 +87,12 @@ def get_tracking_duration(timeseries, *args):
     return 40 + len(timeseries)
 
 
-def get_cached_duration(volume, model_type, embedding_path, *args):
-    return 15 if os.path.exists(embedding_path) else get_duration(volume)
+def get_embedding_duration(volume, *args):
+    return 10 + len(volume) // 4
+
+
+def get_object_duration(volume, model_type, embedding_path, objects, *args):
+    return min(120, 10 + len(volume) * len(objects) // 2)
 
 
 @spaces.GPU(duration=get_duration)
@@ -92,24 +105,14 @@ def run_tracking(timeseries, model_type):
     return seg.track_automatic(timeseries, model_type)
 
 
-@spaces.GPU(duration=get_cached_duration)
-def run_slice(volume, model_type, embedding_path, z, prompts, boxes):
-    return seg.segment_slice(volume, model_type, embedding_path, z, prompts, boxes)
+@spaces.GPU(duration=get_embedding_duration)
+def run_embeddings(volume, model_type, embedding_path):
+    return seg.compute_embeddings(volume, model_type, embedding_path)
 
 
-@spaces.GPU(duration=get_duration)
-def run_object(volume, model_type, embedding_path, prompts, boxes, is_tracking):
-    return seg.segment_object(volume, model_type, embedding_path, prompts, boxes, is_tracking)
-
-
-@spaces.GPU(duration=get_cached_duration)
-def run_pixel_features(volume, model_type, embedding_path, feature_path):
-    return seg.get_pixel_features(volume, model_type, embedding_path, feature_path)
-
-
-@spaces.GPU(duration=get_cached_duration)
-def run_object_features(volume, model_type, embedding_path, segmentation):
-    return seg.get_object_features(volume, model_type, embedding_path, segmentation)
+@spaces.GPU(duration=get_object_duration)
+def run_objects(volume, model_type, embedding_path, objects, is_tracking):
+    return seg.segment_objects(volume, model_type, embedding_path, objects, is_tracking)
 
 
 def needs_data(function):
@@ -135,6 +138,15 @@ def get_embedding_path(state, model_type):
     return os.path.join(state["folder"], f"{model_type}.zarr")
 
 
+def prepare(state, model_type):
+    """Compute the embeddings once per data and model. The number of GPU calls per day is limited on ZeroGPU."""
+    path = get_embedding_path(state, model_type)
+    if model_type not in state["prepared"]:
+        run_embeddings(state["volume"], model_type, path)
+        state["prepared"].add(model_type)
+    return state["volume"], model_type, path
+
+
 def render(state, z):
     if state is None:
         return None
@@ -146,9 +158,11 @@ def render(state, z):
         return seg.render_object_classes(
             state["display"], z, state["segmentation"], state["object_prediction"], state["object_classes"]
         )
-    corner = state["corner"]
-    box = (*corner[1:], *corner[1:]) if corner is not None and corner[0] == z else state["boxes"].get(z)
-    return seg.render_slice(state["display"], z, state["segmentation"], state["object_mask"], state["prompts"], box)
+    corner, boxes = state["corner"], [box for box_z, box in state["boxes"] if box_z == z]
+    if corner is not None and corner[0] == z:
+        # The new box replaces the previous one, except in the batched mode.
+        boxes = [*(boxes if state["is_batched"] else []), (*corner[1:], *corner[1:])]
+    return seg.render_slice(state["display"], z, state["segmentation"], state["objects"], state["prompts"], boxes)
 
 
 def set_segmentation(state, segmentation, lineage=None):
@@ -165,10 +179,39 @@ def set_segmentation(state, segmentation, lineage=None):
     )
 
 
+def reset_prompts(state):
+    state.update(objects=None, prompts=[], boxes=[], corner=None, is_propagated=False, slice_masks={})
+
+
 def clear_object(state, z):
     if state is not None:
-        state.update(object_mask=None, prompts=[], boxes={}, corner=None, is_propagated=False)
+        reset_prompts(state)
     return state, render(state, z)
+
+
+def reset_result(state):
+    set_segmentation(state, np.zeros(state["volume"].shape, dtype="uint32"))
+    reset_prompts(state)
+    state["is_batched"] = False
+
+
+def switch_view(state, view):
+    """Keep the result of the current mode and show the result of the new one.
+
+    New objects from the segmentation tool are also used for the object classification.
+    """
+    previous, results, segmentation = state["view"], state["results"], state["segmentation"]
+    results[previous[1]] = {key: state[key] for key in RESULT_KEYS}
+    is_new = previous[0] == SEGMENTATION and segmentation.any() and segmentation is not state["classified"]
+    state["view"] = view
+    reset_result(state)
+    if view[0] == CLASSIFICATION and is_new:
+        set_segmentation(state, segmentation)
+        state["classified"] = segmentation
+        results[OBJECTS] = {key: state[key] for key in RESULT_KEYS}
+        reset_result(state)
+    state.update(results.get(view[1], {}))
+    add_example_segmentation(state)
 
 
 def add_example_segmentation(state):
@@ -183,9 +226,10 @@ def set_volume(state, volume, view, example=None, full_shape=None):
         "view": view, "example": example, "volume": volume, "full_shape": full_shape or volume.shape,
         "display": seg.to_display(volume),
         "folder": tempfile.mkdtemp(prefix="micro_sam_demo_"), "annotations": np.zeros(volume.shape, dtype="uint8"),
-        "strokes": [], "pixel_prediction": None, "grid_shapes": {}, "lock": threading.Lock(),
+        "strokes": [], "pixel_prediction": None, "grid_shapes": {}, "prepared": set(), "lock": threading.Lock(),
+        "results": {}, "classified": None,
     }
-    set_segmentation(state, np.zeros(volume.shape, dtype="uint32"))
+    reset_result(state)
     add_example_segmentation(state)
     # An object is tracked forward in time, so the timeseries starts at the first frame.
     z = 0 if view[0] == TRACKING else len(volume) // 2
@@ -213,8 +257,9 @@ def on_subtool(state, tool, subtool, z):
     if state is None or (state["view"][0] == TRACKING) != (tool == TRACKING):
         name = examples[0][1]
         return *on_example(state, name, tool, subtool), gr.Radio(choices=examples, value=name)
-    state["view"] = (tool, subtool)
-    add_example_segmentation(state)
+    # A step of the previous mode finishes first, so that its result does not end up in the new mode.
+    with state["lock"]:
+        switch_view(state, (tool, subtool))
     data = state, gr.skip(), render(state, z), gr.File(value=None, visible=False), gr.skip()
     return *data, gr.Radio(choices=examples, value=state["example"])
 
@@ -237,8 +282,35 @@ def get_delete_layout(is_deleting, tool, subtool, mode, class_name):
     return button, "" if is_deleting else get_brush(subtool, mode, class_name)
 
 
-def get_layout(tool, subtool, mode, class_name):
+def get_mode(is_batched, mode):
+    """Get a valid prompt. A scribble has many points, so it is not available in the batched mode."""
+    return INCLUDE if is_batched and mode in SCRIBBLE_LABELS else mode
+
+
+def get_batched_layout(is_batched, mode, is_tracking=False):
+    """Update the prompts and the buttons for the batched mode."""
+    choices = [name for name in PROMPTS if not is_batched or name not in SCRIBBLE_LABELS]
+    name = "Track" if is_tracking else "Objects" if is_batched else "Object"
+    return (
+        gr.Radio(choices=choices, value=mode),
+        gr.Button("Track Object" if is_tracking else f"Segment {name} in 3D"),
+        gr.Button(f"Save {name}"),
+    )
+
+
+def on_batched(state, z, is_batched, mode):
+    """Change the mode for the next prompts. The prompts of the previous mode have another meaning, so they go away."""
+    if state["prompts"] or state["boxes"]:
+        gr.Info("The prompts were cleared. The saved objects are still there.")
+    state["is_batched"], mode = is_batched, get_mode(is_batched, mode)
+    layout = get_batched_layout(is_batched, mode)
+    return *clear_object(state, z), *layout, get_brush(INTERACTIVE, mode, None), False
+
+
+def get_layout(tool, subtool, is_batched, mode, class_name):
     is_tracking, is_pixels, is_objects = tool == TRACKING, subtool == PIXELS, subtool == OBJECTS
+    is_batched = is_batched and tool == SEGMENTATION
+    mode = get_mode(is_batched, mode)
     data_name = "Timeseries" if is_tracking else "Image or Volume"
     return (
         gr.Column(visible=True),
@@ -248,8 +320,8 @@ def get_layout(tool, subtool, mode, class_name):
         gr.Button("Track All Objects" if is_tracking else "Segment All Objects", visible=subtool == AUTOMATIC),
         gr.UploadButton(visible=is_objects),
         gr.Column(visible=subtool == INTERACTIVE),
-        gr.Button("Track Object" if is_tracking else "Segment Object in 3D"),
-        gr.Button("Save Track" if is_tracking else "Save Object"),
+        gr.Checkbox(visible=tool == SEGMENTATION),
+        *get_batched_layout(is_batched, mode, is_tracking),
         gr.Button(visible=is_tracking),
         gr.Button("Delete Track" if is_tracking else "Delete Object"),
         False,
@@ -305,14 +377,17 @@ def on_automatic(state, model, z):
         set_segmentation(state, tracks, lineage)
     else:
         set_segmentation(state, run_automatic(state["volume"], model_type, get_embedding_path(state, model_type)))
+        if len(state["volume"]) > 1:
+            state["prepared"].add(model_type)
     name = "tracks" if state["view"][0] == TRACKING else "objects"
     gr.Info(f"Found {len(np.unique(state['segmentation'])) - 1} {name}.")
     return clear_object(state, z)
 
 
 @needs_data
-def on_click(state, model, z, mode, is_deleting, click):
-    z, (x, y), subtool = int(z), json.loads(click)["points"][0], state["view"][1]
+def on_click(state, model, z, mode, is_batched, is_deleting, click):
+    z, (x, y), (tool, subtool) = int(z), json.loads(click)["points"][0], state["view"]
+    state["is_batched"] = is_batched and tool == SEGMENTATION
     object_id = int(state["segmentation"][z, y, x])
     if subtool == INTERACTIVE and is_deleting:
         if object_id == 0:
@@ -356,24 +431,48 @@ def add_corner(state, model, z, y, x):
     add_prompts(state, model, z, box=(y0, x0, y1, x1))
 
 
+def get_objects(state, prompts, boxes):
+    """Get the prompts and the boxes of each object."""
+    if state["is_batched"]:
+        return seg.split_objects(prompts, boxes, state["volume"].shape[1:])
+    return [(prompts, dict(boxes))]
+
+
+def segment_slice(state, model_type, z, objects):
+    """Segment the objects in one slice. Only the objects with new prompts are computed. Returns the labels or None."""
+    args, labels = prepare(state, model_type), None
+    previous, state["slice_masks"] = state["slice_masks"], {}
+    for object_id, (prompts, boxes) in enumerate(objects, 1):
+        key = (model_type, z, tuple(prompts), tuple(boxes.items()))
+        mask = previous[key] if key in previous else seg.segment_slice(*args, z, prompts, boxes)
+        state["slice_masks"][key] = mask
+        if mask is not None:
+            labels = np.zeros(mask.shape, dtype="uint32") if labels is None else labels
+            labels[mask] = object_id
+    return labels
+
+
 def add_prompts(state, model, z, new_prompts=(), box=None):
-    """Add prompts to the current object and segment it in the slice. A slice has one box, so a new one replaces it."""
-    prompts, boxes = [*state["prompts"], *new_prompts], dict(state["boxes"])
+    """Add prompts and segment the current objects in the slice.
+
+    An object has one box per slice, so a new box replaces it. In the batched mode, a new box is a new object.
+    """
+    prompts, boxes = [*state["prompts"], *new_prompts], list(state["boxes"])
     if box is not None:
-        boxes[z] = box
-    model_type = seg.MODELS[model]
-    mask = run_slice(state["volume"], model_type, get_embedding_path(state, model_type), z, prompts, boxes)
+        boxes = [*(boxes if state["is_batched"] else [other for other in boxes if other[0] != z]), (z, box)]
+    labels = segment_slice(state, seg.MODELS[model], z, get_objects(state, prompts, boxes))
     state.update(prompts=prompts, boxes=boxes, corner=None, is_propagated=False)
-    if mask is None:
+    if labels is None:
         gr.Info("There are only negative prompts here. They apply when you segment or track the full object.")
         return
-    if state["object_mask"] is None:
-        state["object_mask"] = np.zeros(state["volume"].shape, dtype=bool)
+    if state["objects"] is None:
+        state["objects"] = np.zeros(state["volume"].shape, dtype="uint32")
         if state["view"][0] == TRACKING:
             gr.Info("This is a preview of one frame. Press 'Track Object' to follow the object through all frames.")
         elif len(state["volume"]) > 1:
-            gr.Info("This is a preview of one slice. Press 'Segment Object in 3D' to segment the full object.")
-    state["object_mask"][z] = mask
+            name = "Objects" if state["is_batched"] else "Object"
+            gr.Info(f"This is a preview of one slice. Press 'Segment {name} in 3D' for all slices.")
+    state["objects"][z] = labels
 
 
 @needs_data
@@ -411,9 +510,9 @@ def propagate_object(state, model):
     # The mask of an image is already complete.
     if len(state["volume"]) > 1:
         model_type = seg.MODELS[model]
-        state["object_mask"] = run_object(
-            state["volume"], model_type, get_embedding_path(state, model_type), state["prompts"], state["boxes"],
-            state["view"][0] == TRACKING
+        state["objects"] = run_objects(
+            state["volume"], model_type, get_embedding_path(state, model_type),
+            get_objects(state, state["prompts"], state["boxes"]), state["view"][0] == TRACKING
         )
     state["is_propagated"] = True
 
@@ -425,25 +524,27 @@ def on_propagate(state, model, z):
 
 
 def save_object(state, model, last_frame=None):
-    """Save the current object. If a daughter is expected, then the object becomes this daughter. Returns its id."""
+    """Save the current objects. If a daughter is expected, the object becomes this daughter. Returns the last id."""
     if not state["is_propagated"]:
         propagate_object(state, model)
-    mask, daughters = state["object_mask"].copy(), state["daughters"]
+    objects, daughters = state["objects"].copy(), state["daughters"]
     if daughters:
         # A daughter starts in the frame after the division.
-        mask[:daughters[-1][1] + 1] = False
+        objects[:daughters[-1][1] + 1] = 0
     if last_frame is not None:
-        if not mask[last_frame].any():
+        if not objects[last_frame].any():
             raise gr.Error("The object is not visible in this frame. Go to the last frame before it divides.")
-        mask[last_frame + 1:] = False
+        objects[last_frame + 1:] = 0
     # Saved objects are not overwritten.
     segmentation = state["segmentation"].copy()
-    mask &= segmentation == 0
-    if not mask.any():
+    objects[segmentation > 0] = 0
+    if not objects.any():
         raise gr.Error("There is nothing to save. Other objects cover this one, or a daughter ends too early.")
-    object_id = int(segmentation.max()) + 1
-    segmentation[mask] = object_id
-    lineage = {**state["lineage"], object_id: []}
+    lineage = dict(state["lineage"])
+    for label in np.unique(objects[objects > 0]):
+        object_id = int(segmentation.max()) + 1
+        segmentation[objects == label] = object_id
+        lineage[object_id] = []
     if daughters:
         mother = daughters.pop()[0]
         lineage[mother] = [*lineage[mother], object_id]
@@ -523,14 +624,14 @@ def get_lineages(lineage):
 @needs_data
 def on_train(state, model, z):
     model_type = seg.MODELS[model]
-    args = state["volume"], model_type, get_embedding_path(state, model_type)
-
     if state["view"][1] == PIXELS:
         if not has_two_classes(state["annotations"][state["annotations"] > 0]):
             return state, render(state, z)
         feature_path = os.path.join(state["folder"], f"{model_type}.npy")
         if model_type not in state["grid_shapes"]:
-            state["grid_shapes"][model_type] = run_pixel_features(*args, feature_path)
+            state["grid_shapes"][model_type] = seg.get_pixel_features(
+                *prepare(state, model_type), feature_path
+            )
         state["pixel_prediction"] = seg.classify_pixels(
             feature_path, state["grid_shapes"][model_type], state["annotations"]
         )
@@ -538,7 +639,9 @@ def on_train(state, model, z):
         if not has_two_classes(list(state["object_classes"].values())):
             return state, render(state, z)
         if model_type not in state["object_features"]:
-            state["object_features"][model_type] = run_object_features(*args, state["segmentation"])
+            state["object_features"][model_type] = seg.get_object_features(
+                *prepare(state, model_type), state["segmentation"]
+            )
         state["object_prediction"] = seg.classify_objects(
             state["segmentation"], *state["object_features"][model_type], state["object_classes"]
         )
@@ -605,9 +708,9 @@ def build_demo():
                     automatic = gr.Button("Segment All Objects", variant="primary")
 
                     with gr.Column() as prompt_group:
+                        batched = gr.Checkbox(label="Batched: Each Click or Box Is One Object", elem_id="batched")
                         mode = gr.Radio(
-                            [INCLUDE, EXCLUDE, SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, BOX], value=INCLUDE,
-                            label="Prompt", elem_id="prompts"
+                            PROMPTS, value=INCLUDE, label="Prompt", elem_id="prompts"
                         )
                         status = gr.Markdown(visible=False, elem_id="status")
                         propagate = gr.Button("Segment Object in 3D", variant="primary")
@@ -646,15 +749,15 @@ def build_demo():
                     object_stroke = gr.Textbox(elem_id="object-stroke", elem_classes="internal")
 
         layout = [
-            workspace, hint, caption, upload, automatic, upload_segmentation, prompt_group, propagate, save, divide,
-            delete, is_deleting, class_group, class_name, undo, z, brush
+            workspace, hint, caption, upload, automatic, upload_segmentation, prompt_group, batched, mode, propagate,
+            save, divide, delete, is_deleting, class_group, class_name, undo, z, brush
         ]
         view, result_outputs = [tool, subtool], [state, image]
         volume_outputs, brush_inputs = [state, z, image, result], [subtool, mode, class_name]
 
         tool.input(on_tool, tool, [subtool, workspace], show_progress="hidden")
         opened = subtool.input(on_subtool, [state, *view, z], [*volume_outputs, model, example])
-        opened.success(get_layout, [*view, mode, class_name], layout, show_progress="hidden")
+        opened.success(get_layout, [*view, batched, mode, class_name], layout, show_progress="hidden")
         selected = example.input(on_example, [state, example, *view], [*volume_outputs, model])
         uploaded = upload.upload(on_upload, [state, upload, *view], [*volume_outputs, example])
         upload_segmentation.upload(on_upload_segmentation, [state, upload_segmentation, z], result_outputs)
@@ -665,7 +768,12 @@ def build_demo():
             get_brush, brush_inputs, brush, show_progress="hidden"
         )
         clicked = click.change(
-            on_click, [state, model, z, mode, is_deleting, click], [*result_outputs, is_deleting], trigger_mode="once"
+            on_click, [state, model, z, mode, batched, is_deleting, click], [*result_outputs, is_deleting],
+            trigger_mode="once"
+        )
+        batched.input(
+            on_batched, [state, z, batched, mode], [*result_outputs, mode, propagate, save, brush, is_deleting],
+            show_progress="hidden"
         )
         delete.click(lambda value: not value, is_deleting, is_deleting, show_progress="hidden")
         mode.input(lambda: False, None, is_deleting, show_progress="hidden")
@@ -705,6 +813,7 @@ def preload():
     """Load all models and examples at the start. ZeroGPU needs the models on the GPU before the first call."""
     for model_type in seg.MODELS.values():
         seg.load_model(model_type)
+        seg.load_cpu_predictor(model_type)
     for name in seg.EXAMPLES:
         seg.load_example(name)
         if name not in seg.TIMESERIES:

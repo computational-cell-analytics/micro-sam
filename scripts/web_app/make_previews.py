@@ -79,9 +79,9 @@ def make_classification_preview(output_folder):
 
     states = [({}, None)] * 2 + [(dict(marked[:n]), None) for n in range(1, len(marked) + 1)]
     with tempfile.TemporaryDirectory() as folder:
-        object_ids, features = seg.get_object_features(
-            image, model_type, os.path.join(folder, "embeddings.zarr"), segmentation
-        )
+        args = (image, model_type, os.path.join(folder, "embeddings.zarr"))
+        seg.compute_embeddings(*args)
+        object_ids, features = seg.get_object_features(*args, segmentation)
     prediction = seg.classify_objects(segmentation, object_ids, features, dict(marked))
     states += [(dict(marked), prediction)] * 6
     write_preview(
