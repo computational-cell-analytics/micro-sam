@@ -43,6 +43,6 @@ def main():
 # The corresponding CLI call for example_automatic_tracking:
 # (replace <cache> with the cache directory on your machine)
 # $ micro_sam inference tracking -i <cache>/sample_data/DIC-C2DH-HeLa.zip.unzip/DIC-C2DH-HeLa/01 -k "*.tif" \
-#   -o hela_ctc -m hvit_t_cells
+#   -o hela_ctc -m hvit_l_cells
 if __name__ == "__main__":
     main()

@@ -33,6 +33,6 @@ def main():
 # The corresponding CLI call for track_ctc_data:
 # (replace with cache directory on your machine)
 # $ micro_sam annotator tracking -i <cache>/sample_data/DIC-C2DH-HeLa.zip.unzip/DIC-C2DH-HeLa/01 -k "*.tif" \
-#   -e <cache>/embeddings/embeddings-ctc-hvit_t_cells.zarr
+#   -e <cache>/embeddings/embeddings-ctc-hvit_l_cells.zarr
 if __name__ == "__main__":
     main()

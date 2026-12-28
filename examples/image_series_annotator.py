@@ -30,6 +30,6 @@ def main():
 # The corresponding CLI call for series_annotation:
 # (replace <cache> with the cache directory on your machine)
 # $ micro_sam annotator batch -i <cache>/sample_data/image-series.zip.unzip/series/ -p "*.tif" \
-#   -e <cache>/embeddings/series-embeddings-hvit_t_cells/ -o series-segmentation-result
+#   -e <cache>/embeddings/series-embeddings-hvit_l_cells/ -o series-segmentation-result
 if __name__ == "__main__":
     main()
