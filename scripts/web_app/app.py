@@ -1,6 +1,7 @@
 """The user interface of the micro-sam2 web app."""
 
 import os
+import re
 import json
 import shutil
 import tempfile
@@ -60,6 +61,16 @@ HINTS = {
     "The examples are already segmented. For your own data, also upload its instance segmentation with the same shape.",
 }
 
+NOTEBOOK = "computational-cell-analytics/micro-sam/blob/huggingface-demo/notebooks/web_app.ipynb"
+LIMIT_MESSAGE = f"""
+<b>Your free GPU time is used up.</b><br>
+Try again {{}}, or log in to Hugging Face for more time. You can also continue for free on
+<a href="https://colab.research.google.com/github/{NOTEBOOK}" target="_blank">Colab</a> or
+<a href="https://www.kaggle.com/kernels/welcome?src=https://github.com/{NOTEBOOK}" target="_blank">Kaggle</a>, or
+<a href="https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#installation" target="_blank">install
+μSAM</a> on your computer.
+"""
+
 # The data that the user can upload for each tool.
 SIZE = f"{seg.MAX_SHAPE[1]} x {seg.MAX_SHAPE[2]} pixels"
 CAPTIONS = {
@@ -95,22 +106,57 @@ def get_object_duration(volume, model_type, embedding_path, objects, *args):
     return min(120, 10 + len(volume) * len(objects) // 2)
 
 
-@spaces.GPU(duration=get_duration)
+def stop_with_warning(message, **kwargs):
+    """Stop the current step and show a warning instead of an error."""
+    gr.Warning(message, **kwargs)
+    raise gr.Error(visible=False, print_exception=False)
+
+
+def get_waiting_time(message):
+    """Get the time until the user can use ZeroGPU again. It only gives a time if the GPU time is used up."""
+    match = re.search(r"Try again in (?:(\d+) days?, )?(\d+):(\d+)", message)
+    if match is None:
+        return "tomorrow"
+    days, hours, minutes = [int(value or 0) for value in match.groups()]
+    hours, minutes = divmod(60 * (24 * days + hours) + minutes + 1, 60)
+    return f"in {hours} h {minutes} min" if hours else f"in {minutes} min"
+
+
+def use_gpu(duration):
+    """Run a function with ZeroGPU. This tells users how to continue if they have no free GPU time anymore."""
+    def decorator(function):
+        gpu_function = spaces.GPU(duration=duration)(function)
+
+        @functools.wraps(function)
+        def wrapper(*args):
+            try:
+                return gpu_function(*args)
+            except Exception as error:
+                message = str(error)
+                if "You have exceeded your" not in message and "has reached its GPU limit" not in message:
+                    raise
+            # The message stays until the user closes it.
+            stop_with_warning(LIMIT_MESSAGE.format(get_waiting_time(message)), duration=None)
+        return wrapper
+    return decorator
+
+
+@use_gpu(duration=get_duration)
 def run_automatic(volume, model_type, embedding_path):
     return seg.segment_automatic(volume, model_type, embedding_path)
 
 
-@spaces.GPU(duration=get_tracking_duration)
+@use_gpu(duration=get_tracking_duration)
 def run_tracking(timeseries, model_type):
     return seg.track_automatic(timeseries, model_type)
 
 
-@spaces.GPU(duration=get_embedding_duration)
+@use_gpu(duration=get_embedding_duration)
 def run_embeddings(volume, model_type, embedding_path):
     return seg.compute_embeddings(volume, model_type, embedding_path)
 
 
-@spaces.GPU(duration=get_object_duration)
+@use_gpu(duration=get_object_duration)
 def run_objects(volume, model_type, embedding_path, objects, is_tracking):
     return seg.segment_objects(volume, model_type, embedding_path, objects, is_tracking)
 
@@ -450,9 +496,7 @@ def add_prompts(state, model, z, new_prompts=(), box=None):
     # A negative prompt corrects an object. In the batched mode, this is an object in the same slice.
     is_negative = box is None and all(prompt[-1] == 0 for prompt in new_prompts)
     if is_negative and not has_object(state, z if state["is_batched"] else None):
-        gr.Warning("Start with a positive point, a positive scribble or a box.")
-        # The warning replaces the message of the error.
-        raise gr.Error(visible=False, print_exception=False)
+        stop_with_warning("Start with a positive point, a positive scribble or a box.")
     prompts, boxes = [*state["prompts"], *new_prompts], list(state["boxes"])
     if box is not None:
         boxes = [*(boxes if state["is_batched"] else [other for other in boxes if other[0] != z]), (z, box)]
