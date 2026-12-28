@@ -4,7 +4,7 @@ Examples for using the `micro_sam` annotation tools with the micro-sam2 models:
 - `annotator_2d.py`: Run the interactive annotation tool for 2d images.
 - `annotator_3d.py`: Run the interactive annotation tool for a 3d volume.
 - `annotator_tracking.py`: Run the interactive tracking annotation tool.
-- `image_series_annotator.py`: Run the annotation tool for a series of images.
+- `batch_annotator.py`: Run the batch annotator, to annotate several images one after the other.
 - `pixel_classifier.py`: Run the pixel classification tool.
 - `object_classifier.py`: Run the object classification tool, for single images and for a batch of images.
 

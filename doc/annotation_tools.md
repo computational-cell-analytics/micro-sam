@@ -125,7 +125,7 @@ You can export the trained classifier and apply it to other images with `micro_s
 The batch annotator runs one of the other tools for several images, one image after the other. The images are the files in a folder or image layers in napari. You can annotate many images and do not have to restart the tool for every image. It can be started by
 - clicking `Batch Annotator` in the plugin menu after starting `napari`.
 - running `$ micro_sam annotator batch -i <FOLDER> -o <OUTPUT_FOLDER> --task <TASK>` in the command line.
-- calling `micro_sam.sam_annotator.batch_annotator` or `micro_sam.sam_annotator.image_folder_annotator` in a python script. Check out [examples/image_series_annotator.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/image_series_annotator.py) for details.
+- calling `micro_sam.sam_annotator.batch_annotator` or `micro_sam.sam_annotator.image_folder_annotator` in a python script. Check out [examples/batch_annotator.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/batch_annotator.py) for details.
 
 You select the task (segmentation, tracking, object classification or pixel classification), the folder with your images, a pattern for selecting a subset of the images (for example `*.tif`), and the folder where the results are saved. For segmentation and object classification, you can also select a folder with one segmentation per image. The tool matches the segmentations to the images in the sorted order of the file names. For segmentation, the tool loads them into `committed_objects`. The other options are the settings of the embedding menu. Click `Annotate Images` to start.
 

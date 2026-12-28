@@ -39,7 +39,7 @@ def _retrieve(url, known_hash, fname, path, **kwargs):
 
 
 def fetch_image_series_example_data(save_directory: Union[str, os.PathLike]) -> str:
-    """Download the sample images for the image series annotator.
+    """Download the sample images for the batch annotator.
 
     Args:
         save_directory: Root folder to save the downloaded data.

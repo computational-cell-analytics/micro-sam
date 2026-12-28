@@ -10,7 +10,7 @@ EMBEDDING_CACHE = os.path.join(get_cache_directory(), "embeddings")
 os.makedirs(EMBEDDING_CACHE, exist_ok=True)
 
 
-def series_annotation(model_type):
+def batch_annotation(model_type):
     """Annotate a series of images, one after the other. The example data has three images."""
     example_data = fetch_image_series_example_data(DATA_CACHE)
     image_folder_annotator(
@@ -24,10 +24,10 @@ def series_annotation(model_type):
 
 
 def main():
-    series_annotation(DEFAULT_MODEL)
+    batch_annotation(DEFAULT_MODEL)
 
 
-# The corresponding CLI call for series_annotation:
+# The corresponding CLI call for batch_annotation:
 # (replace <cache> with the cache directory on your machine)
 # $ micro_sam annotator batch -i <cache>/sample_data/image-series.zip.unzip/series/ -p "*.tif" \
 #   -e <cache>/embeddings/series-embeddings-hvit_l_cells/ -o series-segmentation-result
