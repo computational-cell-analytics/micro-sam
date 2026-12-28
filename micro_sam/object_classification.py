@@ -13,13 +13,11 @@ try:
 except ImportError:
     from tqdm import tqdm
 
-import torch
-
-from bioimage_cpp.transformation import resample
 from bioimage_cpp.utils import Blocking, take_dict
 
 from . import util
 from .v2.util import DEFAULT_MODEL
+from .pixel_classification import _resize_to_grid
 from .classical_features import compute_classical_object_features
 
 
@@ -51,22 +49,8 @@ def _compute_object_features_impl(
     if upsampler is not None:
         # The embedding covers the square padded image, so the image region is padded in the same way.
         embeddings = upsampler(embeddings_chw, image_region, resize_hw, pad_to_square=True)
-    elif all(t >= s for t, s in zip(resize_hw, embeddings_chw.shape[1:])):
-        # Upsampling (the usual case): torch is much faster than skimage and matches it, except at the edge.
-        embeddings = torch.nn.functional.interpolate(
-            torch.from_numpy(np.ascontiguousarray(embeddings_chw, dtype="float32"))[None], size=resize_hw,
-            mode="bilinear", align_corners=False,
-        )[0].permute(1, 2, 0).numpy().astype(embeddings_chw.dtype, copy=False)  # put the channel axis last
     else:
-        # Downsampling (tiny images or corner tiles): bioimage-cpp matches the skimage anti-aliasing, torch does not.
-        scale = [s / t for s, t in zip(embeddings_chw.shape[1:], resize_hw)]
-        matrix = np.array([
-            [1.0, 0.0, 0.0, 0.0], [0.0, scale[0], 0.0, (scale[0] - 1) / 2], [0.0, 0.0, scale[1], (scale[1] - 1) / 2]
-        ])
-        bounding_box = (slice(0, embeddings_chw.shape[0]),) + tuple(slice(0, t) for t in resize_hw)
-        embeddings = resample(
-            np.ascontiguousarray(embeddings_chw, dtype="float32"), matrix, bounding_box=bounding_box
-        ).transpose(1, 2, 0).astype(embeddings_chw.dtype, copy=False)  # put the channel axis last
+        embeddings = _resize_to_grid(embeddings_chw, resize_hw)
 
     segmentation_rescaled = resize(
         segmentation_rescaled, embeddings.shape[:2], order=0, anti_aliasing=False, preserve_range=True

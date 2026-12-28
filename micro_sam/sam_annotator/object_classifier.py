@@ -1,4 +1,3 @@
-from multiprocessing import cpu_count
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -165,7 +164,7 @@ class ObjectClassifier(_ClassifierBase):
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return _train_rf(
             features, labels, previous_features=previous_features, previous_labels=previous_labels,
-            n_estimators=200, max_depth=10, n_jobs=cpu_count(), n_components=n_components, random_state=random_state,
+            n_estimators=200, max_depth=10, n_jobs=-1, n_components=n_components, random_state=random_state,
         )
 
     def _predict(self, rf, features, aux):
