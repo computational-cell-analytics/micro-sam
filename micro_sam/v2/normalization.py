@@ -9,7 +9,8 @@ import numpy as np
 # normalization used in training. Images are quantized to uint8 for the image predictor; videos
 # stay float32 and use whole-volume percentile bounds.
 # v3 pads each tile by reflection to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
-IMAGE_PREPROCESSING = "percentile_2_98_per_channel_uint8_v3"
+# v4 computes the percentiles once over the whole image instead of once per tile.
+IMAGE_PREPROCESSING = "percentile_2_98_per_channel_uint8_v4"
 # v2 stores one shared positional encoding per volume / tile instead of one per slice. v3 computes
 # the percentiles once over the whole volume instead of once per slice or tile crop. v4 pads each tile by
 # reflection to its full size, see `micro_sam.v2.batched_inference.padded_tile`.
@@ -186,16 +187,19 @@ def to_image(
     image: np.ndarray,
     percentiles: Optional[Tuple[float, float]] = None,
     normalization: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> np.ndarray:
     """Map a 2D or channel-last image to percentile-normalized, channel-last uint8 RGB.
 
     Match the training normalization: map each channel's 2nd and 98th percentiles to 0 and 255,
-    clipping intensities outside that range. This applies to both whole images and image tiles.
+    clipping intensities outside that range. Pass the `bounds` of the whole image for an image tile.
 
     Args:
         image: The input image. Either 2D or channel-last with up to three channels.
         percentiles: The (lower, upper) percentiles to use instead of the 2nd and 98th.
         normalization: A function that normalizes the image instead of the percentiles, see `apply_normalization`.
+        bounds: The (lower, upper) percentile values to use instead of the ones of `image`, see
+            `micro_sam.v2.batched_inference._image_normalization_bounds`.
 
     Returns:
         The channel-last uint8 RGB image, with each channel normalized independently.
@@ -203,10 +207,8 @@ def to_image(
     from micro_sam.util import _ensure_rgb
     if normalization is not None:
         return _ensure_rgb(np.round(apply_normalization(normalization, image) * 255).astype("uint8"))
-    percentiles = resolve_percentiles(percentiles)
-    if percentiles is None:
-        return normalize_raw(_ensure_rgb(image), axis=(0, 1), output_dtype="uint8")
+    lower, upper = resolve_percentiles(percentiles) or DEFAULT_PERCENTILES
     return normalize_raw(
         _ensure_rgb(image), axis=(0, 1), output_dtype="uint8",
-        lower_percentile=percentiles[0], upper_percentile=percentiles[1],
+        lower_percentile=lower, upper_percentile=upper, bounds=bounds,
     )

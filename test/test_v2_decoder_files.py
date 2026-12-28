@@ -155,12 +155,14 @@ def test_tiled_volume_segmentation(image, tmp_path, monkeypatch):
 @pytest.mark.slow
 def test_tiles_are_padded_to_the_full_size(image):
     # The image encoder gets each tile with its halo in the full size, so that each tile has the same magnification.
-    # The embeddings and the prediction of a tile at the image border are those of the padded tile on its own.
+    # A tile at the image border gives the same result as the padded tile on its own with the bounds of the image.
     from bioimage_cpp.utils import Blocking
+
     from micro_sam.util import _get_sam_model
-    from micro_sam.v2.batched_inference import encode_and_decode, pad_tile, padded_tile
     from micro_sam.v2.instance_segmentation import get_decoder
-    from micro_sam.v2.util import precompute_image_embeddings, tile_size
+    from micro_sam.v2.normalization import normalize_raw, to_image
+    from micro_sam.v2.util import encode_image, model_norm_percentiles, precompute_image_embeddings, tile_size
+    from micro_sam.v2.batched_inference import _image_normalization_bounds, encode_and_decode, pad_tile, padded_tile
 
     raw, tile_shape, halo = image[:160, :200], (128, 128), (16, 16)
     predictor, _ = _get_sam_model(MODEL_TYPE, 2, "cpu", None, None, True)
@@ -178,12 +180,14 @@ def test_tiles_are_padded_to_the_full_size(image):
 
     padded = pad_tile(raw[outer], padding)
     assert padded.shape == (160, 160)
-    expected = encode_and_decode(predictor, decoder, padded, 2)
-    np.testing.assert_allclose(prediction[(slice(None),) + inner], expected[(slice(None),) + local], atol=1e-4)
-    expected_embeddings = precompute_image_embeddings(predictor, padded, ndim=2, verbose=False)
-    np.testing.assert_allclose(
-        embeddings["features"][str(tile_id)][:], expected_embeddings["features"], atol=1e-4,
+    bounds = _image_normalization_bounds(raw, percentiles=model_norm_percentiles(predictor))
+    expected = encode_and_decode(
+        predictor, decoder, padded, 2, normalization=lambda tile: normalize_raw(tile, bounds=bounds),
     )
+    np.testing.assert_allclose(prediction[(slice(None),) + inner], expected[(slice(None),) + local], atol=1e-4)
+    encode_image(predictor, to_image(padded, bounds=bounds))
+    expected_features = predictor.get_image_embedding().cpu().numpy()
+    np.testing.assert_allclose(embeddings["features"][str(tile_id)][:], expected_features, atol=1e-4)
 
 
 @pytest.mark.slow

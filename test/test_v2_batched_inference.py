@@ -73,6 +73,65 @@ class TestVolumeNormalization(unittest.TestCase):
                 np.testing.assert_array_equal(bound, expected.reshape(shape))
             self.assertEqual(_load_frame_as_tensor(data[0], image_size=8, bounds=bounds).shape, (3, 8, 8))
 
+    def test_image_bounds_match_the_normalization_of_the_whole_image(self):
+        from micro_sam.v2.normalization import to_image
+
+        class LazyImage:
+            """A stand-in for a zarr or h5py image. The code must not load it as a whole."""
+
+            def __init__(self, array):
+                self.array, self.shape, self.max_rows = array, array.shape, 0
+
+            def __array__(self, *args, **kwargs):
+                raise AssertionError("The code loaded the whole image.")
+
+            def __getitem__(self, index):
+                block = self.array[index]
+                self.max_rows = max(self.max_rows, len(block))
+                return block
+
+        rng = np.random.default_rng(0)
+        for shape in ((50, 40), (50, 40, 1), (50, 40, 2), (50, 40, 3)):
+            image = rng.gamma(2.0, 100.0, size=shape).astype("float32")
+            for percentiles in (None, (1.0, 99.5)):
+                lazy = LazyImage(image)
+                with mock.patch.object(batched_inference, "NORMALIZATION_SAMPLE_ROWS", 16):
+                    bounds = batched_inference._image_normalization_bounds(lazy, percentiles)
+                self.assertEqual(lazy.max_rows, 16)
+                np.testing.assert_array_equal(to_image(image, bounds=bounds), to_image(image, percentiles))
+
+        # The function samples a large image with the same step in all blocks.
+        image = rng.random((50, 40)).astype("float32")
+        with mock.patch.object(batched_inference, "NORMALIZATION_SAMPLE_PIXELS", 250):
+            with mock.patch.object(batched_inference, "NORMALIZATION_SAMPLE_ROWS", 16):
+                bounds = batched_inference._image_normalization_bounds(image)
+        np.testing.assert_array_equal(np.ravel(bounds), np.percentile(image[::3, ::3], [2, 98]).astype("float32"))
+
+    def test_tiles_of_an_image_share_the_normalization(self):
+        from micro_sam.v2.normalization import to_image
+
+        # The left half is dim. Its own percentiles would stretch it to the full range.
+        image = np.random.default_rng(0).random((16, 16)).astype("float32")
+        image[:, 8:] *= 1000
+        tiles = []
+        predictor = mock.Mock(model=mock.Mock(model_name="hvit_t"), _bb_feat_sizes=[])
+        predictor._transforms = lambda tile: tiles.append(tile) or torch.zeros(1)
+
+        def run_pipeline(jobs, load_fn, **kwargs):
+            for job in jobs:
+                load_fn(job)
+
+        with mock.patch.object(batched_inference, "_prepare_encoder_pipeline", return_value=(None, [], [])):
+            with mock.patch.object(batched_inference, "_run_batched_pipeline", side_effect=run_pipeline):
+                batched_inference._compute_tiled_2d(
+                    image, predictor, (8, 8), (0, 0), None, None, mock.Mock(), mock.Mock(),
+                )
+
+        expected = to_image(image)
+        self.assertEqual(len(tiles), 4)
+        for tile, (y, x) in zip(tiles, ((0, 0), (0, 8), (8, 0), (8, 8))):
+            np.testing.assert_array_equal(tile, expected[y:y + 8, x:x + 8])
+
     def test_custom_normalization_replaces_the_percentiles(self):
         from micro_sam.v2.normalization import to_image
         from micro_sam.v2.models._video_predictor import _load_frame_as_tensor

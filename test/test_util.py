@@ -228,7 +228,7 @@ class TestUtil(unittest.TestCase):
         from micro_sam.v2.normalization import IMAGE_PREPROCESSING, VIDEO_PREPROCESSING
         from micro_sam.v2.util import _check_saved_embeddings, _normalization_bounds_digest
 
-        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v3")
+        self.assertEqual(IMAGE_PREPROCESSING, "percentile_2_98_per_channel_uint8_v4")
         self.assertEqual(VIDEO_PREPROCESSING, "percentile_2_98_per_channel_torch_resize_v4")
 
         predictor = SimpleNamespace(model_type="hvit_t", model_name="hvit_t", _hash="test", device="cpu")
