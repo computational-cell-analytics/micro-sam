@@ -26,7 +26,7 @@ tags:
 
 Demo of the `micro-sam2` models from [Segment Anything for Microscopy](https://github.com/computational-cell-analytics/micro-sam).
 
-- **Segmentation** of images and volumes: interactive with clicks, boxes and scribbles, or automatic (AIS).
+- **Segmentation** of images and volumes: interactive with points, boxes and scribbles, or automatic (AIS).
 - **Tracking** of timeseries: interactive with the same prompts, or automatic (AIS and Trackastra).
 - **Classification** of the pixels or the objects in an image or a volume, from a few annotations. For the objects, upload the instance segmentation of your data.
 

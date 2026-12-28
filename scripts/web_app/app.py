@@ -24,13 +24,13 @@ TOOLS = {
     SEGMENTATION: [INTERACTIVE, AUTOMATIC], TRACKING: [INTERACTIVE, AUTOMATIC], CLASSIFICATION: [PIXELS, OBJECTS]
 }
 
-INCLUDE, EXCLUDE, BOX = "Click: Include", "Click: Exclude", "Box"
-SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE = "Scribble: Include", "Scribble: Exclude"
+POSITIVE, NEGATIVE, BOX = "Point: Positive", "Point: Negative", "Box"
+SCRIBBLE_POSITIVE, SCRIBBLE_NEGATIVE = "Scribble: Positive", "Scribble: Negative"
 CLASSES = {f"Class {i}": i for i in range(1, len(seg.CLASS_COLORS) + 1)}
 
 # The labels of the prompts for the scribbles.
-PROMPTS = [INCLUDE, EXCLUDE, SCRIBBLE_INCLUDE, SCRIBBLE_EXCLUDE, BOX]
-SCRIBBLE_LABELS = {SCRIBBLE_INCLUDE: 1, SCRIBBLE_EXCLUDE: 0}
+PROMPTS = [POSITIVE, NEGATIVE, SCRIBBLE_POSITIVE, SCRIBBLE_NEGATIVE, BOX]
+SCRIBBLE_LABELS = {SCRIBBLE_POSITIVE: 1, SCRIBBLE_NEGATIVE: 0}
 
 LOGO_URL = "https://raw.githubusercontent.com/computational-cell-analytics/micro-sam/main/doc/logo/v2/logo_and_text.png"
 
@@ -45,13 +45,13 @@ Segment, track and classify your microscopy data in the browser.<br>
 """
 
 HINTS = {
-    (SEGMENTATION, INTERACTIVE): "Mark an object with clicks, a box or scribbles. "
+    (SEGMENTATION, INTERACTIVE): "Mark an object with points, a box or scribbles. "
     "For a volume, press *Segment Object in 3D*. Then press *Save Object*.<br>"
-    "To mark many objects at once, select *Batched*. Each click or box is then one object.",
+    "To mark many objects at once, select *Batched*. Each point or box is then one object.",
     (SEGMENTATION, AUTOMATIC): "Press *Segment All Objects*.",
-    (TRACKING, INTERACTIVE): "Mark an object in the first frame where it is visible, with clicks, a box or scribbles. "
+    (TRACKING, INTERACTIVE): "Mark an object in the first frame where it is visible, with points, a box or scribbles. "
     "Then press *Track Object* to follow it through all frames, and *Save Track*.<br>"
-    "If the object divides, go to the last frame before the division and press *Mark Division*.",
+    "If the object divides, press *Track Object*, go to the last frame before the division and press *Mark Division*.",
     (TRACKING, AUTOMATIC): "Press *Track All Objects*. Each track has its own color, also the daughters of a division.",
     (CLASSIFICATION, PIXELS): "Draw scribbles for at least two classes, in one or more slices. "
     "Then press *Train and Classify*.",
@@ -74,7 +74,7 @@ CAPTIONS = {
 # Each mode has its own values for these entries of the state.
 RESULT_KEYS = (
     "segmentation", "lineage", "daughters", "object_classes", "object_features", "object_prediction", "objects",
-    "prompts", "boxes", "corner", "is_propagated", "is_batched", "slice_masks"
+    "prompts", "boxes", "is_propagated", "is_batched", "slice_masks"
 )
 
 
@@ -158,10 +158,7 @@ def render(state, z):
         return seg.render_object_classes(
             state["display"], z, state["segmentation"], state["object_prediction"], state["object_classes"]
         )
-    corner, boxes = state["corner"], [box for box_z, box in state["boxes"] if box_z == z]
-    if corner is not None and corner[0] == z:
-        # The new box replaces the previous one, except in the batched mode.
-        boxes = [*(boxes if state["is_batched"] else []), (*corner[1:], *corner[1:])]
+    boxes = [box for box_z, box in state["boxes"] if box_z == z]
     return seg.render_slice(state["display"], z, state["segmentation"], state["objects"], state["prompts"], boxes)
 
 
@@ -180,7 +177,7 @@ def set_segmentation(state, segmentation, lineage=None):
 
 
 def reset_prompts(state):
-    state.update(objects=None, prompts=[], boxes=[], corner=None, is_propagated=False, slice_masks={})
+    state.update(objects=None, prompts=[], boxes=[], is_propagated=False, slice_masks={})
 
 
 def clear_object(state, z):
@@ -265,14 +262,17 @@ def on_subtool(state, tool, subtool, z):
 
 
 def get_brush(subtool, mode, class_name):
-    """Get the element that tells 'scribble.js' the color of the brush. Without a color, a click is a click."""
-    color, target = None, ""
+    """Get the element that tells 'scribble.js' how to draw. Without a color, a click is a click."""
+    color, target, shape = None, "", "line"
     if subtool in (PIXELS, OBJECTS):
         color = seg.CLASS_COLORS[CLASSES[class_name] - 1]
         target = "class-stroke" if subtool == PIXELS else "object-stroke"
     elif subtool == INTERACTIVE and mode in SCRIBBLE_LABELS:
         color, target = seg.PROMPT_COLORS[SCRIBBLE_LABELS[mode]], "prompt-stroke"
-    return f'<div data-color="{"" if color is None else f"rgb{color}"}" data-target="{target}"></div>'
+    elif subtool == INTERACTIVE and mode == BOX:
+        color, target, shape = seg.PROMPT_COLORS[1], "prompt-stroke", "box"
+    color = "" if color is None else f"rgb{color}"
+    return f'<div data-color="{color}" data-target="{target}" data-shape="{shape}"></div>'
 
 
 def get_delete_layout(is_deleting, tool, subtool, mode, class_name):
@@ -284,7 +284,7 @@ def get_delete_layout(is_deleting, tool, subtool, mode, class_name):
 
 def get_mode(is_batched, mode):
     """Get a valid prompt. A scribble has many points, so it is not available in the batched mode."""
-    return INCLUDE if is_batched and mode in SCRIBBLE_LABELS else mode
+    return POSITIVE if is_batched and mode in SCRIBBLE_LABELS else mode
 
 
 def get_batched_layout(is_batched, mode, is_tracking=False):
@@ -394,10 +394,8 @@ def on_click(state, model, z, mode, is_batched, is_deleting, click):
             gr.Info("There is no saved object here.")
             return state, render(state, z), True
         delete_object(state, object_id)
-    elif subtool == INTERACTIVE and mode == BOX:
-        add_corner(state, model, z, y, x)
-    elif subtool == INTERACTIVE and mode in (INCLUDE, EXCLUDE):
-        add_prompts(state, model, z, [(z, y, x, int(mode == INCLUDE))])
+    elif subtool == INTERACTIVE and mode in (POSITIVE, NEGATIVE):
+        add_prompts(state, model, z, [(z, y, x, int(mode == POSITIVE))])
     return state, render(state, z), False
 
 
@@ -415,20 +413,6 @@ def on_object_stroke(state, z, class_name, stroke):
     else:
         classes.update(dict.fromkeys(object_ids, class_id))
     return state, render(state, z)
-
-
-def add_corner(state, model, z, y, x):
-    """Set the first corner of a box, or segment the object in the box if this is the second corner."""
-    corner = state["corner"]
-    if corner is None or corner[0] != z:
-        state["corner"] = (z, y, x)
-        gr.Info("Now click on the opposite corner of the box.")
-        return
-    state["corner"] = None
-    (y0, y1), (x0, x1) = sorted((corner[1], y)), sorted((corner[2], x))
-    if y0 == y1 or x0 == x1:
-        raise gr.Error("The box is empty. Click on two opposite corners.")
-    add_prompts(state, model, z, box=(y0, x0, y1, x1))
 
 
 def get_objects(state, prompts, boxes):
@@ -452,16 +436,28 @@ def segment_slice(state, model_type, z, objects):
     return labels
 
 
+def has_object(state, z=None):
+    """Check if there is a positive prompt or a box, in one slice or in all of them."""
+    slices = {prompt[0] for prompt in state["prompts"] if prompt[-1] == 1} | {box[0] for box in state["boxes"]}
+    return bool(slices) if z is None else z in slices
+
+
 def add_prompts(state, model, z, new_prompts=(), box=None):
     """Add prompts and segment the current objects in the slice.
 
     An object has one box per slice, so a new box replaces it. In the batched mode, a new box is a new object.
     """
+    # A negative prompt corrects an object. In the batched mode, this is an object in the same slice.
+    is_negative = box is None and all(prompt[-1] == 0 for prompt in new_prompts)
+    if is_negative and not has_object(state, z if state["is_batched"] else None):
+        gr.Warning("Start with a positive point, a positive scribble or a box.")
+        # The warning replaces the message of the error.
+        raise gr.Error(visible=False, print_exception=False)
     prompts, boxes = [*state["prompts"], *new_prompts], list(state["boxes"])
     if box is not None:
         boxes = [*(boxes if state["is_batched"] else [other for other in boxes if other[0] != z]), (z, box)]
     labels = segment_slice(state, seg.MODELS[model], z, get_objects(state, prompts, boxes))
-    state.update(prompts=prompts, boxes=boxes, corner=None, is_propagated=False)
+    state.update(prompts=prompts, boxes=boxes, is_propagated=False)
     if labels is None:
         gr.Info("There are only negative prompts here. They apply when you segment or track the full object.")
         return
@@ -476,8 +472,18 @@ def add_prompts(state, model, z, new_prompts=(), box=None):
 
 
 @needs_data
-def on_prompt_stroke(state, model, z, mode, stroke):
+def on_prompt_stroke(state, model, z, mode, is_batched, stroke):
+    """Add a box or the points of a scribble."""
     z, points = int(z), json.loads(stroke)["points"]
+    state["is_batched"] = is_batched and state["view"][0] == SEGMENTATION
+    if mode == BOX:
+        (x0, y0), (x1, y1) = np.min(points, axis=0).tolist(), np.max(points, axis=0).tolist()
+        # The mouse can move a little during a click.
+        if min(y1 - y0, x1 - x0) < 3:
+            gr.Info("Drag the mouse over the object to draw a box.")
+        else:
+            add_prompts(state, model, z, box=(y0, x0, y1, x1))
+        return state, render(state, z)
     add_prompts(state, model, z, seg.stroke_to_prompts(points, z, state["volume"].shape[1:], SCRIBBLE_LABELS[mode]))
     return state, render(state, z)
 
@@ -503,30 +509,31 @@ def on_undo(state, z):
     return state, render(state, z), z
 
 
-def propagate_object(state, model):
-    """Follow the current object through all slices or frames, starting from its prompts."""
-    if not state["boxes"] and not any(prompt[-1] == 1 for prompt in state["prompts"]):
-        raise gr.Error("Mark an object first, with a click, a box or a scribble.")
-    # The mask of an image is already complete.
-    if len(state["volume"]) > 1:
-        model_type = seg.MODELS[model]
-        state["objects"] = run_objects(
-            state["volume"], model_type, get_embedding_path(state, model_type),
-            get_objects(state, state["prompts"], state["boxes"]), state["view"][0] == TRACKING
-        )
-    state["is_propagated"] = True
+def check_prompts(state):
+    if not has_object(state):
+        raise gr.Error("Mark an object first, with a point, a box or a scribble.")
 
 
 @needs_data
 def on_propagate(state, model, z):
-    propagate_object(state, model)
+    """Follow the current objects through all slices or frames, starting from their prompts."""
+    check_prompts(state)
+    model_type = seg.MODELS[model]
+    state["objects"] = run_objects(
+        state["volume"], model_type, get_embedding_path(state, model_type),
+        get_objects(state, state["prompts"], state["boxes"]), state["view"][0] == TRACKING
+    )
+    state["is_propagated"] = True
     return state, render(state, z)
 
 
-def save_object(state, model, last_frame=None):
+def save_object(state, last_frame=None):
     """Save the current objects. If a daughter is expected, the object becomes this daughter. Returns the last id."""
-    if not state["is_propagated"]:
-        propagate_object(state, model)
+    check_prompts(state)
+    # The mask of an image is already complete.
+    if len(state["volume"]) > 1 and not state["is_propagated"]:
+        name = "Segment Objects in 3D" if state["is_batched"] else "Segment Object in 3D"
+        raise gr.Error(f"Press '{'Track Object' if state['view'][0] == TRACKING else name}' first.")
     objects, daughters = state["objects"].copy(), state["daughters"]
     if daughters:
         # A daughter starts in the frame after the division.
@@ -559,18 +566,18 @@ def show_next_object(state, z):
 
 
 @needs_data
-def on_save(state, model, z):
-    save_object(state, model)
+def on_save(state, z):
+    save_object(state)
     return show_next_object(state, z)
 
 
 @needs_data
-def on_divide(state, model, z):
+def on_divide(state, z):
     """End the current track in this frame and expect its two daughters."""
     z = int(z)
     if z == len(state["volume"]) - 1:
         raise gr.Error("This is the last frame. Go to the last frame before the object divides.")
-    mother = save_object(state, model, last_frame=z)
+    mother = save_object(state, last_frame=z)
     state["daughters"] += [(mother, z)] * 2
     return show_next_object(state, z)
 
@@ -601,7 +608,8 @@ def get_status(state):
         return gr.Markdown(visible=False), gr.Button(visible=False), propagate
     mother, frame = state["daughters"][-1]
     number = len(state["lineage"][mother]) + 1
-    text = f"Track {mother} divides after frame {frame}. Now mark **daughter {number}** and press *Save Track*."
+    text = f"Track {mother} divides after frame {frame}. Now mark **daughter {number}**, "
+    text += "press *Track Object* and then *Save Track*."
     return gr.Markdown(text, visible=True), gr.Button(visible=True), propagate
 
 
@@ -708,9 +716,9 @@ def build_demo():
                     automatic = gr.Button("Segment All Objects", variant="primary")
 
                     with gr.Column() as prompt_group:
-                        batched = gr.Checkbox(label="Batched: Each Click or Box Is One Object", elem_id="batched")
+                        batched = gr.Checkbox(label="Batched: Each Point or Box Is One Object", elem_id="batched")
                         mode = gr.Radio(
-                            PROMPTS, value=INCLUDE, label="Prompt", elem_id="prompts"
+                            PROMPTS, value=POSITIVE, label="Prompt", elem_id="prompts"
                         )
                         status = gr.Markdown(visible=False, elem_id="status")
                         propagate = gr.Button("Segment Object in 3D", variant="primary")
@@ -782,8 +790,9 @@ def build_demo():
         )
         # The user can draw several strokes quickly, so none of them is skipped.
         prompt_stroke.change(
-            on_prompt_stroke, [state, model, z, mode, prompt_stroke], result_outputs, trigger_mode="multiple"
-        )
+            on_prompt_stroke, [state, model, z, mode, batched, prompt_stroke], result_outputs,
+            trigger_mode="multiple"
+        ).failure(None, js="() => window.clearStroke()")
         class_stroke.change(
             on_class_stroke, [state, z, class_name, class_stroke], result_outputs, trigger_mode="multiple",
             show_progress="hidden"
@@ -796,8 +805,8 @@ def build_demo():
 
         segmented = automatic.click(on_automatic, [state, model, z], result_outputs)
         propagate.click(on_propagate, [state, model, z], result_outputs)
-        saved = save.click(on_save, [state, model, z], [*result_outputs, z])
-        divided = divide.click(on_divide, [state, model, z], [*result_outputs, z])
+        saved = save.click(on_save, [state, z], [*result_outputs, z])
+        divided = divide.click(on_divide, [state, z], [*result_outputs, z])
         skipped = skip.click(on_skip, [state, z], [*result_outputs, z], show_progress="hidden")
         for event in (opened, selected, uploaded, clicked, segmented, saved, divided, skipped):
             event.success(get_status, state, [status, skip, propagate], show_progress="hidden")
@@ -824,8 +833,10 @@ def preload():
 def main():
     if "SPACE_ID" in os.environ:
         preload()
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scribble.js")) as f:
-        head = f"<script>{f.read()}</script>"
+    head = ""
+    for name in ("scribble.js", "hippo.js"):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name)) as f:
+            head += f"<script>{f.read()}</script>"
     build_demo().queue(max_size=20).launch(
         theme=THEME, css=CSS, head=head, allowed_paths=[PREVIEW_FOLDER]
     )

@@ -70,12 +70,10 @@ def make_classification_preview(output_folder):
     segmentation = seg.load_example_segmentation("Cells (Phase Contrast)")
     display, crop = seg.to_display(image), np.s_[60:456, :]
 
-    # Mark small and large cells that are fully visible in the preview.
-    ids, sizes = np.unique(segmentation[0][crop], return_counts=True)
-    full_sizes = np.bincount(segmentation.ravel())
-    ids = [int(i) for i, size in zip(ids, sizes) if i > 0 and size == full_sizes[i]]
-    ids = sorted(ids, key=lambda i: full_sizes[i])
-    marked = [(ids[-1], 1), (ids[5], 2), (ids[-3], 1), (ids[10], 2), (ids[-5], 1), (ids[15], 2)]
+    # The positions (y, x) of large and small cells that are easy to see in the preview.
+    large, small = [(309, 320), (192, 402), (338, 617)], [(183, 159), (90, 429), (354, 180)]
+    positions = [position for pair in zip(large, small) for position in pair]
+    marked = [(int(segmentation[0][position]), i % 2 + 1) for i, position in enumerate(positions)]
 
     states = [({}, None)] * 2 + [(dict(marked[:n]), None) for n in range(1, len(marked) + 1)]
     with tempfile.TemporaryDirectory() as folder:

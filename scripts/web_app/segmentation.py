@@ -84,15 +84,15 @@ SCRIBBLE_SPACING, MAX_SCRIBBLE_POINTS = 32, 64
 # The size of the feature grid for the pixel classification. The default of 256 needs 4x more memory.
 FEATURE_GRID_SIZE = 128
 
-# The colors of the classes. They are easy to distinguish for people with color blindness.
-CLASS_COLORS = [
-    (230, 159, 0), (86, 180, 233), (204, 121, 167), (0, 158, 115), (240, 228, 66), (213, 94, 0), (0, 114, 178)
-]
+# The colors of the micro-sam2 logo.
+PURPLE, GREEN, CORAL, CREAM = (91, 76, 153), (75, 158, 128), (234, 123, 90), (251, 243, 233)
+# The colors of the classes. The other colors are also different from the logo for people with color blindness.
+CLASS_COLORS = [PURPLE, GREEN, CORAL, (86, 180, 233), (240, 228, 66), (204, 121, 167), (140, 60, 20)]
 
-OBJECT_COLOR = np.array([255, 220, 0], dtype="float32")
+OBJECT_COLOR = np.array(PURPLE, dtype="float32")
 # The color of the objects without a class.
-UNCLASSIFIED_COLOR = np.array([190, 170, 255])
-PROMPT_COLORS = {1: (0, 220, 0), 0: (230, 0, 0)}
+UNCLASSIFIED_COLOR = np.array(CREAM)
+PROMPT_COLORS = {1: GREEN, 0: CORAL}
 
 
 @lru_cache(maxsize=None)
@@ -439,18 +439,19 @@ def render_slice(display, z, segmentation, objects=None, prompts=(), boxes=()):
 
     if objects is not None:
         mask = objects[z] > 0
-        image[mask] = 0.5 * image[mask] + 0.5 * OBJECT_COLOR
-        image[find_boundaries(objects[z], mode="inner")] = OBJECT_COLOR
+        image[mask] = 0.4 * image[mask] + 0.6 * OBJECT_COLOR
+        image[find_boundaries(objects[z], mode="inner")] = CREAM
 
     for box in boxes:
-        for offset in range(2):
+        for offset in range(-1, 3):
             start, end = np.array(box[:2]) + offset, np.array(box[2:]) - offset
-            image[rectangle_perimeter(start, end, shape=image.shape[:2], clip=True)] = PROMPT_COLORS[1]
+            color = PROMPT_COLORS[1] if offset in (0, 1) else CREAM
+            image[rectangle_perimeter(start, end, shape=image.shape[:2], clip=True)] = color
 
     radius = max(3, max(display.shape[1:]) // 120)
     for prompt_z, y, x, prompt_label in prompts:
         if prompt_z == z:
-            image[disk((y, x), radius + 2, shape=image.shape[:2])] = 255
+            image[disk((y, x), radius + 2, shape=image.shape[:2])] = CREAM
             image[disk((y, x), radius, shape=image.shape[:2])] = PROMPT_COLORS[prompt_label]
 
     return image.astype("uint8")

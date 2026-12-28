@@ -143,11 +143,13 @@ footer {display: none !important;}
 #classes .wrap {display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;}
 #prompts label, #classes label {padding: 9px 12px; gap: 8px; font-size: 0.88rem;}
 #prompts label::before, #classes label::before {
-    content: ""; width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 2px rgb(255 255 255 / 0.85);
+    content: ""; width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 2px #fbf3e9;
 }
 
 /* The error message is in the corner of the page. The label of Gradio blocks the image and the slider. */
 [data-testid="status-tracker"]:has(.error) {display: none !important;}
+/* Only the image shows that the app is busy. The other elements are too small for it. */
+[data-testid="status-tracker"]:not(#image *) {display: none !important;}
 
 /* Gradio shows hidden elements again after an update of their column, so CSS hides them. */
 .internal {display: none !important;}
@@ -157,6 +159,17 @@ footer {display: none !important;}
 
 #image {border-radius: 18px; overflow: hidden; background: #0c0c0c;}
 #image img {width: 100%; height: 100%; object-fit: contain; cursor: crosshair; touch-action: none;}
+"""
+
+# A hippo replaces the loading animation of Gradio.
+LOADER = 'svg[viewBox="-1200 -1200 3000 3000"]'
+CSS += f"""
+:root {{--hippo: url("/gradio_api/file={PREVIEW_FOLDER}/hippo.svg");}}
+{LOADER} {{
+    width: 220px !important; height: 83px !important;
+    background: var(--hippo) center / contain no-repeat;
+}}
+{LOADER} > * {{display: none;}}
 """
 
 CSS += get_dots("#prompts", [*[PROMPT_COLORS[1], PROMPT_COLORS[0]] * 2, PROMPT_COLORS[1]]) + "\n"
