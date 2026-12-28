@@ -213,6 +213,47 @@ def test_volume_arrays_with_different_shapes():
         default_sam2_dataset([raw], None, [labels[:-1]], None, (2,) + PATCH_2D, "interactive")
 
 
+def _as_tif(folder, raw, labels):
+    raw_path, label_path = str(folder / "raw.tif"), str(folder / "labels.tif")
+    imageio.imwrite(raw_path, raw)
+    imageio.imwrite(label_path, labels)
+    return raw_path, label_path
+
+
+@pytest.mark.parametrize("n_slices", [2, 3, 4])
+@pytest.mark.parametrize("use_files", [False, True])
+def test_thin_volumes(tmp_path, n_slices, use_files):
+    raw, labels = _data((n_slices,) + SHAPE_2D, seed=7)
+    raw, labels = _as_tif(tmp_path, raw, labels) if use_files else ([raw], [labels])
+    for patch_shape, depth in ((PATCH_2D, 1), ((2,) + PATCH_2D, 2)):
+        dataset = default_sam2_dataset(raw, None, labels, None, patch_shape, "interactive")
+        _check_sample(dataset, "interactive", depth=depth)
+        x, _ = dataset[0]
+        # The slices are not channels, so all three channels hold the same grayscale image.
+        assert np.allclose(x[0], x[1]) and np.allclose(x[0], x[2])
+
+
+@pytest.mark.parametrize("n_channels", [2, 3, 4])
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_images_with_channels(tmp_path, n_channels, channels_last):
+    raw, labels = _data(SHAPE_2D, seed=7)
+    noise = np.random.default_rng(0).integers(0, 50, size=(n_channels,) + SHAPE_2D)
+    raw = (raw // 2 + noise).astype("uint8")
+    raw = raw.transpose(1, 2, 0) if channels_last else raw
+    raw, labels = _as_tif(tmp_path, raw, labels)
+    dataset = default_sam2_dataset(raw, None, labels, None, PATCH_2D, "interactive")
+    _check_sample(dataset, "interactive", depth=1)
+    x, _ = dataset[0]
+    assert not np.allclose(x[0], x[1])
+
+
+def test_labels_with_channels(tmp_path):
+    raw, labels = _data(SHAPE_2D, seed=7)
+    raw, labels = _as_tif(tmp_path, np.stack([raw] * 3, axis=-1), np.stack([labels] * 3, axis=-1))
+    with pytest.raises(NotImplementedError, match="Multi-channel labels"):
+        default_sam2_dataset(raw, None, labels, None, PATCH_2D, "interactive")[0]
+
+
 @pytest.mark.parametrize("n_channels", [2, 3, 4])
 def test_channels_match_the_inference(n_channels):
     from micro_sam.v2.normalization import to_image

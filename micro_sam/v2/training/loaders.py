@@ -98,9 +98,12 @@ def _data_shape(path, key):
         return tuple(f[key].shape)
 
 
-def _is_image_with_channels(shape):
-    """Whether the shape is a 2d image with a channel axis, either (C, Y, X) or (Y, X, C)."""
-    return len(shape) == 3 and (shape[-1] <= 4 or shape[0] <= 4)
+def _is_image_with_channels(shape, label_shape):
+    """Whether the shape is a 2d image with a channel axis, either (C, Y, X) or (Y, X, C).
+
+    The labels of an image have no channel axis. The labels of a volume have the same shape as the volume.
+    """
+    return len(shape) == 3 and (shape[-1] <= 4 or (shape[0] <= 4 and len(label_shape) == 2))
 
 
 def _resolve_rois(rois, n_files, is_image):
@@ -258,7 +261,8 @@ def default_sam2_dataset(
     shape = _data_shape(raw_paths[0], raw_key)
     if ndim == 3 and len(shape) < 3:
         raise ValueError(f"Training in 3d needs volumes, but the images have the shape {shape}.")
-    is_image = raw_key is None and (len(shape) == 2 or (ndim == 2 and _is_image_with_channels(shape)))
+    label_shape = _data_shape(label_paths[0], label_key)
+    is_image = raw_key is None and (len(shape) == 2 or (ndim == 2 and _is_image_with_channels(shape, label_shape)))
 
     rois = _resolve_rois(rois, len(raw_paths), is_image)
 
