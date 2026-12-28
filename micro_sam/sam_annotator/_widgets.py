@@ -4960,6 +4960,14 @@ class AutoSegmentWidget(_WidgetBase):
         )
         settings.layout().addLayout(layout)
 
+    def _add_min_object_size(self, settings, min_object_size):
+        self.min_object_size = min_object_size
+        self.min_object_size_param, layout = self._add_int_param(
+            "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
+            tooltip=get_tooltip("autosegment", "min_object_size"),
+        )
+        settings.layout().addLayout(layout)
+
     def _add_flow_integration_params(self, settings, n_iter, dt=0.5, sigma=1.0):
         self.n_iter = n_iter
         self.n_iter_param, layout = self._add_int_param(
@@ -5041,12 +5049,7 @@ class AutoSegmentWidget(_WidgetBase):
         self.density_threshold = defaults["density_threshold"]
         self._add_density_threshold(settings)
 
-        self.min_object_size = defaults["min_object_size"]
-        self.min_object_size_param, layout = self._add_int_param(
-            "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
-            tooltip=get_tooltip("autosegment", "min_object_size"),
-        )
-        settings.layout().addLayout(layout)
+        self._add_min_object_size(settings, defaults["min_object_size"])
 
         self._add_flow_integration_params(
             settings,
@@ -5069,6 +5072,8 @@ class AutoSegmentWidget(_WidgetBase):
         self.density_threshold = defaults["density_threshold"]
         self._add_density_threshold(settings)
 
+        self._add_min_object_size(settings, defaults["min_size"])
+
         self._add_flow_integration_params(
             settings,
             n_iter=defaults["n_iter"],
@@ -5079,8 +5084,8 @@ class AutoSegmentWidget(_WidgetBase):
     def _postproc_kwargs(self):
         if self.mode == "dense":
             return dict(
-                beta=self.beta, density_threshold=self.density_threshold, n_iter=self.n_iter,
-                dt=self.dt, sigma=self.sigma, num_workers=self.n_threads,
+                beta=self.beta, density_threshold=self.density_threshold, min_size=self.min_object_size,
+                n_iter=self.n_iter, dt=self.dt, sigma=self.sigma, num_workers=self.n_threads,
             )
         return dict(
             foreground_threshold=self.foreground_threshold, density_threshold=self.density_threshold,

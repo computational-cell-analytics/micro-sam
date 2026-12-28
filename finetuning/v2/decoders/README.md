@@ -140,8 +140,9 @@ lists the tuning data and the scoring rules.
      with `boundary_weight` in {0.25, 0.5, 0.75, 1} and every `beta` swept so far. For the multicut the weight
      mixes the predicted boundary into the boundary map, which is the inverted foreground otherwise
      (`micro_sam.v2.postprocessing.multicut_boundary_map`);
-  4. sparse only: the winner with every `min_size` of `MIN_SIZE_VALUES`. Each dataset takes the value that scores
-     best on its tuning data (`min_size_per_dataset`); it keeps the value of the winner unless another one is better.
+  4. the winner with every `min_size` of `MIN_SIZE_VALUES`. Sparse: each dataset takes the value that scores best on
+     its tuning data (`min_size_per_dataset`); it keeps the value of the winner unless another one is better. Dense:
+     every `min_size` with every `beta` swept so far, and all datasets take the values of the best combination.
 - `predict` stores the decoder outputs of the tuning samples (`<session>/predictions/`), with the z blocks and the
   padding of small images of the test. `search` scores from them and needs no GPU. It uses the queue of
   `parameter_search.SlurmRunner` (sharded sweeps, claims, resume) with worker slots inside the job;

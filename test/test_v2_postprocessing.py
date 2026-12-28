@@ -59,13 +59,12 @@ def test_blockwise_sparse_segmentation(tmp_path, shape, block_shape, n_objects, 
 @pytest.mark.parametrize("shape, block_shape", [((256, 256), (128, 128)), ((6, 128, 128), (2, 64, 64))])
 def test_blockwise_dense_segmentation(tmp_path, shape, block_shape):
     prediction = _prediction(shape, n_objects=60, radius=14)
-    expected = multicut_segmentation(prediction, model_type="hvit_t", verbose=False)
+    parameters = {"model_type": "hvit_t", "min_size": 20, "verbose": False}
+    expected = multicut_segmentation(prediction, **parameters)
     assert expected.min() == 1 and expected.max() > 10
 
     stored, output, intermediates = _store(tmp_path, prediction, "dense", block_shape)
-    multicut_segmentation(
-        stored, output, model_type="hvit_t", block_shape=block_shape, num_workers=2, verbose=False, **intermediates,
-    )
+    multicut_segmentation(stored, output, block_shape=block_shape, num_workers=2, **intermediates, **parameters)
     assert np.array_equal(output[:], expected)
 
 
@@ -84,6 +83,34 @@ def test_dense_segmentation_is_zero_outside_of_the_mask(tmp_path):
         **intermediates,
     )
     assert np.array_equal(output[:], expected)
+
+
+@pytest.mark.parametrize("shape, block_shape", [((256, 256), (128, 128)), ((6, 128, 128), (2, 64, 64))])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_dense_segmentation_removes_small_objects(shape, block_shape, use_mask):
+    prediction = _prediction(shape, n_objects=60, radius=14)
+    mask = None
+    if use_mask:
+        mask = np.zeros(shape, dtype=bool)
+        mask[..., 10:90] = True
+    domain = np.ones(shape, dtype=bool) if mask is None else mask
+    parameters = {"model_type": "hvit_t", "mask": mask, "verbose": False}
+    unfiltered = multicut_segmentation(prediction, min_size=0, **parameters)
+    ids, sizes = np.unique(unfiltered[domain], return_counts=True)
+    min_size = int(np.median(sizes)) + 1
+
+    filtered = multicut_segmentation(prediction, min_size=min_size, **parameters)
+    filtered_ids, filtered_sizes = np.unique(filtered[domain], return_counts=True)
+    assert filtered_sizes.min() >= min_size
+    # There are no holes, and the large objects stay separate.
+    assert np.array_equal(filtered_ids, np.arange(1, (sizes >= min_size).sum() + 1))
+    for object_id in ids[sizes >= min_size]:
+        assert len(np.unique(filtered[(unfiltered == object_id) & domain])) == 1
+
+    blockwise = multicut_segmentation(
+        prediction, min_size=min_size, block_shape=block_shape, num_workers=2, **parameters,
+    )
+    assert np.array_equal(blockwise, filtered)
 
 
 @pytest.mark.parametrize("mode", ["sparse", "dense"])

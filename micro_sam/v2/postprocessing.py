@@ -17,6 +17,7 @@ import numpy as np
 
 import bioimage_py as bp
 from bioimage_cpp.flow import compute_flow_density
+from bioimage_cpp.graph import edge_weighted_watershed
 from bioimage_cpp.segmentation import label, watershed
 from bioimage_py.graph import distributed_edge_features
 from bioimage_py.segmentation import compute_edge_costs, multicut_decomposition, relabel
@@ -609,6 +610,33 @@ def _oversegment_plane(boundary_map, distances, parameters):
     return watershed(np.ascontiguousarray(boundary_map, dtype=dtype), markers=seeds)
 
 
+def _node_sizes(oversegmentation, n_nodes, block_shape, num_workers, progress, mask):
+    """Count the pixels of each region of the over-segmentation, inside of the mask if there is one."""
+    if block_shape is None:
+        regions = np.asarray(oversegmentation[...])
+        regions = regions.ravel() if mask is None else regions[np.asarray(mask, dtype="bool")]
+        return np.bincount(regions, minlength=n_nodes)
+    ids, counts = bp.stats.unique(
+        oversegmentation, return_counts=True, block_shape=block_shape, num_workers=num_workers, mask=mask,
+        progress=progress,
+    )
+    sizes = np.zeros(n_nodes, dtype="int64")
+    sizes[ids] = counts
+    return sizes
+
+
+def _filter_small_objects(graph, edge_weights, labeling, node_sizes, min_size):
+    """Remove the objects below the minimum size and flood their regions from the remaining neighbours.
+
+    The flooding runs on the region graph, so the result does not depend on the blocking.
+    """
+    object_sizes = np.bincount(labeling, weights=node_sizes)
+    seeds = np.where(object_sizes[labeling] < min_size, 0, labeling).astype("uint32")
+    flooded = edge_weighted_watershed(graph, edge_weights, seeds)
+    _, consecutive = np.unique(np.concatenate([[0], flooded]), return_inverse=True)
+    return consecutive[1:].astype("uint32")
+
+
 def _multicut(
     boundary_map, distances, output, oversegmentation, block_shape, parameters, num_workers, progress, mask=None,
 ):
@@ -696,6 +724,9 @@ def _multicut(
         # Label 0 is the background, so the objects get consecutive ids that start at one.
         object_ids = np.unique(node_labels[1:], return_inverse=True)[1] + 1
         labeling = np.concatenate([[0], object_ids]).astype("uint32")
+        if parameters["min_size"] > 0:
+            node_sizes = _node_sizes(oversegmentation, n_nodes, block_shape, num_workers, progress, mask)
+            labeling = _filter_small_objects(graph, features[:, 0], labeling, node_sizes, parameters["min_size"])
 
     if mask is None or block_shape is not None:
         # The relabeling leaves the output outside of the mask unchanged, so it stays zero there.
@@ -728,7 +759,8 @@ def multicut_segmentation(
     """Instance segmentation from the decoder prediction via slice-wise oversegmentation + multicut.
 
     For each plane a convergence-density seeded watershed produces an over-segmentation. A region-adjacency
-    graph is then built across all planes and a multicut optimisation yields the final instances.
+    graph is then built across all planes and a multicut optimisation yields the instances. The instances below
+    'min_size' are merged into their neighbours.
     Works for both 2D and 3D inputs.
 
     The function over-segments one plane at a time. Without 'block_shape' it builds the graph of the
@@ -766,6 +798,9 @@ def multicut_segmentation(
             n_iter: Flow integration steps for the oversegmentation seeding.
             dt: Flow integration step size.
             sigma: Gaussian sigma for smoothing the convergence-density map.
+            min_size: Minimum object size (pixels/voxels) to keep, in 3D for a volume. The neighbours of a smaller
+                object take over its pixels. If no object is large enough, the segmentation is empty.
+                0 keeps all objects.
             boundary_weight: The weight of the predicted boundary in the boundary map, see
                 `multicut_boundary_map`. None or 0 uses the inverted foreground only.
 

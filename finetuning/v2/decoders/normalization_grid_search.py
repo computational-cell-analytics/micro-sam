@@ -69,7 +69,7 @@ GRIDS = {
         },
         "dense": {
             "beta": [0.3, 0.4, 0.5], "density_threshold": [2.0, 3.0], "sigma": [0.25, 0.5, 1.0],
-            "n_iter": [25, 100], "dt": [0.5],
+            "n_iter": [25, 100], "dt": [0.5], "min_size": [100],
         },
     },
     "em_mito": {

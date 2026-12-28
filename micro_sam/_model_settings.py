@@ -158,6 +158,7 @@ ND_SEGMENT_SETTINGS = {
 # the winner over the six neurite tuning volumes (cremi, fafb, hemibrain, zebrafinch_j0126, liconn, xpress).
 # 'dense_tem' is the 'tem' preset of 'dense' for neurites in serial-section TEM volumes: the winner over the two
 # serial-section TEM tuning volumes (cremi, fafb). It merges more than 'dense' and has no boundary weight.
+# The 'min_size' of 'dense' and 'dense_tem' is not from the search, and was checked on cremi only.
 # The searches normalized the input between other percentiles than the 2nd and 98th of the library for the cells
 # models (1st and 99.5th) and the nuclei model (0th and 98th).
 DEFAULT_POSTPROCESSING = {
@@ -176,9 +177,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5, "boundary_weight": 0.25,
+                "beta": 0.4, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 0.5,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.25, "n_iter": 25, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.25, "n_iter": 25, "dt": 1.0,
+            },
         },
         "hvit_s": {
             "sparse": {
@@ -194,9 +198,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 12, "dt": 1.0, "boundary_weight": 0.25,
+                "beta": 0.4, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 12, "dt": 1.0,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+            },
         },
         "hvit_l": {
             "sparse": {
@@ -212,9 +219,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.5, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0, "boundary_weight": 0.25,
+                "beta": 0.5, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+            },
         },
     },
     "em_mito": {

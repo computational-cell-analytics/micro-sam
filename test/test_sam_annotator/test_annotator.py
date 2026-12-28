@@ -753,6 +753,7 @@ class TestAutoSegDefaultMode:
 
         autoseg.mode_dropdown.setCurrentText("dense")
         defaults = default_postprocessing(DEFAULT_TEST_MODEL, "dense")
+        assert autoseg._postproc_kwargs()["min_size"] == defaults["min_size"]
         for name in ("beta", "density_threshold", "sigma", "n_iter", "dt"):
             assert getattr(autoseg, name) == pytest.approx(defaults[name]), name
         viewer.close()

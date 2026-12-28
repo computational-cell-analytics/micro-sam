@@ -133,7 +133,7 @@ def main():
         start = time.time()
         params = {
             "beta": betas_all[0], "density_threshold": density_threshold, "sigma": sigma, "n_iter": N_ITER, "dt": DT,
-            "boundary_weight": boundary_weight,
+            "boundary_weight": boundary_weight, "min_size": 0,
         }
         oversegmentation = np.zeros(foreground.shape, dtype="uint32")
         reference = multicut_segmentation(
