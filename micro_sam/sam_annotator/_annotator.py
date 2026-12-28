@@ -557,13 +557,17 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if rf is None:
             self._set_predict_only(False)
 
-    def _set_predict_only(self, predict_only):
+    def _set_predict_only(self, predict_only, until_change=False):
+        # With 'until_change' the button trains again once the annotations or the training settings change.
         self._predict_only = bool(predict_only) and self._get_rf() is not None
+        self._predict_until_change = until_change
         self._update_train_button()
 
     def _should_predict_only(self):
         if not self._predict_only:
             return False
+        if self._predict_until_change:
+            return not self.is_prediction_stale()
         if self._rf_settings is None or self._rf_settings == self._training_settings():
             return True
         # A classifier for other features cannot predict on the current features.
@@ -728,7 +732,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def is_prediction_stale(self):
         """Whether the annotations or the training settings changed since the last training run."""
-        if self._trained_annotations is None:
+        if self._trained_annotations is None or "annotations" not in self._viewer.layers:
             return True
         annotations, settings = self._trained_annotations
         return settings != self._training_settings() or not np.array_equal(
@@ -1302,6 +1306,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
+        self._predict_until_change = False
         self._rf_settings = None
         self._warned_skipped = []
         self._reset_prediction_state()
@@ -1467,6 +1472,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 self._trained_annotations = trained_annotations
                 if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
                     self._set_predict_only(True)
+                elif self.supports_apply_to_volume and self._ndim == 3:
+                    # The other slices only need a prediction, not a new classifier.
+                    self._set_predict_only(True, until_change=True)
             self._show_prediction(rf, prediction, z)
 
         if not background:
@@ -1520,6 +1528,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             layer.refresh()
         if whole or not self._viewer.layers["annotations"].data.any():
             self._set_predict_only(True)
+        else:
+            self._update_train_button()
         # The user removed the prediction, so a batch does not predict it again when it saves the image.
         if whole or not self._viewer.layers["prediction"].data.any():
             self._reset_prediction_state()

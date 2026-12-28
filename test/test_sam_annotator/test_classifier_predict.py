@@ -132,6 +132,74 @@ def test_clearing_last_annotated_slice_allows_prediction(make_napari_viewer_prox
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_trained_classifier_predicts_other_slices(make_napari_viewer_proxy, wait_for_job, monkeypatch):
+    """After training on a volume the button only predicts, until the annotations or the settings change."""
+    shape = (3, 64, 64)
+    state = AnnotatorState()
+    state.image_shape, state.ndim = shape, 3
+    state.image_embeddings = {
+        "features": np.random.default_rng(0).random((3, 1, 8, 8, 8), dtype="float32"),
+        "input_size": (64, 64), "original_size": (64, 64),
+    }
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros(shape, dtype="float32"), name="image")
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    button, annotations = annotator._train_button, viewer.layers["annotations"]
+
+    def press(z):
+        """Press the button in the slice and return whether it trained a new classifier."""
+        viewer.dims.set_current_step(0, z)
+        rf = annotator._get_rf()
+        button.native.click()
+        wait_for_job()
+        assert viewer.layers["prediction"].data[z].all()
+        return annotator._get_rf() is not rf
+
+    annotations.paint((0, 10, 10), 1)
+    annotations.paint((0, 50, 50), 2)
+    assert button.text == TRAIN_TEXT and press(0)
+
+    # The other slices use the same classifier.
+    assert button.text == PREDICT_TEXT
+    assert not viewer.layers["prediction"].data[1:].any()
+    assert not press(1) and not press(2)
+    assert button.text == PREDICT_TEXT
+
+    # New annotations train again. Undo changes the annotations without a paint event.
+    annotations.paint((1, 30, 30), 1)
+    assert button.text == TRAIN_TEXT and press(1)
+    assert button.text == PREDICT_TEXT
+    annotations.undo()
+    assert press(1)
+
+    # Other training settings train again, also if the features stay the same.
+    annotator._set_options(True, 4, "interpolation")
+    assert button.text == TRAIN_TEXT and press(1)
+    assert button.text == PREDICT_TEXT
+
+    # Annotations that change while the job runs are not part of the classifier.
+    annotations.paint((1, 30, 30), 1)
+    button.native.click()
+    annotations.paint((2, 30, 30), 2)
+    wait_for_job()
+    assert button.text == TRAIN_TEXT and press(2)
+
+    # Clearing one of the annotated slices trains again on the others.
+    assert button.text == PREDICT_TEXT
+    annotator._clear_annotations(apply_to_volume=False)
+    assert button.text == TRAIN_TEXT and press(2)
+
+    # Without the annotations layer there is nothing to compare to.
+    del viewer.layers["annotations"]
+    assert not annotator._should_predict_only()
+
+    annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_train_button_follows_feature_settings(make_napari_viewer_proxy, monkeypatch):
     """A classifier predicts only on the features that it was trained with. This test needs no model."""
     state = AnnotatorState()

@@ -117,6 +117,7 @@ The pixel classifier assigns a class to every pixel, for example to segment tiss
 - calling `micro_sam.sam_annotator.pixel_classifier.pixel_classifier` in a python script. Check out [examples/pixel_classifier.py](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/pixel_classifier.py) for details.
 
 Draw brush strokes for each class in the `annotations` layer (switch classes as in the object classifier) and click `Train and Predict` (or `Shift + T`). A random forest classifier is trained on the image embeddings of the annotated pixels and applied to the whole image. The result is shown in the `prediction` layer. You can add more strokes where the prediction is wrong and train again.
+For 3d data, the tool predicts only the current slice, unless you select `Apply to Volume`. After the training, the button shows `Predict`, so that you can go to another slice and predict it with the same classifier. It changes back to `Train and Predict` when you change the annotations or the `Classification Settings`.
 The `Classification Settings` add classical image features, or upsample the embeddings with [AnyUp](https://github.com/wimmerth/anyup) for finer details (`Upsampling`: `Sharp`). The object classifier has the same settings.
 You can export the trained classifier and apply it to other images with `micro_sam inference pixel-classification`.
 
