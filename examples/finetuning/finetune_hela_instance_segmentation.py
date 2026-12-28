@@ -10,39 +10,37 @@ DATA_FOLDER = "data"
 
 
 def get_dataloader(split, patch_shape, batch_size):
-    """Return the train or val data loader for training the decoder for automatic segmentation.
+    """Get the train or val data loader for automatic segmentation.
 
-    The data loader must be a torch data loader that returns `x, y` tensors, where `x` is the image data
-    and `y` are the targets for the training. The targets are computed from instance labels, i.e. a label mask
-    of the same spatial shape as the image, with each object mask having its own ID.
-    Important: the ID 0 is reserved for background.
+    The data loader must be a torch data loader that returns `x, y` tensors.
+    `x` is the image data and `y` are the targets for the training.
+    `micro_sam.v2.training.default_sam2_loader` computes the targets from instance labels.
+    The labels must have the same spatial shape as the image, and a separate id for each object.
+    The id 0 is reserved for the background.
 
-    Here, we use `micro_sam.v2.training.default_sam2_loader` to load the example HeLa data.
-    You can adapt this for your own data (see comments below) or write a suitable torch dataset yourself.
+    This example loads the HeLa data. You can adapt it for your own data or write your own torch dataset.
     """
     assert split in ("train", "val")
     os.makedirs(DATA_FOLDER, exist_ok=True)
 
-    # This will download the image and segmentation data for training.
+    # Download the images and the segmentations for the training.
     image_dir = fetch_tracking_example_data(DATA_FOLDER)
     segmentation_dir = fetch_tracking_segmentation_data(DATA_FOLDER)
 
-    # The images and labels are stored as tif images in two folders. We select the first 70 images (frames)
-    # for the train split and the other images for the val split.
+    # Use the first 70 images (frames) for training and the other images for validation.
     image_paths = sorted(glob(os.path.join(image_dir, "*.tif")))
     segmentation_paths = sorted(glob(os.path.join(segmentation_dir, "*.tif")))
     split_slice = slice(0, 70) if split == "train" else slice(70, None)
 
-    # 'default_sam2_loader' supports image data in various formats. Here, we pass the lists of tif images,
-    # so that 'raw_key' and 'label_key' are None. You can also pass a folder and a pattern for the files in it,
-    # e.g. 'raw_paths=image_dir, raw_key="*.tif"', or container files (e.g. hdf5, zarr or ome-zarr) and the key
-    # of the data in the file, e.g. 'raw_paths="data.h5", raw_key="raw"'.
+    # A list of tif images needs no key. You can also pass a folder with a file pattern as the key, for example
+    # 'raw_paths=image_dir, raw_key="*.tif"'. For a container file (hdf5, zarr or ome-zarr), the key selects
+    # the data in the file, for example 'raw_paths="data.h5", raw_key="raw"'.
     return default_sam2_loader(
         raw_paths=image_paths[split_slice], raw_key=None,
         label_paths=segmentation_paths[split_slice], label_key=None,
         patch_shape=patch_shape,
-        # The mode selects the targets for the training. The mode 'automatic' returns the targets of the decoder:
-        # the foreground, the directed distances to the object centers and boundaries, and the object boundaries.
+        # The mode 'automatic' returns the decoder targets: the foreground, the directed distances
+        # and the object boundaries.
         mode="automatic",
         batch_size=batch_size,
         is_train=(split == "train"),
@@ -53,23 +51,22 @@ def get_dataloader(split, patch_shape, batch_size):
 def main():
     """Finetune the micro-sam2 model for automatic instance segmentation.
 
-    This example uses image data and segmentations from the cell tracking challenge,
-    but can easily be adapted for other data (including data you have annotated with micro_sam beforehand).
+    This example uses images and segmentations from the Cell Tracking Challenge.
+    You can adapt it for other data, for example for data that you annotated with micro_sam.
 
-    Unlike 'finetune_hela.py', which finetunes the model for interactive and automatic segmentation, this script
-    trains only the image encoder together with the decoder for automatic instance segmentation (AIS and APG),
-    but not the prompt encoder and the mask decoder for interactive segmentation.
-    Use this when you only need automatic instance segmentation.
+    The script trains the image encoder and the decoder for automatic instance segmentation.
+    It does not train the prompt encoder and the mask decoder for interactive segmentation.
+    To train the model for interactive segmentation too, see 'finetune_hela.py'.
     """
-    # The model that is finetuned. We start from the micro-sam2 model for cells, including its decoder.
-    # You can also start from a base SAM2 model, e.g. 'hvit_t', which trains the decoder from scratch.
+    # Start from the micro-sam2 model for cells and its decoder.
+    # You can also start from a SAM2 model, for example 'hvit_t'. This trains the decoder from scratch.
     model_type = "hvit_t_cells"
 
-    # The name of the checkpoint. The checkpoints will be stored in './checkpoints/<checkpoint_name>'.
+    # The training saves the checkpoints in './checkpoints/<checkpoint_name>'.
     checkpoint_name = "sam2_hela_instance_segmentation"
 
     batch_size = 1  # The training batch size.
-    patch_shape = (512, 512)  # The size of the patches for training.
+    patch_shape = (512, 512)  # The shape of the training patches.
 
     train_loader = get_dataloader("train", patch_shape, batch_size)
     val_loader = get_dataloader("val", patch_shape, batch_size)
@@ -83,9 +80,9 @@ def main():
         device=get_device(),
     )
 
-    # The best checkpoint holds the image encoder and the decoder. It can be used directly for automatic
-    # segmentation, e.g. with 'micro_sam.v2.automatic_segmentation.get_predictor_and_segmenter(checkpoint=...)',
-    # or in the annotator. The prompt encoder and mask decoder are then taken from the model that was finetuned.
+    # For automatic segmentation, pass this checkpoint to 'get_predictor_and_segmenter' in
+    # 'micro_sam.v2.automatic_segmentation'. You can also use it in the annotator, which then takes
+    # the prompt encoder and the mask decoder from the model in 'model_type'.
     print("The finetuned model is saved at", os.path.join("checkpoints", checkpoint_name, "best.pt"))
 
 

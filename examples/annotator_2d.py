@@ -1,6 +1,7 @@
 import os
 
 import imageio.v3 as imageio
+
 from micro_sam.sam_annotator import annotator
 from micro_sam.util import get_cache_directory
 from micro_sam.sample_data import fetch_hela_2d_example_data, fetch_livecell_example_data, fetch_wholeslide_example_data
@@ -12,7 +13,7 @@ os.makedirs(EMBEDDING_CACHE, exist_ok=True)
 
 
 def livecell_annotator():
-    """Run the 2d annotator for an example image from the LIVEcell dataset.
+    """Run the 2d annotator for an example image from the LIVECell dataset.
 
     See https://doi.org/10.1038/s41592-021-01249-6 for details on the data.
     """
@@ -24,8 +25,7 @@ def livecell_annotator():
 
 
 def hela_2d_annotator():
-    """Run the 2d annotator for an example image from the Cell Tracking Challenge (HeLa 2d) dataset.
-    """
+    """Run the 2d annotator for an example image from the Cell Tracking Challenge (HeLa 2d) dataset."""
     example_data = fetch_hela_2d_example_data(DATA_CACHE)
     image = imageio.imread(example_data)
 
@@ -34,8 +34,7 @@ def hela_2d_annotator():
 
 
 def wholeslide_annotator():
-    """Run the 2d annotator with tiling for an example whole-slide image from the
-    NeurIPS Cell Segmentation challenge.
+    """Run the 2d annotator with tiling for a whole-slide image from the NeurIPS Cell Segmentation challenge.
 
     See https://neurips22-cellseg.grand-challenge.org/ for details on the data.
     """
@@ -47,13 +46,13 @@ def wholeslide_annotator():
 
 
 def main():
-    # 2d annotator for livecell data
+    # Run the 2d annotator for the LIVECell data.
     livecell_annotator()
 
-    # 2d annotator for cell tracking challenge hela data
+    # Run the 2d annotator for the HeLa data of the Cell Tracking Challenge.
     # hela_2d_annotator()
 
-    # 2d annotator for a whole slide image
+    # Run the 2d annotator for a whole-slide image.
     # wholeslide_annotator()
 
 

@@ -10,8 +10,8 @@ import napari
 
 from torch_em.data.datasets.histopathology.lynsec import get_lynsec_paths
 
-from micro_sam import object_classification as core_clf
 from micro_sam.util import get_cache_directory
+from micro_sam import object_classification as core_clf
 from micro_sam.sam_annotator import object_classifier as clf
 from micro_sam.v2.util import get_sam2_image_predictor, get_sam2_model, precompute_image_embeddings
 from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
@@ -27,7 +27,7 @@ os.makedirs(SEGMENTATION_CACHE, exist_ok=True)
 
 
 def get_segmentation(image, name, model_type, ndim=2, tile_shape=None, halo=None):
-    """Segment the image automatically (AIS). The segmentation is cached and reused in the next run."""
+    """Run the automatic instance segmentation (AIS), or load the cached segmentation of an earlier call."""
     segmentation_path = os.path.join(SEGMENTATION_CACHE, f"{name}-{model_type}.tif")
     if os.path.exists(segmentation_path):
         return imageio.imread(segmentation_path)
@@ -102,16 +102,16 @@ def tiled_3d_annotator():
 def dino_annotator():
     image, segmentation, _ = get_livecell_data()
 
-    # DINOv2 encoder weights download automatically via torch.hub. DINOv3 ('vit_*_dinov3') weights are
-    # license-gated; supply your HuggingFace access via 'huggingface-cli login' or the 'HF_TOKEN' variable.
+    # The DINOv2 weights download automatically. For DINOv3 ('vit_*_dinov3'), accept the license on HuggingFace.
+    # Then log in with 'huggingface-cli login' or set the 'HF_TOKEN' variable.
     clf.object_classifier(image, segmentation, model_type="vit_b_dinov2")
 
 
 def sam3_annotator():
     image, segmentation, _ = get_livecell_data()
 
-    # The SAM3 image encoder is gated on HuggingFace (facebook/sam3): accept the license there and
-    # authenticate via 'huggingface-cli login' or the 'HF_TOKEN' variable; the checkpoint then downloads.
+    # Accept the license of SAM3 on HuggingFace (facebook/sam3) before you run this function.
+    # Then log in with 'huggingface-cli login' or set the 'HF_TOKEN' variable.
     embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-vit_sam3.zarr")
     clf.object_classifier(image, segmentation, embedding_path=embedding_path, model_type="vit_sam3")
 
@@ -147,15 +147,15 @@ def annotator_devel():
     image_embeddings = precompute_image_embeddings(
         predictor, image, save_path=kwargs["embedding_path"], ndim=ndim, tile_shape=tile_shape, halo=halo
     )
-    # 3. Get the segmentation ids and the extracted features for the segmentations.
+    # 3. Compute the features of each object.
     seg_ids, features = core_clf.compute_object_features(image_embeddings, segmentation)
-    # 4. Points to the objects we would like to select for training RF.
+    # 4. Get the class labels of the annotated objects.
     labels = clf._accumulate_labels(segmentation, annotations, seg_ids)
-    # 5. Train the RF model.
+    # 5. Train the random forest.
     rf = clf._train_rf(features, labels, n_estimators=200, max_depth=10)
-    # 6. Run the trained RF prediction on new images.
+    # 6. Predict the class of each object.
     object_prediction = rf.predict(features)
-    # 7. Map the predictions back to the instance segmentation.
+    # 7. Map the predicted classes to the instance segmentation.
     prediction = core_clf.project_prediction_to_segmentation(segmentation, object_prediction, seg_ids)
 
     v = napari.Viewer()
@@ -166,7 +166,7 @@ def annotator_devel():
 
 
 def segment_histopathology_images(image_slice, model_type):
-    """Download the LyNSeC data and segment the selected images. The segmentations are cached."""
+    """Download the LyNSeC data and segment the selected images. This caches the segmentations."""
     image_paths, _ = get_lynsec_paths(path=os.path.join(DATA_CACHE, "lynsec"), choice="ihc", download=True)
     predictor, segmenter = get_predictor_and_segmenter(model_type=model_type)
 
@@ -200,7 +200,7 @@ def batch_prediction():
     """Apply the classifier that was trained with 'histopathology_annotator' to two other images."""
     rf_path = os.path.join(RESULT_CACHE, "lynsec", "rf.joblib")
     if not os.path.exists(rf_path):
-        print(f"Train a classifier with 'histopathology_annotator' first, '{rf_path}' does not exist.")
+        print(f"The classifier '{rf_path}' does not exist. Train it with 'histopathology_annotator' first.")
         return
 
     model_type = "hvit_t_cells"

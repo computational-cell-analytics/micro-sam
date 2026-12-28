@@ -1,11 +1,12 @@
 """Export the automatic instance segmentation (AIS) of a micro-sam2 model to ONNX and run it with ONNX Runtime.
 
-The ONNX model holds the image encoder and the segmentation decoder. The watershed is not part of it.
-It runs on the prediction of the ONNX model. Images and volumes need separate ONNX models.
+The ONNX model holds the image encoder and the segmentation decoder. It does not hold the watershed,
+which runs on the prediction of the ONNX model. Images and volumes need separate ONNX models.
 The example needs the packages 'onnx' and 'onnxruntime'.
 """
-import onnxruntime
+
 import numpy as np
+import onnxruntime
 import imageio.v3 as imageio
 
 import torch
@@ -44,7 +45,7 @@ def segment_image(image, onnx_path):
 def segment_volume(volume, onnx_path, z_block=4, z_halo=2):
     """Segment a volume with the ONNX model for volumes, in Z blocks that overlap by the halo.
 
-    The defaults save memory. PyTorch uses a Z block of 10 slices if there is enough memory.
+    The defaults save memory. PyTorch uses a Z block of 10 slices if the memory is large enough.
     """
     session = onnxruntime.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
     lower, upper = default_norm_percentiles(MODEL_TYPE)
