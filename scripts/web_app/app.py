@@ -61,7 +61,7 @@ HINTS = {
     "The examples are already segmented. For your own data, also upload its instance segmentation with the same shape.",
 }
 
-NOTEBOOK = "computational-cell-analytics/micro-sam/blob/huggingface-demo/notebooks/web_app.ipynb"
+NOTEBOOK = "computational-cell-analytics/micro-sam/blob/main/notebooks/web_app.ipynb"
 LIMIT_MESSAGE = f"""
 <b>Your free GPU time is used up.</b><br>
 Try again {{}}, or log in to Hugging Face for more time. You can also continue for free on
