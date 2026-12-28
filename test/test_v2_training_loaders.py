@@ -158,6 +158,61 @@ def test_arrays():
     _check_sample(dataset, "automatic", depth=1)
 
 
+@pytest.mark.parametrize("mode", ["interactive", "automatic", "joint", "semantic"])
+@pytest.mark.parametrize("patch_shape", [PATCH_2D, (2,) + PATCH_2D])
+def test_volume_arrays(mode, patch_shape):
+    data = [_data(SHAPE_3D, seed=i) for i in range(2)]
+    dataset = default_sam2_dataset(
+        [d[0] for d in data], None, [d[1] for d in data], None, patch_shape, mode, num_classes=1000
+    )
+    _check_sample(dataset, mode, depth=1 if len(patch_shape) == 2 else 2)
+
+
+@pytest.mark.parametrize("patch_shape", [PATCH_2D, (2,) + PATCH_2D])
+@pytest.mark.parametrize("roi", [None, (slice(1, 5), slice(None), slice(8, 80))])
+def test_volume_arrays_match_files(data_folder, patch_shape, roi):
+    path = str(data_folder / "data.h5")
+    kwargs = dict(patch_shape=patch_shape, mode="interactive", rois=roi)
+    raw, labels = _data(SHAPE_3D, seed=7)
+    from_arrays = default_sam2_dataset([raw], None, [labels], None, **kwargs)
+    from_file = default_sam2_dataset(path, "raw", path, "labels", **kwargs)
+    assert len(from_arrays) == len(from_file)
+
+    # A small patch shape gives more patches than the default number of samples.
+    kwargs["patch_shape"] = patch_shape[:-2] + (8, 8)
+    from_arrays = default_sam2_dataset([raw], None, [labels], None, **kwargs)
+    from_file = default_sam2_dataset(path, "raw", path, "labels", **kwargs)
+    assert len(from_arrays) == len(from_file) > 100
+
+
+@pytest.mark.parametrize("with_channels", [False, True])
+def test_volume_array_values(with_channels):
+    from micro_sam.v2.normalization import normalize_raw, normalize_raw_per_channel
+
+    raw, labels = _data(SHAPE_3D, seed=7)
+    roi = (slice(1, 5), slice(None), slice(None))
+    if with_channels:  # Arrays have the channels first.
+        raw = np.stack([raw, raw // 2, raw // 4])
+        expected = normalize_raw_per_channel(raw[:, 1:5])
+    else:
+        expected = np.stack([normalize_raw(raw[1:5])] * 3)
+
+    # The patch is the full region of interest and there is no augmentation, so the values can be compared.
+    dataset = default_sam2_dataset(
+        [raw], None, [labels], None, (4,) + SHAPE_2D, "interactive", rois=roi, with_channels=with_channels,
+        transform=_no_augmentation,
+    )
+    x, y = dataset[0]
+    np.testing.assert_allclose(x.numpy(), expected, atol=1e-5)
+    np.testing.assert_array_equal(y[0].numpy() > 0, labels[1:5] > 0)
+
+
+def test_volume_arrays_with_different_shapes():
+    raw, labels = _data(SHAPE_3D, seed=7)
+    with pytest.raises(ValueError, match="same shape"):
+        default_sam2_dataset([raw], None, [labels[:-1]], None, (2,) + PATCH_2D, "interactive")
+
+
 @pytest.mark.parametrize("n_channels", [2, 3, 4])
 def test_channels_match_the_inference(n_channels):
     from micro_sam.v2.normalization import to_image
