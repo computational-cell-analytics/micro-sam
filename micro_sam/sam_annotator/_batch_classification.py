@@ -20,8 +20,8 @@ from napari.utils.notifications import show_warning
 from ._titles import PLUGIN_NAME
 from ._state import AnnotatorState
 from ._tooltips import get_tooltip
-from .util import _sync_tiling_widget, _sync_widgets_after_embeddings
 from .._io import write_label_image
+from .util import _sync_tiling_widget, _sync_widgets_after_embeddings
 from ..v2.util import ImageEmbeddings, resolve_default_tiling
 from ._batch import BatchAnnotatorTask, get_entry_name, load_batch_image
 

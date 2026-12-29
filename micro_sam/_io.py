@@ -1282,10 +1282,11 @@ def _write_labels_image(
 
 
 def write_label_image(path: PathLike, labels: np.ndarray) -> None:
-    """Save a label image as an image file. A tif file gets one page per slice or frame.
+    """Save a label image as an image file.
 
-    By default, a stack with three or four slices is stored as one RGB image. The photometric tag prevents this
-    in tifffile. imageio >= 2.38 also sets the planar configuration of such a stack, unless it is given.
+    A tif file gets one page per slice or frame. By default, a stack with three or four slices is stored
+    as one RGB image. The photometric tag prevents this in tifffile. imageio >= 2.38 also sets the planar
+    configuration of such a stack, unless it is given.
 
     Args:
         path: The path of the image file.
