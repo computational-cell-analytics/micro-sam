@@ -203,28 +203,45 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         self.assertTrue((tracks[seg == 0] == 0).all())
         self.assertEqual(len(lineages), 3)
 
-    @unittest.skipIf(Trackastra is None, "Requires trackastra")
-    def test_min_time_extent_applies_to_stored_tracks(self):
+    def _check_stored_tracks(self, seg, links, expected_rows, expected_lineages):
         import os
         import tempfile
 
-        # The first object is present in all three frames, the second one only in the first two.
-        seg = np.zeros((3, 16, 16), dtype="uint32")
-        for t in range(3):
-            seg[t, 2:6, 2:6] = 2 * t + 1
-        for t in range(2):
-            seg[t, 10:14, 10:14] = 2 * t + 2
-
         with tempfile.TemporaryDirectory() as folder:
-            tracks, _ = self._track_with_links(
-                seg, [(1, 3), (3, 5), (2, 4)], min_time_extent=3, output_folder=folder
-            )
+            tracks, lineages = self._track_with_links(seg, links, min_time_extent=3, output_folder=folder)
             with open(os.path.join(folder, "man_track.txt")) as f:
-                self.assertEqual(f.read().split(), ["1", "0", "2", "0"])
-            stored = np.stack([imageio.imread(os.path.join(folder, f"man_track{t:04d}.tif")) for t in range(3)])
+                rows = [[int(value) for value in line.split()] for line in f]
+            stored = np.stack([imageio.imread(os.path.join(folder, f"man_track{t:04d}.tif")) for t in range(len(seg))])
 
-        np.testing.assert_array_equal(stored > 0, tracks > 0)
-        self.assertFalse(tracks[:, 10:14, 10:14].any())
+        self.assertEqual(rows, expected_rows)
+        self.assertEqual(lineages, expected_lineages)
+        np.testing.assert_array_equal(stored, tracks)
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_min_time_extent_applies_to_stored_tracks(self):
+        # The first object is only present in the first two frames, so the remaining track has the id 2.
+        links = [(1, 3), (2, 4), (4, 5)]
+        for spatial_shape in [(16, 16), (4, 16, 16)]:
+            with self.subTest(spatial_shape=spatial_shape):
+                seg = np.zeros((3, *spatial_shape), dtype="uint32")
+                for t, seg_id in enumerate([1, 3]):
+                    seg[t, ..., 2:6, 2:6] = seg_id
+                for t, seg_id in enumerate([2, 4, 5]):
+                    seg[t, ..., 10:14, 10:14] = seg_id
+                self._check_stored_tracks(seg, links, [[2, 0, 2, 0]], [{2: []}])
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_min_time_extent_keeps_stored_division(self):
+        # The mother divides after three frames and one of the daughters is only present in a single frame.
+        seg = np.zeros((6, 24, 24), dtype="uint32")
+        for t in range(3):
+            seg[t, 10:14, 10:14] = t + 1
+        for t in range(3, 6):
+            seg[t, 4:8, 10:14] = t + 1
+        seg[3, 16:20, 10:14] = 7
+
+        links = [(1, 2), (2, 3), (3, 4), (3, 7), (4, 5), (5, 6)]
+        self._check_stored_tracks(seg, links, [[1, 0, 2, 0], [2, 3, 5, 1]], [{1: [2], 2: []}])
 
     def test_track_data_with_erased_tracks(self):
         import os

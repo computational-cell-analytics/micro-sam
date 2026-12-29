@@ -826,7 +826,7 @@ def failed_trackastra_import(monkeypatch):
     """The state of the module after its import of trackastra failed. The fixture restores the state after the test."""
     import micro_sam.v1.multi_dimensional_segmentation as mds
 
-    for name in ("Trackastra", "graph_to_ctc", "graph_to_napari_tracks"):
+    for name in ("Trackastra", "graph_to_napari_tracks"):
         monkeypatch.setattr(mds, name, None)
     monkeypatch.setattr(mds, "TRACKASTRA_IMPORT_ERROR", ModuleNotFoundError("No module named 'trackastra'"))
     return mds
@@ -837,7 +837,7 @@ def test_require_trackastra_retries_a_failed_import(failed_trackastra_import, mo
     mds = failed_trackastra_import
     model, tracking = types.ModuleType("trackastra.model"), types.ModuleType("trackastra.tracking")
     model.Trackastra = object()
-    tracking.graph_to_ctc = tracking.graph_to_napari_tracks = lambda *args: None
+    tracking.graph_to_napari_tracks = lambda *args: None
     monkeypatch.setitem(sys.modules, "trackastra", types.ModuleType("trackastra"))
     monkeypatch.setitem(sys.modules, "trackastra.model", model)
     monkeypatch.setitem(sys.modules, "trackastra.tracking", tracking)
