@@ -14,7 +14,7 @@ import imageio.v3 as imageio
 from micro_sam._io import (
     _storage_options, check_output, check_unique_input_names, get_image_shape, get_input_name, get_input_paths,
     get_label_name, get_output_path, is_container, is_remote, is_same_path, is_wsi, load_output, output_exists,
-    resolve_container_key, resolve_selection, skip_existing_output, write_segmentation,
+    resolve_container_key, resolve_selection, skip_existing_output, write_label_image, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
 from micro_sam.util import load_aligned_data, load_image_data, load_input, load_timeseries
@@ -362,6 +362,19 @@ def test_output_path():
     assert get_output_path("out.tif") == "out.tif"
     assert get_output_path("out.png") == "out.png"
     assert get_output_path("out.ome.zarr") == "out.ome.zarr"
+
+
+@pytest.mark.parametrize("write", [write_segmentation, write_label_image])
+@pytest.mark.parametrize("shape", [SHAPE, (2,) + SHAPE, (3,) + SHAPE, (4,) + SHAPE, (5,) + SHAPE])
+def test_write_tif_with_one_page_per_slice(tmp_path, write, shape):
+    path = str(tmp_path / "segmentation.tif")
+    segmentation = _data(0, shape).astype("uint32")
+    write(path, segmentation)
+
+    with tifffile.TiffFile(path) as f:
+        assert len(f.pages) == (1 if len(shape) == 2 else shape[0])
+        assert all(page.shape == SHAPE and page.photometric.name == "MINISBLACK" for page in f.pages)
+    np.testing.assert_array_equal(load_image_data(path), segmentation)
 
 
 def test_write_new_ome_zarr(tmp_path, labels):
