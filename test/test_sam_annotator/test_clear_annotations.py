@@ -3,8 +3,12 @@ import platform
 import pytest
 import numpy as np
 
+from napari.layers.shapes._shapes_mouse_bindings import initiate_polygon_draw
+
 from micro_sam.sam_annotator.annotator import Annotator
-from micro_sam.sam_annotator.util import toggle_label, clear_annotations, clear_annotations_slice
+from micro_sam.sam_annotator.util import (
+    toggle_label, clear_annotations, clear_annotations_slice, remove_prompts_outside_image
+)
 
 
 pytestmark = pytest.mark.skipif(platform.system() == "Windows", reason="GUI tests require working OpenGL.")
@@ -65,4 +69,34 @@ def test_clear_after_label_change_in_another_layer(make_napari_viewer_proxy, sin
     assert len(points.data) == len(shapes.data) == 0
     # The label for the next prompt does not change.
     assert points.current_properties["label"][0] == shapes.current_properties["label"][0] == "negative"
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("clear", ["all", "slice", "outside"])
+def test_clear_during_unfinished_drawing(make_napari_viewer_proxy, clear):
+    """The clear functions end an unfinished drawing. The same tool can then draw again."""
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((4, 32, 32), dtype="uint8"))
+    Annotator(viewer, ndim=3)
+    shapes, current_object = viewer.layers["prompts"], viewer.layers["current_object"]
+    toggle_label(shapes, viewer.layers["point_prompts"])
+
+    for mode in ("add_path", "add_path", "add_polyline", "add_polygon", "add_polygon_lasso"):
+        shapes.mode = mode
+        current_object.data[1, 4:12, 4:12] = 1
+        initiate_polygon_draw(shapes, (1, -50, -50) if clear == "outside" else (1, 4, 4))
+        assert len(shapes.data) == 1
+
+        if clear == "all":
+            clear_annotations(viewer)
+        elif clear == "slice":
+            clear_annotations_slice(viewer, 1)
+        else:
+            assert remove_prompts_outside_image(viewer) == 1
+
+        assert len(shapes.data) == 0
+        assert shapes.mode == mode
+        assert shapes.current_properties["label"][0] == "negative"
+        assert (current_object.data.max() == 0) == (clear != "outside")
     viewer.close()

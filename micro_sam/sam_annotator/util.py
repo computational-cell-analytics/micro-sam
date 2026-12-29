@@ -296,14 +296,31 @@ def current_slice(viewer: napari.Viewer, layer) -> int:
     return int(round(layer.world_to_data(viewer.dims.point)[0]))
 
 
+def remove_prompts(layer, indices: List[int]) -> None:
+    """Remove prompts from a layer.
+
+    The function also ends a drawing that the user did not finish.
+
+    Args:
+        layer: The prompt layer.
+        indices: The indices of the prompts to remove.
+    """
+    if indices and isinstance(layer, napari.layers.Shapes) and layer.mode.startswith("add_"):
+        # A change of the mode ends an unfinished drawing, which napari cannot remove.
+        mode = layer.mode
+        layer.mode = "pan_zoom"
+        layer.mode = mode
+    layer.remove(indices)
+    layer.refresh()
+
+
 def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
     """@private"""
     # Do not select the prompts to remove them: the menus follow the selection and can reset it.
     for name in ("point_prompts", "prompts"):
         if name in viewer.layers:
             layer = viewer.layers[name]
-            layer.remove(list(range(len(layer.data))))
-            layer.refresh()
+            remove_prompts(layer, list(range(len(layer.data))))
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data = np.zeros(viewer.layers["current_object"].data.shape, dtype="uint32")
@@ -331,8 +348,7 @@ def remove_prompts_outside_image(viewer: napari.Viewer) -> int:
             if np.any(coordinates.max(axis=0) < 0) or np.any(coordinates.min(axis=0) >= shape):
                 outside.append(index)
         if outside:
-            layer.remove(outside)
-            layer.refresh()
+            remove_prompts(layer, outside)
         n_removed += len(outside)
     return n_removed
 
@@ -388,8 +404,8 @@ def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=T
             layer = viewer.layers[name]
             # Otherwise a later label change would relabel the selected prompts of the other slices.
             layer.selected_data = set()
-            layer.remove([index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()])
-            layer.refresh()
+            in_slice = [index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()]
+            remove_prompts(layer, in_slice)
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data[i] = 0
