@@ -1,7 +1,9 @@
 import unittest
+from unittest import mock
 
 import pytest
 import numpy as np
+import imageio.v3 as imageio
 from skimage.data import binary_blobs
 
 from bioimage_cpp.segmentation import label
@@ -151,11 +153,95 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         # The napari parent graph maps children to their parent.
         parent_graph = {2: 1, 3: 1}
 
-        _, lineages = _extract_tracks_and_lineages(seg, track_data, parent_graph)
+        _, lineages = _extract_tracks_and_lineages(seg, [1, 1, 2, 3], track_data, parent_graph)
 
         division = [lineage for lineage in lineages if any(children for children in lineage.values())]
         self.assertEqual(len(division), 1)
         self.assertEqual(sorted(division[0][1]), [2, 3])
+
+    def _track_with_links(self, seg, links, **kwargs):
+        """Track the segmentation with the given links between object ids instead of the trackastra model."""
+        import networkx as nx
+        from skimage.measure import regionprops
+        from micro_sam.v1.multi_dimensional_segmentation import track_across_frames
+
+        graph = nx.DiGraph()
+        for t, frame in enumerate(seg):
+            for prop in regionprops(frame):
+                graph.add_node(int(prop.label), label=int(prop.label), time=t, coords=prop.centroid)
+        graph.add_edges_from(links)
+
+        with mock.patch("micro_sam.v1.multi_dimensional_segmentation.Trackastra") as model:
+            model.from_pretrained.return_value.track.return_value = (graph, None)
+            return track_across_frames(np.zeros(seg.shape), seg, verbose=False, **kwargs)
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_track_concave_objects(self):
+        # The centroid of the ring (ids 1 and 3) is in the object that it encloses (ids 2 and 4).
+        # The centroid of the L-shaped object (ids 5 and 6) is in the background.
+        ring = np.zeros((32, 32), dtype="bool")
+        ring[2:15, 2:15] = True
+        ring[4:13, 4:13] = False
+        corner = np.zeros((32, 32), dtype="bool")
+        corner[18:30, 18:20] = True
+        corner[28:30, 18:30] = True
+
+        seg = np.zeros((2, 32, 32), dtype="uint32")
+        for frame, (ring_id, inner_id, corner_id) in zip(seg, [(1, 2, 5), (3, 4, 6)]):
+            frame[ring] = ring_id
+            frame[7:10, 7:10] = inner_id
+            frame[corner] = corner_id
+
+        tracks, lineages = self._track_with_links(seg, [(1, 3), (2, 4), (5, 6)])
+
+        track_ids = []
+        for mask in (ring, seg[0] == 2, corner):
+            ids = np.unique(tracks[:, mask])
+            self.assertEqual(len(ids), 1)
+            track_ids.append(int(ids[0]))
+        self.assertEqual(sorted(track_ids), [1, 2, 3])
+        self.assertTrue((tracks[seg == 0] == 0).all())
+        self.assertEqual(len(lineages), 3)
+
+    def _check_stored_tracks(self, seg, links, expected_rows, expected_lineages):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            tracks, lineages = self._track_with_links(seg, links, min_time_extent=3, output_folder=folder)
+            with open(os.path.join(folder, "man_track.txt")) as f:
+                rows = [[int(value) for value in line.split()] for line in f]
+            stored = np.stack([imageio.imread(os.path.join(folder, f"man_track{t:04d}.tif")) for t in range(len(seg))])
+
+        self.assertEqual(rows, expected_rows)
+        self.assertEqual(lineages, expected_lineages)
+        np.testing.assert_array_equal(stored, tracks)
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_min_time_extent_applies_to_stored_tracks(self):
+        # The first object is only present in the first two frames, so the remaining track has the id 2.
+        links = [(1, 3), (2, 4), (4, 5)]
+        for spatial_shape in [(16, 16), (4, 16, 16)]:
+            with self.subTest(spatial_shape=spatial_shape):
+                seg = np.zeros((3, *spatial_shape), dtype="uint32")
+                for t, seg_id in enumerate([1, 3]):
+                    seg[t, ..., 2:6, 2:6] = seg_id
+                for t, seg_id in enumerate([2, 4, 5]):
+                    seg[t, ..., 10:14, 10:14] = seg_id
+                self._check_stored_tracks(seg, links, [[2, 0, 2, 0]], [{2: []}])
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_min_time_extent_keeps_stored_division(self):
+        # The mother divides after three frames and one of the daughters is only present in a single frame.
+        seg = np.zeros((6, 24, 24), dtype="uint32")
+        for t in range(3):
+            seg[t, 10:14, 10:14] = t + 1
+        for t in range(3, 6):
+            seg[t, 4:8, 10:14] = t + 1
+        seg[3, 16:20, 10:14] = 7
+
+        links = [(1, 2), (2, 3), (3, 4), (3, 7), (4, 5), (5, 6)]
+        self._check_stored_tracks(seg, links, [[1, 0, 2, 0], [2, 3, 5, 1]], [{1: [2], 2: []}])
 
     def test_track_data_with_erased_tracks(self):
         import os
