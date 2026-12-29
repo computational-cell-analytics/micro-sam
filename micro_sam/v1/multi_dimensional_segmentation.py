@@ -556,18 +556,15 @@ def _filter_tracks(tracking_result, min_track_length):
     return tracking_result
 
 
-def _extract_tracks_and_lineages(segmentations, track_data, parent_graph):
+def _extract_tracks_and_lineages(segmentations, segmentation_ids, track_data, parent_graph):
     # The track data has the following layout: n_tracks x 4
     # With the following columns:
     # track_id - id of the track (= result from trackastra)
     # timepoint
     # y coordinate
     # x coordinate
-
-    # Use the last three columns to index the segmentation and get the segmentation id.
-    index = np.round(track_data[:, 1:], 0).astype("int32")
-    index = tuple(index[:, i] for i in range(index.shape[1]))
-    segmentation_ids = segmentations[index]
+    # The segmentation ids are the ids of the segmented objects for the rows of the track data.
+    # We can't look them up with the coordinates, because the centroid of a concave object can be outside of it.
 
     # Find the mapping of nodes (= segmented objects) to track-ids.
     track_ids = track_data[:, 0].astype("int32")
@@ -655,22 +652,26 @@ def _tracking_impl(timeseries, segmentation, mode, min_time_extent, tracking_mod
     except ValueError:
         lineage_graph = result
 
-    track_data, parent_graph, _ = graph_to_napari_tracks(lineage_graph)
+    track_data, parent_graph, properties = graph_to_napari_tracks(lineage_graph, properties=["label"])
     if track_data.size == 0:
         warnings.warn("Tracking result is empty.")
         tracking_result = np.zeros_like(segmentation)
         lineages = []
         return tracking_result, lineages
 
-    node_to_track, lineages = _extract_tracks_and_lineages(segmentation, track_data, parent_graph)
+    node_to_track, lineages = _extract_tracks_and_lineages(
+        segmentation, properties["label"], track_data, parent_graph
+    )
     tracking_result = recolor_segmentation(segmentation, node_to_track)
-
-    if output_folder is not None:  # Store tracking results in CTC format.
-        graph_to_ctc(lineage_graph, segmentation, outdir=output_folder)
 
     # Filter out short tracks. Trackastra has no native option for this, so we do it as a post-process.
     if min_time_extent is not None and min_time_extent > 0:
         tracking_result = _filter_tracks(tracking_result, min_time_extent)
+
+    if output_folder is not None:  # Store tracking results in CTC format, without the short tracks.
+        track_ids = set(np.unique(tracking_result).tolist())
+        kept_nodes = [node for node, seg_id in lineage_graph.nodes(data="label") if node_to_track[seg_id] in track_ids]
+        graph_to_ctc(lineage_graph.subgraph(kept_nodes), segmentation, outdir=output_folder)
 
     # Filter out pruned lineages.
     # May either be missing due to track filtering or non-consecutive track numbering in trackastra.
