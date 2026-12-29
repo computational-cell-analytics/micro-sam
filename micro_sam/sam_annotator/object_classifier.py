@@ -146,9 +146,12 @@ class ObjectClassifier(_ClassifierBase):
         if not ok:
             return None
 
+        # Another annotator can reset the state while the background job runs, so read it here.
+        image_embeddings = state.image_embeddings
+
         def compute():
             seg_ids, features = compute_object_features(
-                state.image_embeddings, segmentation, image=image, upsampler=upsampler,
+                image_embeddings, segmentation, image=image, upsampler=upsampler,
                 classical_features=classical_features, verbose=False,
             )
             return features, seg_ids

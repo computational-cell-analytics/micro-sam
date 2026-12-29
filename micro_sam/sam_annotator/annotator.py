@@ -156,7 +156,7 @@ class Annotator(_AnnotatorBase):
 
         # Reset the state.
         if reset_state:
-            state.reset_state()
+            self._reset_state()
 
         state.annotator = self
 

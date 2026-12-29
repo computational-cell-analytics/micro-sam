@@ -368,6 +368,15 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         self.setSizePolicy(size_policy)
         super().showEvent(event)
 
+    def _reset_state(self):
+        """Reset the state. If a background job runs, wait until it finishes.
+
+        The job of another annotator still uses the state. The reset also deletes the temporary embeddings
+        on disk, which the job reads.
+        """
+        if not widgets._run_after_job(self._reset_state):
+            AnnotatorState().reset_state()
+
     def _set_commit_layer(self, layer_name):
         commit_widget = getattr(self, "_widgets", {}).get("commit")
         if commit_widget is not None:

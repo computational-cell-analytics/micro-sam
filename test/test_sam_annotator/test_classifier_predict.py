@@ -269,6 +269,46 @@ def test_job_does_not_cache_outdated_features(make_napari_viewer_proxy, wait_for
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("shape", [(64, 64), (3, 64, 64)])
+def test_job_finishes_after_state_reset(make_napari_viewer_proxy, wait_for_job, monkeypatch, shape):
+    """Another annotator can reset the state while the classifier trains. This test needs no model."""
+    state = AnnotatorState()
+    state.image_shape, state.ndim = shape, len(shape)
+    planes = shape[:-2]
+    state.image_embeddings = {
+        "features": np.random.default_rng(0).random((*planes, 1, 8, 8, 8), dtype="float32"),
+        "input_size": (64, 64), "original_size": (64, 64),
+    }
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros(shape, dtype="float32"), name="image")
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+    first_slice = (0,) * len(planes)
+    viewer.layers["annotations"].paint((*first_slice, 10, 10), 1)
+    viewer.layers["annotations"].paint((*first_slice, 50, 50), 2)
+
+    started, release = threading.Event(), threading.Event()
+    train = annotator._train
+
+    def blocking_train(*args):
+        started.set()
+        release.wait(10)
+        return train(*args)
+
+    monkeypatch.setattr(annotator, "_train", blocking_train)
+    annotator._run_train_and_predict()
+    assert started.wait(10)
+    state.reset_state()
+    release.set()
+    wait_for_job()
+    assert viewer.layers["prediction"].data.all()
+
+    annotator._set_rf(None)
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
 def test_object_prediction_reports_no_objects(make_napari_viewer_proxy, wait_for_job, tmp_path, monkeypatch):
     shape = (512, 512)
     state = AnnotatorState()

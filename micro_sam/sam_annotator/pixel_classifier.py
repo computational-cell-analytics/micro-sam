@@ -48,9 +48,12 @@ class PixelClassifier(_ClassifierBase):
         if not ok:
             return None
 
+        # Another annotator can reset the state while the background job runs, so read it here.
+        image_embeddings, image_shape = state.image_embeddings, state.image_shape
+
         def compute():
             return compute_pixel_features(
-                state.image_embeddings, state.image_shape, image=image, upsampler=upsampler,
+                image_embeddings, image_shape, image=image, upsampler=upsampler,
                 classical_features=classical_features, verbose=False,
             )
         return compute
@@ -66,12 +69,19 @@ class PixelClassifier(_ClassifierBase):
         )
 
     def _predict(self, rf, features, aux, z=None):
+        return self._prepare_predict()(rf, features, aux, z)
+
+    def _prepare_predict(self):
+        # Another annotator can reset the state while the background job runs, so read it here.
         image_shape = AnnotatorState().image_shape
-        if z is not None:
+
+        def predict(rf, features, aux, z=None):
+            if z is None:
+                return predict_pixel_classifier(rf, features, aux, image_shape)
             # The rows of the features follow the grid, which has one plane per slice.
             features = features.reshape(aux[0], -1, features.shape[1])[z]
-            aux, image_shape = aux[1:], image_shape[1:]
-        return predict_pixel_classifier(rf, features, aux, image_shape)
+            return predict_pixel_classifier(rf, features, aux[1:], image_shape[1:])
+        return predict
 
 
 def pixel_classifier(
