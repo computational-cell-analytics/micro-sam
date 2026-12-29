@@ -38,12 +38,12 @@ class PixelClassifier(_ClassifierBase):
 
     def _prepare_features(self):
         # The aux of the pixel features is the shape of their grid.
+        if widgets._validate_embeddings(self._viewer):
+            return None
         state = AnnotatorState()
         if state.pixel_features is not None:
             features, grid_shape = state.pixel_features, state.pixel_grid_shape
             return lambda: (features, grid_shape)
-        if widgets._validate_embeddings(self._viewer):
-            return None
         image, upsampler, classical_features, ok = self._resolve_feature_inputs()
         if not ok:
             return None
@@ -125,6 +125,7 @@ def pixel_classifier(
     image, ndim, rgb = util.prepare_annotation_image(image, ndim=ndim)
 
     state = AnnotatorState()
+    widgets._reset_state_before_start()
     state.image_shape = image.shape[:ndim]
     state.ndim = ndim
 

@@ -88,11 +88,12 @@ The commands `micro_sam inference segmentation`, `semantic-segmentation`, `pixel
     - Use `--label_name` to give the name. By default, the name is the name of the image for an OME-Zarr input, and the file name for other inputs, with a postfix for the command: `<name>_segmentation`, `<name>_semantic_segmentation`, `<name>_pixel_classification` or `<name>_object_classification`.
 - A folder with a tif file for each input, if there are multiple inputs.
 
-If a result exists already (the tif file, or the label image in the OME-Zarr file), the command skips this input and shows an info. Use `--overwrite` to replace the result. The command always replaces the incomplete label image of a write that failed.
+If a result exists already (the tif file, or the label image in the OME-Zarr file), the command skips this input and shows an info. Use `--overwrite` to replace the result. The command can retry an interrupted write if micro-sam marked the label image as incomplete. It refuses to replace an unrecognized Zarr group, even with `--overwrite`.
 
 With `--select`, the commands write the result of the selected part:
 - If the output is the input OME-Zarr image, the command writes the result to the selected part of the label image `labels/<name>`, at all scale levels. The rest of the label image stays as it is. You can thus run the command once per time point or region and collect the results in one label image. The label image has the time axis of the image.
-- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that overlaps a stored part only partly is computed, and replaces the overlap. The label image then does not record the replaced part as stored anymore.
+- For a multichannel image, reusing or overlapping a stored region requires the same input channels in the same order. If the channels differ or an older result lacks channel information, use another `--label_name` to keep both results or `--overwrite` to replace the region.
+- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that partially overlaps a stored part replaces the overlap. The label image keeps a record of each untouched portion and its input channels.
 - `micro_sam inference segmentation` keeps the label ids unique in the label image: the ids of a new part start after the highest stored id.
 - A result for the full image replaces the label image and its stored parts.
 - A new OME-Zarr file or a tif file stores only the result of the selected part. The label image in a new OME-Zarr file has the pixel size of the input and the translation of the selected part. Such a file holds the result of one selection: use another output path for another selection.

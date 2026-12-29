@@ -2,6 +2,7 @@
 """
 
 import os
+import re
 import warnings
 import importlib
 from pathlib import Path
@@ -23,7 +24,6 @@ except ImportError as e:
 
 import numpy as np
 import networkx as nx
-import imageio.v3 as imageio
 from skimage.measure import regionprops
 from scipy.ndimage import binary_closing
 from segment_anything.predictor import SamPredictor
@@ -39,6 +39,7 @@ from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .. import util
 from ..util import AutoSegBase
+from .._io import write_label_image
 from .util import precompute_image_embeddings
 from .prompt_based_segmentation import segment_from_mask
 
@@ -369,20 +370,20 @@ def merge_instance_segmentation_3d(
 
     # Extract the overlap between slices.
     uv_ids, overlaps = _overlap_edges(slice_segmentation)
-    if len(uv_ids) == 0:  # Nothing to merge.
-        return slice_segmentation
+    if len(uv_ids) == 0:
+        # With no overlaps every object occupies just one slice. Leave the input unchanged.
+        segmentation = np.zeros_like(slice_segmentation) if (min_z_extent or 0) > 1 else slice_segmentation
+    else:
+        n_nodes = int(slice_segmentation.max() + 1)
+        graph = UndirectedGraph(n_nodes)
+        graph.insert_edges(uv_ids)
 
-    n_nodes = int(slice_segmentation.max() + 1)
-    graph = UndirectedGraph(n_nodes)
-    graph.insert_edges(uv_ids)
-
-    # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
-    costs = compute_edge_costs(overlaps)
-    node_labels = multicut_decomposition(graph, 1.0 - costs)
-
-    segmentation = node_labels[slice_segmentation]
-    if min_z_extent is not None and min_z_extent > 0:
-        segmentation = _filter_z_extent(segmentation, min_z_extent)
+        # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
+        costs = compute_edge_costs(overlaps)
+        node_labels = multicut_decomposition(graph, 1.0 - costs)
+        segmentation = node_labels[slice_segmentation]
+        if min_z_extent is not None and min_z_extent > 0:
+            segmentation = _filter_z_extent(segmentation, min_z_extent)
 
     pbar_update(1)
     pbar_close()
@@ -664,18 +665,15 @@ def _tracking_impl(timeseries, segmentation, mode, min_time_extent, tracking_mod
         warnings.warn("Tracking result is empty.")
         tracking_result = np.zeros_like(segmentation)
         lineages = []
-        return tracking_result, lineages
+    else:
+        node_to_track, lineages = _extract_tracks_and_lineages(
+            segmentation, properties["label"], track_data, parent_graph
+        )
+        tracking_result = recolor_segmentation(segmentation, node_to_track)
 
-    node_to_track, lineages = _extract_tracks_and_lineages(segmentation, properties["label"], track_data, parent_graph)
-    tracking_result = recolor_segmentation(segmentation, node_to_track)
-
-    # Filter out short tracks. Trackastra has no native option for this, so we do it as a post-process.
-    if min_time_extent is not None and min_time_extent > 0:
-        tracking_result = _filter_tracks(tracking_result, min_time_extent)
-
-    # Filter out pruned lineages.
-    # May either be missing due to track filtering or non-consecutive track numbering in trackastra.
-    lineages = _filter_lineages(lineages, tracking_result)
+        if min_time_extent is not None and min_time_extent > 0:
+            tracking_result = _filter_tracks(tracking_result, min_time_extent)
+        lineages = _filter_lineages(lineages, tracking_result)
 
     # Store the filtered result, so that the track ids and divisions on disk match the returned ones.
     if output_folder is not None:
@@ -869,6 +867,23 @@ def _get_ctc_mask_format(segmentation):
     return dtype, n_digits
 
 
+def _write_ctc_masks(segmentation, output_folder, prefix):
+    """Replace the numbered masks of an earlier export, leaving other files alone."""
+    folder = Path(output_folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    dtype, n_digits = _get_ctc_mask_format(segmentation)
+    previous = {
+        path for path in folder.glob(f"{prefix}*.tif")
+        if re.fullmatch(rf"{prefix}[0-9]{{4,}}\.tif", path.name) and path.is_file()
+    }
+    for t, frame in enumerate(segmentation):
+        path = folder / f"{prefix}{t:0{n_digits}d}.tif"
+        write_label_image(path, frame.astype(dtype))
+        previous.discard(path)
+    for path in previous:
+        path.unlink()
+
+
 def _write_ctc_tracks(segmentation, lineages, output_folder):
     """Write the lineage file 'man_track.txt' and the tracking masks 'man_track<frame>.tif'."""
     os.makedirs(output_folder, exist_ok=True)
@@ -883,10 +898,7 @@ def _write_ctc_tracks(segmentation, lineages, output_folder):
             parent = parent if parent in first_frame else 0
             f.write(f"{track_id} {first_frame[track_id]} {last_frame[track_id]} {parent}\n")
 
-    dtype, n_digits = _get_ctc_mask_format(segmentation)
-    for t, frame in enumerate(segmentation):
-        path = os.path.join(output_folder, f"man_track{t:0{n_digits}d}.tif")
-        imageio.imwrite(path, frame.astype(dtype), compression="zlib", photometric="minisblack")
+    _write_ctc_masks(segmentation, output_folder, "man_track")
 
 
 def export_tracking_result_to_ctc(
@@ -913,12 +925,7 @@ def export_tracking_result_to_ctc(
     _write_ctc_tracks(segmentation, lineages, os.path.join(output_folder, "TRA"))
 
     # The tracking masks (TRA) and segmentation masks (SEG) share the same track-id labeling.
-    seg_folder = os.path.join(output_folder, "SEG")
-    os.makedirs(seg_folder, exist_ok=True)
-    dtype, n_digits = _get_ctc_mask_format(segmentation)
-    for t, frame in enumerate(segmentation):
-        path = os.path.join(seg_folder, f"man_seg{t:0{n_digits}d}.tif")
-        imageio.imwrite(path, frame.astype(dtype), compression="zlib", photometric="minisblack")
+    _write_ctc_masks(segmentation, os.path.join(output_folder, "SEG"), "man_seg")
 
 
 def _validate_tracking_result(segmentation):

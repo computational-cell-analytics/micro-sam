@@ -216,6 +216,34 @@ def test_a_new_annotator_waits_for_the_job(make_napari_viewer_proxy, wait_for_jo
     viewer.close()
 
 
+@pytest.mark.parametrize("name", ["annotator", "annotator_tracking", "object_classifier", "pixel_classifier"])
+def test_a_tool_does_not_start_during_a_job(wait_for_job, tmp_path, fake_embeddings, name):
+    """Starting a tool resets the state, which deletes the temporary embeddings that the job reads."""
+    module = importlib.import_module(f"micro_sam.sam_annotator.{name}")
+    image = np.zeros((3, 64, 64) if name == "annotator_tracking" else (64, 64), dtype="uint8")
+    args = (image, image.astype("uint32")) if name == "object_classifier" else (image,)
+    state = AnnotatorState()
+    folder = tmp_path / "embeddings"
+    folder.mkdir()
+    embeddings = {"features": None}
+    state.image_embeddings, state.embedding_tmpdir = embeddings, str(folder)
+    release, found = threading.Event(), []
+
+    def work():
+        release.wait(10)
+        return folder.exists()
+
+    _widgets._start_job(QtWidgets.QWidget(), work, found.append)
+    try:
+        with pytest.raises(RuntimeError, match="computation runs"):
+            getattr(module, name)(*args, return_viewer=True)
+        assert state.image_embeddings is embeddings
+    finally:
+        release.set()
+        wait_for_job()
+    assert found == [True]
+
+
 def test_download_progress_counts_megabytes():
     events = []
     signal = lambda name: SimpleNamespace(emit=lambda *args: events.append((name, *args)))  # noqa

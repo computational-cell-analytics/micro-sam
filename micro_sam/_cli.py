@@ -692,7 +692,9 @@ def _resolve_output_paths(input_paths, output_path):
         check_unique_input_names(input_paths)
     except ValueError as e:
         raise click.UsageError(str(e))
-    output_folder = os.path.splitext(output_path)[0]
+    root, ext = os.path.splitext(output_path)
+    image_exts = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".h5", ".hdf5", ".zarr", ".n5")
+    output_folder = root if ext.lower() in image_exts else output_path
     os.makedirs(output_folder, exist_ok=True)
     return [os.path.join(output_folder, f"{get_input_name(p)}.tif") for p in input_paths]
 
@@ -722,8 +724,9 @@ def _get_input_ndim(path, key, ndim, selection=None):
     from ._io import resolve_selection
 
     selection = resolve_selection(path, key, selection)
-    if ndim is None and selection is not None:
-        return selection.ndim
+    if selection is not None:
+        # load_input validates the override against the selected data, which can have fewer axes.
+        return selection.ndim if ndim is None else ndim
 
     import numpy as np
 
@@ -895,7 +898,7 @@ def inference_segmentation(
     if view:
         for i, output_fpath, name in stored:
             _view_result(
-                input_paths[i], key, load_output(output_fpath, name, selections[i]), selection=selections[i]
+                input_paths[i], key, load_output(output_fpath, name, selections[i], ndim=ndim), selection=selections[i]
             )
 
     if outputs:
@@ -920,7 +923,8 @@ def inference_segmentation(
 
         prediction_fpath, temporary_path = decoder_prediction_path, None
         if prediction_fpath is not None and not has_one_input:
-            prediction_folder = os.path.splitext(prediction_fpath)[0]
+            pred_root, pred_ext = os.path.splitext(prediction_fpath)
+            prediction_folder = pred_root if pred_ext.lower() in (".zarr", ".n5", ".h5", ".hdf5") else prediction_fpath
             os.makedirs(prediction_folder, exist_ok=True)
             prediction_fpath = os.path.join(prediction_folder, f"{get_input_name(path)}.zarr")
         elif prediction_fpath is None and view_decoder_predictions:
@@ -1630,6 +1634,8 @@ def train_generalist(
     batch_size, batch_size_2d, z_slices, checkpoint_path,
 ):
     """Train a joint SAM2 + Hiera-U `micro-sam2` model on the generalist datasets."""
+    import os
+
     import torch
 
     _warn_on_cpu(None)
@@ -1651,6 +1657,12 @@ def train_generalist(
     )
 
     if n_gpus > 1:
+        if "RANK" not in os.environ:
+            raise click.ClickException(
+                f"This machine has {n_gpus} GPUs. Start the training on all GPUs with torchrun: "
+                f"'torchrun --nproc_per_node={n_gpus} -m micro_sam._cli train-generalist ...'. "
+                "To train on one GPU, set CUDA_VISIBLE_DEVICES to this GPU."
+            )
         from .v2.training import train_joint_sam2_multi_gpu
         train_joint_sam2_multi_gpu(**kwargs)
     else:

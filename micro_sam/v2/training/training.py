@@ -393,6 +393,7 @@ def _train_sam2_rank(
         num_init_cond_frames_for_train=num_init_cond_frames,
         bidirectional=bidirectional,
     )
+    model.rng = np.random.default_rng(42 + rank)
     ddp_model = DDP(model, device_ids=[local_rank], find_unused_parameters=find_unused_parameters)
 
     interactive_loss = CustomSAM2Loss(

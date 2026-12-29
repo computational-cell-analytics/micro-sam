@@ -19,8 +19,10 @@ class LoRASurgery(nn.Module):
         block: The chosen Hiera block or mask decoder block for implementing LoRA.
         update_matrices: The matrices to update in the block. Choose "q", "k", "v", or "mlp".
     """
-    def __init__(self, rank: int, block: nn.Module, update_matrices: List[str] = ["q", "v"]):
+    def __init__(self, rank: int, block: nn.Module, update_matrices: Optional[List[str]] = None):
         super().__init__()
+        if update_matrices is None:
+            update_matrices = ["q", "v"]
         invalid_matrices = set(update_matrices) - {"q", "k", "v", "mlp"}
         if invalid_matrices:
             raise ValueError(f"The update matrix names {sorted(invalid_matrices)} are not valid.")
@@ -90,10 +92,12 @@ class PEFT_Sam2(nn.Module):
         peft_module: nn.Module = LoRASurgery,
         attention_layers_to_update: Optional[List[int]] = None,
         quantize: bool = False,
-        components: List[str] = ["image_encoder"],
+        components: Optional[List[str]] = None,
         **module_kwargs,
     ):
         super().__init__()
+        if components is None:
+            components = ["image_encoder"]
 
         if issubclass(peft_module, (LoRASurgery, FacTSurgery)) and (not rank or rank <= 0):
             raise RuntimeError(f"The rank {rank} is not valid for {peft_module.__name__}. Pass a positive integer.")

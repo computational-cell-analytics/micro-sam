@@ -1255,14 +1255,19 @@ def load_aligned_data(
     """
     label_selection = None if selection is None else selection.label_selection()
     if label_selection:
-        resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation, strict=False)
+        singleton_axes = [axis for axis in selection.label_axes if selection.size(axis) == 1]
+        resolved = resolve_selection(
+            path, key, label_selection, is_segmentation=is_segmentation, strict=False, singleton_axes=singleton_axes,
+        )
         # The key of the image can give its scale level. The data is then loaded at this level,
         # unless its own key gives the level or its highest resolution has the size of the image.
         if resolved is not None and selection.scale_index is None and resolved.scale_index is not None and any(
             resolved.size(axis) != selection.size(axis) for axis in resolved.axes if axis in selection.axes
         ):
             label_selection[SCALE_AXIS] = selection.scale_level
-            resolved = resolve_selection(path, key, label_selection, is_segmentation=is_segmentation)
+            resolved = resolve_selection(
+                path, key, label_selection, is_segmentation=is_segmentation, singleton_axes=singleton_axes,
+            )
         if resolved is not None:
             return load_selection(resolved)
     return load_image_data(path, key=key, is_segmentation=is_segmentation)
@@ -1294,11 +1299,15 @@ def load_timeseries(
         timeseries = load_image_data(input_path, key=key) if is_path else input_path
     else:
         time_axes = [axis for axis, axis_type in zip(resolved.axes, resolved.axis_types) if axis_type == "time"]
-        if time_axes and time_axes[0] not in resolved.kept_axes:
+        if len(time_axes) != 1:
+            raise ValueError(f"Expected a (T, Y, X) timeseries, but '{input_path}' needs one time axis.")
+        if time_axes[0] not in resolved.kept_axes:
             raise ValueError(
                 f"The selection of '{input_path}' has one time point. "
                 "Select a range of time points, for example with the selection 't=0:10'."
             )
+        if resolved.n_channels != 1 or resolved.ndim != 2:
+            raise ValueError("Expected a (T, Y, X) timeseries. Select one channel and one plane.")
         timeseries = load_selection(resolved)
         # 'load_selection' moves the channel axis to the last position.
         axes = [axis for axis in resolved.kept_axes if axis in resolved.label_axes]
@@ -1355,12 +1364,12 @@ def load_image_data(
 
         image_data = imageio.imread(path)
     else:
+        if lazy_loading:
+            raise ValueError(f"Lazy loading is not supported for '{path}'.")
         from elf.io import open_file
 
         with open_file(path, mode="r") as f:
-            image_data = f[key]
-            if not lazy_loading:
-                image_data = image_data[:]
+            image_data = f[key][:]
 
     return image_data
 
@@ -1410,7 +1419,9 @@ def save_object_overlaps(overlaps: np.ndarray, prediction_path: Union[str, os.Pa
     The file is written under a temporary name and then renamed, so that no reader sees a partial file.
     """
     path = object_overlaps_path(prediction_path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     partial_path = f"{path[:-4]}.{uuid.uuid4().hex}.partial.npy"
     np.save(partial_path, np.asarray(overlaps, dtype="int64").reshape(-1, 3))
     os.replace(partial_path, path)
@@ -1447,7 +1458,7 @@ def segmentation_to_one_hot(segmentation: np.ndarray, segmentation_ids: Optional
         masks = relabel_sequential(masks)[0]
         n_ids = len(segmentation_ids)
 
-    masks = torch.from_numpy(masks)
+    masks = torch.from_numpy(masks.astype("int64", copy=False))
 
     one_hot_shape = (n_ids + 1,) + masks.shape
     masks = masks.unsqueeze(0)  # add dimension to scatter
@@ -1709,7 +1720,9 @@ def _calculate_ious_between_pred_masks(masks, boxes, diagonal_value=1):
         if len(js_half) > 0:
             intersection = torch.logical_and(masks[i], masks[js_half]).sum(dim=(1, 2))
             union = torch.logical_or(masks[i], masks[js_half]).sum(dim=(1, 2))
-            iou = intersection / union
+            iou = torch.where(
+                union > 0, intersection / union.clamp(min=1), torch.zeros_like(intersection, dtype=torch.float32)
+            )
             m[i, js_half] = iou
 
     m = m + m.T
@@ -1832,7 +1845,7 @@ def _calculate_tiled_mask_overlap_matrix(masks, boxes, global_boxes, intersectio
             intersection = torch.logical_and(mask_i, mask_j).sum()
             min_area = torch.minimum(areas[i], areas[j])
             denominator = min_area if intersection_over_min else areas[i] + areas[j] - intersection
-            overlap_scores[i, j] = intersection / denominator
+            overlap_scores[i, j] = intersection / denominator if denominator > 0 else 0.0
 
     overlap_scores = overlap_scores + overlap_scores.T
     overlap_scores.fill_diagonal_(1)
@@ -1908,6 +1921,10 @@ def mask_data_to_segmentation(
     import elf.parallel as parallel_impl
 
     masks = sorted(masks, key=(lambda x: x["area"]), reverse=True)
+    if len(masks) == 0:
+        if shape is None:
+            raise ValueError("An empty list of masks does not give the output shape. Pass 'shape'.")
+        return np.zeros(shape, dtype="uint32")
     if shape is None:
         shape = next(iter(masks))["segmentation"].shape
     segmentation = np.zeros(shape, dtype="uint32")
@@ -1964,7 +1981,7 @@ def mask_data_to_segmentation(
 
 def apply_nms(
     predictions: List[Dict[str, Any]],
-    min_size: int,
+    min_size: int = 0,
     shape: Optional[Tuple[int, int]] = None,
     perform_box_nms: bool = False,
     nms_thresh: float = 0.9,
@@ -1993,6 +2010,11 @@ def apply_nms(
     Returns:
         The segmentation obtained from merging the masks left after NMS.
     """
+    if len(predictions) == 0:
+        if shape is None:
+            raise ValueError("An empty list of predictions does not give the output shape. Pass 'shape'.")
+        return np.zeros(shape, dtype="uint32")
+
     # Check if the input comes with a 'global_bbox' attribute. If it does, then the predictions are from
     # a tiled prediction. In this case, we have to take the coordinates w.r.t. the tiling into account.
     is_tiled = "global_bbox" in predictions[0]

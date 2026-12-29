@@ -1,6 +1,9 @@
 """Precompute and cache image embeddings for image data (SAM1, SAM2 or VFM encoders).
 """
 
+# This import must run before segment_anything imports triton.
+from . import _triton_guard  # noqa
+
 import os
 import pickle
 import inspect
@@ -758,6 +761,11 @@ def precompute_state(
         os.makedirs(output_path, exist_ok=True)
         output_paths = [os.path.join(output_path, f"{get_input_name(f)}.zarr") for f in input_files]
 
+    primary_device = (
+        devices if isinstance(devices, str)
+        else (devices[0] if devices is not None and len(devices) > 0 else None)
+    )
+
     predictor, current_ndim = None, None
     for input_file, out_path in util._progress_bar(
         zip(input_files, output_paths), total=len(input_files), desc="Precompute embeddings", disable=single
@@ -769,13 +777,13 @@ def precompute_state(
         # We reuse the annotator's model loader so the embeddings match what the GUI / CLI expect.
         if predictor is None or file_ndim != current_ndim:
             predictor, _ = util._get_sam_model(
-                model_type=model_type, ndim=file_ndim, device=None,
+                model_type=model_type, ndim=file_ndim, device=primary_device,
                 checkpoint_path=checkpoint_path, decoder_path=None, use_cli=True,
             )
             current_ndim = file_ndim
 
         if precompute_autoseg_state and prefer_decoder and not decoder_resolved:
-            decoder = _resolve_decoder(predictor, checkpoint_path, device=None)
+            decoder = _resolve_decoder(predictor, checkpoint_path, device=primary_device)
             decoder_resolved = True
             if decoder is None:
                 warnings.warn(
@@ -783,7 +791,12 @@ def precompute_state(
                     "The function computes only the embeddings, without the automatic-segmentation state."
                 )
 
-        save_path = str(Path(out_path).with_suffix(".zarr"))
+        out_p = Path(out_path)
+        save_path = (
+            str(out_p.with_suffix(".zarr"))
+            if out_p.suffix.lower() in (".zarr", ".n5", ".h5", ".hdf5")
+            else f"{out_p}.zarr"
+        )
         # Use the tiling of the annotation tools, so that they can reuse these embeddings.
         spatial_shape = image_data.shape[:file_ndim]
         file_tile_shape, file_halo = resolve_default_tiling(spatial_shape, tile_shape, halo, save_path)

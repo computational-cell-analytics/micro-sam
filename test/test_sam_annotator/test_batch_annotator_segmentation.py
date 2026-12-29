@@ -178,8 +178,8 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
 
         check_layer_initialization(viewer, (512, 512))
         state = AnnotatorState()
-        predictor = state.predictor
-        assert predictor is not None
+        model = state.predictor.model
+        assert model is not None
 
         def _has_embeddings():
             return [os.path.exists(os.path.join(tmpdir, "embeddings", f"image-{i}.zarr")) for i in range(n_images)]
@@ -207,7 +207,7 @@ def test_batch_navigation(make_napari_viewer_proxy, wait_for_job):
         assert os.path.exists(_result_path(0))
         np.testing.assert_array_equal(imageio.imread(_result_path(0)), seg0)
         assert _has_embeddings() == [True, True, False]
-        assert state.predictor is predictor
+        assert state.predictor.model is model
         # The freshly loaded item starts from a cleared committed layer.
         assert viewer.layers["committed_objects"].data.sum() == 0
 

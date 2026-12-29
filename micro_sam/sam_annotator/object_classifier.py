@@ -133,12 +133,12 @@ class ObjectClassifier(_ClassifierBase):
 
     def _prepare_features(self):
         # The aux of the object features is the id of each object.
+        if widgets._validate_embeddings(self._viewer):
+            return None
         state = AnnotatorState()
         if state.object_features is not None:
             features, seg_ids = state.object_features, state.seg_ids
             return lambda: (features, seg_ids)
-        if widgets._validate_embeddings(self._viewer):
-            return None
         segmentation = self._get_selected_segmentation()
         if segmentation is None:
             return None
@@ -312,6 +312,7 @@ def object_classifier(
     image, ndim, rgb = util.prepare_annotation_image(image, ndim=ndim)
 
     state = AnnotatorState()
+    widgets._reset_state_before_start()
     state.image_shape = image.shape[:ndim]
     state.ndim = ndim
 

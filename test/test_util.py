@@ -28,6 +28,15 @@ from micro_sam.util import (
 ZARR_MAJOR = int(zarr.__version__.split(".")[0])
 
 
+@pytest.mark.parametrize("ids", [None, [1, 2]])
+def test_segmentation_to_one_hot_uint32(ids):
+    from micro_sam.util import segmentation_to_one_hot
+
+    labels = np.array([[0, 1], [2, 2]], dtype="uint32")
+    masks = segmentation_to_one_hot(labels, ids)
+    np.testing.assert_array_equal(masks[:, 0].numpy(), [labels == 1, labels == 2])
+
+
 class TestUtil(unittest.TestCase):
     model_type = "vit_t" if VIT_T_SUPPORT else "vit_b"
     tmp_folder = "tmp-files"

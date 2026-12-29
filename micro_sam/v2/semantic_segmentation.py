@@ -19,7 +19,7 @@ from micro_sam.v2.normalization import normalize_raw
 from micro_sam.util import get_device, load_checkpoint
 from micro_sam.v2.util import (
     autocast_dtype, detect_sam2_backbone, CFG_PATHS, DEFAULT_TILE_SHAPE, DEFAULT_HALO,
-    _build_sam2_backbone, get_sam2_model,
+    _build_sam2_backbone, get_sam2_model, strip_wrapper_prefixes,
 )
 
 # The z tile and z halo for the tiled prediction of a volume. A tile with its halo on each side has
@@ -61,7 +61,7 @@ def get_semantic_model(
         encoder = get_sam2_model(model_type=model_type, input_type="images", device=device).image_encoder
     else:
         checkpoint = load_checkpoint(checkpoint_path, map_location=device)
-        model_state = checkpoint.get("model_state", {})
+        model_state = strip_wrapper_prefixes(checkpoint.get("model_state", {}))
         if "decoder.out_conv.weight" not in model_state:
             raise ValueError(
                 f"'{checkpoint_path}' holds no model for semantic segmentation. "

@@ -86,6 +86,14 @@ def run_amg(
     prediction_dir = os.path.join(experiment_folder, "amg", "inference")
     os.makedirs(prediction_dir, exist_ok=True)
 
+    model = get_sam2_model(model_type=model_type, device=device, checkpoint_path=checkpoint_path)
+    mask_generator = SAM2AutomaticMaskGenerator(
+        model=model,
+        pred_iou_thresh=0.6,  # default: 0.8
+        stability_score_thresh=0.6,  # default: 0.95
+    )
+    configure_image_predictor(mask_generator.predictor)
+
     for image_path in tqdm(image_paths, desc="Run inference for automatic mask generation"):
         image_name = f"{get_input_name(image_path)}.tif"
 
@@ -100,15 +108,6 @@ def run_amg(
             image = to_image(image, default_norm_percentiles(model_type))
         elif image.ndim == 2:  # Convert single channel images to RGB images.
             image = np.stack([image] * 3, axis=-1)
-
-        model = get_sam2_model(model_type=model_type, device=device, checkpoint_path=checkpoint_path)
-
-        mask_generator = SAM2AutomaticMaskGenerator(
-            model=model,
-            pred_iou_thresh=0.6,  # default: 0.8
-            stability_score_thresh=0.6,  # default: 0.95
-        )
-        configure_image_predictor(mask_generator.predictor)
 
         outputs = mask_generator.generate(image.astype("uint8"))  # NOTE: Done as this is what SAM2 expects as inputs.
 

@@ -64,7 +64,7 @@ LM_3D_DATASETS = [
     "plantseg_ovules",  # cell segmentation in confocal
     "gonuclear",  # nuclei segmentation in FM
     "mouse_embryo",  # cell segmentation in lightsheet
-    "cellseg3d",  # nuclei segmentation in FM
+    "cellseg_3d",  # nuclei segmentation in FM
 ]
 
 EM_2D_DATASETS = ["mitolab_tem"]
@@ -72,12 +72,12 @@ EM_2D_DATASETS = ["mitolab_tem"]
 EM_3D_DATASETS = [
     # out-of-domain
     "lucchi",  # mitochondria segmentation in vEM
-    "mitolab",  # mitochondria segmentation in various
+    "mitolab_3d",  # mitochondria segmentation in various
     "uro_cell",  # mitochondria segmentation (and other organelles) in FIB-SEM
     "sponge_em",  # microvili segmentation (and other organelles) in sponge chamber vEM
     "vnc",  # mitochondria segmentation in drosophila brain TEM
     "nuc_mm_mouse",  # nuclei segmentation in microCT
-    "num_mm_zebrafish",  # nuclei segmentation in EM
+    "nuc_mm_zebrafish",  # nuclei segmentation in EM
     "platynereis_cilia",  # cilia segmentation (and other structures) in platynereis larvae vEM
     "asem_mito",  # mitochondria segmentation (and other organelles) in FIB-SEM
 ]

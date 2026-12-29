@@ -430,6 +430,16 @@ def test_inference_segmentation_views_a_stored_result(monkeypatch, tmp_path):
     np.testing.assert_array_equal(segmentation, stored)
 
 
+def test_apg_ndim_override_applies_to_the_selected_image(tmp_path):
+    from micro_sam._cli import _get_input_ndim
+    from micro_sam._test_util import write_ome_zarr
+
+    path = str(tmp_path / "data.ome.zarr")
+    write_ome_zarr(path, np.zeros((2, 2, 6, 16, 16), dtype="uint8"), axes="tczyx")
+    assert _get_input_ndim(path, None, 2, {"t": 0, "c": 1, "z": 2}) == 2
+    assert _get_input_ndim(path, None, 3, {"t": 0, "c": 1}) == 3
+
+
 def test_inference_segmentation_apg_reads_the_dimensionality_of_hdf5(monkeypatch, tmp_path):
     import h5py
     from click.testing import CliRunner
@@ -464,6 +474,29 @@ def test_v1_automatic_segmentation_skips_existing_outputs_before_loading_the_mod
 
     automatic_segmentation.main(["-i", image_path, "-o", output_path])
     assert "already stored" in capsys.readouterr().out
+
+
+def test_v1_automatic_segmentation_recomputes_a_partial_label_image(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from micro_sam._test_util import write_ome_zarr
+    import micro_sam.v1.automatic_segmentation as automatic
+    from micro_sam._io import resolve_selection, write_segmentation
+
+    path = str(tmp_path / "image.ome.zarr")
+    image = np.ones((32, 32), dtype="uint8")
+    write_ome_zarr(path, image)
+    crop = resolve_selection(path, selection={"y": slice(0, 16)})
+    write_segmentation(path, image[:16], "cells", selection=crop)
+
+    segmenter = SimpleNamespace(initialize=lambda **kwargs: None, generate=lambda: image.copy())
+    monkeypatch.setattr(automatic, "precompute_image_embeddings", lambda **kwargs: None)
+    monkeypatch.setattr(automatic, "get_predictor_and_segmenter", lambda **kwargs: (None, segmenter))
+    automatic.main(["-i", path, "-o", path, "--label_name", "cells", "--mode", "amg"])
+
+    # The second run must find the complete result without needing a predictor.
+    result = automatic.automatic_instance_segmentation(None, None, path, path, label_name="cells")
+    np.testing.assert_array_equal(result, image)
 
 
 def test_inference_pixel_classification_skips_existing_outputs(monkeypatch, tmp_path, container_folder):

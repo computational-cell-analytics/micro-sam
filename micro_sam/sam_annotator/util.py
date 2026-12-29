@@ -1003,13 +1003,13 @@ def shape_layer_to_prompts(
         index = np.atleast_1d(i)
         if track_id is None:
             prompt_selection = [
-                j for j, data in enumerate(shape_data) if keep[j] and (data[:, :len(index)] == index).all()
+                j for j, data in enumerate(shape_data) if keep[j] and (np.round(data[:, :len(index)]) == index).all()
             ]
         else:
             track_ids = np.array(list(map(int, layer.properties["track_id"])))
             prompt_selection = [
                 j for j, (data, this_track_id) in enumerate(zip(shape_data, track_ids))
-                if keep[j] and (data[:, :len(index)] == index).all() and this_track_id == track_id
+                if keep[j] and (np.round(data[:, :len(index)]) == index).all() and this_track_id == track_id
             ]
 
         shape_data = [shape_data[j][:, len(index):] for j in prompt_selection]
@@ -1074,6 +1074,16 @@ def _sync_embedding_widget(
             # Finetuned SAM2 families carry a suffix (e.g. 'hvit_t_cells' -> 'Microscopy'); the plain
             # backbones ('hvit_t', ...) are natural-image models.
             model_family = widget._family_for_sam2_model(model_type)
+        elif hasattr(widget, "_advanced_family_suffixes"):
+            # ClassificationEmbeddingWidget uses its own advanced SAM1 family labels.
+            model_family = next(
+                (label for label, suffix in widget._advanced_family_suffixes.items() if suffix == ""),
+                "Natural Images (SAM1)",
+            )
+            for label, suffix in widget._advanced_family_suffixes.items():
+                if suffix and model_type.endswith(suffix):
+                    model_family = label
+                    break
         else:
             model_family = "Natural Images (SAM)"  # No suffix match: stick to 'Natural Images (SAM)'.
             for k, v in supported_dropdown_maps.items():

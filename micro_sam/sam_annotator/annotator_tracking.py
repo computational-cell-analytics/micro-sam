@@ -432,6 +432,13 @@ class AnnotatorTracking(_AnnotatorBase):
             self._rebuild_for_ndim(len(state.image_shape))
         super()._update_image()
         self._init_track_state()
+        if getattr(self, "_tracking_widget", None) is not None:
+            self._viewer.layers["point_prompts"].property_choices["track_id"] = ["1"]
+            self._viewer.layers["prompts"].property_choices["track_id"] = ["1"]
+            self._tracking_widget[1].value = "track"
+            self._tracking_widget[2].choices = ["1"]
+            self._tracking_widget[2].value = "1"
+        widgets._update_tracks_layer(self._viewer)
 
 
 def annotator_tracking(
@@ -493,6 +500,7 @@ def annotator_tracking(
 
     # Initialize the predictor state.
     state = AnnotatorState()
+    widgets._reset_state_before_start()
     if volumetric:
         ndim, rgb = 4, False
         state.image_shape = image.shape
@@ -556,9 +564,6 @@ class TrackingBatchTask(BatchAnnotatorTask):
     ndim = 3
     supports_previous = True
 
-    # The state can hold the model of an earlier session, so the task loads its own model first.
-    _model_loaded = False
-
     def __init__(
         self, *, model_type, embedding_path=None, tile_shape=None, halo=None,
         checkpoint_path=None, decoder_path=None, device=None,
@@ -574,6 +579,8 @@ class TrackingBatchTask(BatchAnnotatorTask):
         self.device = device
         self.precompute_autoseg_state = precompute_autoseg_state
         self.batch_size = batch_size
+        self.predictor = None
+        self.decoder = None
 
     def result_filename(self, entry, index):
         if self.have_inputs_as_arrays:
@@ -619,29 +626,30 @@ class TrackingBatchTask(BatchAnnotatorTask):
         return [os.path.join(self.embedding_path, get_entry_name(entry) + ".zarr") for entry in images]
 
     def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
-        state = AnnotatorState()
         # Reuse the loaded model and decoder on subsequent videos (only the embeddings and the
         # interactive segmenter are rebuilt per video).
-        if self._model_loaded and state.predictor is not None:
-            kwargs = dict(predictor=state.predictor, decoder=state.decoder, prefer_decoder=False)
+        if self.predictor is not None:
+            kwargs = dict(predictor=self.predictor, decoder=self.decoder, prefer_decoder=False)
         else:
             kwargs = dict(prefer_decoder=True)
         # The image is prepared by 'load_batch_image', so a channel axis is always the last one.
-        state.image_shape = image.shape[:3]
+        image_shape = image.shape[:3]
         # Resolve the tiling per timeseries, since the shapes can differ across the batch.
-        tile_shape, halo = resolve_default_tiling(state.image_shape, self.tile_shape, self.halo, embedding_path)
-        state.initialize_predictor(
-            image, model_type=self.model_type, save_path=embedding_path, halo=halo,
+        tile_shape, halo = resolve_default_tiling(image_shape, self.tile_shape, self.halo, embedding_path)
+        staged = AnnotatorState.prepare_state(
+            image_shape=image_shape,
+            image_data=image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, ndim=3, checkpoint_path=self.checkpoint_path,
             decoder_path=self.decoder_path, device=self.device, batch_size=self.batch_size,
             precompute_autoseg_state=self.precompute_autoseg_state, slice_wise_autoseg=True,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
-        self._model_loaded = True
-        return tile_shape, halo
+        self.predictor, self.decoder = staged.predictor, staged.decoder
+        return tile_shape, halo, staged
 
     def start(self, viewer, entry, image, embedding_path, index):
-        tile_shape, halo = self.prepare(image, embedding_path)
+        tile_shape, halo, staged = self.prepare(image, embedding_path)
+        AnnotatorState().apply_prepared_state(staged)
         self._add_image_layer(viewer, image)
         self._set_image_scale(entry)
 
@@ -661,7 +669,8 @@ class TrackingBatchTask(BatchAnnotatorTask):
         return annotator
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
-        tile_shape, halo = prepared
+        tile_shape, halo, staged = prepared
+        AnnotatorState().apply_prepared_state(staged)
         self.image_layer.rgb = image.ndim > self.ndim
         self.image_layer.data = image
         vutil._sync_tiling_widget(AnnotatorState().widgets["embeddings"], tile_shape, halo)

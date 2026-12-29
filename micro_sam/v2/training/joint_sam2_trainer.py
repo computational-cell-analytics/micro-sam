@@ -270,7 +270,7 @@ class JointSam2Trainer(Sam2Trainer):
                             auto_loss.detach().float(), auto_metric.detach().float(),
                         ])
                     n_iter += 1
-                    if log_rng.random() < 1.0 / (i + 1):
+                    if log_rng.random() < 1.0 / n_iter:
                         log_x, log_y, log_batch, log_outputs = x, y, batch, outputs
                         log_y_dist, log_pred = y_dist, pred
 

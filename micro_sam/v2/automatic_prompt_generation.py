@@ -1430,6 +1430,7 @@ class AutomaticPromptGenerator(InstanceSegmentationWithDecoder):
             pbar_init((len(prompts["points"]) + batch_size - 1) // batch_size, "APG: prompting batches")
         return self._apply(prompts, multimasking=multimasking, batch_size=batch_size, pbar_update=pbar_update)
 
+    @torch.no_grad()
     def select(
         self,
         proposals: list,
@@ -2532,11 +2533,15 @@ class TiledAutomaticPromptGenerator:
         worker_pairs = [None] * len(worker_devices)
         if len(worker_devices) > 1:
             move_pair(self._decoder, self._predictor, "cpu")
-            for worker_id in range(1, len(worker_devices)):
-                pair = copy.deepcopy((self._decoder, self._predictor))
-                move_pair(*pair, worker_devices[worker_id])
-                worker_pairs[worker_id] = pair
-        move_pair(self._decoder, self._predictor, worker_devices[0])
+            try:
+                for worker_id in range(1, len(worker_devices)):
+                    pair = copy.deepcopy((self._decoder, self._predictor))
+                    move_pair(*pair, worker_devices[worker_id])
+                    worker_pairs[worker_id] = pair
+            finally:
+                move_pair(self._decoder, self._predictor, worker_devices[0])
+        else:
+            move_pair(self._decoder, self._predictor, worker_devices[0])
         worker_pairs[0] = self._decoder, self._predictor
 
         pool = []
@@ -2651,6 +2656,11 @@ class TiledAutomaticPromptGenerator:
 
         if ndim not in (2, 3):
             raise ValueError(f"Tiled prompt generation supports 2d and 3d inputs, got ndim={ndim}.")
+        if ndim == 3 and not hasattr(self._predictor, "image_size"):
+            raise ValueError(
+                "The tiled prompt generation in 3d needs a SAM2 video predictor. "
+                "Load the model with input_type='videos'."
+            )
         if tile_shape is None or halo is None:
             raise ValueError("Both 'tile_shape' and 'halo' have to be passed for the tiled generator.")
         if len(tile_shape) != 2 or len(halo) != 2:

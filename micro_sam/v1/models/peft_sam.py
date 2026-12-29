@@ -29,8 +29,10 @@ class LoRASurgery(nn.Module):
         block: The chosen image encoder or mask decoder block for implementing LoRA.
         update_matrices: Which specific matrices to update in the attention layer. Choice of "q", "k", "v", "mlp".
     """
-    def __init__(self, rank: int, block: nn.Module, update_matrices: List[str] = ["q", "v"]):
+    def __init__(self, rank: int, block: nn.Module, update_matrices: Optional[List[str]] = None):
         super().__init__()
+        if update_matrices is None:
+            update_matrices = ["q", "v"]
         # Check whether all values for "update_matrices" are as expected.
         if set(update_matrices) - set(["q", "k", "v", "mlp"]):
             raise ValueError(f"Some of the expected keys for updating matrics in '{update_matrices}' are not expected.")
@@ -104,10 +106,12 @@ class PEFT_Sam(nn.Module):
         peft_module: nn.Module = LoRASurgery,
         attention_layers_to_update: Optional[List[int]] = None,
         quantize: bool = False,
-        components: List[str] = ["image_encoder"],
+        components: Optional[List[str]] = None,
         **module_kwargs
     ):
         super().__init__()
+        if components is None:
+            components = ["image_encoder"]
 
         if issubclass(peft_module, Union[LoRASurgery, FacTSurgery]) and (not rank or rank <= 0):
             raise RuntimeError("The chosen PEFT method cannot run without a valid rank choice.")

@@ -189,7 +189,7 @@ class ConvertToSamInputs:
         _, bbox_coordinates = get_centers_and_bounding_boxes(gt, mode="p")
 
         # get the segment ids
-        cell_ids = np.unique(gt)[1:]
+        cell_ids = np.setdiff1d(np.unique(gt), [0])
         if n_samples is None:  # n-samples is set to None, so we use all ids
             sampled_cell_ids = cell_ids
 
@@ -203,7 +203,7 @@ class ConvertToSamInputs:
             bbox_coordinates = self._distort_boxes(bbox_coordinates, shape=gt.shape[-2:])
 
         # convert the gt to the one-hot-encoded masks for the sampled cell ids
-        object_masks = segmentation_to_one_hot(gt, None if n_samples is None else sampled_cell_ids)
+        object_masks = segmentation_to_one_hot(gt, sampled_cell_ids)
 
         # derive and return the prompts
         point_prompts, point_label_prompts, box_prompts, _ = prompt_generator(object_masks, bbox_coordinates)

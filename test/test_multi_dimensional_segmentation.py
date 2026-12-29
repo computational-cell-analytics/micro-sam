@@ -18,6 +18,20 @@ except ImportError:
 
 class TestMultiDimensionalSegmentation(unittest.TestCase):
 
+    def test_min_z_extent_without_overlaps(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        seg = np.zeros((2, 8, 8), dtype="uint32")
+        seg[0, :3, :3], seg[1, 4:, 4:] = 1, 2
+        updates = []
+        result = merge_instance_segmentation_3d(
+            seg, min_z_extent=2, verbose=False, pbar_init=lambda *_: None, pbar_update=updates.append,
+        )
+        self.assertFalse(result.any())
+        self.assertEqual(updates, [1])
+        self.assertEqual(seg.max(), 2)
+        np.testing.assert_array_equal(merge_instance_segmentation_3d(seg, min_z_extent=1, verbose=False), seg)
+
     def test_merge_instance_segmentation_3d(self):
         from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 
@@ -218,6 +232,11 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         np.testing.assert_array_equal(stored, tracks)
 
     @unittest.skipIf(Trackastra is None, "Requires trackastra")
+    def test_empty_tracking_result_is_stored(self):
+        with self.assertWarnsRegex(UserWarning, "Tracking result is empty"):
+            self._check_stored_tracks(np.zeros((3, 8, 8), dtype="uint32"), [], [], [])
+
+    @unittest.skipIf(Trackastra is None, "Requires trackastra")
     def test_min_time_extent_applies_to_stored_tracks(self):
         # The first object is only present in the first two frames, so the remaining track has the id 2.
         links = [(1, 3), (2, 4), (4, 5)]
@@ -267,6 +286,21 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
             with open(os.path.join(tmp_dir, "TRA", "man_track.txt")) as f:
                 rows = [line.split() for line in f.read().splitlines()]
         self.assertEqual(rows, [["1", "0", "1", "0"], ["2", "2", "2", "1"], ["5", "2", "2", "0"]])
+
+
+def test_shorter_ctc_export_removes_only_stale_frames(tmp_path):
+    from micro_sam.v1.multi_dimensional_segmentation import export_tracking_result_to_ctc
+
+    seg = np.ones((3, 8, 8), dtype="uint32")
+    export_tracking_result_to_ctc(seg, [{1: []}], tmp_path)
+    prefixes = [tmp_path / "TRA" / "man_track", tmp_path / "SEG" / "man_seg"]
+    for prefix in prefixes:
+        prefix.with_name(prefix.name + "_notes.tif").touch()
+    export_tracking_result_to_ctc(seg[:2], [{1: []}], tmp_path)
+    for prefix in prefixes:
+        assert sorted(p.name for p in prefix.parent.glob("*.tif")) == [
+            f"{prefix.name}0000.tif", f"{prefix.name}0001.tif", f"{prefix.name}_notes.tif",
+        ]
 
 
 if __name__ == "__main__":

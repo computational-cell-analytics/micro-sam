@@ -1,6 +1,7 @@
 import xml.etree.ElementTree as ET
 
 import pytest
+import tifffile
 import numpy as np
 
 from micro_sam.v1.multi_dimensional_segmentation import (
@@ -31,6 +32,20 @@ def test_export_tracking_result_to_ctc(tmp_path):
     assert rows == [["1", "0", "1", "0"], ["2", "2", "2", "1"], ["3", "2", "2", "1"]]
     assert (tmp_path / "TRA" / "man_track0000.tif").exists()
     assert (tmp_path / "SEG" / "man_seg0000.tif").exists()
+
+
+@pytest.mark.parametrize("n_slices", [2, 3, 4, 5])
+def test_export_volumetric_tracking_result_to_ctc(tmp_path, n_slices):
+    """Each slice is one page, also for three or four slices, which imageio can store as one RGB image."""
+    segmentation, lineages = _tracking_result_with_division()
+    segmentation = np.repeat(segmentation[:, None], n_slices, axis=1)
+
+    export_tracking_result_to_ctc(segmentation, lineages, tmp_path)
+
+    for name in ("TRA/man_track0002.tif", "SEG/man_seg0002.tif"):
+        with tifffile.TiffFile(tmp_path / name) as f:
+            assert len(f.pages) == n_slices
+            assert np.array_equal(f.asarray(), segmentation[2])
 
 
 def test_export_tracking_result_to_trackmate_xml(tmp_path):

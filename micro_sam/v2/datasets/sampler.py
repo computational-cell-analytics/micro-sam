@@ -40,6 +40,7 @@ class UniBatchSampler(Sampler[List[int]]):
         self.batch_size_per_group = batch_size_per_group or {}
         self.shuffle = shuffle
         self.drop_last = drop_last
+        self._epoch = 0
 
         # Partition indices into groups keyed by group key.
         self._groups: Dict = {}
@@ -50,12 +51,13 @@ class UniBatchSampler(Sampler[List[int]]):
         return self.batch_size_per_group.get(group_key, self.batch_size)
 
     def __iter__(self) -> Iterator[List[int]]:
+        rng = random.Random(self._epoch)
         all_batches: List[List[int]] = []
         for group_key, indices in self._groups.items():
             bs = self._get_batch_size(group_key)
             if self.shuffle:
                 indices = indices.copy()
-                random.shuffle(indices)
+                rng.shuffle(indices)
 
             for i in range(0, len(indices), bs):
                 batch = indices[i: i + bs]
@@ -65,7 +67,7 @@ class UniBatchSampler(Sampler[List[int]]):
 
         # Interleave groups rather than emitting all of one group first.
         if self.shuffle:
-            random.shuffle(all_batches)
+            rng.shuffle(all_batches)
 
         yield from all_batches
 
@@ -81,8 +83,8 @@ class UniBatchSampler(Sampler[List[int]]):
         return total
 
     def set_epoch(self, epoch: int) -> None:
-        """Seed the RNG so shuffling varies across epochs."""
-        random.seed(epoch)
+        """Set the epoch that seeds the shuffling. The global random state stays as it is."""
+        self._epoch = epoch
 
 
 class DistributedUniBatchSampler(Sampler[List[int]]):
@@ -135,6 +137,7 @@ class DistributedUniBatchSampler(Sampler[List[int]]):
         self._base.set_epoch(epoch)
 
     def __iter__(self):
+        rng = random.Random(self._base._epoch)
         per_rank_batches: List[List[int]] = []
 
         for group_key, indices in self._base._groups.items():
@@ -142,7 +145,7 @@ class DistributedUniBatchSampler(Sampler[List[int]]):
             group_indices = list(indices)
 
             if self._base.shuffle:
-                random.shuffle(group_indices)
+                rng.shuffle(group_indices)
 
             group_batches: List[List[int]] = []
             for i in range(0, len(group_indices), bs):
@@ -157,7 +160,7 @@ class DistributedUniBatchSampler(Sampler[List[int]]):
             per_rank_batches.extend(group_batches[self.rank::self.world_size])
 
         if self._base.shuffle:
-            random.shuffle(per_rank_batches)
+            rng.shuffle(per_rank_batches)
 
         yield from per_rank_batches
 

@@ -311,6 +311,8 @@ class Sam2Trainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
                 break
             progress.update(1)
 
+        if n_iter == 0:
+            raise RuntimeError("The training loader has no batch.")
         return (time.time() - t_per_iter) / n_iter
 
     def _validate_impl(self, forward_context):
@@ -474,6 +476,11 @@ class SegmentationTrainer(CheckpointAdapter, torch_em.trainer.DefaultTrainer):
                 f"the checkpoint holds a model for {checkpoint_task} segmentation."
             )
         return super().load_checkpoint(checkpoint)
+
+    def _train_epoch_impl(self, progress, forward_context, backprop):
+        if hasattr(self.train_loader, "batch_sampler") and hasattr(self.train_loader.batch_sampler, "set_epoch"):
+            self.train_loader.batch_sampler.set_epoch(self._epoch)
+        return super()._train_epoch_impl(progress, forward_context, backprop)
 
     def _validate_impl(self, forward_context):
         self.model.eval()

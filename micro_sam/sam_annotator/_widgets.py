@@ -1104,6 +1104,18 @@ def _run_after_job(callback):
     return True
 
 
+def _reset_state_before_start():
+    """Reset the state before a tool computes the embeddings of its image.
+
+    Raises:
+        RuntimeError: If a background job runs. It still uses the state and the temporary embeddings on disk.
+    """
+    state = AnnotatorState()
+    if state.job is not None:
+        raise RuntimeError(JOB_RUNNING_MESSAGE)
+    state.reset_state()
+
+
 def _dock_panel(widget):
     """Find the panel in the dock widget that holds the widget.
 
@@ -2831,12 +2843,13 @@ class EmbeddingWidget(_WidgetBase):
                 self._apply_loaded_model_selection(saved_model)
                 if "tile_shape" in f.attrs and f.attrs["tile_shape"] is not None:
                     self.tile_x, self.tile_y = f.attrs["tile_shape"]
-                    self.halo_x, self.halo_y = f.attrs["halo"]
-                    # Reflect the loaded tiling parameters in the UI.
                     self.tile_x_param.setValue(self.tile_x)
                     self.tile_y_param.setValue(self.tile_y)
-                    self.halo_x_param.setValue(self.halo_x)
-                    self.halo_y_param.setValue(self.halo_y)
+                    halo = f.attrs.get("halo")
+                    if halo is not None:
+                        self.halo_x, self.halo_y = halo
+                        self.halo_x_param.setValue(self.halo_x)
+                        self.halo_y_param.setValue(self.halo_y)
                     self.tiling_dropdown.setCurrentText("yes")
                 else:
                     self.tiling_dropdown.setCurrentText("no")
@@ -4638,18 +4651,20 @@ class InteractiveSegmentationWidget(_WidgetBase):
         else:
             self._segment_widget.z_range = tuple(int(v) for v in self.z_range_slider.value())
 
-    def _on_apply_to_volume_changed(self, state):
-        """Sync the shared volume mode to the segmentation engine."""
-        self.apply_to_volume = bool(state)
-        self._segment_widget.apply_to_volume = self.apply_to_volume
-
-        # Show the propagation controls only in volume mode with a loaded model. Then fit the slider to the volume.
+    def _sync_volume_controls(self):
+        """Show the propagation controls in volume mode with a loaded model, and fit the slider to the volume."""
         if self._propagation_settings is not None:
             show = self.apply_to_volume and AnnotatorState().predictor is not None
             self._propagation_settings.setVisible(show)
             if show:
                 self._update_z_range_slider()
                 self._sync_propagation_settings()
+
+    def _on_apply_to_volume_changed(self, state):
+        """Sync the shared volume mode to the segmentation engine."""
+        self.apply_to_volume = bool(state)
+        self._segment_widget.apply_to_volume = self.apply_to_volume
+        self._sync_volume_controls()
 
     def _on_batched_changed(self, state):
         """Sync the batched mode to the segmentation engine."""
@@ -5246,6 +5261,7 @@ class AutoSegmentWidget(_WidgetBase):
                 # Each id is one track, so the ids must not repeat in other frames.
                 layer.data[z] = 0
                 seg[seg != 0] += int(layer.data.max())
+                AnnotatorState().auto_lineages = None
             layer.data[z] = seg
         layer.refresh()
         _select_layer(self._viewer, "auto_segmentation")
@@ -5403,6 +5419,8 @@ class AutoTrackWidget(AutoSegmentWidget):
                     traceback.print_exc()
                 return _generate_message("error", str(e))
         if _validate_layers(self._viewer, automatic_segmentation=True):
+            return None
+        if _validate_embeddings(self._viewer):
             return None
         if track and state.committed_lineages:
             return _generate_message(

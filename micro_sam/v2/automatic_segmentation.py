@@ -459,7 +459,7 @@ def automatic_instance_segmentation(
         output_path = get_output_path(output_path)
         label_name = get_label_name(input_path, key=key, label_name=label_name)
         if skip_existing_output(output_path, label_name, overwrite, selection):
-            stored = load_output(output_path, label_name, selection)
+            stored = load_output(output_path, label_name, selection, ndim=ndim)
             if output is None:
                 return stored
             output[:] = stored

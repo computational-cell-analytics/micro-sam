@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -34,7 +36,7 @@ class DirectedDistanceLoss(nn.Module):
     def __init__(
         self,
         mask_distances_in_bg: bool = True,
-        foreground_loss: nn.Module = DiceLoss(),
+        foreground_loss: Optional[nn.Module] = None,
         with_boundaries: bool = False,
         boundary_dice_weight: float = 1.0,
     ) -> None:
@@ -43,7 +45,7 @@ class DirectedDistanceLoss(nn.Module):
         if not 0.0 <= boundary_dice_weight <= 1.0:
             raise ValueError(f"boundary_dice_weight must be between zero and one, got {boundary_dice_weight}.")
 
-        self.foreground_loss = foreground_loss
+        self.foreground_loss = DiceLoss() if foreground_loss is None else foreground_loss
         self.mask_distances_in_bg = mask_distances_in_bg
         self.with_boundaries = with_boundaries
         self.boundary_dice_weight = boundary_dice_weight

@@ -431,3 +431,44 @@ def test_classifier_predicts_without_annotations(make_napari_viewer_proxy, wait_
         wait_for_job()
         assert annotator._get_rf() is not rf
         viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("new_model, train, is_kept", [
+    ("hvit_s", False, True), ("hvit_b", False, False), ("hvit_s", True, False), ("hvit_b", True, False),
+])
+def test_loaded_classifier_needs_the_embeddings_of_its_model(
+    make_napari_viewer_proxy, tmp_path, new_model, train, is_kept
+):
+    """Only a loaded classifier stays for new embeddings, and only if they come from the model of the classifier."""
+    def set_embeddings(model_type):
+        state.image_shape, state.ndim, state.data_signature = (64, 64), 2, "image"
+        state.predictor = SimpleNamespace(model_type=model_type)
+
+    state = AnnotatorState()
+    set_embeddings("hvit_t")
+    viewer = make_napari_viewer_proxy()
+    annotator = PixelClassifier(viewer)
+    annotator._update_image()
+
+    rf = RandomForestClassifier(n_estimators=2, random_state=0).fit(np.zeros((2, 4)), [1, 2])
+    path = tmp_path / "classifier.joblib"
+    dump({"rf": rf, "model_spec": {"model_type": "hvit_s"}}, path)
+    annotator._load_rf(path)
+    assert annotator._get_rf() is not None
+    assert not annotator._should_predict_only()  # the current embeddings are from another model
+    if train:
+        annotator._set_rf(rf, annotator._training_settings())
+
+    # 'Compute Embeddings' resets the state before it computes the new embeddings.
+    state.reset_state(keep_annotations=True)
+    set_embeddings(new_model)
+    annotator._on_embeddings_computed()
+    assert (annotator._get_rf() is not None) == is_kept
+    assert annotator._should_predict_only() == is_kept
+
+    # The next embeddings are not the ones that the classifier waited for.
+    annotator._on_embeddings_computed()
+    assert annotator._get_rf() is None
+    viewer.close()

@@ -53,6 +53,12 @@ def _fake_apg_predictor():
     return types.SimpleNamespace(model=model, mask_threshold=0.0, _transforms=types.SimpleNamespace())
 
 
+def test_tiled_apg_volume_requires_video_predictor():
+    segmenter = TiledAutomaticPromptGenerator(torch.nn.Identity(), _fake_apg_predictor())
+    with pytest.raises(ValueError, match="input_type='videos'"):
+        segmenter.initialize(np.zeros((3, 8, 8)), ndim=3, tile_shape=(8, 8), halo=(1, 1))
+
+
 def test_tiled_apg_build_pool_multiplies_workers_per_device(monkeypatch):
     devices = [torch.device("cpu"), torch.device("cpu")]
     monkeypatch.setattr(

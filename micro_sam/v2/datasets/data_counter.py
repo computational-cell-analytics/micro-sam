@@ -411,7 +411,8 @@ def main():
     parser = argparse.ArgumentParser(description="Count the generalist training data (train + val).")
     parser.add_argument("--input_path", default=DEFAULT_INPUT_PATH, help="The root path of the training data.")
     parser.add_argument("--domains", nargs="+", default=DEFAULT_DOMAINS, choices=list(DOMAIN_BUILDERS))
-    parser.add_argument("--n_workers", type=int, default=len(os.sched_getaffinity(0)), help="The number of processes.")
+    default_workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    parser.add_argument("--n_workers", type=int, default=default_workers, help="The number of processes.")
     parser.add_argument("--output_prefix", default="generalist_data_counts", help="The prefix of the CSV files.")
     parser.add_argument("--per_dataset", action="store_true", help="Also write the breakdown per dataset.")
     parser.add_argument(

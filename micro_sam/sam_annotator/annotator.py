@@ -397,6 +397,7 @@ def annotator(
 
     # Extract image shape (strip RGB channel if present)
     state = AnnotatorState()
+    widgets._reset_state_before_start()
     state.image_shape = image.shape[:-1] if rgb else image.shape
 
     # The API / CLI computes embeddings before creating the widget, so apply the same

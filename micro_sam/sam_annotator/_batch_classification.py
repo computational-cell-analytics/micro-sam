@@ -37,9 +37,6 @@ class ClassificationBatchTask(BatchAnnotatorTask):
     rf_attr = None  # "object_rf" | "pixel_rf"
     supports_previous = True
 
-    # The state can hold the model of an earlier session, so the task loads its own model first.
-    _model_loaded = False
-
     def __init__(
         self, *, ndim, model_type, embedding_paths=None, tile_shape=None, halo=None,
         checkpoint_path=None, device=None, batch_size=None, image_key=None,
@@ -53,6 +50,7 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         self.checkpoint_path = checkpoint_path
         self.device = device
         self.batch_size = batch_size
+        self.predictor = None
 
     def _set_layers(self, viewer, index):
         """Hook: add or update task-specific layers (e.g. the segmentation layer) for this item."""
@@ -108,22 +106,21 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         return self.embedding_paths
 
     def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
-        state = AnnotatorState()
         # Reuse the already-loaded model on subsequent items so it is not re-downloaded/rebuilt.
-        kwargs = {"predictor": state.predictor} if (self._model_loaded and state.predictor is not None) else {}
+        kwargs = {"predictor": self.predictor} if self.predictor is not None else {}
         # The image is prepared by 'load_batch_image', so a channel axis is always the last one.
-        state.image_shape = image.shape[:self.ndim]
-        state.ndim = self.ndim
+        image_shape = image.shape[:self.ndim]
         # Resolve the tiling per image, since the shapes can differ across the batch.
-        tile_shape, halo = resolve_default_tiling(state.image_shape, self.tile_shape, self.halo, embedding_path)
-        state.initialize_predictor(
-            image, model_type=self.model_type, save_path=embedding_path, halo=halo,
+        tile_shape, halo = resolve_default_tiling(image_shape, self.tile_shape, self.halo, embedding_path)
+        staged = AnnotatorState.prepare_state(
+            image_shape=image_shape, set_ndim=True,
+            image_data=image, model_type=self.model_type, save_path=embedding_path, halo=halo,
             tile_shape=tile_shape, precompute_autoseg_state=False, ndim=self.ndim,
             checkpoint_path=self.checkpoint_path, device=self.device, batch_size=self.batch_size,
             use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
-        self._model_loaded = True
-        return tile_shape, halo
+        self.predictor = staged.predictor
+        return tile_shape, halo, staged
 
     def _load_annotations(self, entry, index):
         annotations = self.annotations.get(index)
@@ -203,7 +200,8 @@ class ClassificationBatchTask(BatchAnnotatorTask):
 
     def start(self, viewer, entry, image, embedding_path, index):
         AnnotatorState().batch_item = self._item_key(entry, index)
-        tile_shape, halo = self.prepare(image, embedding_path)
+        tile_shape, halo, staged = self.prepare(image, embedding_path)
+        AnnotatorState().apply_prepared_state(staged)
         self._add_image_layer(viewer, image)
         self._set_image_scale(entry)
         self._set_layers(viewer, index)
@@ -249,8 +247,9 @@ class ClassificationBatchTask(BatchAnnotatorTask):
         annotator._update_train_button()
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
-        tile_shape, halo = prepared
+        tile_shape, halo, staged = prepared
         state = AnnotatorState()
+        state.apply_prepared_state(staged)
         state.batch_item = self._item_key(entry, index)
         self.image_layer.rgb = image.ndim > self.ndim
         self.image_layer.data = image

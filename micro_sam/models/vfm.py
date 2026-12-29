@@ -481,7 +481,7 @@ def _handle_pbar(verbose, pbar_init, pbar_update):
     return init, update, close
 
 
-def _write_signature(f, encoder, input_, mode):
+def _write_signature(f, encoder, input_, mode, tile_shape=None, halo=None):
     """Write the root-level embedding signature read by 'AnnotatorState.initialize_predictor'."""
     f.attrs["data_signature"] = util._compute_data_signature(input_)
     f.attrs["model_type"] = encoder.model_type
@@ -491,6 +491,8 @@ def _write_signature(f, encoder, input_, mode):
     f.attrs["embed_dim"] = encoder.embed_dim
     f.attrs["micro_sam_version"] = util.__version__
     f.attrs["vfm_mode"] = mode
+    f.attrs["tile_shape"] = None if tile_shape is None else list(tile_shape)
+    f.attrs["halo"] = None if halo is None else list(halo)
 
 
 def _load_cached_embeddings(f, encoder, input_, mode, tile_shape=None, halo=None):
@@ -596,7 +598,7 @@ def _compute_vfm_tiled(encoder, input_, tile_shape, halo, f, pbar_init, pbar_upd
                 ds.attrs["input_size"] = list(input_size)
             pbar_update(1)
 
-    _write_signature(f, encoder, input_, "tiled-3d" if is_3d else "tiled-2d")
+    _write_signature(f, encoder, input_, "tiled-3d" if is_3d else "tiled-2d", tile_shape=tile_shape, halo=halo)
     return {"features": features, "input_size": None, "original_size": None}
 
 

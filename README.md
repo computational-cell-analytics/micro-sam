@@ -12,7 +12,7 @@
 
 # Segment Anything for Microscopy 2
 
-<a href="https://github.com/computational-cell-analytics/micro-sam"><img src="https://raw.githubusercontent.com/computational-cell-analytics/micro-sam/main/doc/logo/v2/logo_and_text.png" width="300" align="right">
+<a href="https://github.com/computational-cell-analytics/micro-sam"><img src="https://raw.githubusercontent.com/computational-cell-analytics/micro-sam/main/doc/logo/v2/logo_and_text.png" width="300" align="right"></a>
 
 Tools for segmentation, tracking and classification in microscopy built on [Segment Anything 2 (SAM2)](https://ai.meta.com/sam2/).
 Segment, track and classify objects in microscopy images interactively with a few clicks, or automatically.
@@ -74,7 +74,7 @@ If you use this repository in your research, please cite
 - If you use automatic tracking, please also cite [Trackastra](https://arxiv.org/abs/2405.15700).
 
 Other publications relevant for specific aspects:
-- The [SAM](https://arxiv.org/abs/2304.02643) and [SAM2](https://arxiv.org/abs/2408.00714) publications that describe the models we buid on for μSAM1 / μSAM2.
+- The [SAM](https://arxiv.org/abs/2304.02643) and [SAM2](https://arxiv.org/abs/2408.00714) publications that describe the models we build on for μSAM1 / μSAM2.
 - Our publication on the [Automatic Prompt Generation (APG)](https://openreview.net/forum?id=xFO3DFZN45) segmentation mode.
 - Our publication on interactive object and pixel classification: [μClass](https://arxiv.org/abs/2603.19802)
 - Our previous special-purpose models for [histopathology](https://arxiv.org/abs/2502.00408) and [medical imaging](https://ieeexplore.ieee.org/abstract/document/11303368).

@@ -346,7 +346,9 @@ def _precompute_embeddings(task, embedding_paths, indices, load_pixels, precompu
             check_closed()
 
         try:
-            task.prepare(load_pixels(index), embedding_paths[index], init, update)
+            prepared = task.prepare(load_pixels(index), embedding_paths[index], init, update)
+            if isinstance(prepared, tuple) and len(prepared) == 3 and isinstance(prepared[2], AnnotatorState):
+                AnnotatorState().apply_prepared_state(prepared[2])
         except widgets.JobCancelled:
             raise
         except Exception as error:

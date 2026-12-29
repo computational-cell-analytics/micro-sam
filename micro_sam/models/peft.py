@@ -39,7 +39,7 @@ def quantize_linear_layers(image_encoder: nn.Module):
             )
             linear_q.weight = bnb.nn.Params4bit(data=module.weight, requires_grad=False)
             if module.bias is not None:
-                linear_q.bias = torch.nn.Parameter(module.bias)
+                linear_q.bias = torch.nn.Parameter(module.bias, requires_grad=module.bias.requires_grad)
 
             setattr(parent_module, layer_name, linear_q)
 
@@ -54,8 +54,10 @@ class AttentionLoRA(nn.Module):
         block: The chosen qkv projection layer for implementing LoRA.
         update_matrices: The matrices to update in the attention layer. Choose "q", "k", or "v".
     """
-    def __init__(self, rank: int, block: nn.Module, update_matrices: List[str] = ["q", "v"]):
+    def __init__(self, rank: int, block: nn.Module, update_matrices: Optional[List[str]] = None):
         super().__init__()
+        if update_matrices is None:
+            update_matrices = ["q", "v"]
         self.qkv_proj = block
         self.in_dim = block.in_features
         self.out_dim = block.out_features // 3

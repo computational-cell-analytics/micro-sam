@@ -935,6 +935,16 @@ def test_automatic_instance_segmentation_with_selections(tmp_path):
     assert not seen
     np.testing.assert_array_equal(stored, second)
 
+    # A range of length one is squeezed on the first run and when reading the stored result.
+    single = {"t": slice(2, 3), "c": 0}
+    fresh = automatic_instance_segmentation(selection=single, **kwargs)
+    seen.clear()
+    stored = automatic_instance_segmentation(selection=single, **kwargs)
+    assert not seen and fresh.shape == stored.shape == (32, 32)
+    np.testing.assert_array_equal(stored, fresh)
+    with pytest.raises(ValueError, match="channels"):
+        automatic_instance_segmentation(selection={"t": 2, "c": 1}, **kwargs)
+
     with pytest.raises(ValueError, match="3 time points"):
         automatic_instance_segmentation(**{**kwargs, "output_path": None})
 

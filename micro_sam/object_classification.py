@@ -61,9 +61,12 @@ def _compute_object_features_impl(
         segmentation_rescaled, intensity_image=embeddings, properties=("label", "area", "mean_intensity"),
     )
     seg_ids = all_features["label"]
-    features = pd.DataFrame(all_features)[
-        ["area"] + [f"mean_intensity-{i}" for i in range(embeddings.shape[-1])]
-    ].values
+    if len(seg_ids) == 0:
+        features = np.zeros((0, 1 + embeddings.shape[-1]), dtype="float32")
+    else:
+        features = pd.DataFrame(all_features)[
+            ["area"] + [f"mean_intensity-{i}" for i in range(embeddings.shape[-1])]
+        ].values
 
     if pbar_update is not None:
         pbar_update(1)
@@ -218,6 +221,7 @@ def _compute_embedding_object_features(
     # channel count (256 for SAM1/SAM2, larger for e.g. DINO encoders).
     n_channels = int(next(seg_embed_generator())[1].shape[0])
     features = np.zeros((len(seg_ids), n_channels + 1), dtype="float32")
+    seg_id_to_idx = {seg_id: i for i, seg_id in enumerate(seg_ids)}
 
     # With an upsampler, label the bar accordingly since the upsampling is the slow part.
     desc = f"Upsampling with {upsampler.name}" if upsampler is not None else "Compute object features"
@@ -229,19 +233,16 @@ def _compute_embedding_object_features(
             embeds, seg, resize_embedding_shape, image_region=image_region, upsampler=upsampler
         )
         this_seg_ids = this_seg_ids.tolist()
+        if len(this_seg_ids) == 0:
+            continue
 
-        # Find which of the seg ids are new (= processed for the first time).
-        # And the seg ids that were already visited.
-        new_idx = np.array([seg_ids.index(seg_id) for seg_id in this_seg_ids if not visited[seg_id]], dtype="int")
-        visited_idx = np.array([seg_ids.index(seg_id) for seg_id in this_seg_ids if visited[seg_id]], dtype="int")
+        # Find which of the seg ids are new, and which ones an earlier block already visited.
+        new_idx = np.array([seg_id_to_idx[seg_id] for seg_id in this_seg_ids if not visited[seg_id]], dtype="int")
+        visited_idx = np.array([seg_id_to_idx[seg_id] for seg_id in this_seg_ids if visited[seg_id]], dtype="int")
 
         # Get the corresponding feature indices.
-        this_new_idx = np.array(
-            [this_seg_ids.index(seg_id) for seg_id in this_seg_ids if not visited[seg_id]], dtype="int"
-        )
-        this_visited_idx = np.array(
-            [this_seg_ids.index(seg_id) for seg_id in this_seg_ids if visited[seg_id]], dtype="int"
-        )
+        this_new_idx = np.array([i for i, seg_id in enumerate(this_seg_ids) if not visited[seg_id]], dtype="int")
+        this_visited_idx = np.array([i for i, seg_id in enumerate(this_seg_ids) if visited[seg_id]], dtype="int")
 
         # New features can be written directly.
         features[new_idx] = this_features[this_new_idx]

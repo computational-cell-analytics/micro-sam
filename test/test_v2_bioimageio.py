@@ -14,6 +14,35 @@ pytestmark = pytest.mark.skipif(platform.system() == "Windows", reason="The mode
 MODEL_TYPE = DEFAULT_TEST_MODEL
 
 
+def test_device_change_invalidates_cached_predictions(monkeypatch):
+    from micro_sam.v2 import util
+    from micro_sam.v2.bioimageio.predictor_adaptor import SAM2PredictorAdaptor
+
+    class Backbone(torch.nn.Linear):
+        image_size = 8
+        image_encoder = None
+
+        @property
+        def device(self):
+            return self.weight.device
+
+    monkeypatch.setattr(util, "_build_sam2_backbone", lambda *args: Backbone(1, 1))
+    encoded = []
+    monkeypatch.setattr(util, "encode_image", lambda predictor, image: encoded.append(predictor.device.type))
+    adaptor = SAM2PredictorAdaptor("hvit_t")
+    image = np.arange(64, dtype="uint8").reshape(8, 8)
+    adaptor._set_image(image)
+    adaptor._set_image(image)
+    assert encoded == ["cpu"]
+
+    # The predictor reports the device of the shared model even after a move.
+    adaptor._segmenter = object()
+    adaptor.to("meta")
+    adaptor._set_image(image)
+    assert encoded == ["cpu", "meta"]
+    assert adaptor._segmenter is None
+
+
 @pytest.fixture(scope="module")
 def registry_files():
     from micro_sam.v2.util import _download_finetuned_sam2_model
