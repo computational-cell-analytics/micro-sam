@@ -726,7 +726,8 @@ def on_export(state):
         raise gr.Error("There is no result yet." + (" Save an object first." if subtool == INTERACTIVE else ""))
     result = result[0] if len(result) == 1 else result
     paths = [os.path.join(state["folder"], "tracks.tif" if tool == TRACKING else f"{name}.tif")]
-    imageio.imwrite(paths[0], result, compression="zlib")
+    # Otherwise three or four slices are stored as one RGB image.
+    imageio.imwrite(paths[0], result, compression="zlib", photometric="minisblack", planarconfig=None)
     if tool == TRACKING:
         paths.append(os.path.join(state["folder"], "lineages.json"))
         with open(paths[1], "w") as f:
