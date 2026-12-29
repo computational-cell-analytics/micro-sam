@@ -1,9 +1,14 @@
 [![DOC](https://shields.mitmproxy.org/badge/docs-pdoc.dev-brightgreen.svg)](https://computational-cell-analytics.github.io/micro-sam/)
+[![Preprint](https://img.shields.io/badge/bioRxiv-Preprint-b31b1b)](https://doi.org/10.64898/2026.11.12.766082)
 [![PyPI](https://img.shields.io/pypi/v/micro_sam.svg)](https://pypi.org/project/micro_sam/)
-[![Conda](https://anaconda.org/conda-forge/micro_sam/badges/version.svg)](https://anaconda.org/conda-forge/micro_sam)
+[![Conda](https://img.shields.io/conda/vn/conda-forge/micro_sam)](https://anaconda.org/conda-forge/micro_sam)
 [![codecov](https://codecov.io/gh/computational-cell-analytics/micro-sam/graph/badge.svg?token=7ETPP5CABP)](https://codecov.io/gh/computational-cell-analytics/micro-sam)
 [![Image.sc forum][imagesc-img]][imagesc-url]
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.7919746-blue.svg)](https://doi.org/10.5281/zenodo.7919746)
+[![Hugging Face Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Demo-yellow)](https://huggingface.co/spaces/computational-cell-analytics/micro-sam)
+[![Colab Demo](https://img.shields.io/badge/Colab-Demo-F9AB00?logo=googlecolab)](https://colab.research.google.com/github/computational-cell-analytics/micro-sam/blob/main/notebooks/web_app.ipynb)
+[![Kaggle Demo](https://img.shields.io/badge/Kaggle-Demo-20BEFF?logo=kaggle)](https://www.kaggle.com/kernels/welcome?src=https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/web_app.ipynb)
+[![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/computational-cell-analytics/micro-sam)
 
 # Segment Anything for Microscopy 2
 
