@@ -1642,6 +1642,16 @@ def commit(
         _select_layer(viewer, "committed_objects")
 
 
+def _drop_lineage_ids_above(lineages, max_id):
+    """Remove the track ids above 'max_id' from the lineages, as tracks and as daughters."""
+    lineages = [
+        {parent: [child for child in children if child <= max_id]
+         for parent, children in lineage.items() if parent <= max_id}
+        for lineage in lineages
+    ]
+    return [lineage for lineage in lineages if lineage]
+
+
 @magic_factory(
     call_button="Commit [C]",
     widget_init=_call_button_tooltip("commit", "commit_button"),
@@ -1692,6 +1702,10 @@ def commit_track(
     # A commit without new pixels, for example with an empty layer, does not add a lineage.
     state = AnnotatorState()
     has_new_objects = bool(mask.any())
+    if has_new_objects:
+        # Ids above the offset have no pixels: a daughter that was not segmented, or an erased track.
+        # The new objects reuse these ids, so the old lineages must not refer to them.
+        state.committed_lineages = _drop_lineage_ids_above(state.committed_lineages, id_offset)
     if has_new_objects and layer == "auto_segmentation":
         if state.auto_lineages is None:
             # A segmentation without tracking: every object is a track of its own, without divisions.
