@@ -387,6 +387,45 @@ def test_commit_layer_follows_last_tracking(make_napari_viewer_proxy):
     viewer.close()
 
 
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("erase_daughter", [False, True])
+def test_commit_does_not_reuse_the_id_of_a_missing_daughter(make_napari_viewer_proxy, tmp_path, erase_daughter):
+    from micro_sam.sam_annotator._state import AnnotatorState
+    from micro_sam.sam_annotator._widgets import _update_lineage, export_track
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
+    annotator = AnnotatorTracking(viewer, reset_state=False)
+    commit = annotator._widgets["commit"]
+    state = AnnotatorState()
+
+    # Track 1 divides, but only its first daughter is segmented, or the second one is erased after the commit.
+    _update_lineage(viewer, mother=1)
+    tracks = np.zeros((6, 32, 32), dtype="uint32")
+    tracks[:3, 4:8, 4:8] = 1
+    tracks[3:, 4:8, 4:8] = 2
+    if erase_daughter:
+        tracks[3:, 4:8, 10:14] = 3
+    viewer.layers["committed_objects"].data = np.zeros_like(tracks)
+    viewer.layers["current_object"].data = tracks
+    commit(viewer)
+    if erase_daughter:
+        committed = viewer.layers["committed_objects"].data
+        committed[committed == 3] = 0
+
+    # The next track gets the id 3. It is not a daughter of track 1.
+    viewer.layers["current_object"].data[4:, 20:24, 20:24] = 1
+    commit(viewer)
+    assert state.committed_lineages == [{1: [2], 2: []}, {3: []}]
+    assert viewer.layers["tracks"].graph == {2: [1]}
+
+    export_track()(viewer, export_format="CTC", export_folder=tmp_path)
+    exported_tracks = (tmp_path / "TRA" / "man_track.txt").read_text().splitlines()
+    assert exported_tracks == ["1 0 2 0", "2 3 5 1", "3 4 5 0"]
+    viewer.close()
+
+
 def test_auto_tracking_default_mode(qtbot):
     widget = AutoTrackWidget(viewer=None, with_decoder=True, volumetric=True)
     qtbot.addWidget(widget)
