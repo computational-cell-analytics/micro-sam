@@ -310,6 +310,8 @@ def remove_prompts(layer, indices: List[int]) -> None:
         mode = layer.mode
         layer.mode = "pan_zoom"
         layer.mode = mode
+        # napari already removes a drawing with too few vertices.
+        indices = [index for index in indices if index < len(layer.data)]
     layer.remove(indices)
     layer.refresh()
 
