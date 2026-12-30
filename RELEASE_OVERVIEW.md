@@ -1,5 +1,9 @@
 # Release Overview
 
+**New in version 2.1.1**
+
+Add a web app, ONNX export for automatic instance segmentation, and a CLI command for semantic segmentation. Fix bugs in the annotation tools, tracking and training. The results for tiled 2D images can differ from version 2.1.0, because the normalization changed.
+
 **New in version 2.1.0**
 
 Add a new segmentation decoder for the `micro-sam2` models, interactive 3D tracking, foreground masks, whole slide images and local or remote OME-Zarr inputs. Host the models and sample data on Hugging Face. The default model is now `hvit_l_cells`. `micro_sam` needs Python 3.12 or newer. `pip install micro_sam` is now the headless version, and `pip install "micro_sam[all]"` includes the annotation tools. Models that you trained with version 2.0 no longer work for automatic segmentation, because the decoder changed. Train them again to use it.
