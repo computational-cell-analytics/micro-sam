@@ -1,5 +1,5 @@
 # ZeroGPU supports torch up to 2.13.0.
 torch==2.13.0
 torchvision==0.28.0
-# The dev branch of micro-sam at commit d33d8ea1. Change the hash to update the demo.
-micro_sam @ https://github.com/computational-cell-analytics/micro-sam/archive/d33d8ea15b10303b07ca25636dca3a6747bd42a3.zip
+# The release of micro-sam. Change the version to update the demo.
+micro_sam @ https://github.com/computational-cell-analytics/micro-sam/archive/refs/tags/v2.1.1.zip
