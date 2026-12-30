@@ -310,17 +310,11 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         if data.shape == tuple(image_layer.data.shape) and bool(image_layer.rgb) == rgb:
             return image_layer, detected_ndim
 
-        name = image_layer.name
-        scale = image_layer.scale
-        # Carry over the scale only when it still matches the normalized dimensionality.
-        keep_scale = len(scale) == (data.ndim - 1 if rgb else data.ndim)
-
         self._suppress_selection_rebuild = True
         try:
-            del self._viewer.layers[name]
-            new_layer = self._viewer.add_image(data, name=name, rgb=rgb)
-            if keep_scale:
-                new_layer.scale = scale
+            new_layer = vutil._replace_image_layer(self._viewer, image_layer, data, rgb)
+            # The removal of the old layer selects another image, if there is one.
+            self._embedding_widget.image_selection.value = new_layer
             # Remember the original so a later ndim-override change re-derives from it.
             new_layer.metadata["micro_sam_original_data"] = source
         finally:
@@ -373,6 +367,15 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         size_policy.setVerticalPolicy(policy.Expanding)
         self.setSizePolicy(size_policy)
         super().showEvent(event)
+
+    def _reset_state(self):
+        """Reset the state. If a background job runs, wait until it finishes.
+
+        The job of another annotator still uses the state. The reset also deletes the temporary embeddings
+        on disk, which the job reads.
+        """
+        if not widgets._run_after_job(self._reset_state):
+            AnnotatorState().reset_state()
 
     def _set_commit_layer(self, layer_name):
         commit_widget = getattr(self, "_widgets", {}).get("commit")
@@ -431,6 +434,9 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         vutil.clear_annotations(self._viewer, clear_segmentations=False)
         self._set_commit_layer("current_object")
         self._annotated_signature = state.data_signature
+        interactive = self._widgets.get("interactive")
+        if isinstance(interactive, widgets.InteractiveSegmentationWidget):
+            interactive._sync_volume_controls()
 
     def _on_embeddings_computed(self):
         """Reset the layers for a new image. Keep the annotations when the embeddings are for the same image."""
@@ -455,6 +461,9 @@ class _AnnotatorBase(QtWidgets.QScrollArea):
         scale = AnnotatorState().image_scale
         for name in required:
             self._viewer.layers[name].scale = scale
+        interactive = self._widgets.get("interactive")
+        if isinstance(interactive, widgets.InteractiveSegmentationWidget):
+            interactive._sync_volume_controls()
 
 
 class _ClassifierBase(QtWidgets.QScrollArea):
@@ -560,16 +569,21 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         """Set the classifier and the training settings that it was trained or loaded with (None if unknown)."""
         setattr(AnnotatorState(), self.rf_attr, rf)
         self._rf_settings = None if rf is None else training_settings
+        self._rf_awaits_model = None
         if rf is None:
             self._set_predict_only(False)
 
-    def _set_predict_only(self, predict_only):
+    def _set_predict_only(self, predict_only, until_change=False):
+        # With 'until_change' the button trains again once the annotations or the training settings change.
         self._predict_only = bool(predict_only) and self._get_rf() is not None
+        self._predict_until_change = until_change
         self._update_train_button()
 
     def _should_predict_only(self):
         if not self._predict_only:
             return False
+        if self._predict_until_change:
+            return not self.is_prediction_stale()
         if self._rf_settings is None or self._rf_settings == self._training_settings():
             return True
         # A classifier for other features cannot predict on the current features.
@@ -734,7 +748,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def is_prediction_stale(self):
         """Whether the annotations or the training settings changed since the last training run."""
-        if self._trained_annotations is None:
+        if self._trained_annotations is None or "annotations" not in self._viewer.layers:
             return True
         annotations, settings = self._trained_annotations
         return settings != self._training_settings() or not np.array_equal(
@@ -819,6 +833,7 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         # The features depend on the image, so they have to be recomputed for a new image.
         self._invalidate_features()
         self._trained_annotations = None
+        self._rf_awaits_model = None
 
         # Before we reset the layers, we ensure all expected layers exist at the correct ndim.
         self._require_layers()
@@ -842,11 +857,16 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         if not _is_annotated_image(self._annotated_signature, layers):
             self._update_image()
             return
-        # The features and the classifier come from the old embeddings. The prediction is kept but stale.
+        # The features come from the old embeddings. Keep a loaded classifier only if it waited for these embeddings.
         self._invalidate_features()
-        self._set_rf(None)
-        self._trained_annotations = None
         state = AnnotatorState()
+        awaited_model, self._rf_awaits_model = self._rf_awaits_model, None
+        if awaited_model is not None and getattr(state.predictor, "model_type", None) == awaited_model:
+            self._rf_settings["model_weights"] = self._feature_settings()["model_weights"]
+            self._set_predict_only(True)
+        else:
+            self._set_rf(None)
+            self._trained_annotations = None
         if state.image_scale is not None:
             scale = tuple(state.image_scale)[:self._ndim]
             self._viewer.layers["annotations"].scale = scale
@@ -1308,7 +1328,10 @@ class _ClassifierBase(QtWidgets.QScrollArea):
         self._class_group = None
         self._connected_annotations = None
         self._predict_only = False
+        self._predict_until_change = False
         self._rf_settings = None
+        # The model of a loaded classifier, if the embeddings must be recomputed with it.
+        self._rf_awaits_model = None
         self._warned_skipped = []
         self._reset_prediction_state()
 
@@ -1473,6 +1496,9 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 self._trained_annotations = trained_annotations
                 if AnnotatorState().batch_item is not None and not self._viewer.layers["annotations"].data.any():
                     self._set_predict_only(True)
+                elif self.supports_apply_to_volume and self._ndim == 3:
+                    # The other slices only need a prediction, not a new classifier.
+                    self._set_predict_only(True, until_change=True)
             self._show_prediction(rf, prediction, z)
 
         if not background:
@@ -1526,6 +1552,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             layer.refresh()
         if whole or not self._viewer.layers["annotations"].data.any():
             self._set_predict_only(True)
+        else:
+            self._update_train_button()
         # The user removed the prediction, so a batch does not predict it again when it saves the image.
         if whole or not self._viewer.layers["prediction"].data.any():
             self._reset_prediction_state()
@@ -1544,11 +1572,16 @@ class _ClassifierBase(QtWidgets.QScrollArea):
             rf, spec = obj, {}
         # A loaded classifier can contain classes that have no annotations in this session.
         self._ensure_classes(rf.classes_)
-        if spec:
-            self._restore_from_spec(spec)
+        awaited_model = self._restore_from_spec(spec) if spec else None
         # The restored widgets hold the settings of the classifier. They are unknown for a bare classifier.
         self._set_rf(rf, self._training_settings() if spec else None)
         self._set_predict_only(True)
+        self._rf_awaits_model = awaited_model
+        if awaited_model is not None:
+            # The training settings hold the model of the current embeddings, not the one of the classifier.
+            self._rf_settings["model_type"] = awaited_model
+            self._update_train_button()
+            return None
         return self._run_predict()
 
     def _resolve_export_path(self, export_dir, rf):
@@ -1608,8 +1641,8 @@ class _ClassifierBase(QtWidgets.QScrollArea):
 
     def _restore_from_spec(self, spec):
         # Push a loaded classifier's stored specs back into the widgets, so the session matches the
-        # config the classifier was trained with. Warn (but don't recompute) if the current embeddings
-        # were computed with a different model.
+        # config the classifier was trained with. If the current embeddings come from a different model,
+        # warn (but don't recompute) and return the model of the classifier.
         state = AnnotatorState()
         ew = state.widgets.get("embeddings")
 
@@ -1656,3 +1689,5 @@ class _ClassifierBase(QtWidgets.QScrollArea):
                 f"The loaded classifier was trained with '{stored_model}', but the current embeddings use "
                 f"'{current_model}'. Recompute the embeddings with the restored settings before predicting."
             )
+            return stored_model
+        return None

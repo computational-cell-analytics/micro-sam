@@ -51,6 +51,8 @@ import sys
 import time
 import traceback
 
+import numpy as np
+
 # Without expandable segments, the blocks of 14 slices do not fit into 10 GB of GPU memory (fragmentation).
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
@@ -68,6 +70,9 @@ DEFAULT_MODEL_TYPE = "hvit_t"
 # tiles are the ones of the evaluation (384 + 2 * 64 = 512 pixels, the size of the training patches).
 Z_TILE, Z_HALO = 10, 2
 VOLUME_TILING = {"tile_shape_3d": (Z_TILE, 384, 384), "halo_3d": (Z_HALO, 64, 64)}
+
+# The size that APG pads y and x of the volumes of a dataset to. APG magnifies the small crops of bbbc050 too much.
+APG_PAD_YX = {"bbbc050": 512}
 
 # The datasets outside the figure panels that are scored as well: (dataset, panel). They are in-domain. xpress is
 # not in the neurite panel because its test data is a single slab of 20 slices.
@@ -289,6 +294,9 @@ class VolumePromptGenerator:
 
     def __init__(self, generator):
         self.generator = generator
+        # `run` sets it per dataset, see APG_PAD_YX.
+        self.pad_yx = None
+        self._crop = None
 
     def clear_state(self):
         self.generator.clear_state()
@@ -296,10 +304,42 @@ class VolumePromptGenerator:
     def initialize(self, volume, ndim=3, **kwargs):
         if ndim != 3:
             raise ValueError("The APG evaluation of the decoders is for volumes only.")
+        self._crop = None
+        if self.pad_yx and min(volume.shape[1:3]) < self.pad_yx:
+            volume, self._crop, kwargs = self._pad(volume, self.pad_yx, kwargs)
         self.generator.initialize(volume, ndim=3, z_block=Z_TILE, z_halo=Z_HALO, **kwargs)
 
+    def _pad(self, volume, size, kwargs):
+        """Pad y and x of a volume to 'size' with the value that the normalization maps to zero.
+
+        Args:
+            volume: The volume, shape (Z, Y, X) or (Z, Y, X, C).
+            size: The size in pixels that y and x are padded to.
+            kwargs: The arguments of `initialize`.
+
+        Returns:
+            The padded volume.
+            The slices of the volume in the padded volume.
+            The arguments with the normalization bounds of the volume without the padding.
+        """
+        from micro_sam.v2.batched_inference import _volume_normalization_bounds
+        from micro_sam.v2.util import model_norm_percentiles
+
+        if kwargs.get("norm_bounds") is None:
+            percentiles = model_norm_percentiles(self.generator._video_predictor)
+            kwargs = {**kwargs, "norm_bounds": _volume_normalization_bounds(volume, percentiles=percentiles)}
+        low = np.asarray(kwargs["norm_bounds"][0], dtype="float64")
+        before = [max(0, size - s) // 2 for s in volume.shape[1:3]]
+        shape = (volume.shape[0], *(max(size, s) for s in volume.shape[1:3]), *volume.shape[3:])
+        padded = np.empty(shape, dtype=volume.dtype)
+        padded[...] = low.reshape(-1) if volume.ndim == 4 and low.size == volume.shape[3] else low.ravel()[0]
+        crop = (slice(None), *(slice(b, b + s) for b, s in zip(before, volume.shape[1:3])))
+        padded[crop] = volume
+        return padded, crop, kwargs
+
     def generate(self, **params):
-        return self.generator.generate(**params)
+        segmentation = self.generator.generate(**params)
+        return segmentation if self._crop is None else segmentation[self._crop]
 
 
 def load_apg_model(checkpoint, checkpoint_path, device):
@@ -381,6 +421,8 @@ def run(args):
             # Without tuned parameters the postprocessing uses the defaults of DEFAULT_MODEL_TYPE. APG uses the
             # library defaults of the registry model of the encoder.
             is_tuned = tuned is not None and args.mode == "ais"
+            if args.mode == "apg":
+                model.pad_yx = APG_PAD_YX.get(dataset)
             params = dataset_parameters(tuned, dataset) if is_tuned else None
             inference_scale = None if tuned is None else dataset_inference_scale(tuned, dataset, args.mode)
             if params is not None or inference_scale is not None:

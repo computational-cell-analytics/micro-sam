@@ -10,6 +10,7 @@ through time follows an object that moves in z.
 """
 
 import os
+import shutil
 import hashlib
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -110,7 +111,8 @@ class OnDemandEmbeddings(dict):
         self.batch_size = max(1, int(batch_size))
         # Called with the planes before the encoder computes them, e.g. to show the progress.
         self.on_compute = None
-        self.path = make_temp_embedding_path() if save_path is None else str(save_path)
+        self._is_temporary = save_path is None
+        self.path = make_temp_embedding_path() if self._is_temporary else str(save_path)
         self.root = _open_embeddings(self.path, mode="a")
         if "features" in self.root and "computed" not in self.root:
             raise RuntimeError(
@@ -214,6 +216,30 @@ class OnDemandEmbeddings(dict):
                 dataset[plane] = value
             self._computed[plane] = True
         self.root["computed"][:] = self._computed.astype("uint8")
+
+    def close(self):
+        """Close the embedding store. Remove it if it is a temporary directory."""
+        if getattr(self, "root", None) is not None:
+            store = getattr(self.root, "store", None)
+            if store is not None and hasattr(store, "close"):
+                store.close()
+            self.root = None
+        if getattr(self, "_is_temporary", False) and getattr(self, "path", None):
+            if shutil is not None:
+                shutil.rmtree(self.path, ignore_errors=True)
+            self._is_temporary = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class _PlaneSubset:

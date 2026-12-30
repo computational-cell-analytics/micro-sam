@@ -6,8 +6,9 @@
    and then sweeps its selection axes for the best prompt combinations.
 2. Rounds that sweep one step past every grid edge that the best combination sits on.
 3. For APG, the best combinations with each refinement mode. For AIS, the best combinations with the parameters of
-   the predicted boundary (BOUNDARY_GRID), and for sparse AIS the winner with every 'min_size' (MIN_SIZE_VALUES),
-   which gives the best 'min_size' per dataset ('selection/<data>_ais/<model>.json').
+   the predicted boundary (BOUNDARY_GRID), and then the winner with every 'min_size' (MIN_SIZE_VALUES).
+   For sparse AIS this gives the best 'min_size' per dataset ('selection/<data>_ais/<model>.json').
+   For dense AIS it also sweeps every 'beta', and gives one 'min_size' for all datasets.
 The best combination has the best mean relative score over the datasets: the score of a dataset over its best score.
 The volumes of `common.SLIVER_DATASETS` are scored without the slivers of cut objects, like in the test
 (`common.exclude_slivers`).
@@ -57,7 +58,7 @@ from bioimage_cpp.segmentation import label as connected_components, watershed
 from bioimage_py.evaluation import symmetric_best_dice_score
 
 from micro_sam.v2.postprocessing import (
-    multicut_boundary_map, watershed_heightmap, _compute_flow_density, _seed_unseeded_regions,
+    multicut_boundary_map, watershed_heightmap, _compute_flow_density, _filter_small_objects, _seed_unseeded_regions,
 )
 from micro_sam.v2.util import FINETUNED_MODELS, has_registered_decoder, models as model_registry
 
@@ -90,6 +91,7 @@ LM_GRID = {
 EM_GRID = {
     "beta": [0.5, 0.6, 0.7, 0.8],
     "density_threshold": [3.0, 5.0, 10.0],
+    "min_size": [0, 100, 500, 1000],
     "sigma": [0.5, 1.0, 2.0],
     "n_iter": [25, 50],
 }
@@ -165,7 +167,7 @@ BROAD_GRIDS_2D = {
 # the tuning crops of the in-domain validation data (tuning_crops.json), of about 64 x 512 x 512 like the test crops.
 # Sparse goes past every edge the earlier per-dataset sweeps (LM_GRID) chose, and its flow travel covers 25 to 800
 # like the 2d grid. 'min_size' counts voxels. Dense goes past the edges of EM_GRID:
-# its earlier optimum sat at the lowest 'beta', 'density_threshold' and 'sigma'.
+# its earlier optimum sat at the lowest 'beta', 'density_threshold' and 'sigma'. MIN_SIZE_VALUES sweeps its 'min_size'.
 # A volume runs every APG combo in full, so APG sweeps in two stages: 'apg_3d' covers the prompt axes with the
 # selection pinned to the middle of its range, and the selection axes are then swept on the best prompt combos
 # (see `apg_3d_base_stages`). Its 'foreground_threshold' and 'sigma' keep the values around the earlier
@@ -186,6 +188,7 @@ BROAD_GRIDS_3D = {
     "dense": {
         "beta": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
         "density_threshold": [1.0, 2.0, 3.0, 5.0, 10.0],
+        "min_size": [100],
         "sigma": [0.25, 0.5, 1.0, 2.0],
         "n_iter": [12, 25, 50, 100],
         "dt": [0.5, 1.0],
@@ -216,7 +219,7 @@ FLOW_DENSITY_KEYS = ("foreground_threshold", "sigma", "n_iter", "dt")
 
 # Dense-multicut parameters that determine the (expensive) slice-wise oversegmentation and RAG.
 # Combos that share these reuse a cached oversegmentation. Only 'beta' (the cheap edge-cost +
-# multicut-solve step) then varies on top. See score_image_dense_cached.
+# multicut-solve step) and 'min_size' (the size filter) then vary on top. See score_image_dense_cached.
 OVERSEG_KEYS = ("density_threshold", "sigma", "n_iter", "dt", "boundary_weight")
 
 # The boundary stage of the AIS search: the predicted object boundary (channel 4) is not part of the broad grids,
@@ -230,9 +233,10 @@ BOUNDARY_GRID = {
 }
 # The best combinations (sparse) or oversegmentation settings (dense) that the boundary stage starts from.
 BOUNDARY_TOP = {"sparse": 20, "dense": 10}
-# The 'min_size' values that are swept for the winner of a sparse AIS search, to choose the value per dataset.
+# The 'min_size' values that are swept for the winner of an AIS search.
 MIN_SIZE_VALUES = {
     "2d": [0, 5, 10, 25, 50, 100, 200, 500, 1000], "3d": [0, 25, 50, 100, 200, 500, 1000, 2000, 4000],
+    "dense": [0, 25, 50, 100, 200, 500, 1000, 2000, 4000],
 }
 
 # Metric the grid is ranked by, and whether lower is better. 'msa' (mean segmentation accuracy) and 'sa50' (the
@@ -576,9 +580,8 @@ def dense_oversegmentation(boundary_map, distances, density_threshold, sigma, n_
     return overseg, rag, feats, z_edges, n_slices
 
 
-def dense_solve(rag, feats, z_edges, overseg, n_slices, beta):
-    """Run the beta-dependent edge costs + multicut solve on a cached oversegmentation."""
-    from elf.segmentation.features import project_node_labels_to_pixels
+def dense_solve(rag, feats, z_edges, n_slices, beta):
+    """Run the beta-dependent edge costs + multicut solve on a cached oversegmentation, and return the node labels."""
     from elf.segmentation.multicut import compute_edge_costs, multicut_decomposition
     if n_slices == 1:
         costs = compute_edge_costs(feats[:, 0], edge_sizes=feats[:, 1], weighting_scheme="all", beta=beta)
@@ -586,9 +589,17 @@ def dense_solve(rag, feats, z_edges, overseg, n_slices, beta):
         costs = compute_edge_costs(
             feats[:, 0], edge_sizes=feats[:, 1], weighting_scheme="xyz", z_edge_mask=z_edges, beta=beta,
         )
-    node_labels = multicut_decomposition(rag, costs)
-    seg = project_node_labels_to_pixels(rag, overseg, node_labels)
-    return seg.astype("uint32")
+    node_labels = np.asarray(multicut_decomposition(rag, costs))
+    # The ids start at one, because the size filter reads zero as removed.
+    return (np.unique(node_labels, return_inverse=True)[1] + 1).astype("uint32")
+
+
+def dense_segmentation(rag, feats, overseg, node_sizes, node_labels, min_size):
+    """Apply the size filter of multicut_segmentation to the node labels, and project them to the pixels."""
+    from elf.segmentation.features import project_node_labels_to_pixels
+    if min_size > 0:
+        node_labels = _filter_small_objects(rag, feats[:, 0], node_labels, node_sizes, min_size)
+    return project_node_labels_to_pixels(rag, overseg, node_labels).astype("uint32")
 
 
 def score_image_dense_cached(
@@ -597,8 +608,9 @@ def score_image_dense_cached(
 ):
     """Score all dense combos on one image, sharing the oversegmentation and RAG between the combos of a group.
 
-    The combos that differ only in 'beta' share an oversegmentation (OVERSEG_KEYS). A group is scored and its
-    oversegmentation dropped before the next one is built, since those of a whole grid do not fit into memory.
+    The combos that differ only in 'beta' and 'min_size' share an oversegmentation (OVERSEG_KEYS), and those that
+    differ only in 'min_size' also share the multicut. A group is scored and its oversegmentation dropped before the
+    next one is built, since those of a whole grid do not fit into memory.
     """
     groups = {}
     for index, params in enumerate(params_list):
@@ -621,9 +633,14 @@ def score_image_dense_cached(
         except Exception as e:
             warnings.warn(f"Dense oversegmentation failed for {params_list[indices[0]]}: {e}")
             continue
+        node_sizes = np.bincount(overseg.ravel().astype("int64"), minlength=rag.number_of_nodes)
+        solutions = {}  # The node labels per beta.
         for index in indices:
+            beta, min_size = params_list[index]["beta"], params_list[index]["min_size"]
             try:
-                seg = dense_solve(rag, feats, z_edges, overseg, n_slices, params_list[index]["beta"])
+                if beta not in solutions:
+                    solutions[beta] = dense_solve(rag, feats, z_edges, n_slices, beta)
+                seg = dense_segmentation(rag, feats, overseg, node_sizes, solutions[beta], min_size)
                 scores[index] = compute_metrics(seg, labels, "dense", border_min_size, valid_roi, labelled_only)
             except Exception as e:
                 warnings.warn(f"Dense multicut solve failed for {params_list[index]}: {e}")
@@ -1454,6 +1471,23 @@ def boundary_combos(ranked, data, top=None):
     ]
 
 
+def min_size_combos(winner, data, combos):
+    """The combos of the 'min_size' stage of an AIS search, see MIN_SIZE_VALUES.
+
+    Args:
+        winner: The parameters of the winner of the earlier stages.
+        data: The data type, '2d', '3d' or 'dense'.
+        combos: The combos swept so far. Dense takes every 'beta' of them, because small objects also count as
+            split errors, so the best 'beta' depends on 'min_size'.
+
+    Returns:
+        The combos to sweep.
+    """
+    betas = [{"beta": beta} for beta in sorted({params["beta"] for params in combos})] if data == "dense" else [{}]
+    new = [{**winner, **beta, "min_size": value} for beta in betas for value in MIN_SIZE_VALUES[data]]
+    return [params for params in new if params != winner]
+
+
 def per_dataset_min_size(scores, winner):
     """The best 'min_size' of every dataset, with the other parameters of the winner.
 
@@ -1565,17 +1599,14 @@ def search(context, runner, model, mode, data):
         new = boundary_combos(table.index, data, boundary_top)
         roots.append(run_params_stage(context, runner, model, mode, data, "boundary", new, options))
 
-    # The sparse winner with every 'min_size', from which each dataset takes its best one.
-    per_dataset = mode == "ais" and data in MIN_SIZE_VALUES
-    if per_dataset:
+    if mode == "ais":
         _, summary = select_combos(load_scores(context, roots, mode, model, datasets), lower_is_better)
-        winner = summary["params"]
-        new = [{**winner, "min_size": value} for value in MIN_SIZE_VALUES[data] if value != winner["min_size"]]
+        new = min_size_combos(summary["params"], data, combos)
         roots.append(run_params_stage(context, runner, model, mode, data, "min_size", new, options))
 
     scores = load_scores(context, roots, mode, model, datasets)
     table, summary = select_combos(scores, lower_is_better)
-    if per_dataset:
+    if mode == "ais" and data != "dense":
         summary["min_size_per_dataset"], summary["min_size_scores"] = per_dataset_min_size(scores, summary["params"])
     output_dir = os.path.join(context["experiment_folder"], "selection", f"{data}_{mode}")
     os.makedirs(output_dir, exist_ok=True)

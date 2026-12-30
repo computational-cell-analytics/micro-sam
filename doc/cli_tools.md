@@ -13,6 +13,7 @@ The subcommands are:
     - `micro_sam annotator pixel-classification`: Train and apply a pixel classifier interactively.
 - `micro_sam inference`: Automatic prediction for one or many images.
     - `micro_sam inference segmentation`: Automatic instance segmentation. Select the method with `--engine`: `ais` (the default), `apg` or `amg`, see [APG](#apg).
+    - `micro_sam inference semantic-segmentation`: Semantic segmentation with a model that you finetuned for it, see [training your own model](#training-your-own-model). It needs the checkpoint of your model (`-c`), because the pretrained models do not support semantic segmentation.
     - `micro_sam inference tracking`: Automatic tracking for a timeseries.
     - `micro_sam inference object-classification` and `micro_sam inference pixel-classification`: Apply a trained classifier.
 - `micro_sam precompute-embeddings`: Compute the image embeddings in advance and save them, so that the annotation tools can reuse them. With `--precompute_autoseg_state`, it also saves the predictions for the automatic segmentation in the annotation tools. Add `--slice_wise` for a timeseries. For a volume, the segmentation decoder processes `--z_block` slices together, with `--z_halo` context slices on each side. By default it uses 10 and 2, or fewer slices on a GPU with little free memory.
@@ -79,19 +80,20 @@ micro_sam inference segmentation -i https://cba.buckets.embl.de/i2k-2020/platy-r
     --select s=3 --select z=1418:1430 --select y=1458:1970 --select x=1348:1860
 ```
 
-The commands `micro_sam inference segmentation`, `pixel-classification` and `object-classification` write these outputs with `-o` / `--output`:
+The commands `micro_sam inference segmentation`, `semantic-segmentation`, `pixel-classification` and `object-classification` write these outputs with `-o` / `--output`:
 - A tif file for a single input. A path without an extension also writes a tif file.
 - An OME-Zarr file (`*.ome.zarr`) for a single input. The command writes the result as an OME-Zarr label image:
     - If the file is an OME-Zarr image, for example the input itself, the command writes the label image `labels/<name>`. The label image has the same scale levels, chunks and shards as the image.
     - If the file does not exist, the command creates it and writes the label image at its root.
-    - Use `--label_name` to give the name. By default, the name is the name of the image for an OME-Zarr input, and the file name for other inputs, with a postfix for the command: `<name>_segmentation`, `<name>_pixel_classification` or `<name>_object_classification`.
+    - Use `--label_name` to give the name. By default, the name is the name of the image for an OME-Zarr input, and the file name for other inputs, with a postfix for the command: `<name>_segmentation`, `<name>_semantic_segmentation`, `<name>_pixel_classification` or `<name>_object_classification`.
 - A folder with a tif file for each input, if there are multiple inputs.
 
-If a result exists already (the tif file, or the label image in the OME-Zarr file), the command skips this input and shows an info. Use `--overwrite` to replace the result. The command always replaces the incomplete label image of a write that failed.
+If a result exists already (the tif file, or the label image in the OME-Zarr file), the command skips this input and shows an info. Use `--overwrite` to replace the result. The command can retry an interrupted write if micro-sam marked the label image as incomplete. It refuses to replace an unrecognized Zarr group, even with `--overwrite`.
 
 With `--select`, the commands write the result of the selected part:
 - If the output is the input OME-Zarr image, the command writes the result to the selected part of the label image `labels/<name>`, at all scale levels. The rest of the label image stays as it is. You can thus run the command once per time point or region and collect the results in one label image. The label image has the time axis of the image.
-- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that overlaps a stored part only partly is computed, and replaces the overlap. The label image then does not record the replaced part as stored anymore.
+- For a multichannel image, reusing or overlapping a stored region requires the same input channels in the same order. If the channels differ or an older result lacks channel information, use another `--label_name` to keep both results or `--overwrite` to replace the region.
+- The label image records its stored parts. A result exists already only if a stored part contains the selection at the same scale level. A selection that partially overlaps a stored part replaces the overlap. The label image keeps a record of each untouched portion and its input channels.
 - `micro_sam inference segmentation` keeps the label ids unique in the label image: the ids of a new part start after the highest stored id.
 - A result for the full image replaces the label image and its stored parts.
 - A new OME-Zarr file or a tif file stores only the result of the selected part. The label image in a new OME-Zarr file has the pixel size of the input and the translation of the selected part. Such a file holds the result of one selection: use another output path for another selection.
@@ -133,6 +135,9 @@ micro_sam inference segmentation -i images/ -o segmentations/ --pattern '*.ome.z
 
 # Automatic segmentation of an OME-Zarr image. The result is written to 'labels/<name>' of the same file.
 micro_sam inference segmentation -i image.ome.zarr -o image.ome.zarr --label_name cells
+
+# Semantic segmentation with your own finetuned model.
+micro_sam inference semantic-segmentation -i images/ -o classes/ --pattern '*.tif' -c checkpoints/sam2_semantic/best.pt
 
 # Automatic tracking of a timeseries, saved in the Cell Tracking Challenge format.
 micro_sam inference tracking -i timeseries.tif -o tracking_result/

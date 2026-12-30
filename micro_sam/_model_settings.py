@@ -158,6 +158,7 @@ ND_SEGMENT_SETTINGS = {
 # the winner over the six neurite tuning volumes (cremi, fafb, hemibrain, zebrafinch_j0126, liconn, xpress).
 # 'dense_tem' is the 'tem' preset of 'dense' for neurites in serial-section TEM volumes: the winner over the two
 # serial-section TEM tuning volumes (cremi, fafb). It merges more than 'dense' and has no boundary weight.
+# The 'min_size' of 'dense' and 'dense_tem' is not from the search, and was checked on cremi only.
 # The searches normalized the input between other percentiles than the 2nd and 98th of the library for the cells
 # models (1st and 99.5th) and the nuclei model (0th and 98th).
 DEFAULT_POSTPROCESSING = {
@@ -176,9 +177,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 0.5, "boundary_weight": 0.25,
+                "beta": 0.4, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 0.5,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.25, "n_iter": 25, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.25, "n_iter": 25, "dt": 1.0,
+            },
         },
         "hvit_s": {
             "sparse": {
@@ -194,9 +198,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.4, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 12, "dt": 1.0, "boundary_weight": 0.25,
+                "beta": 0.4, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 12, "dt": 1.0,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+            },
         },
         "hvit_l": {
             "sparse": {
@@ -212,9 +219,12 @@ DEFAULT_POSTPROCESSING = {
                 },
             },
             "dense": {
-                "beta": 0.5, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0, "boundary_weight": 0.25,
+                "beta": 0.5, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+                "boundary_weight": 0.25,
             },
-            "dense_tem": {"beta": 0.2, "density_threshold": 2.0, "sigma": 0.5, "n_iter": 50, "dt": 1.0},
+            "dense_tem": {
+                "beta": 0.2, "density_threshold": 2.0, "min_size": 100, "sigma": 0.5, "n_iter": 50, "dt": 1.0,
+            },
         },
     },
     "em_mito": {
@@ -261,8 +271,7 @@ DEFAULT_NORM_PERCENTILES = {
 }
 
 # Defaults per model family and backbone, see `micro_sam.v2.automatic_prompt_generation.default_prompt_generation`.
-# The values are from the 2026-12 search with the Hiera-U decoders, except the 3D values of the 'em_mito' model, which
-# are from the 2026-10 searches.
+# The values are from the 2026-12 search with the Hiera-U decoders.
 DEFAULT_PROMPT_GENERATION_PARAMETERS = {
     "cells": {
         "hvit_t": {
@@ -310,8 +319,8 @@ DEFAULT_PROMPT_GENERATION_PARAMETERS = {
                 "refinement": "boxes",
             },
             "3d": {
-                "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (2.0, 10.0), "sigma": 1.0,
-                "min_candidate_size": 1, "score_threshold": 0.7, "max_overlap": 0.15, "min_size": 25,
+                "foreground_threshold": 0.8, "n_iter": 50, "candidate_threshold": (0.25, 1.0, 5.0), "sigma": 1.0,
+                "min_candidate_size": 4, "score_threshold": 0.6, "max_overlap": 0.15, "min_size": 25,
                 "refinement": None,
             },
         },

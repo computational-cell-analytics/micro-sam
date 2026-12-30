@@ -96,6 +96,8 @@ def main():
     from grid_search import size_filter
 
     params = default_postprocessing(MODEL_TYPE, mode="dense", preset=args.preset)
+    # The size filter of 'grid_search.py' replaces the one of the library.
+    params = {k: v for k, v in params.items() if k != "min_size"}
     setting = "library_defaults_dense" + ("" if args.preset is None else f"_{args.preset}")
     overrides = {k: getattr(args, k) for k in ("boundary_weight", "beta") if getattr(args, k) is not None}
     if overrides or args.min_size:
@@ -111,7 +113,7 @@ def main():
             prediction = f["prediction"][:]
         start = time.time()
         segmentation = multicut_segmentation(
-            prediction, model_type=MODEL_TYPE, preset=args.preset, num_workers=args.num_workers, **overrides
+            prediction, model_type=MODEL_TYPE, preset=args.preset, num_workers=args.num_workers, min_size=0, **overrides
         )
         if args.min_size:
             foreground = prediction[0]

@@ -63,7 +63,10 @@ CHECK_GRIDS = {
         "foreground_threshold": [0.5], "density_threshold": [10.0, 30.0], "min_size": [25, 50], "sigma": [0.5],
         "n_iter": [50], "dt": [1.0], "foreground_weight": [0.5, 0.9],
     },
-    "dense": {"beta": [0.4, 0.5], "density_threshold": [3.0], "sigma": [0.5], "n_iter": [25, 50], "dt": [0.5]},
+    "dense": {
+        "beta": [0.4, 0.5], "density_threshold": [3.0], "min_size": [100], "sigma": [0.5], "n_iter": [25, 50],
+        "dt": [0.5],
+    },
     "apg": {
         "foreground_threshold": [0.5], "candidate_threshold": [1.0, 2.0], "n_iter": [50], "dt": [0.5],
         "sigma": [1.0], "min_candidate_size": [4], "score_threshold": [0.5, 0.7], "max_overlap": [0.3],

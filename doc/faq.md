@@ -31,7 +31,7 @@ Check out our [tutorial video](https://youtu.be/gcv0fa84mCc) to get started with
 
 
 ### 2. I cannot install `micro_sam` using the installer, I am getting some errors.
-The old installers contain an outdated version of `micro_sam`. Install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
+The old installers contain an outdated version of `micro_sam`. New installers are [coming soon](#from-installer-coming-soon). Until then, install `micro_sam` from pip or conda instead, see [the installation guide](#installation).
 
 
 ### 3. What is the minimum system requirement for `micro_sam`?
@@ -167,7 +167,7 @@ The model resizes every input to 1024 x 1024 pixels. Applying it to a much large
 Tiling is turned on by default for images that are larger than 768 pixels, with a tile shape of 512 x 512 and an overlap (halo) of 128 pixels. You can change the tiling with the `tile_shape` and `halo` parameters:
 - In the annotation tools, set `Tiling` to `yes` and adjust `Tile X`, `Tile Y`, `Overlap X` and `Overlap Y` in the `Embedding Settings`.
 - In a python script, pass them as tuples, e.g. `tile_shape=(1024, 1024), halo=(256, 256)`. See also the [wholeslide annotator example](https://github.com/computational-cell-analytics/micro-sam/blob/main/examples/annotator_2d.py).
-- In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024 1024 --overlap 256 256` for `micro_sam annotator` and `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam inference`.
+- In the command line, pass them with `--tile_shape` and `--overlap`, e.g. `--tile_shape 1024,1024 --overlap 256,256` for `micro_sam annotator segmentation` and `micro_sam inference segmentation`. You can also separate the values by spaces: `--tile_shape 1024 1024`. Pass `--tile_shape none` to turn tiling off.
 > NOTE: It's recommended to choose the `halo` so that it is larger than half of the maximal radius of the objects you want to segment.
 
 The model sees each tile with its overlap in the same size, here 512 + 2 x 128 = 768 pixels, so each tile is magnified by the same factor. A tile at the image border is filled up to this size by reflecting the image.
@@ -268,16 +268,26 @@ This can have multiple reasons that you can address by choosing the best setting
 If none of these steps help then the available `micro_sam` models are likely not well suited for your data. Note that you can still use `micro_sam` for your segmentation problem, but you will have to fine-tune your own model (see the next section).
 
 
+### 21. How can I open CZI, LIF, ND2 or other microscopy formats in the annotation tools?
+The annotation tools work with the image layers in napari. To open your format, use a napari plugin that can read it:
+- Install [ndevio](https://pypi.org/project/ndevio) and the [bioio](https://github.com/bioio-devs/bioio) reader for your format, for example `bioio-czi`, `bioio-lif` or `bioio-nd2`.
+- Open the image in napari.
+- Select the image layer in the `micro_sam` widget.
+
+These formats often contain axes of size 1. The annotation tools remove these axes.
+The command line tools do not read these formats. To use them, convert the images to tif or OME-Zarr first.
+
+
 ## Fine-tuning questions
 
 ### 1. I have a microscopy dataset I would like to fine-tune Segment Anything for. Is it possible using `micro_sam`?
 Yes, you can finetune the `micro-sam2` and SAM2 models on your own dataset. Here's how you can do it:
 - Use `micro_sam train` in the command line, or the `micro_sam.v2.training` library, see [training your own model](#training-your-own-model).
-- Check out the [tutorial notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) and the [examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for scripts that demonstrate finetuning.
+- Check out the [tutorial notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/finetuning.ipynb) and the [examples](https://github.com/computational-cell-analytics/micro-sam/tree/main/examples/finetuning) for scripts that demonstrate finetuning.
 
 
 ### 2. I would like to fine-tune Segment Anything on open-source cloud services (e.g. Kaggle Notebooks), is it possible?
-Yes, you can fine-tune Segment Anything on your custom datasets on Kaggle (and [BAND](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#using-micro_sam-on-band)). Check out our [tutorial notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/sam_finetuning.ipynb) for this.
+Yes, you can fine-tune Segment Anything on your custom datasets on Kaggle (and [BAND](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#using-micro_sam-on-band)). Check out our [tutorial notebook](https://github.com/computational-cell-analytics/micro-sam/blob/main/notebooks/finetuning.ipynb) for this.
 
 
 <!---

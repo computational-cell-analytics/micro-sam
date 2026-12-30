@@ -22,8 +22,11 @@ from segment_anything.modeling import Sam, ImageEncoderViT, PromptEncoder, MaskD
 
 def _validate_model_type(state: OrderedDict) -> str:
     # We compare the 'embed_dim' values in the patch embedding stage.
-    if "image_encoder.patch_embed.proj.weight" in state:  # for all OG SAM models.
-        embed_dim_size = state["image_encoder.patch_embed.proj.weight"].shape[0]
+    # The PEFT method SSF wraps the patch embedding, which renames its weight.
+    names = ("image_encoder.patch_embed.proj.weight", "image_encoder.patch_embed.proj.layer.weight")
+    patch_embed = next((state[name] for name in names if name in state), None)
+    if patch_embed is not None:  # for all OG SAM models.
+        embed_dim_size = patch_embed.shape[0]
 
         # Mapping for SAM models based on 'embed_dim'.
         # NOTE: We can make this more flexible to subject this to the 'depth' as well.

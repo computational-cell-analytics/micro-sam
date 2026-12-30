@@ -33,6 +33,35 @@ class TestState(unittest.TestCase):
         self.assertTrue(state.initialized_for_tracking())
 
 
+def test_staged_image_predictor_is_isolated_until_applied(monkeypatch):
+    from micro_sam.sam_annotator._state import AnnotatorState
+    from micro_sam.v2.util import get_sam2_image_predictor, set_precomputed
+
+    model = types.SimpleNamespace(image_size=8, image_encoder=None, device="cpu")
+    state = AnnotatorState()
+    state.predictor = get_sam2_image_predictor(model)
+    first = {"features": np.ones((1, 1, 2, 2)), "high_res_feats": [], "input_size": 8, "original_size": [(8, 8)]}
+    second = {**first, "features": np.zeros_like(first["features"])}
+    set_precomputed(state.predictor, first)
+    image = np.zeros((8, 8), dtype="uint8")
+    kwargs = dict(image_data=image, ndim=2, predictor=state.predictor, model_type="hvit_t")
+
+    def fail_after_encoding(self, *args, **kwargs):
+        set_precomputed(self.predictor, second)
+        raise RuntimeError("Could not save embeddings")
+
+    monkeypatch.setattr(AnnotatorState, "compute_image_embeddings", fail_after_encoding)
+    with pytest.raises(RuntimeError, match="Could not save"):
+        AnnotatorState.prepare_state(**kwargs)
+    np.testing.assert_array_equal(state.predictor.get_image_embedding().numpy(), first["features"])
+
+    staged = AnnotatorState.prepare_state(save_path=second, **kwargs)
+    np.testing.assert_array_equal(state.predictor.get_image_embedding().numpy(), first["features"])
+    state.apply_prepared_state(staged)
+    assert state.predictor.model is model
+    np.testing.assert_array_equal(state.predictor.get_image_embedding().numpy(), second["features"])
+
+
 def test_blank_model_paths_are_normalized(monkeypatch):
     """Blank API paths must fall back to the registered model instead of being loaded as files."""
     import micro_sam.sam_annotator._state as state_module
@@ -243,6 +272,26 @@ def test_embedding_function_without_devices_is_called_unchanged(monkeypatch):
 
     run_initialize_predictor_with_embedding_fn(monkeypatch, fake_embedding_fn, "cuda:1")
     assert "devices" not in captured
+
+
+def test_reset_keeps_the_classifiers_and_the_segmentation_selection():
+    """'Compute Embeddings' resets the state. The classifier tools still need their widget and a loaded classifier."""
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    state = AnnotatorState()
+    kept = {name: object() for name in ("segmentation_selection", "object_rf", "pixel_rf")}
+    cached = ("object_features", "seg_ids", "pixel_features", "pixel_grid_shape")
+    try:
+        for name, value in kept.items():
+            setattr(state, name, value)
+        for name in cached:
+            setattr(state, name, object())
+        state.reset_state(keep_annotations=True)
+        assert all(getattr(state, name) is value for name, value in kept.items())
+        assert all(getattr(state, name) is None for name in cached)
+    finally:
+        for name in kept:
+            setattr(state, name, None)
 
 
 if __name__ == "__main__":

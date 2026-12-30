@@ -30,6 +30,7 @@ class SAM2PredictorAdaptor(nn.Module):
         self.sam2 = _build_sam2_backbone(CFG_PATHS[model_type], None, "cpu", "images")
         self.decoder = None
         self._predictor = None
+        self._predictor_device = None
         self._segmenter = None
         self._cached_image = None
 
@@ -63,6 +64,7 @@ class SAM2PredictorAdaptor(nn.Module):
             self.decoder.load_state_dict(decoder_state, strict=strict)
             self.decoder.to(self._device).eval()
         self._predictor = None
+        self._predictor_device = None
         self._segmenter = None
         self._cached_image = None
         return result
@@ -73,21 +75,25 @@ class SAM2PredictorAdaptor(nn.Module):
 
     def _get_predictor(self):
         from micro_sam.v2.util import get_sam2_image_predictor
-        if self._predictor is None or self._predictor.device != self._device:
+        # predictor.device follows the model when it moves, but the cached features stay on the old device.
+        device = self._device
+        if self._predictor is None or self._predictor_device != device:
             self.sam2.model_type = self.model_type
             self.sam2.model_name = self.model_type
             self.sam2._hash = None
             self._predictor = get_sam2_image_predictor(self.sam2)
+            self._predictor_device = device
+            self._segmenter = None
             self._cached_image = None
         return self._predictor
 
     def _set_image(self, image: np.ndarray) -> None:
         """Compute the image embeddings, but only if the image changed since the last call."""
+        predictor = self._get_predictor()
         if self._cached_image is not None and np.array_equal(self._cached_image, image):
             return
         from micro_sam.v2.normalization import to_image
         from micro_sam.v2.util import encode_image, model_norm_percentiles
-        predictor = self._get_predictor()
         encode_image(predictor, to_image(image, model_norm_percentiles(predictor)))
         self._cached_image = image.copy()
 

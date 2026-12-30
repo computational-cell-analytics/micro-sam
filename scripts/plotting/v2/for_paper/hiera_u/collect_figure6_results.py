@@ -6,6 +6,8 @@ Automatic ('em_mito_automatic_segmentation_3d_results.csv', 'em_nuc_automatic_se
 - micro-sam2: the Hiera-U decoders of hvit_s_em_mito and hvit_s_em_nuclei in AIS mode, with the parameters of their
   search with the border seed fix and the inference scale per dataset ('3d_seedfix'), from
   'final_evaluation/manuscript/automatic/hiera_u/test'. The model column is 'hvit_s', as in the earlier tables.
+- micro-sam2 in APG mode (mode 'apg'): the tests with the parameters of the 2026-12 APG search, see APG_DECODERS.
+  Figure 6 plots the AIS rows.
 - the baselines, rerun with the final protocol on 2026-12-18: MitoNet / NucleoNet (their downsampling tuned on the
   tuning crops like the scale of micro-sam2) and micro-sam AIS (vit_l_em_organelles), from
   'final_evaluation/manuscript/automatic/baselines_3d/results'.
@@ -51,6 +53,13 @@ BASELINE_RUNS = {
     ],
 }
 DECODER_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_ais_tuned_ckpt-([0-9a-f]+)\.csv$")
+# The APG tests of the decoders with the parameters of the 2026-12 APG search (the library defaults): the folder of
+# each test and the pattern of its result files. Their rows have the mode 'apg'; Figure 6 plots the mode 'ais'.
+APG_DECODERS = {
+    "em_mito": "hiera_u_hvit_s_em_mito_epoch89_69f4fa77/p2_98_apg3d_winners_20261226",
+    "em_nuclei": "hiera_u_hvit_s_em_nuclei_epoch61_8e7afe6b/p0_98_apg3d_winners_20261223",
+}
+APG_PATTERN = re.compile(r"(.+)_micro_sam2_hvit_t_apg_default_ckpt-([0-9a-f]+)\.csv$")
 
 
 def plot_setting(name):
@@ -82,19 +91,25 @@ def base_row(dataset, panel, domain):
 def automatic_table(panel):
     volumes = panel_volumes(panel)
     rows, missing = [], []
+    found_apg = set()
     found = set()
-    for path in glob.glob(f"{HIERA_U}/{DECODERS[panel]}/results/*.csv"):
-        match = DECODER_PATTERN.match(os.path.basename(path))
-        if match is None or match.group(1) not in volumes:
-            continue
-        dataset, checkpoint = match.groups()
-        values, parameters, scale = read_automatic(path)
-        rows.append({
-            **base_row(dataset, panel, volumes[dataset]), "method": "micro-sam2", "model": "hvit_s", "mode": "ais",
-            "ais_postprocessing": "sparse", "backbone": "hvit_s", **values, "checkpoint_id": checkpoint,
-            "parameters": parameters, "inference_scale": scale,
-        })
-        found.add(("micro-sam2", dataset))
+    runs = [(DECODERS[panel], DECODER_PATTERN, "ais", "sparse"), (APG_DECODERS[panel], APG_PATTERN, "apg", "")]
+    for folder, pattern, mode, postprocessing in runs:
+        for path in glob.glob(f"{HIERA_U}/{folder}/results/*.csv"):
+            match = pattern.match(os.path.basename(path))
+            if match is None or match.group(1) not in volumes:
+                continue
+            dataset, checkpoint = match.groups()
+            values, parameters, scale = read_automatic(path)
+            rows.append({
+                **base_row(dataset, panel, volumes[dataset]), "method": "micro-sam2", "model": "hvit_s",
+                "mode": mode, "ais_postprocessing": postprocessing, "backbone": "hvit_s", **values,
+                "checkpoint_id": checkpoint, "parameters": parameters, "inference_scale": scale,
+            })
+            if mode == "ais":
+                found.add(("micro-sam2", dataset))
+            else:
+                found_apg.add(dataset)
     for dataset, domain in volumes.items():
         for pattern, method, model, mode in BASELINE_RUNS[panel]:
             for path in glob.glob(f"{BASELINES}/{dataset}_*.csv"):
@@ -110,8 +125,9 @@ def automatic_table(panel):
                 found.add((method, dataset))
     for method in ["micro-sam2"] + [run[1] for run in BASELINE_RUNS[panel]]:
         missing += [f"{method}:{d}" for d in volumes if (method, d) not in found]
+    missing += [f"micro-sam2 apg:{d}" for d in volumes if d not in found_apg]
     table = pd.DataFrame(rows).reindex(columns=AUTOMATIC_COLUMNS)
-    return table.sort_values(["domain", "dataset", "method", "model"]), missing
+    return table.sort_values(["domain", "dataset", "method", "model", "mode"]), missing
 
 
 def interactive_table(panel):

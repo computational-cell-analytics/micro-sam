@@ -16,6 +16,7 @@ from torch_em.data.datasets.light_microscopy.neurips_cell_seg import to_rgb
 from ..util import get_sam_model
 from .. import models as custom_models
 from .trainable_sam import TrainableSAM
+from ...models.peft import check_peft_freeze
 from ...prompt_generators import PointAndBoxPromptGenerator
 from ...util import (
     get_centers_and_bounding_boxes, get_device,
@@ -129,17 +130,14 @@ def get_trainable_sam_model(
     # - we would be able to freeze the choice of encoder/decoder blocks, yet be able to add components to the network
     #   (for e.g. encoder blocks to "image_encoder")
     if freeze is not None:
-        for name, param in sam.named_parameters():
-            if not isinstance(freeze, list):
-                # we "freeze" only for one specific component when passed a "particular" part
-                freeze = [freeze]
+        if not isinstance(freeze, list):
+            # we "freeze" only for one specific component when passed a "particular" part
+            freeze = [freeze]
+        check_peft_freeze(peft_kwargs, freeze, {"image_encoder": "image_encoder", "mask_decoder": "mask_decoder"})
 
+        for name, param in sam.named_parameters():
             # we would want to "freeze" all the components in the model if passed a list of parts
             for l_item in freeze:
-                # in case PEFT is switched on, we cannot freeze the image encoder
-                if (peft_kwargs and peft_kwargs.get('rank') is not None) and (l_item == "image_encoder"):
-                    raise ValueError("You cannot use PEFT & freeze the image encoder at the same time.")
-
                 if name.startswith(f"{l_item}"):
                     param.requires_grad = False
 
@@ -191,7 +189,7 @@ class ConvertToSamInputs:
         _, bbox_coordinates = get_centers_and_bounding_boxes(gt, mode="p")
 
         # get the segment ids
-        cell_ids = np.unique(gt)[1:]
+        cell_ids = np.setdiff1d(np.unique(gt), [0])
         if n_samples is None:  # n-samples is set to None, so we use all ids
             sampled_cell_ids = cell_ids
 
@@ -205,7 +203,7 @@ class ConvertToSamInputs:
             bbox_coordinates = self._distort_boxes(bbox_coordinates, shape=gt.shape[-2:])
 
         # convert the gt to the one-hot-encoded masks for the sampled cell ids
-        object_masks = segmentation_to_one_hot(gt, None if n_samples is None else sampled_cell_ids)
+        object_masks = segmentation_to_one_hot(gt, sampled_cell_ids)
 
         # derive and return the prompts
         point_prompts, point_label_prompts, box_prompts, _ = prompt_generator(object_masks, bbox_coordinates)

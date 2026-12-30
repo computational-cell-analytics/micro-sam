@@ -71,7 +71,8 @@ def segment(prediction, params, num_workers):
     params = dict(params)
     min_size = int(params.pop("min_size"))
     segmentation = multicut_segmentation(
-        prediction, model_type=MODEL_TYPE, num_workers=num_workers, verbose=False, n_iter=N_ITER, dt=DT, **params
+        prediction, model_type=MODEL_TYPE, num_workers=num_workers, verbose=False, n_iter=N_ITER, dt=DT, min_size=0,
+        **params
     )
     if min_size:
         foreground, weight = prediction[0], params["boundary_weight"]

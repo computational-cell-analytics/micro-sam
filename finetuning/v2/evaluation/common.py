@@ -3322,20 +3322,26 @@ def predict_ais(model, raw, ndim, device, devices=None, tile_shape_3d=None, halo
     return prediction
 
 
+# The search leaves out the boundary parameters if they are off.
+UNSET_PARAMS = {"sparse": {"boundary_weight": 0, "boundary_mask_threshold": None}, "dense": {"boundary_weight": 0}}
+
+
 def postprocess_ais(out, dataset_name, model_type, params=None, inference_scale=1.0):
     """Turn a (5, *spatial) prediction into an instance segmentation.
 
     EM datasets use the dense (multicut) mode, all others the sparse (flow) mode. 'params' overrides
     the postprocessing defaults, e.g. with the best combination found by grid_search_automatic_cells.
-    Without 'params', 'model_type' selects the per-model library default. The boundary channel 4 is
-    used only if a boundary parameter is set. In the dense mode the parameter 'boundary_weight' mixes it into
-    the boundary map of the multicut, see `micro_sam.v2.postprocessing.multicut_boundary_map`.
+    Without 'params', 'model_type' selects the per-model library default. With 'params', the boundary channel 4 is
+    used only if they set a boundary parameter (UNSET_PARAMS). In the dense mode the parameter
+    'boundary_weight' mixes it into the boundary map of the multicut, see
+    `micro_sam.v2.postprocessing.multicut_boundary_map`.
     'inference_scale' is the scale of the predicted volume in y and x (see INFERENCE_SCALES), which the z spacing of
     the sparse mode is corrected for (`scaled_spacing`).
     """
     from micro_sam.v2.postprocessing import flow_instance_segmentation, multicut_segmentation
-    params = {} if params is None else dict(params)
-    if dataset_name in DATASETS_DENSE:
+    is_dense = dataset_name in DATASETS_DENSE
+    params = {**UNSET_PARAMS["dense" if is_dense else "sparse"], **params} if params else {}
+    if is_dense:
         return multicut_segmentation(out, model_type=model_type, **params)
     spacing = scaled_spacing(DATASET_SPACING.get(dataset_name, None), inference_scale)
     return flow_instance_segmentation(out, model_type=model_type, spacing=spacing, **params)

@@ -13,7 +13,7 @@ import numpy as np
 from bioimage_cpp.utils import Blocking
 
 from micro_sam.object_classification import compute_object_features
-from micro_sam.pixel_classification import compute_pixel_features, project_prediction_to_image
+from micro_sam.pixel_classification import _resize_to_grid, compute_pixel_features, project_prediction_to_image
 
 IMAGE_SHAPE = (48, 64)  # Non-square, so a quarter of the square embedding is padding.
 EMBEDDING_SIZE = 16
@@ -54,6 +54,21 @@ def test_object_features_exclude_padding():
     assert seg_ids.tolist() == [1]
     # Feature layout is [area, per-channel mean], so the embedding means follow the area column.
     assert np.allclose(features[0, 1:], 1.0), f"padded region leaked into the object features: {features[0, 1:]}"
+
+
+@pytest.mark.parametrize("target_hw", [(64, 64), (40, 57), (16, 16), (9, 9), (9, 40)])
+def test_resize_to_grid_matches_skimage(target_hw):
+    # Upsampling, no resizing, downsampling, and downsampling of a single axis.
+    from skimage.transform import resize
+
+    embeddings = np.random.default_rng(0).normal(size=(N_CHANNELS, EMBEDDING_SIZE, EMBEDDING_SIZE)).astype("float32")
+    result = _resize_to_grid(embeddings, target_hw)
+    expected = resize(embeddings.transpose(1, 2, 0), target_hw + (N_CHANNELS,), preserve_range=True)
+    assert result.shape == expected.shape and result.dtype == np.float32
+
+    # The cells within half an embedding pixel of the edge differ: torch repeats the edge pixel, skimage mirrors it.
+    inner = tuple(slice(margin, -margin) for margin in (int(np.ceil(t / EMBEDDING_SIZE)) for t in target_hw))
+    assert np.allclose(result[inner], expected[inner], atol=1e-5)
 
 
 @pytest.mark.parametrize("shape, objects", [

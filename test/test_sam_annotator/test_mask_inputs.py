@@ -206,8 +206,7 @@ def test_mask_inputs_3d(make_napari_viewer_proxy, wait_for_job):
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-@pytest.mark.parametrize("prompt", ["negative_point", "box"])
-def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, prompt, wait_for_job):
+def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, wait_for_job):
     image, labels = squares_image()
     # A second object right of object 7, which the input mask of object 7 wrongly includes.
     image[48:88, 96:124] = 1.0
@@ -220,24 +219,30 @@ def test_mask_inputs_prompt_splits_a_merged_object(make_napari_viewer_proxy, pro
     widget.mask_refinement_checkbox.setChecked(True)
     widget.mask_layers.update_items()
     widget.mask_layers.set_selected(["cellpose"])
-    widget.segment()
-    wait_for_job()
-    object_300 = viewer.layers["current_object"].data == 300
     target = np.zeros(image.shape, dtype=bool)
     target[48:88, 48:88] = True
-    assert iou(viewer.layers["current_object"].data == 7, target) < 0.8
 
-    if prompt == "negative_point":
-        viewer.layers["point_prompts"].data = np.array([[68.0, 110.0]])
-        viewer.layers["point_prompts"].properties = {"label": np.array(["negative"], dtype=object)}
-        widget.mask_object_id_param.setValue(7)
-    else:
-        viewer.layers["prompts"].add(np.array([[46.0, 46.0], [46.0, 90.0], [90.0, 90.0], [90.0, 46.0]]))
-    widget.segment()
-    wait_for_job()
-    seg = viewer.layers["current_object"].data
-    assert iou(seg == 7, target) > 0.8
-    np.testing.assert_array_equal(seg == 300, object_300)
+    def segment():
+        widget.segment()
+        wait_for_job()
+        seg = viewer.layers["current_object"].data
+        return iou(seg == 7, target), seg == 300
+
+    for prompt in ("negative_point", "box"):
+        widget.clear()
+        widget.mask_object_id_param.setValue(0)
+        score, object_300 = segment()
+        assert score < 0.8
+
+        if prompt == "negative_point":
+            viewer.layers["point_prompts"].data = np.array([[68.0, 110.0]])
+            viewer.layers["point_prompts"].properties = {"label": np.array(["negative"], dtype=object)}
+            widget.mask_object_id_param.setValue(7)
+        else:
+            viewer.layers["prompts"].add(np.array([[46.0, 46.0], [46.0, 90.0], [90.0, 90.0], [90.0, 46.0]]))
+        score, new_object_300 = segment()
+        assert score > 0.8, prompt
+        np.testing.assert_array_equal(new_object_300, object_300)
     viewer.close()
 
 

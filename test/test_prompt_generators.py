@@ -104,6 +104,18 @@ class TestPromptGenerators(unittest.TestCase):
 
                 self.assertTrue(agree.all())
 
+    def test_negative_points_without_enough_background(self):
+        from micro_sam.prompt_generators import PointAndBoxPromptGenerator
+
+        masks = torch.ones((2, 1, 8, 8))
+        masks[1, 0, 2, 3] = 0
+        generator = PointAndBoxPromptGenerator(1, 3, dilation_strength=1)
+        points, labels, _, _ = generator(masks, [(0, 0, 8, 8)] * 2)
+
+        self.assertEqual(points.shape, (2, 4, 2))
+        self.assertEqual(labels.tolist(), [[1, -1, -1, -1], [1, 0, 0, 0]])
+        self.assertEqual(points[1, 1:].tolist(), [[3, 2]] * 3)
+
     def test_box_prompt_generator(self):
         from micro_sam.prompt_generators import PointAndBoxPromptGenerator
         from micro_sam.util import get_centers_and_bounding_boxes

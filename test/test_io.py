@@ -14,7 +14,7 @@ import imageio.v3 as imageio
 from micro_sam._io import (
     _storage_options, check_output, check_unique_input_names, get_image_shape, get_input_name, get_input_paths,
     get_label_name, get_output_path, is_container, is_remote, is_same_path, is_wsi, load_output, output_exists,
-    resolve_container_key, resolve_selection, skip_existing_output, write_segmentation,
+    resolve_container_key, resolve_selection, skip_existing_output, write_label_image, write_segmentation,
 )
 from micro_sam._test_util import write_ome_zarr
 from micro_sam.util import load_aligned_data, load_image_data, load_input, load_timeseries
@@ -49,6 +49,10 @@ def test_image_files_and_folders(tmp_path, raw):
     path = str(folder / "im0.tif")
     np.testing.assert_array_equal(load_image_data(path), _data(0))
     assert get_image_shape(path) == SHAPE
+
+    volume_path = str(tmp_path / "volume.tif")
+    imageio.imwrite(volume_path, _data(0, (5,) + SHAPE))
+    assert get_image_shape(volume_path) == load_image_data(volume_path).shape == (5,) + SHAPE
 
     stack = load_image_data(str(folder), key="*.tif")
     assert stack.shape == (3,) + SHAPE
@@ -223,6 +227,37 @@ def test_selection(tmp_path):
             load_input(input_, selection={"y": slice(0, 8)})
 
 
+@pytest.mark.parametrize("axes", ["cyx", "zyx"])
+def test_tracking_needs_a_time_axis_in_ome_zarr(tmp_path, axes):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (3, *SHAPE)), axes=axes)
+    with pytest.raises(ValueError, match="time axis"):
+        load_timeseries(path)
+
+
+def test_stored_single_slice_volume(tmp_path, labels):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (1, *SHAPE)), axes="zyx")
+    write_segmentation(path, labels[None], "cells", selection=resolve_selection(path))
+    np.testing.assert_array_equal(load_output(path, "cells", resolve_selection(path)), labels[None])
+    plane = resolve_selection(path, selection={"z": slice(0, 1)})
+    np.testing.assert_array_equal(load_output(path, "cells", plane), labels)
+    np.testing.assert_array_equal(load_output(path, "cells", plane, ndim=3), labels[None])
+
+
+def test_aligned_labels_can_omit_singleton_axes(tmp_path, labels):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (2, 2, 1, *SHAPE)), axes="tczyx")
+    selection = resolve_selection(path, selection={"t": 1, "c": 0})
+    write_segmentation(path, labels, "cells", selection=selection)
+    np.testing.assert_array_equal(load_aligned_data(path, "labels/cells", selection), labels)
+
+    other = str(tmp_path / "other.ome.zarr")
+    write_ome_zarr(other, labels)
+    with pytest.raises(ValueError, match="has the axes"):
+        load_aligned_data(other, None, selection)
+
+
 def test_aligned_data_has_the_scale_level_of_the_image(tmp_path, raw, labels):
     path, low_res_path = str(tmp_path / "image.ome.zarr"), str(tmp_path / "low_res.ome.zarr")
     write_ome_zarr(path, raw, labels, n_scales=2)
@@ -358,6 +393,19 @@ def test_output_path():
     assert get_output_path("out.tif") == "out.tif"
     assert get_output_path("out.png") == "out.png"
     assert get_output_path("out.ome.zarr") == "out.ome.zarr"
+
+
+@pytest.mark.parametrize("write", [write_segmentation, write_label_image])
+@pytest.mark.parametrize("shape", [SHAPE, (2,) + SHAPE, (3,) + SHAPE, (4,) + SHAPE, (5,) + SHAPE])
+def test_write_tif_with_one_page_per_slice(tmp_path, write, shape):
+    path = str(tmp_path / "segmentation.tif")
+    segmentation = _data(0, shape).astype("uint32")
+    write(path, segmentation)
+
+    with tifffile.TiffFile(path) as f:
+        assert len(f.pages) == (1 if len(shape) == 2 else shape[0])
+        assert all(page.shape == SHAPE and page.photometric.name == "MINISBLACK" for page in f.pages)
+    np.testing.assert_array_equal(load_image_data(path), segmentation)
 
 
 def test_write_new_ome_zarr(tmp_path, labels):
@@ -517,6 +565,25 @@ def test_invalid_ome_zarr_outputs(tmp_path, raw, labels):
         skip_existing_output(path, "nuclei", overwrite=False)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_unmarked_zarr_data_is_preserved(tmp_path, raw, labels, nested):
+    path = str(tmp_path / "data.ome.zarr")
+    if nested:
+        write_ome_zarr(path, raw)
+        group = zarr.open_group(path, mode="a").create_group("labels/cells")
+    else:
+        group = zarr.open_group(path, mode="w")
+    group.attrs["sample"] = "original"
+    group.create_array("s0", data=raw)
+    for overwrite in (False, True):
+        with pytest.raises(ValueError, match="Cannot"):
+            write_segmentation(path, labels, "cells", overwrite=overwrite)
+    stored = zarr.open_group(path, mode="r")
+    stored = stored["labels/cells"] if nested else stored
+    assert stored.attrs["sample"] == "original"
+    np.testing.assert_array_equal(stored["s0"][:], raw)
+
+
 @pytest.mark.parametrize("output", ["out.ome.zarr", "image.ome.zarr"])
 def test_incomplete_ome_zarr_output_is_replaced(tmp_path, raw, labels, output, monkeypatch):
     path = str(tmp_path / output)
@@ -638,7 +705,7 @@ def test_write_selections_into_ome_zarr_image(tmp_path, capsys):
     np.testing.assert_array_equal(group["s0"][:], expected)
     np.testing.assert_array_equal(group["s1"][:], expected[:, ::2, ::2, ::2])
     region = {"t": [1, 2], "z": [1, 5], "y": [8, 24], "x": [0, 32]}
-    assert group.attrs["micro_sam:regions"] == [{"scale": "s0", "region": region}]
+    assert group.attrs["micro_sam:regions"] == [{"scale": "s0", "region": region, "channels": [0]}]
     np.testing.assert_array_equal(load_output(path, "cells", first), segmentation)
 
     # Only a selection inside of a stored part at the same scale level is stored.
@@ -679,6 +746,88 @@ def test_write_selections_into_ome_zarr_image(tmp_path, capsys):
     write_segmentation(path, expected[0] + 1, "nuclei", selection=resolve(t=0), overwrite=True)
     group = zarr.open_group(path, mode="r")["labels/nuclei"]
     np.testing.assert_array_equal(group["s0"][0], expected[0] + 1)
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_stored_selection_checks_channel_order(tmp_path, labels, in_place):
+    path = str(tmp_path / "image.ome.zarr")
+    output = path if in_place else str(tmp_path / "result.ome.zarr")
+    write_ome_zarr(path, _data(0, (3, *SHAPE)), axes="cyx", n_scales=2)
+    first = resolve_selection(path, selection={"c": [0, 1]})
+    other = resolve_selection(path, selection={"c": [1, 0]})
+    write_segmentation(output, labels, "cells", selection=first)
+    assert output_exists(output, "cells", resolve_selection(path, selection={"c": slice(0, 2)}))
+    with pytest.raises(ValueError, match="channels|another selection"):
+        skip_existing_output(output, "cells", False, other)
+    write_segmentation(output, labels + 1, "cells", selection=other, overwrite=True)
+    assert output_exists(output, "cells", other)
+    np.testing.assert_array_equal(load_output(output, "cells", other), labels + 1)
+
+
+@pytest.mark.parametrize("scale", [0, 1])
+def test_overlapping_channel_selections_require_overwrite(tmp_path, labels, scale):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (2, *SHAPE)), axes="cyx", n_scales=2)
+    first = resolve_selection(path, selection={"c": 0, "y": slice(0, 16)})
+    write_segmentation(path, labels[:16], "cells", selection=first)
+    step = 2 ** scale
+    separate = resolve_selection(path, selection={"s": scale, "c": 1, "y": slice(16 // step, None)})
+    assert not output_exists(path, "cells", separate)
+    overlap = resolve_selection(path, selection={"s": scale, "c": 1, "y": slice(8 // step, None)})
+    data = labels[8::step, ::step]
+    with pytest.raises(ValueError, match="channels"):
+        write_segmentation(path, data, "cells", selection=overlap)
+    np.testing.assert_array_equal(load_output(path, "cells", first), labels[:16])
+    write_segmentation(path, data, "cells", selection=overlap, overwrite=True)
+    assert output_exists(path, "cells", overlap)
+    np.testing.assert_array_equal(load_output(path, "cells", overlap), data)
+
+
+@pytest.mark.parametrize("scale", [0, 1])
+def test_partial_overlap_keeps_channel_of_untouched_region(tmp_path, labels, scale):
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (2, *SHAPE)), axes="cyx", n_scales=2)
+    first = resolve_selection(path, selection={"c": 0, "y": slice(0, 16)})
+    write_segmentation(path, labels[:16], "cells", selection=first)
+    step = 2 ** scale
+    second = resolve_selection(path, selection={"s": scale, "c": 0, "y": slice(8 // step, 24 // step)})
+    write_segmentation(path, labels[8:24:step, ::step], "cells", selection=second)
+
+    assert not output_exists(path, "cells", first)
+    rest = resolve_selection(path, selection={"c": 0, "y": slice(0, 8)})
+    assert output_exists(path, "cells", rest)
+    other = resolve_selection(path, selection={"c": 1, "y": slice(0, 8)})
+    with pytest.raises(ValueError, match="channels"):
+        write_segmentation(path, labels[:8] + 1, "cells", selection=other)
+    np.testing.assert_array_equal(load_output(path, "cells", rest), labels[:8])
+
+
+@pytest.mark.parametrize("known_channels", [True, False])
+def test_rest_of_a_replaced_full_result_needs_overwrite(tmp_path, known_channels):
+    """A part for another channel must not make the rest of a full label image count as empty."""
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, _data(0, (3, 2, *SHAPE)), axes="tcyx", n_scales=2)
+    full = resolve_selection(path, selection={"c": 0})
+    write_segmentation(path, np.full((3, *SHAPE), 1, dtype="uint32"), "cells", selection=full)
+    if not known_channels:  # Older results do not store the channels.
+        del zarr.open_group(path, mode="a")["labels/cells"].attrs["micro_sam:regions"]
+
+    part = np.full(SHAPE, 2, dtype="uint32")
+    first = resolve_selection(path, selection={"t": 1, "c": 1})
+    write_segmentation(path, part, "cells", selection=first, overwrite=True)
+    assert output_exists(path, "cells", first)
+    for t in (0, 2):
+        for scale in (0, 1):
+            other = resolve_selection(path, selection={"s": scale, "t": t, "c": 1})
+            with pytest.raises(ValueError, match="channels"):
+                output_exists(path, "cells", other)
+        with pytest.raises(ValueError, match="channels"):
+            write_segmentation(path, part, "cells", selection=resolve_selection(path, selection={"t": t, "c": 1}))
+        if known_channels:
+            assert output_exists(path, "cells", resolve_selection(path, selection={"t": t, "c": 0}))
+    stored = zarr.open_group(path, mode="r")["labels/cells/s0"][:]
+    np.testing.assert_array_equal(np.unique(stored[[0, 2]]), [1])
+    np.testing.assert_array_equal(np.unique(stored[1]), [2])
 
 
 def test_replaced_selection_is_not_stored(tmp_path):

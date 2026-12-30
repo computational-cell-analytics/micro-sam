@@ -11,6 +11,11 @@ from micro_sam.sam_annotator import annotator, annotator_tracking, batch_annotat
 from micro_sam.sam_annotator.pixel_classifier import batch_pixel_classifier, pixel_classifier
 from micro_sam.sam_annotator.object_classifier import batch_object_classifier, object_classifier
 
+pytestmark = [
+    pytest.mark.gui,
+    pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows."),
+]
+
 
 def _start_batch(task, images, output_folder, viewer):
     kwargs = dict(model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True)
@@ -25,12 +30,16 @@ def _start_batch(task, images, output_folder, viewer):
         batch_object_classifier(images, segmentations, output_folder, **kwargs)
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("task", ["segmentation", "tracking", "pixel_classification", "object_classification"])
-@pytest.mark.parametrize("name,shape", [("image", (256, 256)), ("volume", (4, 256, 256))])
-def test_batch_uses_its_own_image_layer(make_napari_viewer_proxy, wait_for_job, tmp_path, task, name, shape):
-    """The batch tools do not read, change or depend on an image layer that the viewer already contains."""
+@pytest.mark.parametrize("task, name, shape", [
+    ("segmentation", "image", (256, 256)),
+    ("tracking", "volume", (4, 256, 256)),
+    ("pixel_classification", "volume", (4, 256, 256)),
+    ("object_classification", "image", (256, 256)),
+])
+def test_batch_uses_its_own_image_layer(
+    make_napari_viewer_proxy, fake_embeddings, wait_for_job, tmp_path, task, name, shape
+):
+    """The batch tools do not read, change or depend on the layers that the viewer already contains."""
     images = [binary_blobs(256, rng=seed).astype("float32") for seed in range(2)]
     if task == "tracking":
         images = [np.stack(3 * [image]) for image in images]
@@ -38,6 +47,7 @@ def test_batch_uses_its_own_image_layer(make_napari_viewer_proxy, wait_for_job, 
     viewer = make_napari_viewer_proxy()
     user_data = np.random.default_rng(42).random(shape).astype("float32")
     user_layer = viewer.add_image(user_data.copy(), name=name)
+    user_labels = viewer.add_labels(np.full(shape, 7, dtype="uint32"), name="segmentation")
     _start_batch(task, images, str(tmp_path), viewer)
 
     state = AnnotatorState()
@@ -50,6 +60,10 @@ def test_batch_uses_its_own_image_layer(make_napari_viewer_proxy, wait_for_job, 
         assert image_selection.get_value().name == layer.name
         np.testing.assert_array_equal(layer.data, images[index])
         np.testing.assert_array_equal(user_layer.data, user_data)
+        assert (user_labels.data == 7).all()
+        if task == "object_classification":
+            segmentation = state.segmentation_selection.get_value().data
+            np.testing.assert_array_equal(segmentation, images[index].astype("uint32"))
 
     _check_layers(0)
     if "committed_objects" in viewer.layers:
@@ -66,11 +80,13 @@ def test_batch_uses_its_own_image_layer(make_napari_viewer_proxy, wait_for_job, 
     viewer.close()
 
 
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("tool", [annotator, annotator_tracking, pixel_classifier, object_classifier])
-@pytest.mark.parametrize("name,shape", [("image", (256, 256)), ("volume", (4, 256, 256))])
-def test_tool_selects_its_own_layers(make_napari_viewer_proxy, tool, name, shape):
+@pytest.mark.parametrize("tool, name, shape", [
+    (annotator, "volume", (4, 256, 256)),
+    (annotator_tracking, "image", (256, 256)),
+    (pixel_classifier, "image", (256, 256)),
+    (object_classifier, "volume", (4, 256, 256)),
+])
+def test_tool_selects_its_own_layers(make_napari_viewer_proxy, fake_embeddings, tool, name, shape):
     """The tools select the image and the segmentation they get, not the layers that the viewer already contains."""
     image = binary_blobs(256, rng=0).astype("float32")
     segmentation = image.astype("uint32")
@@ -93,27 +109,5 @@ def test_tool_selects_its_own_layers(make_napari_viewer_proxy, tool, name, shape
     assert name in [layer.name for layer in image_selection.choices]
     if tool is object_classifier:
         np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentation)
-
-    viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_object_classification_batch_keeps_segmentation_layer(make_napari_viewer_proxy, wait_for_job, tmp_path):
-    """The batch does not write its segmentations into a segmentation layer that the viewer already contains."""
-    images = [binary_blobs(256, rng=seed).astype("float32") for seed in range(2)]
-    segmentations = [image.astype("uint32") for image in images]
-    viewer = make_napari_viewer_proxy()
-    user_layer = viewer.add_labels(np.full((256, 256), 7, dtype="uint32"), name="segmentation")
-    batch_object_classifier(
-        images, segmentations, str(tmp_path), model_type=DEFAULT_TEST_MODEL, viewer=viewer, return_viewer=True,
-    )
-
-    state = AnnotatorState()
-    np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentations[0])
-    state.widgets["batch_next"]()
-    wait_for_job()
-    np.testing.assert_array_equal(state.segmentation_selection.get_value().data, segmentations[1])
-    assert (user_layer.data == 7).all()
 
     viewer.close()

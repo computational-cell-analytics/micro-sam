@@ -523,22 +523,24 @@ def submit_train(pool, units, transforms):
     """Submit the counting of the training label sources of one dataset.
 
     Returns:
-        The counting jobs and their futures. A file split into several regions of interest is one volume, see
-        ``micro_sam.v2.datasets.data_counter.counting_jobs``.
+        The label sources and the futures of their counts.
     """
-    from micro_sam.v2.datasets.data_counter import count_job, counting_jobs
+    from micro_sam.v2.datasets.data_counter import _file_key, count_unit
 
-    jobs = counting_jobs(units, transforms)
-    return [(job, pool.submit(count_job, job)) for job in jobs]
+    # The regions of interest of one file are one volume, so ``summarize`` needs their object ids.
+    n_regions = Counter(_file_key(unit) for unit in units)
+    return [
+        (unit, pool.submit(
+            count_unit, unit, *transforms[unit.key], keep_ids=not unit.stacked and n_regions[_file_key(unit)] > 1
+        )) for unit in units
+    ]
 
 
 def finish_train(name, units, futures):
     """Sum the counts of the training label sources of one dataset."""
     from micro_sam.v2.datasets.data_counter import summarize
 
-    counts = {
-        unit.key: count for job, future in futures for unit, count in zip(job.units, future.result())
-    }
+    counts = {unit.key: future.result() for unit, future in futures}
     _, rows = summarize([replace(unit, dataset=name) for unit in units], counts)
     return sum(row["n_images"] for row in rows), sum(row["n_objects"] for row in rows)
 

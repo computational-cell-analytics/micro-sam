@@ -39,142 +39,56 @@ def interactive_widget():
     return AnnotatorState().widgets["interactive"]
 
 
-def add_positive_point(viewer, y, x):
+def add_positive_point(viewer, *position):
     layer = viewer.layers["point_prompts"]
-    points = np.concatenate([np.asarray(layer.data).reshape(-1, 2), [[float(y), float(x)]]])
+    points = np.concatenate([np.asarray(layer.data).reshape(-1, len(position)), [position]]).astype("float64")
     labels = list(layer.properties.get("label", [])) + ["positive"]
     layer.data = points
     layer.properties = {"label": np.array(labels, dtype=object)}
     layer.refresh()
+
+
+def check_cleared_prompt(viewer, wait_for_job, plane=()):
+    """Segment both objects one after the other. The second segmentation must not follow the first point."""
+    widget = interactive_widget()
+    current_object = viewer.layers["current_object"]
+    first, second = (plane + 2 * (center(bounds),) for bounds in (FIRST_OBJECT, SECOND_OBJECT))
+    for point, other in ((first, second), (second, first)):
+        add_positive_point(viewer, *point)
+        widget.segment()
+        wait_for_job()
+        assert current_object.data[point] > 0, "the segmentation does not cover the point"
+        assert current_object.data[other] == 0, "the segmentation covers the other object"
+
+        widget.clear()
+        assert len(viewer.layers["point_prompts"].data) == 0
+        assert current_object.data[plane].max() == 0
 
 
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
 def test_clear_annotations_drops_the_previous_prompt(make_napari_viewer_proxy, wait_for_job):
-    image = two_objects_2d()
     viewer = annotator(
-        image, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
+        two_objects_2d(), model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
         device="cpu", return_viewer=True,
     )
-    widget = interactive_widget()
-    current_object = viewer.layers["current_object"]
-
-    # Two points far apart, so the objects they segment cannot be confused.
-    first = (center(FIRST_OBJECT),) * 2
-    second = (center(SECOND_OBJECT),) * 2
-
-    add_positive_point(viewer, *first)
-    widget.segment()
-    wait_for_job()
-    first_seg = current_object.data.copy()
-    assert first_seg.max() > 0, "the first prompt produced no segmentation"
-
-    widget.clear()
-    assert len(viewer.layers["point_prompts"].data) == 0
-    assert current_object.data.max() == 0
-
-    add_positive_point(viewer, *second)
-    widget.segment()
-    wait_for_job()
-    second_seg = current_object.data.copy()
-    assert second_seg.max() > 0, "the second prompt produced no segmentation"
-
-    # The new segmentation must follow the new point, not the cleared one.
-    assert second_seg[second] > 0, "the segmentation does not cover the new point"
-    assert not np.array_equal(first_seg, second_seg), "the cleared prompt still drives the result"
-
+    check_cleared_prompt(viewer, wait_for_job)
     viewer.close()
-
-
-def add_positive_point_3d(viewer, z, y, x):
-    layer = viewer.layers["point_prompts"]
-    points = np.concatenate([np.asarray(layer.data).reshape(-1, 3), [[float(z), float(y), float(x)]]])
-    labels = list(layer.properties.get("label", [])) + ["positive"]
-    layer.data = points
-    layer.properties = {"label": np.array(labels, dtype=object)}
-    layer.refresh()
 
 
 @pytest.mark.gui
 @pytest.mark.slow
 @pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
 def test_clear_annotations_drops_the_previous_prompt_3d(make_napari_viewer_proxy, wait_for_job):
-    """The 3d per-slice path keeps a persistent SAM2 state, so a cleared prompt must not survive."""
-    volume = two_objects_3d()
+    """The 3d segmentation keeps a persistent SAM2 state, so a cleared prompt must not survive."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     viewer = annotator(
-        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
+        two_objects_3d(), model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
         device=device, ndim=3, return_viewer=True,
     )
-    widget = interactive_widget()
-    widget._segment_widget.apply_to_volume = False
-    current_object = viewer.layers["current_object"]
-
-    z = 1
-    viewer.dims.set_point(0, z)
-    first = (center(FIRST_OBJECT),) * 2
-    second = (center(SECOND_OBJECT),) * 2
-
-    add_positive_point_3d(viewer, z, *first)
-    widget.segment()
-    wait_for_job()
-    first_seg = current_object.data[z].copy()
-    assert first_seg.max() > 0, "the first prompt produced no segmentation"
-    assert first_seg[first] > 0, "the first segmentation does not cover the first point"
-
-    widget.clear()
-    assert len(viewer.layers["point_prompts"].data) == 0
-    assert current_object.data[z].max() == 0
-
-    add_positive_point_3d(viewer, z, *second)
-    widget.segment()
-    wait_for_job()
-    second_seg = current_object.data[z].copy()
-
-    assert second_seg.max() > 0, "the second prompt produced no segmentation"
-    assert second_seg[second] > 0, "the segmentation does not cover the new point"
-    assert not np.array_equal(first_seg, second_seg), "the cleared prompt still drives the result"
-
-    viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.slow
-@pytest.mark.skipif(platform.system() == "Windows", reason="GUI test does not work on Windows.")
-def test_clear_annotations_drops_the_previous_prompt_volume(make_napari_viewer_proxy, wait_for_job):
-    """Volume propagation reuses the persistent SAM2 state, so a cleared prompt must not survive."""
-    volume = two_objects_3d()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    viewer = annotator(
-        volume, model_type=DEFAULT_TEST_MODEL, viewer=make_napari_viewer_proxy(),
-        device=device, ndim=3, return_viewer=True,
-    )
-    widget = interactive_widget()
-    widget._segment_widget.apply_to_volume = True
-    current_object = viewer.layers["current_object"]
-
-    z = 1
-    viewer.dims.set_point(0, z)
-    first = (center(FIRST_OBJECT),) * 2
-    second = (center(SECOND_OBJECT),) * 2
-
-    add_positive_point_3d(viewer, z, *first)
-    widget.segment()
-    wait_for_job()
-    first_seg = current_object.data.copy()
-    assert first_seg.max() > 0, "the first prompt produced no segmentation"
-
-    widget.clear()
-    assert len(viewer.layers["point_prompts"].data) == 0
-
-    add_positive_point_3d(viewer, z, *second)
-    widget.segment()
-    wait_for_job()
-    second_seg = current_object.data.copy()
-
-    assert second_seg.max() > 0, "the second prompt produced no segmentation"
-    assert second_seg[(z,) + second] > 0, "the segmentation does not cover the new point"
-    assert not np.array_equal(first_seg, second_seg), "the cleared prompt still drives the result"
-
+    viewer.dims.set_point(0, 1)
+    for apply_to_volume in (False, True):
+        interactive_widget()._segment_widget.apply_to_volume = apply_to_volume
+        check_cleared_prompt(viewer, wait_for_job, plane=(1,))
     viewer.close()

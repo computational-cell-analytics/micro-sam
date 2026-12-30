@@ -143,7 +143,7 @@ class AnnotatorState(metaclass=Singleton):
         decoder_path=None,
         tile_shape=None,
         halo=None,
-        batch_size=1,  # None lets the SAM2 backend choose it per device from the free VRAM.
+        batch_size=None,  # None lets the SAM2 backend choose it per device from the free VRAM.
         precompute_autoseg_state=False,
         prefer_decoder=True,
         pbar_init=None,
@@ -236,6 +236,12 @@ class AnnotatorState(metaclass=Singleton):
             # The decoder predictions for the automatic segmentation come from the encoder pass of the embeddings.
             # Embeddings that are stored at the save path are only loaded. The encoder does not run again for
             # their predictions here: the automatic segmentation computes them on its first run.
+            #
+            # None for 'precompute_autoseg_state' selects the rule of the annotation tools: the predictions are
+            # computed for an image. A slice and the full volume use different predictions, so the automatic
+            # segmentation computes the predictions of a volume or a time series when it needs them.
+            if precompute_autoseg_state is None:
+                precompute_autoseg_state = ndim == 2
             with_predictions = precompute_autoseg_state and self.decoder is not None and ndim < 4
             needs_disk_cache = self.is_sam2 and (ndim >= 3 or tile_shape is not None or with_predictions)
             # The temporary decoder predictions belong to the embeddings that are replaced now.
@@ -307,6 +313,52 @@ class AnnotatorState(metaclass=Singleton):
         # Otherwise we compute it here.
         else:
             self.data_signature = util._compute_data_signature(image_data)
+
+    _PREPARED_STATE_ATTRS = (
+        "image_embeddings", "predictor", "decoder", "image_shape", "ndim",
+        "embedding_path", "inference_devices", "data_signature",
+        "interactive_segmenter", "is_sam2", "is_vfm",
+        "embedding_tmpdir", "prediction_tmpdir",
+    )
+
+    @classmethod
+    def prepare_state(cls, image_shape=None, set_ndim=False, **init_kwargs):
+        """Run `initialize_predictor` on a separate instance, so that the active state does not change.
+
+        Use this function in the thread of a background job. If it fails, it removes its temporary embeddings.
+        Pass the returned instance to `apply_prepared_state` in the main thread.
+        """
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
+
+        predictor = init_kwargs.get("predictor")
+        if isinstance(predictor, SAM2ImagePredictor):
+            # Share the model weights, but keep the next image's features off the active predictor.
+            from micro_sam.v2.prompt_based_segmentation import _clone_image_predictor
+            init_kwargs["predictor"] = _clone_image_predictor(predictor, predictor.model)
+
+        staged = object.__new__(cls)
+        staged.embedding_tmpdir = None
+        staged.prediction_tmpdir = None
+        staged.interactive_segmenter = None
+        staged.image_shape = image_shape
+        if set_ndim:
+            staged.ndim = init_kwargs.get("ndim")
+        try:
+            staged.initialize_predictor(**init_kwargs)
+        except BaseException:
+            staged._cleanup_embedding_tmpdir()
+            raise
+        return staged
+
+    def apply_prepared_state(self, staged):
+        """Replace the predictor and the embeddings with the ones from `prepare_state`. Call it in the main thread."""
+        if getattr(staged, "embedding_tmpdir", None) != self.embedding_tmpdir:
+            self._cleanup_tmpdir("embedding_tmpdir")
+        if getattr(staged, "prediction_tmpdir", None) != self.prediction_tmpdir:
+            self._cleanup_tmpdir("prediction_tmpdir")
+        for attr in self._PREPARED_STATE_ATTRS:
+            if hasattr(staged, attr):
+                setattr(self, attr, getattr(staged, attr))
 
     def embedding_tiling(self) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
         """Get the in-plane tile shape and halo of the image embeddings. Both are None without tiling."""
@@ -448,6 +500,10 @@ class AnnotatorState(metaclass=Singleton):
         self.batch_training_data = None
         self.batch_item = None
         self.batch_use_other_images = True
-        # Note: we don't clear the widgets here, because they are fixed for a viewer session.
+        self.object_features = None
+        self.seg_ids = None
+        self.pixel_features = None
+        self.pixel_grid_shape = None
+        # The widgets stay for the viewer session. The annotator decides whether the classifiers stay.
         for name, value in kept.items():
             setattr(self, name, value)

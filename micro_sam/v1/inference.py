@@ -53,9 +53,7 @@ def _validate_inputs(
 
     if have_logits:
         if have_points and (len(logits_masks) != len(point_labels)):
-            raise ValueError(
-                f"The number of point and logits does not match: {len(points) != len(logits_masks)}"
-            )
+            raise ValueError(f"The number of point and logits does not match: {len(points)} != {len(logits_masks)}")
         elif have_boxes and (len(logits_masks) != len(boxes)):
             raise ValueError(
                 f"The number of boxes and logits does not match: {len(boxes)} != {len(logits_masks)}"
@@ -152,7 +150,10 @@ def _process_masks_for_batch(batch_masks, batch_ious, batch_logits, return_highr
     else:
         batch_data["stability_scores"] = amg_utils.calculate_stability_score(batch_data["masks"], mask_threshold, 1.0)
         batch_data["masks"] = (batch_data["masks"] > mask_threshold).type(torch.bool)
-    batch_data["boxes"] = batched_mask_to_box(batch_data["masks"])
+    # SAM gives the last pixel of each box, but the stitching needs the exclusive end. An empty mask has no end.
+    boxes = batched_mask_to_box(batch_data["masks"])
+    boxes[:, 2:] += batch_data["masks"].flatten(1).any(dim=1, keepdim=True)
+    batch_data["boxes"] = boxes
     return batch_data
 
 
@@ -524,7 +525,7 @@ def batched_tiled_inference(
             segmentation = util.apply_nms(this_masks, **nms_kwargs)
             fg_mask = segmentation != 0
             segmentation[fg_mask] += id_offset
-            id_offset = segmentation.max()
+            id_offset = max(id_offset, int(segmentation.max()))
             masks.append(segmentation)
         else:
             # Add the offset for the current tile to the bounding box.

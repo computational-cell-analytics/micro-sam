@@ -1,4 +1,3 @@
-from multiprocessing import cpu_count
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -21,7 +20,7 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ._annotator import _ClassifierBase
 from ._batch import load_batch_image, run_batch
-from .util import _add_image_layer, _sync_embedding_widget
+from .util import _add_image_layer, _sync_widgets_after_embeddings
 from ._batch_classification import ClassificationBatchTask
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
 from ..classical_features import INTENSITY_FEATURES, OBJECT_FEATURES
@@ -117,49 +116,58 @@ class ObjectClassifier(_ClassifierBase):
     def _classical_features_use_channels(features):
         return any(feature in INTENSITY_FEATURES for feature in features or ())
 
-    def _get_selected_segmentation_layer(self):
+    def _get_selected_segmentation(self):
         state = AnnotatorState()
         segmentation_layer = None if state.segmentation_selection is None else state.segmentation_selection.get_value()
         if segmentation_layer is None:
             widgets._generate_message("error", "You have to select a segmentation labels layer.")
             return None
-        return segmentation_layer
+        if state.image_shape is None:
+            return segmentation_layer.data
+        # The image does not have singleton axes, but the segmentation layer can have them.
+        try:
+            return util.match_image_shape(segmentation_layer.data, state.image_shape)
+        except ValueError as e:
+            widgets._generate_message("error", str(e))
+            return None
 
     def _prepare_features(self):
         # The aux of the object features is the id of each object.
+        if widgets._validate_embeddings(self._viewer):
+            return None
         state = AnnotatorState()
         if state.object_features is not None:
             features, seg_ids = state.object_features, state.seg_ids
             return lambda: (features, seg_ids)
-        if widgets._validate_embeddings(self._viewer):
-            return None
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
         image, upsampler, classical_features, ok = self._resolve_feature_inputs()
         if not ok:
             return None
-        segmentation = segmentation_layer.data
+
+        # Another annotator can reset the state while the background job runs, so read it here.
+        image_embeddings = state.image_embeddings
 
         def compute():
             seg_ids, features = compute_object_features(
-                state.image_embeddings, segmentation, image=image, upsampler=upsampler,
+                image_embeddings, segmentation, image=image, upsampler=upsampler,
                 classical_features=classical_features, verbose=False,
             )
             return features, seg_ids
         return compute
 
     def _prepare_training_labels(self):
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
-        segmentation, annotations = segmentation_layer.data, self._viewer.layers["annotations"].data.copy()
+        annotations = self._viewer.layers["annotations"].data.copy()
         return lambda seg_ids: _accumulate_labels(segmentation, annotations, seg_ids)
 
     def _train(self, features, labels, previous_features, previous_labels, n_components, random_state):
         return _train_rf(
             features, labels, previous_features=previous_features, previous_labels=previous_labels,
-            n_estimators=200, max_depth=10, n_jobs=cpu_count(), n_components=n_components, random_state=random_state,
+            n_estimators=200, max_depth=10, n_jobs=-1, n_components=n_components, random_state=random_state,
         )
 
     def _predict(self, rf, features, aux):
@@ -168,10 +176,9 @@ class ObjectClassifier(_ClassifierBase):
 
     def _prepare_predict(self):
         # The background job must not read the segmentation-layer selector, so read it here.
-        segmentation_layer = self._get_selected_segmentation_layer()
-        if segmentation_layer is None:
+        segmentation = self._get_selected_segmentation()
+        if segmentation is None:
             return None
-        segmentation = segmentation_layer.data
         return lambda rf, features, aux: project_prediction_to_segmentation(segmentation, rf.predict(features), aux)
 
     #
@@ -305,6 +312,7 @@ def object_classifier(
     image, ndim, rgb = util.prepare_annotation_image(image, ndim=ndim)
 
     state = AnnotatorState()
+    widgets._reset_state_before_start()
     state.image_shape = image.shape[:ndim]
     state.ndim = ndim
 
@@ -334,14 +342,9 @@ def object_classifier(
 
     # Add the annotator widget to the viewer and sync widgets.
     viewer.window.add_dock_widget(annotator, name=get_dock_title("object_classification"))
-    _sync_embedding_widget(
-        widget=state.widgets["embeddings"],
-        model_type=model_type if checkpoint_path is None else state.predictor.model_type,
-        save_path=embedding_path,
-        checkpoint_path=checkpoint_path,
-        device=device,
-        tile_shape=tile_shape,
-        halo=halo,
+    _sync_widgets_after_embeddings(
+        state, model_type, save_path=embedding_path, checkpoint_path=checkpoint_path, device=device,
+        tile_shape=tile_shape, halo=halo,
     )
 
     if return_viewer:
@@ -428,7 +431,7 @@ def batch_object_classifier(
     viewer: Optional["napari.viewer.Viewer"] = None,
     return_viewer: bool = False,
     skip_done: bool = False,
-    batch_size: Optional[int] = 1,
+    batch_size: Optional[int] = None,
     precompute_all: Optional[bool] = None,
     key: Optional[str] = None,
     segmentation_key: Optional[str] = None,
@@ -458,8 +461,8 @@ def batch_object_classifier(
         viewer: The viewer to which the functionality should be added.
         return_viewer: Whether to return the napari viewer instead of starting the event loop.
         batch_size: The number of tiles / slices per model call when computing the embeddings.
-            Only has an effect on a GPU. Pass None to select it per device from the free VRAM
-            (SAM2 only). By default a single tile / slice is used.
+            Only has an effect on a GPU. By default, it is selected per device from the free VRAM
+            (SAM2 only). Other models use a single tile / slice.
         skip_done: Whether to skip images whose prediction already exists in `output_folder`.
         precompute_all: Whether to compute the embeddings of all images before the annotation starts.
             Otherwise the tool computes the embeddings of an image when it loads the image. This needs

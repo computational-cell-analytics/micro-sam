@@ -14,6 +14,23 @@ from micro_sam.util import VIT_T_SUPPORT, SamPredictor
 pytestmark = pytest.mark.v1  # SAM1 test module, runs in the 'v1' CI suite.
 
 
+@pytest.mark.parametrize("n_samples", [None, 10])
+def test_prompts_keep_all_objects_without_background(n_samples):
+    import torch
+
+    from micro_sam.v1.training.util import ConvertToSamInputs
+
+    labels = torch.full((1, 1, 16, 16), 7)
+    labels[:, :, :8] = 2
+    inputs, ids = ConvertToSamInputs(None)(
+        torch.zeros(1, 3, 16, 16), labels, n_pos=1, n_neg=0, get_boxes=True, n_samples=n_samples,
+    )
+    assert ids[0].tolist() == [2, 7]
+    assert inputs[0]["boxes"].shape == (2, 4)
+    points = inputs[0]["point_coords"][:, 0].long()
+    assert labels[0, 0, points[:, 1], points[:, 0]].tolist() == [2, 7]
+
+
 class TestDataset(unittest.TestCase):
     tmp_folder = "./tmp-dataset"
 

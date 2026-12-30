@@ -105,7 +105,7 @@ def _run_inference_with_prompts_for_image(
     cached_prompts,
     embedding_path,
 ):
-    gt_ids = np.unique(gt)[1:]
+    gt_ids = np.setdiff1d(np.unique(gt), [0])
     if cached_prompts is None:
         points, point_labels, boxes = _get_batched_prompts(
             gt, gt_ids, use_points, use_boxes, n_positives, n_negatives, dilation
@@ -155,7 +155,7 @@ def _precompute_prompts(gt_path, use_points, use_boxes, n_positives, n_negatives
 
     gt = imageio.imread(gt_path).astype("uint32")
     gt = relabel_sequential(gt)[0]
-    gt_ids = np.unique(gt)[1:]
+    gt_ids = np.setdiff1d(np.unique(gt), [0])
 
     input_point, input_label, input_box = _get_batched_prompts(
         gt, gt_ids, use_points, use_boxes, n_positives, n_negatives, dilation

@@ -307,8 +307,10 @@ def automatic_instance_segmentation(
             output_path = Path(output_path).with_suffix(".tif")
         label_name = get_label_name(input_path, key=key, label_name=label_name)
         (_output_path, _label_name), (final_path, final_name) = _get_outputs(output_path, label_name, annotate)
-        if skip_existing_output(final_path, final_name, overwrite):
-            instances = load_output(final_path, final_name, resolve_selection(input_path, key))
+        # A label image may only cover a crop of the requested scale level.
+        selection = resolve_selection(input_path, key) if is_ome_zarr_path(final_path) else None
+        if skip_existing_output(final_path, final_name, overwrite, selection):
+            instances = load_output(final_path, final_name, selection, ndim=ndim)
             return (instances, None) if return_embeddings else instances
     started = timestamp()
 
@@ -385,6 +387,7 @@ def automatic_instance_segmentation(
         # With 'annotate', the automatic result of a run that was not finished is replaced.
         write_segmentation(
             _output_path, instances, label_name=_label_name, overwrite=overwrite or annotate, provenance=provenance,
+            selection=selection,
         )
         if verbose:
             print(f"The automatic segmentation results are stored in {describe_output(_output_path, _label_name)}.")
@@ -432,6 +435,7 @@ def automatic_instance_segmentation(
                 ))
             write_segmentation(
                 final_path, instances, label_name=final_name, overwrite=overwrite, provenance=provenance,
+                selection=selection,
             )
             if verbose:
                 print(f"The final segmentation results are stored in {describe_output(final_path, final_name)}.")
@@ -637,6 +641,7 @@ def main(argv=None):
                 _output_fpath, get_label_name(input_path, key=args.key, label_name=args.label_name), args.annotate
             )[1],
             args.overwrite,
+            selection=resolve_selection(input_path, args.key) if is_ome_zarr_path(_output_fpath) else None,
         ):
             continue
         jobs.append((input_path, mask_path, _output_fpath, _embedding_fpath))

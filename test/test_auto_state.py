@@ -215,3 +215,23 @@ def test_precompute_state_tiles_like_the_annotation_tools(
         tile_shape=tile_shape, halo=halo,
     )
     assert calls == [expected]
+
+
+@pytest.mark.parametrize("output, expected", [
+    ("emb", "emb.zarr"), ("emb/", "emb.zarr"), ("emb.zarr", "emb.zarr"), ("emb.zarr/", "emb.zarr"),
+    ("emb.v1", "emb.v1.zarr"),
+])
+def test_precompute_state_output_path(tmp_path, monkeypatch, output, expected):
+    """A slash at the end of the output path must not give a hidden '.zarr' folder."""
+    from micro_sam import util
+    import micro_sam.precompute_state as ps
+
+    paths = []
+
+    def compute_embeddings(predictor, input_, save_path, ndim, verbose, tile_shape, halo):
+        paths.append(save_path)
+
+    monkeypatch.setattr(util, "_get_sam_model", lambda **kwargs: (object(), None))
+    monkeypatch.setattr(util, "get_embedding_function", lambda model_type: compute_embeddings)
+    ps.precompute_state(np.zeros((16, 16), dtype="uint8"), f"{tmp_path}/{output}", model_type="hvit_t", ndim=2)
+    assert paths == [str(tmp_path / expected)]

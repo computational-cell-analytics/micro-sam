@@ -19,11 +19,9 @@ from ._tooltips import get_tooltip
 from ._titles import get_dock_title
 from ..util import load_image_data, prepare_annotation_image
 from ..v2.util import DEFAULT_MODEL, resolve_default_tiling
-from .._io import get_image_shape, get_input_paths
-from .util import _sync_embedding_widget, _sync_tiling_widget, _validate_sam2_model_type
-from ._batch import (
-    BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch, write_label_image,
-)
+from .._io import get_image_shape, get_input_paths, iter_input_shapes, write_label_image
+from ._batch import BatchAnnotatorTask, BatchLayer, get_entry_name, load_batch_image, run_batch
+from .util import _sync_tiling_widget, _sync_widgets_after_embeddings, _validate_sam2_model_type
 
 # The tasks supported by the unified batch annotator.
 TASKS = ["Segmentation", "Tracking", "Object Classification", "Pixel Classification"]
@@ -42,7 +40,7 @@ class SegmentationBatchTask(BatchAnnotatorTask):
     def __init__(
         self, *, ndim, model_type, embedding_path, tile_shape, halo,
         precompute_autoseg_state, checkpoint_path, device, prefer_decoder,
-        initial_segmentations, segmentation_key=None, batch_size=1,
+        initial_segmentations, segmentation_key=None, batch_size=None,
     ):
         _validate_sam2_model_type(model_type, "segmentation")
         self.ndim = ndim
@@ -89,35 +87,31 @@ class SegmentationBatchTask(BatchAnnotatorTask):
         return None
 
     def prepare(self, image, embedding_path, pbar_init=None, pbar_update=None):
-        state = AnnotatorState()
         # Only the first item loads the model and its decoder. The later items reuse them.
         if self.predictor is not None:
             kwargs = dict(predictor=self.predictor, decoder=self.decoder, prefer_decoder=False)
         else:
             kwargs = dict(prefer_decoder=self.prefer_decoder)
         # The image is prepared by 'load_batch_image', so a channel axis is always the last one.
-        state.image_shape = image.shape[:self.ndim]
+        image_shape = image.shape[:self.ndim]
         # Resolve the tiling per image, since the shapes can differ across the batch.
-        tile_shape, halo = resolve_default_tiling(state.image_shape, self.tile_shape, self.halo, embedding_path)
-        # The default is the rule of the annotator: a slice and the full volume use different predictions,
-        # so the automatic segmentation computes the predictions of a volume when it needs them.
-        precompute_autoseg_state = self.precompute_autoseg_state
-        if precompute_autoseg_state is None:
-            precompute_autoseg_state = self.ndim == 2
-        state.initialize_predictor(
-            image, model_type=self.model_type, save_path=embedding_path, halo=halo, tile_shape=tile_shape,
+        tile_shape, halo = resolve_default_tiling(image_shape, self.tile_shape, self.halo, embedding_path)
+        staged = AnnotatorState.prepare_state(
+            image_shape=image_shape,
+            image_data=image, model_type=self.model_type, save_path=embedding_path, halo=halo, tile_shape=tile_shape,
             ndim=self.ndim,
-            precompute_autoseg_state=precompute_autoseg_state,
+            precompute_autoseg_state=self.precompute_autoseg_state,
             checkpoint_path=self.checkpoint_path, batch_size=self.batch_size,
             device=self.device, use_cli=True, pbar_init=pbar_init, pbar_update=pbar_update, **kwargs,
         )
         # Capture the loaded model so subsequent items reuse it instead of reloading.
-        self.predictor, self.decoder = state.predictor, state.decoder
-        return tile_shape, halo
+        self.predictor, self.decoder = staged.predictor, staged.decoder
+        return tile_shape, halo, staged
 
     def start(self, viewer, entry, image, embedding_path, index):
         self._add_image_layer(viewer, image)
-        tile_shape, halo = self.prepare(image, embedding_path)
+        tile_shape, halo, staged = self.prepare(image, embedding_path)
+        AnnotatorState().apply_prepared_state(staged)
         self._set_image_scale(entry)
 
         annotator = Annotator(viewer, ndim=self.ndim, reset_state=False, image_layer=self.image_layer)
@@ -126,16 +120,16 @@ class SegmentationBatchTask(BatchAnnotatorTask):
 
         state = AnnotatorState()
         viewer.window.add_dock_widget(annotator, name=get_dock_title("batch_segmentation"))
-        _sync_embedding_widget(
-            widget=state.widgets["embeddings"],
-            model_type=self.model_type if self.checkpoint_path is None else state.predictor.model_type,
-            save_path=self.embedding_path, checkpoint_path=self.checkpoint_path,
+        _sync_widgets_after_embeddings(
+            state, self.model_type, save_path=self.embedding_path, checkpoint_path=self.checkpoint_path,
             device=self.device, tile_shape=tile_shape, halo=halo,
+            cache_state=False if self.precompute_autoseg_state is False else None,
         )
         return annotator
 
     def advance(self, viewer, annotator, entry, image, index, prepared):
-        tile_shape, halo = prepared
+        tile_shape, halo, staged = prepared
+        AnnotatorState().apply_prepared_state(staged)
         # Clear the committed segmentation first to avoid laggy removal of the previous result.
         viewer.layers["committed_objects"].data = np.zeros_like(viewer.layers["committed_objects"].data)
         segmentation_result = self._resolve_initial_result(entry, index)
@@ -172,7 +166,7 @@ def batch_annotator(
     device: Optional[Union[str, torch.device]] = None,
     prefer_decoder: bool = True,
     skip_segmented: bool = True,
-    batch_size: Optional[int] = 1,
+    batch_size: Optional[int] = None,
     precompute_all: Optional[bool] = None,
 ) -> Optional["napari.viewer.Viewer"]:
     """Run the segmentation annotation tool for a batch of images (2d or 3d).
@@ -207,8 +201,8 @@ def batch_annotator(
             the model used has an additional decoder for instance segmentation.
             By default, set to 'True'.
         batch_size: The number of tiles / slices per model call when computing the embeddings.
-            Only has an effect on a GPU. Pass None to select it per device from the free VRAM
-            (SAM2 only). By default a single tile / slice is used.
+            Only has an effect on a GPU. By default, it is selected per device from the free VRAM
+            (SAM2 only). Other models use a single tile / slice.
         skip_segmented: Whether existing output files mark images as completed. If True, resume at
             the first image without an output and skip any later completed images. If False, start
             at the first image and load existing segmentations into the 'committed_objects' layer.
@@ -675,8 +669,6 @@ class BatchAnnotator(widgets._WidgetBase):
         if not skip_validate and self._validate_inputs():
             return
 
-        ew._maybe_warn_cpu()
-
         # The progress bars process the Qt events, so a second click could start a nested batch.
         self.run_button.setEnabled(False)
         launched = False
@@ -718,9 +710,12 @@ class BatchAnnotator(widgets._WidgetBase):
         layers = self._get_selected_layers() if self._use_layers() else []
         if layers:
             images = [BatchLayer.from_layer(layer) for layer in layers]
+            shapes = (image.data.shape for image in images)
         else:
             images = self._image_files()
             common["key"] = self.key or None
+            shapes = iter_input_shapes(images, common["key"])
+        ew._maybe_warn_cpu(shapes, tile_shape)
 
         if self.task == "Segmentation" and layers:
             launched_viewer = batch_annotator(
@@ -742,7 +737,8 @@ class BatchAnnotator(widgets._WidgetBase):
             if self.task == "Tracking":
                 from .annotator_tracking import batch_tracking_annotator
                 launched_viewer = batch_tracking_annotator(
-                    images, self.output_folder, embedding_path=ew.embeddings_save_path, **common,
+                    images, self.output_folder, embedding_path=ew.embeddings_save_path,
+                    precompute_autoseg_state=precompute_autoseg_state, **common,
                 )
             else:
                 embedding_paths = self._embedding_paths_for(images)

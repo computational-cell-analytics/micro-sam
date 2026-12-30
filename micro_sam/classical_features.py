@@ -7,12 +7,12 @@ intensity statistics, computed with `bioimage_py` on the full resolution segment
 """
 
 import warnings
-from multiprocessing import cpu_count
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy import ndimage
+from joblib import cpu_count
 from skimage.measure import regionprops_table
 
 import bioimage_cpp.filters as bic_filters

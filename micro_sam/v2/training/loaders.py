@@ -98,9 +98,52 @@ def _data_shape(path, key):
         return tuple(f[key].shape)
 
 
-def _is_image_with_channels(shape):
-    """Whether the shape is a 2d image with a channel axis, either (C, Y, X) or (Y, X, C)."""
-    return len(shape) == 3 and (shape[-1] <= 4 or shape[0] <= 4)
+def _is_image_with_channels(shape, label_shape):
+    """Whether the shape is a 2d image with a channel axis, either (C, Y, X) or (Y, X, C).
+
+    The labels of an image have no channel axis. The labels of a volume have the same shape as the volume.
+    """
+    return len(shape) == 3 and (shape[-1] <= 4 or (shape[0] <= 4 and len(label_shape) == 2))
+
+
+def _resolve_rois(rois, n_files, is_image):
+    """Bring the regions of interest into the format of torch_em: one tuple of slices per file."""
+    if rois is None:
+        return None
+    if is_image:
+        # torch_em ignores the rois for a list of image files.
+        raise ValueError("'rois' is not supported for 2d images. Split the list of images instead.")
+    if isinstance(rois, tuple) and all(isinstance(roi, slice) for roi in rois):
+        rois = [rois]
+    if len(rois) != n_files:
+        raise ValueError(f"Expected one region of interest per file, got {len(rois)} for {n_files} files.")
+    return rois
+
+
+def _prepare_volume_arrays(raws, labels, rois, patch_shape, ndim, with_channels):
+    """Crop volumes in memory to the regions of interest, and split them into slices for training in 2d.
+
+    Returns:
+        The volumes or slices, their labels, and the number of patches that fit into the volumes.
+    """
+    from torch_em.util import validate_roi
+    from torch_em.data import SegmentationDataset
+
+    for raw, label in zip(raws, labels):
+        raw_shape = tuple(raw.shape[1:] if with_channels else raw.shape)
+        if raw_shape != tuple(label.shape):
+            raise ValueError(f"The image and its labels must have the same shape, got {raw_shape}, {label.shape}.")
+
+    if rois is not None:
+        rois = [validate_roi(roi, label.shape, patch_shape) for roi, label in zip(rois, labels)]
+        raws = [raw[(slice(None),) + roi if with_channels else roi] for raw, roi in zip(raws, rois)]
+        labels = [label[roi] for label, roi in zip(labels, rois)]
+
+    n_patches = sum(SegmentationDataset.compute_len(label.shape, patch_shape) for label in labels)
+    if ndim == 2:
+        raws = [raw[:, z] if with_channels else raw[z] for raw, label in zip(raws, labels) for z in range(len(label))]
+        labels = [label[z] for label in labels for z in range(len(label))]
+    return raws, labels, n_patches
 
 
 def _label_settings(mode, num_classes):
@@ -151,10 +194,11 @@ def default_sam2_dataset(
     Args:
         raw_paths: The images. Either a file path, a folder (with a glob pattern in `raw_key`), a list of file
             paths, or a list of numpy arrays. Supported are regular image files (e.g. tif or png) and container
-            files (e.g. h5, zarr, ome-zarr or n5).
+            files (e.g. h5, zarr, ome-zarr or n5). Arrays can be images or volumes, with the channels first.
+            The training saves arrays in its checkpoints, so use files for large data or before you share a checkpoint.
         raw_key: The key of the images: the internal dataset in a container file, e.g. 'raw', a glob pattern
-            for a folder, e.g. '*.tif', or None for image files. For an ome-zarr file, None selects the full
-            resolution image, and the path of a scale, e.g. 's0', selects that scale.
+            for a folder, e.g. '*.tif', or None for image files and arrays. For an ome-zarr file, None selects the
+            full resolution image, and the path of a scale, e.g. 's0', selects that scale.
         label_paths: The labels, in the same form as `raw_paths`. For 'interactive', 'automatic' and 'joint'
             training, these are instance segmentations, with 0 for the background. For 'semantic' training,
             these are the class ids, with 0 for the background.
@@ -175,6 +219,8 @@ def default_sam2_dataset(
             segmentation into background, boundary and interior classes for 'semantic' training.
             It must be importable from a module, because the checkpoint stores a reference to it.
         rois: The region(s) of interest of the data, e.g. to train and validate on different parts of one volume.
+            Either a tuple of slices for a single file, or a list with one tuple of slices per file.
+            Not supported for 2d image files or 2d arrays.
         with_channels: Whether the images of a container file have a channel axis. By default, image files are
             checked for a channel axis, and container data is expected without one.
         kwargs: Additional keyword arguments for `torch_em.default_segmentation_dataset`.
@@ -184,9 +230,10 @@ def default_sam2_dataset(
         with shape (channels, z, y, x). A 2d image has a single z slice.
 
     Raises:
-        ValueError: If the training mode, the patch shape or the data is not valid.
+        ValueError: If the training mode, the patch shape, the regions of interest or the data is not valid.
     """
     import torch_em
+    from torch_em.transform import get_augmentations
     from ..normalization import normalize_raw, normalize_raw_per_channel
     from ..datasets.wrapper import UniDataWrapper
 
@@ -214,7 +261,10 @@ def default_sam2_dataset(
     shape = _data_shape(raw_paths[0], raw_key)
     if ndim == 3 and len(shape) < 3:
         raise ValueError(f"Training in 3d needs volumes, but the images have the shape {shape}.")
-    is_image = raw_key is None and (len(shape) == 2 or (ndim == 2 and _is_image_with_channels(shape)))
+    label_shape = _data_shape(label_paths[0], label_key)
+    is_image = raw_key is None and (len(shape) == 2 or (ndim == 2 and _is_image_with_channels(shape, label_shape)))
+
+    rois = _resolve_rois(rois, len(raw_paths), is_image)
 
     if is_image:
         is_seg_dataset, data_patch_shape = False, patch_shape[-2:]
@@ -231,6 +281,17 @@ def default_sam2_dataset(
             data_patch_shape = (1,) + patch_shape[-2:]
 
     label_transform2, label_dtype, default_sampler = _label_settings(mode, num_classes)
+
+    min_samples = MIN_TRAIN_SAMPLES if is_train else MIN_VAL_SAMPLES
+    # torch_em loads volumes only from files, so volumes in memory use its dataset for images in memory.
+    if not is_image and isinstance(raw_paths[0], (np.ndarray, torch.Tensor)):
+        raw_paths, label_paths, n_patches = _prepare_volume_arrays(
+            raw_paths, label_paths, rois, data_patch_shape, ndim, with_channels
+        )
+        is_seg_dataset, rois, data_patch_shape = False, None, patch_shape[-ndim:]
+        n_samples = max(n_patches, min_samples) if n_samples is None else n_samples
+        kwargs.setdefault("transform", get_augmentations(ndim))
+
     # An image collection can mix images with and without channels.
     raw_transform = normalize_raw_per_channel if is_image or with_channels else normalize_raw
     dataset_kwargs = dict(
@@ -241,7 +302,6 @@ def default_sam2_dataset(
         ndim=ndim, is_seg_dataset=is_seg_dataset, with_channels=with_channels, **kwargs,
     )
     dataset = torch_em.default_segmentation_dataset(n_samples=n_samples, **dataset_kwargs)
-    min_samples = MIN_TRAIN_SAMPLES if is_train else MIN_VAL_SAMPLES
     if n_samples is None and len(dataset) < min_samples:
         dataset = torch_em.default_segmentation_dataset(n_samples=min_samples, **dataset_kwargs)
 

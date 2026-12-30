@@ -13,13 +13,11 @@ try:
 except ImportError:
     from tqdm import tqdm
 
-import torch
-
-from bioimage_cpp.transformation import resample
 from bioimage_cpp.utils import Blocking, take_dict
 
 from . import util
 from .v2.util import DEFAULT_MODEL
+from .pixel_classification import _resize_to_grid
 from .classical_features import compute_classical_object_features
 
 
@@ -51,22 +49,8 @@ def _compute_object_features_impl(
     if upsampler is not None:
         # The embedding covers the square padded image, so the image region is padded in the same way.
         embeddings = upsampler(embeddings_chw, image_region, resize_hw, pad_to_square=True)
-    elif all(t >= s for t, s in zip(resize_hw, embeddings_chw.shape[1:])):
-        # Upsampling (the usual case): torch is much faster than skimage and matches it, except at the edge.
-        embeddings = torch.nn.functional.interpolate(
-            torch.from_numpy(np.ascontiguousarray(embeddings_chw, dtype="float32"))[None], size=resize_hw,
-            mode="bilinear", align_corners=False,
-        )[0].permute(1, 2, 0).numpy().astype(embeddings_chw.dtype, copy=False)  # put the channel axis last
     else:
-        # Downsampling (tiny images or corner tiles): bioimage-cpp matches the skimage anti-aliasing, torch does not.
-        scale = [s / t for s, t in zip(embeddings_chw.shape[1:], resize_hw)]
-        matrix = np.array([
-            [1.0, 0.0, 0.0, 0.0], [0.0, scale[0], 0.0, (scale[0] - 1) / 2], [0.0, 0.0, scale[1], (scale[1] - 1) / 2]
-        ])
-        bounding_box = (slice(0, embeddings_chw.shape[0]),) + tuple(slice(0, t) for t in resize_hw)
-        embeddings = resample(
-            np.ascontiguousarray(embeddings_chw, dtype="float32"), matrix, bounding_box=bounding_box
-        ).transpose(1, 2, 0).astype(embeddings_chw.dtype, copy=False)  # put the channel axis last
+        embeddings = _resize_to_grid(embeddings_chw, resize_hw)
 
     segmentation_rescaled = resize(
         segmentation_rescaled, embeddings.shape[:2], order=0, anti_aliasing=False, preserve_range=True
@@ -77,9 +61,12 @@ def _compute_object_features_impl(
         segmentation_rescaled, intensity_image=embeddings, properties=("label", "area", "mean_intensity"),
     )
     seg_ids = all_features["label"]
-    features = pd.DataFrame(all_features)[
-        ["area"] + [f"mean_intensity-{i}" for i in range(embeddings.shape[-1])]
-    ].values
+    if len(seg_ids) == 0:
+        features = np.zeros((0, 1 + embeddings.shape[-1]), dtype="float32")
+    else:
+        features = pd.DataFrame(all_features)[
+            ["area"] + [f"mean_intensity-{i}" for i in range(embeddings.shape[-1])]
+        ].values
 
     if pbar_update is not None:
         pbar_update(1)
@@ -234,6 +221,7 @@ def _compute_embedding_object_features(
     # channel count (256 for SAM1/SAM2, larger for e.g. DINO encoders).
     n_channels = int(next(seg_embed_generator())[1].shape[0])
     features = np.zeros((len(seg_ids), n_channels + 1), dtype="float32")
+    seg_id_to_idx = {seg_id: i for i, seg_id in enumerate(seg_ids)}
 
     # With an upsampler, label the bar accordingly since the upsampling is the slow part.
     desc = f"Upsampling with {upsampler.name}" if upsampler is not None else "Compute object features"
@@ -245,19 +233,16 @@ def _compute_embedding_object_features(
             embeds, seg, resize_embedding_shape, image_region=image_region, upsampler=upsampler
         )
         this_seg_ids = this_seg_ids.tolist()
+        if len(this_seg_ids) == 0:
+            continue
 
-        # Find which of the seg ids are new (= processed for the first time).
-        # And the seg ids that were already visited.
-        new_idx = np.array([seg_ids.index(seg_id) for seg_id in this_seg_ids if not visited[seg_id]], dtype="int")
-        visited_idx = np.array([seg_ids.index(seg_id) for seg_id in this_seg_ids if visited[seg_id]], dtype="int")
+        # Find which of the seg ids are new, and which ones an earlier block already visited.
+        new_idx = np.array([seg_id_to_idx[seg_id] for seg_id in this_seg_ids if not visited[seg_id]], dtype="int")
+        visited_idx = np.array([seg_id_to_idx[seg_id] for seg_id in this_seg_ids if visited[seg_id]], dtype="int")
 
         # Get the corresponding feature indices.
-        this_new_idx = np.array(
-            [this_seg_ids.index(seg_id) for seg_id in this_seg_ids if not visited[seg_id]], dtype="int"
-        )
-        this_visited_idx = np.array(
-            [this_seg_ids.index(seg_id) for seg_id in this_seg_ids if visited[seg_id]], dtype="int"
-        )
+        this_new_idx = np.array([i for i, seg_id in enumerate(this_seg_ids) if not visited[seg_id]], dtype="int")
+        this_visited_idx = np.array([i for i, seg_id in enumerate(this_seg_ids) if visited[seg_id]], dtype="int")
 
         # New features can be written directly.
         features[new_idx] = this_features[this_new_idx]

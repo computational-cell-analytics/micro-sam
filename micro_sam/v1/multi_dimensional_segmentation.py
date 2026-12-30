@@ -2,6 +2,7 @@
 """
 
 import os
+import re
 import warnings
 import importlib
 from pathlib import Path
@@ -14,17 +15,15 @@ from typing import Dict, List, Optional, Union, Tuple
 
 try:
     from trackastra.model import Trackastra
-    from trackastra.tracking import graph_to_ctc, graph_to_napari_tracks
+    from trackastra.tracking import graph_to_napari_tracks
     TRACKASTRA_IMPORT_ERROR = None
 except ImportError as e:
     Trackastra = None
-    graph_to_ctc = None
     graph_to_napari_tracks = None
     TRACKASTRA_IMPORT_ERROR = e
 
 import numpy as np
 import networkx as nx
-import imageio.v3 as imageio
 from skimage.measure import regionprops
 from scipy.ndimage import binary_closing
 from segment_anything.predictor import SamPredictor
@@ -40,6 +39,7 @@ from bioimage_cpp.segmentation import label, relabel_sequential
 
 from .. import util
 from ..util import AutoSegBase
+from .._io import write_label_image
 from .util import precompute_image_embeddings
 from .prompt_based_segmentation import segment_from_mask
 
@@ -370,20 +370,20 @@ def merge_instance_segmentation_3d(
 
     # Extract the overlap between slices.
     uv_ids, overlaps = _overlap_edges(slice_segmentation)
-    if len(uv_ids) == 0:  # Nothing to merge.
-        return slice_segmentation
+    if len(uv_ids) == 0:
+        # With no overlaps every object occupies just one slice. Leave the input unchanged.
+        segmentation = np.zeros_like(slice_segmentation) if (min_z_extent or 0) > 1 else slice_segmentation
+    else:
+        n_nodes = int(slice_segmentation.max() + 1)
+        graph = UndirectedGraph(n_nodes)
+        graph.insert_edges(uv_ids)
 
-    n_nodes = int(slice_segmentation.max() + 1)
-    graph = UndirectedGraph(n_nodes)
-    graph.insert_edges(uv_ids)
-
-    # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
-    costs = compute_edge_costs(overlaps)
-    node_labels = multicut_decomposition(graph, 1.0 - costs)
-
-    segmentation = node_labels[slice_segmentation]
-    if min_z_extent is not None and min_z_extent > 0:
-        segmentation = _filter_z_extent(segmentation, min_z_extent)
+        # The costs merge two objects if the overlap fraction is above 1 / (1 + e), which is about 0.27.
+        costs = compute_edge_costs(overlaps)
+        node_labels = multicut_decomposition(graph, 1.0 - costs)
+        segmentation = node_labels[slice_segmentation]
+        if min_z_extent is not None and min_z_extent > 0:
+            segmentation = _filter_z_extent(segmentation, min_z_extent)
 
     pbar_update(1)
     pbar_close()
@@ -509,17 +509,17 @@ def _require_trackastra():
     Raises:
         RuntimeError: If trackastra could not be imported.
     """
-    global Trackastra, graph_to_ctc, graph_to_napari_tracks, TRACKASTRA_IMPORT_ERROR
+    global Trackastra, graph_to_napari_tracks, TRACKASTRA_IMPORT_ERROR
     if Trackastra is not None:
         return
 
     importlib.invalidate_caches()
     try:
         from trackastra.model import Trackastra
-        from trackastra.tracking import graph_to_ctc, graph_to_napari_tracks
+        from trackastra.tracking import graph_to_napari_tracks
     # A broken dependency can raise more than ImportError, e.g. AttributeError or RuntimeError from numpy.
     except Exception as e:
-        Trackastra = graph_to_ctc = graph_to_napari_tracks = None
+        Trackastra = graph_to_napari_tracks = None
         TRACKASTRA_IMPORT_ERROR = e
     else:
         TRACKASTRA_IMPORT_ERROR = None
@@ -540,15 +540,23 @@ def _require_trackastra():
     raise RuntimeError(message) from TRACKASTRA_IMPORT_ERROR
 
 
+def _get_track_extents(segmentation):
+    """Get the first and the last frame of each track id."""
+    first_frame, last_frame = {}, {}
+    for t, frame in enumerate(segmentation):
+        for track_id in np.unique(frame).tolist():
+            if track_id == 0:
+                continue
+            first_frame.setdefault(track_id, t)
+            last_frame[track_id] = t
+    return first_frame, last_frame
+
+
 def _filter_tracks(tracking_result, min_track_length):
-    props = regionprops(tracking_result)
-    discard_ids = []
-    for prop in props:
-        label_id = prop.label
-        # The first axis of the tracking result is time, so the bbox extent along it is the track length.
-        t_start, t_stop = prop.bbox[0], prop.bbox[3]
-        if t_stop - t_start < min_track_length:
-            discard_ids.append(label_id)
+    first_frame, last_frame = _get_track_extents(tracking_result)
+    discard_ids = [
+        track_id for track_id, start in first_frame.items() if last_frame[track_id] - start + 1 < min_track_length
+    ]
     tracking_result = tracking_result.copy()
     tracking_result[np.isin(tracking_result, discard_ids)] = 0
     # We deliberately do not relabel the result here, so that the remaining track ids stay consistent with
@@ -556,18 +564,15 @@ def _filter_tracks(tracking_result, min_track_length):
     return tracking_result
 
 
-def _extract_tracks_and_lineages(segmentations, track_data, parent_graph):
+def _extract_tracks_and_lineages(segmentations, segmentation_ids, track_data, parent_graph):
     # The track data has the following layout: n_tracks x 4
     # With the following columns:
     # track_id - id of the track (= result from trackastra)
     # timepoint
     # y coordinate
     # x coordinate
-
-    # Use the last three columns to index the segmentation and get the segmentation id.
-    index = np.round(track_data[:, 1:], 0).astype("int32")
-    index = tuple(index[:, i] for i in range(index.shape[1]))
-    segmentation_ids = segmentations[index]
+    # The segmentation ids are the ids of the segmented objects for the rows of the track data.
+    # We can't look them up with the coordinates, because the centroid of a concave object can be outside of it.
 
     # Find the mapping of nodes (= segmented objects) to track-ids.
     track_ids = track_data[:, 0].astype("int32")
@@ -655,26 +660,24 @@ def _tracking_impl(timeseries, segmentation, mode, min_time_extent, tracking_mod
     except ValueError:
         lineage_graph = result
 
-    track_data, parent_graph, _ = graph_to_napari_tracks(lineage_graph)
+    track_data, parent_graph, properties = graph_to_napari_tracks(lineage_graph, properties=["label"])
     if track_data.size == 0:
         warnings.warn("Tracking result is empty.")
         tracking_result = np.zeros_like(segmentation)
         lineages = []
-        return tracking_result, lineages
+    else:
+        node_to_track, lineages = _extract_tracks_and_lineages(
+            segmentation, properties["label"], track_data, parent_graph
+        )
+        tracking_result = recolor_segmentation(segmentation, node_to_track)
 
-    node_to_track, lineages = _extract_tracks_and_lineages(segmentation, track_data, parent_graph)
-    tracking_result = recolor_segmentation(segmentation, node_to_track)
+        if min_time_extent is not None and min_time_extent > 0:
+            tracking_result = _filter_tracks(tracking_result, min_time_extent)
+        lineages = _filter_lineages(lineages, tracking_result)
 
-    if output_folder is not None:  # Store tracking results in CTC format.
-        graph_to_ctc(lineage_graph, segmentation, outdir=output_folder)
-
-    # Filter out short tracks. Trackastra has no native option for this, so we do it as a post-process.
-    if min_time_extent is not None and min_time_extent > 0:
-        tracking_result = _filter_tracks(tracking_result, min_time_extent)
-
-    # Filter out pruned lineages.
-    # May either be missing due to track filtering or non-consecutive track numbering in trackastra.
-    lineages = _filter_lineages(lineages, tracking_result)
+    # Store the filtered result, so that the track ids and divisions on disk match the returned ones.
+    if output_folder is not None:
+        _write_ctc_tracks(tracking_result, lineages, output_folder)
 
     return tracking_result, lineages
 
@@ -857,6 +860,47 @@ def get_napari_track_data(
     return track_data, parent_graph
 
 
+def _get_ctc_mask_format(segmentation):
+    # Use uint16 if the track ids fit and uint32 otherwise.
+    dtype = "uint16" if int(segmentation.max()) <= np.iinfo("uint16").max else "uint32"
+    n_digits = max(4, len(str(segmentation.shape[0] - 1)))
+    return dtype, n_digits
+
+
+def _write_ctc_masks(segmentation, output_folder, prefix):
+    """Replace the numbered masks of an earlier export, leaving other files alone."""
+    folder = Path(output_folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    dtype, n_digits = _get_ctc_mask_format(segmentation)
+    previous = {
+        path for path in folder.glob(f"{prefix}*.tif")
+        if re.fullmatch(rf"{prefix}[0-9]{{4,}}\.tif", path.name) and path.is_file()
+    }
+    for t, frame in enumerate(segmentation):
+        path = folder / f"{prefix}{t:0{n_digits}d}.tif"
+        write_label_image(path, frame.astype(dtype))
+        previous.discard(path)
+    for path in previous:
+        path.unlink()
+
+
+def _write_ctc_tracks(segmentation, lineages, output_folder):
+    """Write the lineage file 'man_track.txt' and the tracking masks 'man_track<frame>.tif'."""
+    os.makedirs(output_folder, exist_ok=True)
+
+    # Tracks without a parent get 0, as expected by the CTC format.
+    child_to_parent = _child_to_parent(lineages)
+    first_frame, last_frame = _get_track_extents(segmentation)
+    with open(os.path.join(output_folder, "man_track.txt"), "w") as f:
+        for track_id in sorted(first_frame):
+            parent = child_to_parent.get(track_id, 0)
+            # The parent can be missing from the segmentation, e.g. if the user erased it.
+            parent = parent if parent in first_frame else 0
+            f.write(f"{track_id} {first_frame[track_id]} {last_frame[track_id]} {parent}\n")
+
+    _write_ctc_masks(segmentation, output_folder, "man_track")
+
+
 def export_tracking_result_to_ctc(
     segmentation: np.ndarray,
     lineages: List[Dict],
@@ -878,47 +922,10 @@ def export_tracking_result_to_ctc(
     """
     _validate_tracking_result(segmentation)
 
-    tra_folder = os.path.join(output_folder, "TRA")
-    seg_folder = os.path.join(output_folder, "SEG")
-    os.makedirs(tra_folder, exist_ok=True)
-    os.makedirs(seg_folder, exist_ok=True)
+    _write_ctc_tracks(segmentation, lineages, os.path.join(output_folder, "TRA"))
 
-    # Map each child track to its parent track. Tracks without a parent get 0, as expected by the CTC format.
-    child_to_parent = {}
-    for lineage in lineages:
-        for parent, children in lineage.items():
-            for child in children:
-                child_to_parent[child] = parent
-
-    # Determine the first and last frame in which each track id is present.
-    n_frames = segmentation.shape[0]
-    first_frame, last_frame = {}, {}
-    for t in range(n_frames):
-        for label_id in np.unique(segmentation[t]):
-            label_id = int(label_id)
-            if label_id == 0:
-                continue
-            if label_id not in first_frame:
-                first_frame[label_id] = t
-            last_frame[label_id] = t
-
-    # Write the lineage file into the tracking folder.
-    with open(os.path.join(tra_folder, "man_track.txt"), "w") as f:
-        for label_id in sorted(first_frame.keys()):
-            parent = child_to_parent.get(label_id, 0)
-            # The parent can be missing from the segmentation, e.g. if the user erased it.
-            parent = parent if parent in first_frame else 0
-            f.write(f"{label_id} {first_frame[label_id]} {last_frame[label_id]} {parent}\n")
-
-    # Write the per-frame masks, using uint16 if the track ids fit and uint32 otherwise.
     # The tracking masks (TRA) and segmentation masks (SEG) share the same track-id labeling.
-    max_id = int(segmentation.max())
-    dtype = "uint16" if max_id < np.iinfo("uint16").max else "uint32"
-    n_digits = max(4, len(str(n_frames - 1)))
-    for t in range(n_frames):
-        frame = segmentation[t].astype(dtype)
-        imageio.imwrite(os.path.join(tra_folder, f"man_track{t:0{n_digits}d}.tif"), frame)
-        imageio.imwrite(os.path.join(seg_folder, f"man_seg{t:0{n_digits}d}.tif"), frame)
+    _write_ctc_masks(segmentation, os.path.join(output_folder, "SEG"), "man_seg")
 
 
 def _validate_tracking_result(segmentation):

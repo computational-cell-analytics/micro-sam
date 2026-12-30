@@ -23,7 +23,7 @@ import numpy as np
 
 import torch
 
-from micro_sam.util import _create_dataset_without_data, get_blocks_in_mask
+from micro_sam.util import _create_dataset_without_data, _ensure_rgb, get_blocks_in_mask
 from .transforms.resize import get_preprocess_shape
 from .util import (
     DECODER_OUTPUT_CHANNELS, Devices, autocast, clamp_z_blocking, recommend_batch_size, to_float32, _free_memory_gib,
@@ -42,6 +42,9 @@ NORMALIZATION_SAMPLE_SLICES = 512
 # The largest number of pixels in the sample. It bounds the memory and the time of the percentile
 # computation: the sample takes 512 MB as float32. Larger slices are subsampled in-plane.
 NORMALIZATION_SAMPLE_PIXELS = 2 ** 27
+
+# The number of rows that `_image_normalization_bounds` reads at once.
+NORMALIZATION_SAMPLE_ROWS = 1024
 
 
 def _normalization_sample_slices(n_slices: int) -> np.ndarray:
@@ -98,6 +101,36 @@ def _volume_normalization_bounds(
         bounds = compute_percentile_bounds(sample, *percentiles, axis=(0, 1, 2))
         return tuple(bound[0] for bound in bounds)
     return compute_percentile_bounds(sample, *percentiles)
+
+
+def _image_normalization_bounds(
+    input_: np.ndarray, percentiles: Optional[Tuple[float, float]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Get the percentile bounds of a whole image. All tiles of the image share these bounds.
+
+    The function reads the image in blocks of rows, so it never loads a lazy image as a whole.
+    It takes the bounds of a large image from a regular sample of the pixels.
+
+    Args:
+        input_: The image with shape (Y, X) or (Y, X, C).
+        percentiles: The (lower, upper) percentiles of the model, see `micro_sam.v2.util.model_norm_percentiles`.
+            By default the 2nd and 98th percentile of the training.
+
+    Returns:
+        The (lower, upper) bounds for `micro_sam.v2.normalization.to_image`.
+    """
+    percentiles = resolve_percentiles(percentiles) or ()
+    n_rows, n_columns = int(input_.shape[0]), int(input_.shape[1])
+    step = max(1, int(np.ceil(np.sqrt(n_rows * n_columns / NORMALIZATION_SAMPLE_PIXELS))))
+    # The block is a multiple of the step, so the sampled rows have the same distance in all blocks.
+    block = step * int(np.ceil(NORMALIZATION_SAMPLE_ROWS / step))
+    sample = np.concatenate([
+        np.asarray(input_[start:min(start + block, n_rows)])[::step, ::step].copy()
+        for start in range(0, n_rows, block)
+    ])
+    if sample.ndim == 2:
+        return compute_percentile_bounds(sample, *percentiles)
+    return compute_percentile_bounds(_ensure_rgb(sample), *percentiles, axis=(0, 1))
 
 
 class _PipelineAborted(Exception):
@@ -1388,14 +1421,17 @@ def _compute_tiled_2d(
     feature_sizes = predictor._bb_feat_sizes
 
     from micro_sam.v2.util import model_norm_percentiles
-    norm_percentiles = model_norm_percentiles(predictor)
+    norm_bounds = None
+    if normalization is None:
+        # The bounds of a single tile would stretch a dim tile to the full range.
+        norm_bounds = _image_normalization_bounds(input_, percentiles=model_norm_percentiles(predictor))
 
     def load_tile(tile_id):
-        # The encoder gets the tile in its full size. Each tile is normalized with its own percentiles.
+        # The encoder gets the tile in its full size.
         outer, padding, _, _ = padded_tile(tiling, tile_shape, halo, tile_id)
         return _tile_item(
             np.asarray(input_[outer]), padding,
-            lambda tile: predictor._transforms(to_image(tile, norm_percentiles, normalization)),
+            lambda tile: predictor._transforms(to_image(tile, normalization=normalization, bounds=norm_bounds)),
         )
 
     forward = partial(_forward_image_batch, feature_sizes=feature_sizes)

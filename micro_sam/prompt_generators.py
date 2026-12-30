@@ -176,10 +176,15 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
             # if there's no neg region around the object - usually happens with small rois
             needed_points = num_points - len(coord_list)
             more_neg_points = torch.where(object_mask == 0)
-            indices = np.random.choice(len(more_neg_points[0]), size=needed_points, replace=False)
-
-            coord_list.extend([(more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices])
-            label_list.extend([0] * needed_points)
+            if len(more_neg_points[0]) == 0:
+                # The object fills the crop. SAM ignores points with label -1.
+                coord_list.extend([(0, 0)] * needed_points)
+                label_list.extend([-1] * needed_points)
+            else:
+                replace = needed_points > len(more_neg_points[0])
+                indices = np.random.choice(len(more_neg_points[0]), size=needed_points, replace=replace)
+                coord_list.extend([(more_neg_points[0][idx], more_neg_points[1][idx]) for idx in indices])
+                label_list.extend([0] * needed_points)
 
         assert len(coord_list) == len(label_list) == num_points
         return coord_list, label_list
@@ -223,7 +228,8 @@ class PointAndBoxPromptGenerator(PromptGeneratorBase):
 
         Returns:
             Coordinates of point prompts. Returns None, if get_point_prompts is false.
-            Point prompt labels. Returns None, if get_point_prompts is false.
+            Point prompt labels. Missing negatives are padded with -1 when the object fills the crop.
+                Returns None if get_point_prompts is false.
             Bounding box prompts. Returns None, if get_box_prompts is false.
         """
         if self.get_point_prompts:

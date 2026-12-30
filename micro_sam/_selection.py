@@ -181,6 +181,17 @@ class ResolvedSelection:
         return self._extent(positions[0]) if positions else 1
 
     @property
+    def channels(self) -> Optional[List[int]]:
+        """The ordered input channels, for distinguishing results from a multichannel image."""
+        positions = self._positions("channel")
+        if not positions or self.shape[positions[0]] == 1:
+            return None
+        index = self.index[positions[0]]
+        if isinstance(index, slice):
+            return list(range(index.start, index.stop))
+        return [index] if isinstance(index, int) else list(index)
+
+    @property
     def kept_axes(self) -> Tuple[str, ...]:
         """The axes of the selected data: the axes that are not selected with one index."""
         return tuple(axis for axis, index in zip(self.axes, self.index) if not isinstance(index, int))

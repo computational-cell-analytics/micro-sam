@@ -1,165 +1,163 @@
 import os
+from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 import imageio.v3 as imageio
+from skimage.data import cells3d
+
+import napari
+
+from torch_em.data.datasets.histopathology.lynsec import get_lynsec_paths
 
 from micro_sam.util import get_cache_directory
+from micro_sam import object_classification as core_clf
+from micro_sam.sam_annotator import object_classifier as clf
+from micro_sam.v2.util import get_sam2_image_predictor, get_sam2_model, precompute_image_embeddings
+from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
 from micro_sam.sample_data import fetch_livecell_example_data, fetch_wholeslide_example_data, fetch_3d_example_data
 
 
 DATA_CACHE = os.path.join(get_cache_directory(), "sample_data")
 EMBEDDING_CACHE = os.path.join(get_cache_directory(), "embeddings")
+SEGMENTATION_CACHE = os.path.join(get_cache_directory(), "segmentations")
+RESULT_CACHE = os.path.join(get_cache_directory(), "object_classification")
 os.makedirs(EMBEDDING_CACHE, exist_ok=True)
+os.makedirs(SEGMENTATION_CACHE, exist_ok=True)
+
+
+def get_segmentation(image, name, model_type, ndim=2, tile_shape=None, halo=None):
+    """Run the automatic instance segmentation (AIS), or load the cached segmentation of an earlier call."""
+    segmentation_path = os.path.join(SEGMENTATION_CACHE, f"{name}-{model_type}.tif")
+    if os.path.exists(segmentation_path):
+        return imageio.imread(segmentation_path)
+
+    predictor, segmenter = get_predictor_and_segmenter(
+        model_type=model_type, segmentation_mode="ais", is_tiled=tile_shape is not None, ndim=ndim,
+    )
+    return automatic_instance_segmentation(
+        predictor, segmenter, input_path=image, output_path=segmentation_path, ndim=ndim,
+        tile_shape=tile_shape, halo=halo,
+    )
+
+
+def get_livecell_data():
+    model_type = "hvit_t_cells"
+    image = imageio.imread(fetch_livecell_example_data(DATA_CACHE))
+    segmentation = get_segmentation(image, "livecell", model_type)
+    embedding_path = os.path.join(EMBEDDING_CACHE, f"embeddings-livecell-{model_type}.zarr")
+    return image, segmentation, {"model_type": model_type, "embedding_path": embedding_path}
+
+
+def get_wholeslide_data():
+    model_type = "hvit_t_cells"
+    tiling = {"tile_shape": (1024, 1024), "halo": (256, 256)}
+    image = imageio.imread(fetch_wholeslide_example_data(DATA_CACHE))
+    segmentation = get_segmentation(image, "whole-slide", model_type, **tiling)
+    embedding_path = os.path.join(EMBEDDING_CACHE, f"whole-slide-embeddings-{model_type}.zarr")
+    return image, segmentation, {"model_type": model_type, "embedding_path": embedding_path, **tiling}
+
+
+def get_lucchi_data():
+    model_type = "hvit_s_em_mito"
+    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
+    segmentation = get_segmentation(raw, "lucchi", model_type, ndim=3)
+    embedding_path = os.path.join(EMBEDDING_CACHE, f"embeddings-lucchi-{model_type}.zarr")
+    return raw, segmentation, {"model_type": model_type, "embedding_path": embedding_path}
+
+
+def get_3d_tiled_data():
+    model_type = "hvit_t_cells"
+    data = cells3d()[30:34, 1]
+    # The segmentation of a volume needs a (z, y, x) tile shape and halo, the annotator needs (y, x).
+    segmentation = get_segmentation(
+        data, "cells3d-tiled", model_type, ndim=3, tile_shape=(4, 128, 128), halo=(0, 32, 32)
+    )
+    embedding_path = os.path.join(EMBEDDING_CACHE, f"embeddings-cells3d-tiled-{model_type}.zarr")
+    return data, segmentation, {
+        "model_type": model_type, "embedding_path": embedding_path, "tile_shape": (128, 128), "halo": (32, 32),
+    }
 
 
 def livecell_annotator():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    example_data = fetch_livecell_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
-
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-hvit_t_cells.zarr")
-    model_type = "hvit_t_cells"
-
-    # A segmentation of the image
-    segmentation = imageio.imread("./clf-test-data/livecell-test-seg.tif")
-
-    object_classifier(image, segmentation, embedding_path=embedding_path, model_type=model_type)
+    image, segmentation, kwargs = get_livecell_data()
+    clf.object_classifier(image, segmentation, **kwargs)
 
 
 def wholeslide_annotator():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    example_data = fetch_wholeslide_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
-
-    embedding_path = os.path.join(EMBEDDING_CACHE, "whole-slide-embeddings-hvit_t_cells.zarr")
-    model_type = "hvit_t_cells"
-
-    segmentation = imageio.imread("./clf-test-data/whole-slide-seg.tif")
-    object_classifier(
-        image, segmentation, embedding_path=embedding_path, model_type=model_type,
-        tile_shape=(1024, 1024), halo=(256, 256),
-    )
+    image, segmentation, kwargs = get_wholeslide_data()
+    clf.object_classifier(image, segmentation, **kwargs)
 
 
 def lucchi_annotator():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
-
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-lucchi-hvit_s_em_mito.zarr")
-
-    model_type = "hvit_t_cells"
-    segmentation = imageio.imread("./clf-test-data/lucchi-test-segmentation.tif")
-
-    object_classifier(raw, segmentation, embedding_path=embedding_path, model_type=model_type)
+    raw, segmentation, kwargs = get_lucchi_data()
+    clf.object_classifier(raw, segmentation, **kwargs)
 
 
 def tiled_3d_annotator():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-    from skimage.data import cells3d
-
-    data = cells3d()[30:34, 1]
-    embed_path = "./clf-test-data/embeddings-3d-tiled-hvit_t_cells.zarr"
-
-    model_type = "hvit_t_cells"
-    segmentation = imageio.imread("./clf-test-data/tiled-3d-segmentation.tif")
-
-    object_classifier(
-        data, segmentation, embedding_path=embed_path, model_type=model_type,
-        tile_shape=(128, 128), halo=(32, 32)
-    )
+    data, segmentation, kwargs = get_3d_tiled_data()
+    clf.object_classifier(data, segmentation, **kwargs)
 
 
-def _get_livecell_data():
-    example_data = fetch_livecell_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
+def dino_annotator():
+    image, segmentation, _ = get_livecell_data()
 
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-hvit_t_cells.zarr")
-
-    # A segmentation of the image and a test annotation.
-    segmentation = imageio.imread("./clf-test-data/livecell-test-seg.tif")
-    annotations = imageio.imread("./clf-test-data/livecell-test-annotations.tif")
-
-    model_type = "hvit_t_cells"
-
-    return image, segmentation, annotations, model_type, embedding_path, None, None
+    # The DINOv2 weights download automatically. For DINOv3 ('vit_*_dinov3'), accept the license on HuggingFace.
+    # Then log in with 'huggingface-cli login' or set the 'HF_TOKEN' variable.
+    clf.object_classifier(image, segmentation, model_type="vit_b_dinov2")
 
 
-def _get_wholeslide_data():
-    example_data = fetch_wholeslide_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
+def sam3_annotator():
+    image, segmentation, _ = get_livecell_data()
 
-    embedding_path = os.path.join(EMBEDDING_CACHE, "whole-slide-embeddings-hvit_t_cells.zarr")
-
-    # A segmentation of the image and a test annotation.
-    segmentation = imageio.imread("./clf-test-data/whole-slide-seg.tif")
-    annotations = imageio.imread("./clf-test-data/wholeslide-annotations.tif")
-
-    model_type = "hvit_t_cells"
-
-    return image, segmentation, annotations, model_type, embedding_path, (1024, 1024), (256, 256)
+    # Accept the license of SAM3 on HuggingFace (facebook/sam3) before you run this function.
+    # Then log in with 'huggingface-cli login' or set the 'HF_TOKEN' variable.
+    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-vit_sam3.zarr")
+    clf.object_classifier(image, segmentation, embedding_path=embedding_path, model_type="vit_sam3")
 
 
-def _get_lucchi_data():
-    raw = imageio.imread(fetch_3d_example_data(DATA_CACHE))
-
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-lucchi-hvit_s_em_mito.zarr")
-
-    segmentation = imageio.imread("./clf-test-data/lucchi-test-segmentation.tif")
-    annotations = imageio.imread("./clf-test-data/lucchi-annotations.tif")
-
-    model_type = "hvit_s_em_mito"
-
-    return raw, segmentation, annotations, model_type, embedding_path, None, None
-
-
-def _get_3d_tiled_data():
-    from skimage.data import cells3d
-
-    data = cells3d()[30:34, 1]
-    embed_path = "./clf-test-data/embeddings-3d-tiled-hvit_t_cells.zarr"
-    model_type = "hvit_t_cells"
-
-    segmentation = imageio.imread("./clf-test-data/tiled-3d-segmentation.tif")
-    annotations = imageio.imread("./clf-test-data/tiled-3d-annotations.tif")
-
-    # A volume is tiled with a (z, y, x) tile shape and halo.
-    return data, segmentation, annotations, model_type, embed_path, (4, 128, 128), (0, 32, 32)
+def simulate_annotations(segmentation, n_objects=10):
+    """Mark the smallest objects as class 1 and the largest objects as class 2, instead of manual annotations."""
+    object_ids, sizes = np.unique(segmentation[segmentation != 0], return_counts=True)
+    object_ids = object_ids[np.argsort(sizes)]
+    n_objects = min(n_objects, len(object_ids) // 2)
+    annotations = np.zeros_like(segmentation)
+    annotations[np.isin(segmentation, object_ids[:n_objects])] = 1
+    annotations[np.isin(segmentation, object_ids[-n_objects:])] = 2
+    return annotations
 
 
 def annotator_devel():
-    from micro_sam import object_classification as core_clf
-    from micro_sam.sam_annotator import object_classifier as clf
-    from micro_sam.v2.util import get_sam2_image_predictor, get_sam2_model, precompute_image_embeddings
+    # image, segmentation, kwargs = get_livecell_data()
+    # image, segmentation, kwargs = get_wholeslide_data()
+    # image, segmentation, kwargs = get_lucchi_data()
+    image, segmentation, kwargs = get_3d_tiled_data()
+    annotations = simulate_annotations(segmentation)
 
-    # image, segmentation, annotations, model_type, embedding_path, tile_shape, halo = _get_livecell_data()
-    # image, segmentation, annotations, model_type, embedding_path, tile_shape, halo = _get_wholeslide_data()
-    # image, segmentation, annotations, model_type, embedding_path, tile_shape, halo = _get_lucchi_data()
-    image, segmentation, annotations, model_type, embedding_path, tile_shape, halo = _get_3d_tiled_data()
+    ndim = segmentation.ndim
+    tile_shape, halo = kwargs.get("tile_shape"), kwargs.get("halo")
+    if ndim == 3 and tile_shape is not None:
+        tile_shape, halo = (len(image), *tile_shape), (0, *halo)
 
     # 1. Get the micro-sam2 model.
-    ndim = segmentation.ndim
-    predictor = get_sam2_model(model_type)
+    predictor = get_sam2_model(kwargs["model_type"])
     if ndim == 2:
         predictor = get_sam2_image_predictor(predictor)
     # 2. Precompute the image embeddings.
     image_embeddings = precompute_image_embeddings(
-        predictor, image, save_path=embedding_path, ndim=ndim, tile_shape=tile_shape, halo=halo
+        predictor, image, save_path=kwargs["embedding_path"], ndim=ndim, tile_shape=tile_shape, halo=halo
     )
-    # 3. Get the segmentation ids and the extracted features for the segmentations.
+    # 3. Compute the features of each object.
     seg_ids, features = core_clf.compute_object_features(image_embeddings, segmentation)
-    # 4. Points to the objects we would like to select for training RF.
+    # 4. Get the class labels of the annotated objects.
     labels = clf._accumulate_labels(segmentation, annotations, seg_ids)
-    # 5. Train the RF model.
+    # 5. Train the random forest.
     rf = clf._train_rf(features, labels, n_estimators=200, max_depth=10)
-    # 6. Run the trained RF prediction on new images.
+    # 6. Predict the class of each object.
     object_prediction = rf.predict(features)
-    # 7. Map the predictions back to the instance segmentation.
+    # 7. Map the predicted classes to the instance segmentation.
     prediction = core_clf.project_prediction_to_segmentation(segmentation, object_prediction, seg_ids)
 
-    import napari
     v = napari.Viewer()
     v.add_image(image)
     v.add_labels(annotations)
@@ -167,87 +165,48 @@ def annotator_devel():
     napari.run()
 
 
-def create_3d_data_with_tiling():
-    from skimage.data import cells3d
-    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
+def segment_histopathology_images(image_slice, model_type):
+    """Download the LyNSeC data and segment the selected images. This caches the segmentations."""
+    image_paths, _ = get_lynsec_paths(path=os.path.join(DATA_CACHE, "lynsec"), choice="ihc", download=True)
+    predictor, segmenter = get_predictor_and_segmenter(model_type=model_type)
 
-    predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells", is_tiled=True, ndim=3)
-    data = cells3d()[30:34, 1]
+    names, images, segmentations = [], [], []
+    for image_path in tqdm(image_paths[image_slice], desc="Segment images"):
+        name = f"lynsec-{Path(image_path).stem}-{model_type}"
+        image = imageio.imread(image_path)
+        segmentation = automatic_instance_segmentation(
+            predictor, segmenter, input_path=image, output_path=os.path.join(SEGMENTATION_CACHE, f"{name}.tif"),
+            ndim=2, verbose=False,
+        )
+        names.append(name)
+        images.append(image)
+        segmentations.append(segmentation)
 
-    seg = automatic_instance_segmentation(
-        predictor, segmenter, data, ndim=3, tile_shape=(4, 128, 128), halo=(0, 32, 32)
-    )
-
-    import napari
-    v = napari.Viewer()
-    v.add_image(data)
-    v.add_labels(seg)
-    # For annotations.
-    v.add_labels(np.zeros_like(seg))
-    napari.run()
+    return names, images, segmentations, predictor
 
 
 def histopathology_annotator():
-    from torch_em.data.datasets.histopathology.lynsec import get_lynsec_paths
-    from micro_sam.sam_annotator import object_classifier as clf
-    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-
-    predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells")
-
-    image_paths, _ = get_lynsec_paths(path="./clf-test-data/nuclick", choice="ihc", download=True)
-    image_paths = image_paths[:10]
-
-    images, segmentations = [], []
-    embedding_paths = []
-
-    for i, image_path in enumerate(image_paths):
-        image = imageio.imread(image_path)
-        embedding_path = f"./clf-test-data/embeddings_nuclick_{i}-hvit_t_cells.zarr"
-        seg_path = f"./clf-test-data/seg-nuclick_{i}.tif"
-
-        if os.path.exists(seg_path):
-            segmentation = imageio.imread(seg_path)
-        else:
-            segmentation = automatic_instance_segmentation(
-                predictor, segmenter, input_path=image, ndim=2,
-            )
-            imageio.imwrite(seg_path, segmentation, compression="zlib")
-
-        images.append(image)
-        segmentations.append(segmentation)
-        embedding_paths.append(embedding_path)
+    model_type = "hvit_t_cells"
+    names, images, segmentations, _ = segment_histopathology_images(slice(0, 10), model_type)
+    embedding_paths = [os.path.join(EMBEDDING_CACHE, f"embeddings-{name}.zarr") for name in names]
 
     clf.batch_object_classifier(
-        images, segmentations, output_folder="./clf-test-data/histo-results",
-        embedding_paths=embedding_paths, model_type="hvit_t_cells", ndim=2,
+        images, segmentations, output_folder=os.path.join(RESULT_CACHE, "lynsec"),
+        embedding_paths=embedding_paths, model_type=model_type, ndim=2,
     )
 
 
 def batch_prediction():
-    import napari
-    from torch_em.data.datasets.histopathology.lynsec import get_lynsec_paths
-    from micro_sam.v2.automatic_segmentation import automatic_instance_segmentation, get_predictor_and_segmenter
-    from micro_sam.object_classification import run_prediction_with_object_classifier
-    from tqdm import tqdm
+    """Apply the classifier that was trained with 'histopathology_annotator' to two other images."""
+    rf_path = os.path.join(RESULT_CACHE, "lynsec", "rf.joblib")
+    if not os.path.exists(rf_path):
+        print(f"The classifier '{rf_path}' does not exist. Train it with 'histopathology_annotator' first.")
+        return
 
-    predictor, segmenter = get_predictor_and_segmenter(model_type="hvit_t_cells")
-
-    image_paths, _ = get_lynsec_paths(path="./clf-test-data/nuclick", choice="ihc", download=True)
-    # Test the batch prediction on the next 5 images.
-    image_paths = image_paths[10:12]
-
-    images, segmentations = [], []
-    # Prepare images and segmentations
-    for image_path in tqdm(image_paths, desc="Segment images"):
-        image = imageio.imread(image_path)
-        segmentation = automatic_instance_segmentation(predictor, segmenter, input_path=image, ndim=2, verbose=False)
-        images.append(image)
-        segmentations.append(segmentation)
-
-    rf_path = "clf-test-data/histo-results/rf.joblib"
-    print("Start object clf")
-    predictions = run_prediction_with_object_classifier(
-        images, segmentations, predictor, rf_path, ndim=2, model_type="hvit_t_cells",
+    model_type = "hvit_t_cells"
+    _, images, segmentations, predictor = segment_histopathology_images(slice(10, 12), model_type)
+    predictions = core_clf.run_prediction_with_object_classifier(
+        images, segmentations, predictor, rf_path, ndim=2, model_type=model_type,
     )
 
     for im, seg, pred in zip(images, segmentations, predictions):
@@ -258,51 +217,13 @@ def batch_prediction():
         napari.run()
 
 
-def dino_annotator():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    example_data = fetch_livecell_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
-    segmentation = imageio.imread("./clf-test-data/livecell-test-seg.tif")
-
-    # DINOv2 encoder weights download automatically via torch.hub. DINOv3 ('vit_*_dinov3') weights are
-    # license-gated; supply your HuggingFace access via 'huggingface-cli login' or the 'HF_TOKEN' variable.
-    object_classifier(image, segmentation, model_type="vit_b_dinov2")
-
-
-def sam2_object_classifier():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    example_data = fetch_livecell_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
-    segmentation = imageio.imread(os.path.join(DATA_CACHE, "livecell-2d-segmentation.tif"))
-
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-hvit_t_cells.zarr")
-    object_classifier(image, segmentation, embedding_path=embedding_path, model_type="hvit_t_cells")
-
-
-def sam3_object_classifier():
-    from micro_sam.sam_annotator.object_classifier import object_classifier
-
-    example_data = fetch_livecell_example_data(DATA_CACHE)
-    image = imageio.imread(example_data)
-    segmentation = imageio.imread(os.path.join(DATA_CACHE, "livecell-2d-segmentation.tif"))
-
-    # The SAM3 image encoder is gated on HuggingFace (facebook/sam3): accept the license there and
-    # authenticate via 'huggingface-cli login' or the 'HF_TOKEN' variable; the checkpoint then downloads.
-    embedding_path = os.path.join(EMBEDDING_CACHE, "embeddings-livecell-vit_sam3.zarr")
-    object_classifier(image, segmentation, embedding_path=embedding_path, model_type="vit_sam3")
-
-
 def main():
-    # create_3d_data_with_tiling()
-
     # dino_annotator()
+    # sam3_annotator()
     # livecell_annotator()
     # wholeslide_annotator()
     # lucchi_annotator()
     # tiled_3d_annotator()
-    # sam2_object_classifier()
     histopathology_annotator()
     # batch_prediction()
 

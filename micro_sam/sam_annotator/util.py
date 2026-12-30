@@ -72,6 +72,37 @@ def _add_image_layer(viewer, image, rgb):
     return layer
 
 
+def _replace_image_layer(viewer, image_layer, data, rgb):
+    """Replace an image layer with a layer that holds the prepared data.
+
+    The new layer has the name, the position and the scale of the old layer. The active layer stays the same.
+
+    Args:
+        viewer: The napari viewer.
+        image_layer: The image layer to replace.
+        data: The prepared image data, see `prepare_annotation_image`.
+        rgb: Whether the last axis of the data is a color axis.
+
+    Returns:
+        The new image layer.
+    """
+    name, index = image_layer.name, viewer.layers.index(image_layer.name)
+    ndim = data.ndim - 1 if rgb else data.ndim
+    scale = tuple(image_layer.scale)
+    if len(scale) != ndim:  # The prepared data does not have the singleton axes of the layer.
+        scale = tuple(value for value, size in zip(scale, image_layer.data.shape) if size != 1)
+    if len(scale) != ndim:
+        scale = None
+
+    active = viewer.layers.selection.active
+    del viewer.layers[name]
+    new_layer = viewer.add_image(data, name=name, rgb=rgb, scale=scale)
+    viewer.layers.move(len(viewer.layers) - 1, index)
+    viewer.layers.selection.active = new_layer if active is image_layer else active
+    viewer.reset_view()
+    return new_layer
+
+
 def _set_current_property(layer, name, value):
     """Set the value of a property for the next prompt. The selected prompts keep their values."""
     current_properties = layer.current_properties
@@ -265,14 +296,33 @@ def current_slice(viewer: napari.Viewer, layer) -> int:
     return int(round(layer.world_to_data(viewer.dims.point)[0]))
 
 
+def remove_prompts(layer, indices: List[int]) -> None:
+    """Remove prompts from a layer.
+
+    The function also ends a drawing that the user did not finish.
+
+    Args:
+        layer: The prompt layer.
+        indices: The indices of the prompts to remove.
+    """
+    if indices and isinstance(layer, napari.layers.Shapes) and layer.mode.startswith("add_"):
+        # A change of the mode ends an unfinished drawing, which napari cannot remove.
+        mode = layer.mode
+        layer.mode = "pan_zoom"
+        layer.mode = mode
+        # napari already removes a drawing with too few vertices.
+        indices = [index for index in indices if index < len(layer.data)]
+    layer.remove(indices)
+    layer.refresh()
+
+
 def clear_annotations(viewer: napari.Viewer, clear_segmentations=True) -> None:
     """@private"""
     # Do not select the prompts to remove them: the menus follow the selection and can reset it.
     for name in ("point_prompts", "prompts"):
         if name in viewer.layers:
             layer = viewer.layers[name]
-            layer.remove(list(range(len(layer.data))))
-            layer.refresh()
+            remove_prompts(layer, list(range(len(layer.data))))
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data = np.zeros(viewer.layers["current_object"].data.shape, dtype="uint32")
@@ -300,8 +350,7 @@ def remove_prompts_outside_image(viewer: napari.Viewer) -> int:
             if np.any(coordinates.max(axis=0) < 0) or np.any(coordinates.min(axis=0) >= shape):
                 outside.append(index)
         if outside:
-            layer.remove(outside)
-            layer.refresh()
+            remove_prompts(layer, outside)
         n_removed += len(outside)
     return n_removed
 
@@ -357,8 +406,8 @@ def clear_annotations_slice(viewer: napari.Viewer, i: int, clear_segmentations=T
             layer = viewer.layers[name]
             # Otherwise a later label change would relabel the selected prompts of the other slices.
             layer.selected_data = set()
-            layer.remove([index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()])
-            layer.refresh()
+            in_slice = [index for index, data in enumerate(layer.data) if (np.atleast_2d(data)[:, 0] == i).all()]
+            remove_prompts(layer, in_slice)
     if not clear_segmentations:
         return
     viewer.layers["current_object"].data[i] = 0
@@ -972,13 +1021,13 @@ def shape_layer_to_prompts(
         index = np.atleast_1d(i)
         if track_id is None:
             prompt_selection = [
-                j for j, data in enumerate(shape_data) if keep[j] and (data[:, :len(index)] == index).all()
+                j for j, data in enumerate(shape_data) if keep[j] and (np.round(data[:, :len(index)]) == index).all()
             ]
         else:
             track_ids = np.array(list(map(int, layer.properties["track_id"])))
             prompt_selection = [
                 j for j, (data, this_track_id) in enumerate(zip(shape_data, track_ids))
-                if keep[j] and (data[:, :len(index)] == index).all() and this_track_id == track_id
+                if keep[j] and (np.round(data[:, :len(index)]) == index).all() and this_track_id == track_id
             ]
 
         shape_data = [shape_data[j][:, len(index):] for j in prompt_selection]
@@ -1017,7 +1066,9 @@ def show_feature_pca(
         viewer.layers.selection.active = active
 
 
-def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, device, tile_shape, halo):
+def _sync_embedding_widget(
+    widget, model_type, save_path, checkpoint_path, device, tile_shape, halo, disable_tiling_when_none=False,
+):
 
     # VFM families (DINO / UNI / SAM3) live in the classification widget's advanced tier. Let the widget
     # place the selection. The SAM family/size parsing below is skipped for these names: it parses the
@@ -1041,6 +1092,16 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
             # Finetuned SAM2 families carry a suffix (e.g. 'hvit_t_cells' -> 'Microscopy'); the plain
             # backbones ('hvit_t', ...) are natural-image models.
             model_family = widget._family_for_sam2_model(model_type)
+        elif hasattr(widget, "_advanced_family_suffixes"):
+            # ClassificationEmbeddingWidget uses its own advanced SAM1 family labels.
+            model_family = next(
+                (label for label, suffix in widget._advanced_family_suffixes.items() if suffix == ""),
+                "Natural Images (SAM1)",
+            )
+            for label, suffix in widget._advanced_family_suffixes.items():
+                if suffix and model_type.endswith(suffix):
+                    model_family = label
+                    break
         else:
             model_family = "Natural Images (SAM)"  # No suffix match: stick to 'Natural Images (SAM)'.
             for k, v in supported_dropdown_maps.items():
@@ -1076,9 +1137,64 @@ def _sync_embedding_widget(widget, model_type, save_path, checkpoint_path, devic
         if index >= 0:
             widget.device_dropdown.setCurrentIndex(index)
 
-    # Keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
+    # By default, keep tiling as it is when nothing is passed: the caller may not know the settings (e.g. an
     # old classifier spec without them), and the widget has already applied its own defaults.
-    _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=False)
+    _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=disable_tiling_when_none)
+
+
+def _sync_widgets_after_embeddings(
+    state, model_type, save_path, checkpoint_path, device, tile_shape, halo, cache_state=None, embedding_widget=None,
+):
+    """Show the settings of the computed embeddings and of the loaded model in the widgets.
+
+    The embedding widget calls this function after a computation. The functions that start a tool call it
+    after they computed the embeddings and created the widgets. Both starts thus show the same settings.
+
+    Args:
+        state: The annotator state. It holds the widgets, the predictor and the decoder.
+        model_type: The name of the model that the embeddings were computed with.
+        save_path: The path of the embeddings, or None.
+        checkpoint_path: The path of the custom weights, or None.
+        device: The device of the model, or None to keep the device selection.
+        tile_shape: The in-plane tile shape, None if the embeddings are computed without tiling.
+        halo: The in-plane tile overlap, None if the embeddings are computed without tiling.
+        cache_state: The value for the 'cache automatic segmentation state' option. None keeps the option.
+        embedding_widget: The embedding widget. By default the embedding widget of the state.
+
+    Returns:
+        The name of the loaded model. With custom weights, this is the model type of the predictor.
+    """
+    if checkpoint_path:
+        model_type = state.predictor.model_type
+
+    if embedding_widget is None:
+        embedding_widget = state.widgets["embeddings"]
+    _sync_embedding_widget(
+        embedding_widget, model_type=model_type, save_path=save_path, checkpoint_path=checkpoint_path,
+        device=device, tile_shape=tile_shape, halo=halo, disable_tiling_when_none=True,
+    )
+    cache_state_checkbox = getattr(embedding_widget, "cache_state_checkbox", None)
+    if cache_state is not None and cache_state_checkbox is not None:
+        cache_state_checkbox.setChecked(bool(cache_state))
+
+    # The model selects the modes and the default parameters of the automatic segmentation.
+    # The automatic segmentation needs the decoder.
+    if "autosegment" in state.widgets:
+        _sync_autosegment_widget(
+            state.widgets["autosegment"], model_type, checkpoint_path, update_decoder=state.decoder is not None,
+        )
+
+    # The 'Batched' control depends on the tiling of the embeddings.
+    for widget in state.widgets.values():
+        update_batched = getattr(widget, "_update_batched_visibility", None)
+        if callable(update_batched):
+            update_batched()
+        # The cached volume segmentation comes from the previous embeddings.
+        segment_widget = getattr(widget, "_segment_widget", None)
+        if segment_widget is not None:
+            segment_widget.reset_last_volume_run()
+
+    return model_type
 
 
 def _sync_tiling_widget(widget, tile_shape, halo, disable_when_none=True):

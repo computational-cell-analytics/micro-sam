@@ -1104,6 +1104,18 @@ def _run_after_job(callback):
     return True
 
 
+def _reset_state_before_start():
+    """Reset the state before a tool computes the embeddings of its image.
+
+    Raises:
+        RuntimeError: If a background job runs. It still uses the state and the temporary embeddings on disk.
+    """
+    state = AnnotatorState()
+    if state.job is not None:
+        raise RuntimeError(JOB_RUNNING_MESSAGE)
+    state.reset_state()
+
+
 def _dock_panel(widget):
     """Find the panel in the dock widget that holds the widget.
 
@@ -1630,6 +1642,16 @@ def commit(
         _select_layer(viewer, "committed_objects")
 
 
+def _drop_lineage_ids_above(lineages, max_id):
+    """Remove the track ids above 'max_id' from the lineages, as tracks and as daughters."""
+    lineages = [
+        {parent: [child for child in children if child <= max_id]
+         for parent, children in lineage.items() if parent <= max_id}
+        for lineage in lineages
+    ]
+    return [lineage for lineage in lineages if lineage]
+
+
 @magic_factory(
     call_button="Commit [C]",
     widget_init=_call_button_tooltip("commit", "commit_button"),
@@ -1680,6 +1702,10 @@ def commit_track(
     # A commit without new pixels, for example with an empty layer, does not add a lineage.
     state = AnnotatorState()
     has_new_objects = bool(mask.any())
+    if has_new_objects:
+        # Ids above the offset have no pixels: a daughter that was not segmented, or an erased track.
+        # The new objects reuse these ids, so the old lineages must not refer to them.
+        state.committed_lineages = _drop_lineage_ids_above(state.committed_lineages, id_offset)
     if has_new_objects and layer == "auto_segmentation":
         if state.auto_lineages is None:
             # A segmentation without tracking: every object is a track of its own, without divisions.
@@ -2345,20 +2371,15 @@ class EmbeddingWidget(_WidgetBase):
             model_type: The model type that the embeddings were computed with.
             custom_weights: The path to the custom weights that the embeddings were computed with, or None.
         """
-        _model_type = state.predictor.model_type if custom_weights else model_type
-
         # Show the settings of the computed embeddings. The embedding file, or a change of the user during
         # the job, can make them differ from the widget.
-        vutil._sync_embedding_widget(
-            self,
-            model_type=_model_type,
-            save_path=self.embeddings_save_path,
-            checkpoint_path=custom_weights,
+        tiling_on = self.tiling == "yes"
+        _model_type = vutil._sync_widgets_after_embeddings(
+            state, model_type, save_path=self.embeddings_save_path, checkpoint_path=custom_weights,
             device=self.device,
-            # Only forward tiling params when tiling is actually enabled. Otherwise '_sync_embedding_widget'
-            # would force the tiling dropdown to "yes" using the (always-nonzero) default tile values.
-            tile_shape=[self.tile_x, self.tile_y] if self.tiling == "yes" else None,
-            halo=[self.halo_x, self.halo_y] if self.tiling == "yes" else None,
+            tile_shape=[self.tile_x, self.tile_y] if tiling_on else None,
+            halo=[self.halo_x, self.halo_y] if tiling_on else None,
+            embedding_widget=self,
         )
 
         # Provide a detailed message for the model family and model size per chosen combination.
@@ -2371,27 +2392,6 @@ class EmbeddingWidget(_WidgetBase):
         else:
             msg += f"the '{self.model_family}' model of size '{self.model_size}'."
         show_info(msg)
-
-        # Set the default settings for this model in the autosegment widget if it is part of
-        # the currently used plugin.
-        if "autosegment" in state.widgets:
-            with_decoder = state.decoder is not None
-            vutil._sync_autosegment_widget(
-                state.widgets["autosegment"],
-                _model_type,
-                custom_weights,
-                update_decoder=with_decoder,
-            )
-
-        # Now that the embeddings exist, refresh the 'Batched' control on the segment/track widgets.
-        for widget in state.widgets.values():
-            update_batched = getattr(widget, "_update_batched_visibility", None)
-            if callable(update_batched):
-                update_batched()
-            # The cached volume segmentation comes from the previous embeddings.
-            segment_widget = getattr(widget, "_segment_widget", None)
-            if segment_widget is not None:
-                segment_widget.reset_last_volume_run()
 
     def _create_settings_widget(self):
         setting_values = QtWidgets.QWidget()
@@ -2566,11 +2566,16 @@ class EmbeddingWidget(_WidgetBase):
 
     def _selected_image_shape(self):
         # Spatial shape of the currently selected image layer (any channel axis removed), or None if
-        # no image is selected.
+        # no image is selected. For more than 3 axes, it is the shape after '_prepare_selected_image'.
         image = self.image_selection.get_value()
         if image is None:
             return None
-        return image.data.shape[:-1] if image.rgb else image.data.shape
+        shape = image.data.shape[:-1] if image.rgb else image.data.shape
+        if len(shape) > 3:
+            shape = tuple(size for size in shape if size != 1)
+            if len(shape) == 4 and not image.rgb and shape[-1] in (2, 3, 4):
+                shape = shape[:-1]
+        return shape
 
     def _selected_image_ndim(self):
         # Spatial dimensionality of the currently selected image layer (2 or 3), or None if no image.
@@ -2852,12 +2857,13 @@ class EmbeddingWidget(_WidgetBase):
                 self._apply_loaded_model_selection(saved_model)
                 if "tile_shape" in f.attrs and f.attrs["tile_shape"] is not None:
                     self.tile_x, self.tile_y = f.attrs["tile_shape"]
-                    self.halo_x, self.halo_y = f.attrs["halo"]
-                    # Reflect the loaded tiling parameters in the UI.
                     self.tile_x_param.setValue(self.tile_x)
                     self.tile_y_param.setValue(self.tile_y)
-                    self.halo_x_param.setValue(self.halo_x)
-                    self.halo_y_param.setValue(self.halo_y)
+                    halo = f.attrs.get("halo")
+                    if halo is not None:
+                        self.halo_x, self.halo_y = halo
+                        self.halo_x_param.setValue(self.halo_x)
+                        self.halo_y_param.setValue(self.halo_y)
                     self.tiling_dropdown.setCurrentText("yes")
                 else:
                     self.tiling_dropdown.setCurrentText("no")
@@ -2884,6 +2890,39 @@ class EmbeddingWidget(_WidgetBase):
             "info", "Embeddings have already been precomputed. Press OK to recompute the embeddings."
         )
 
+    def _prepare_selected_image(self):
+        """Squeeze the singleton axes and map the channels to RGB, for an image with more than 3 axes.
+
+        The segmentation annotator already does this when the user selects the image.
+
+        Returns:
+            Whether to stop, because the tool does not support the image.
+        """
+        image = self.image_selection.get_value()
+        if image is None or image.ndim <= 3:
+            return False
+
+        shape = self._selected_image_shape()
+        if len(shape) not in ((3, 4) if self.is_timeseries else (2, 3, 4)):
+            expected = "a timeseries" if self.is_timeseries else "a 2d or 3d image"
+            return _generate_message(
+                "error", f"This tool does not support the image shape {image.data.shape}. Select {expected}."
+            )
+
+        if len(shape) == 4:  # A 3d timeseries, which only the tracking annotator supports.
+            data, rgb = image.data, image.rgb
+            if 1 in data.shape:
+                data = np.squeeze(data)
+        else:
+            data, _, rgb = vutil.prepare_annotation_image(image.data, ndim=len(shape))
+        if data.shape == image.data.shape and rgb == image.rgb:
+            return False
+
+        # The settings already match the prepared shape, so the new layer must not reset them.
+        with self.image_selection.changed.blocked():
+            self.image_selection.value = vutil._replace_image_layer(napari.current_viewer(), image, data, rgb)
+        return False
+
     @staticmethod
     def _clear_autosegment_cache(state):
         """Discard predictions derived from the embeddings that were just replaced."""
@@ -2891,14 +2930,12 @@ class EmbeddingWidget(_WidgetBase):
         if widget is not None:
             widget._drop_prediction()
 
-    def _maybe_warn_cpu(self):
+    def _maybe_warn_cpu(self, shapes, tile_shape):
         """Show an info popup to CPU users, once per session."""
         state = AnnotatorState()
         if state.cpu_info_shown:
             return
-        # A custom checkpoint has no smaller version.
-        model_type = None if self.custom_weights else self.model_type
-        cpu_warning = util.get_cpu_warning(self.device, model_type)
+        cpu_warning = util.get_cpu_warning(self.device, shapes, tile_shape)
         if cpu_warning is None:
             return
         state.cpu_info_shown = True
@@ -2913,6 +2950,9 @@ class EmbeddingWidget(_WidgetBase):
 
         # For gated advanced (DINO / UNI) models, check the backend package + HuggingFace access.
         if self._validate_vfm_requirements():
+            return
+
+        if self._prepare_selected_image():
             return
 
         # Validate user inputs.
@@ -2966,7 +3006,7 @@ class EmbeddingWidget(_WidgetBase):
         )
         image_data = image.data
 
-        self._maybe_warn_cpu()
+        self._maybe_warn_cpu([state.image_shape], tile_shape or (0, 0))
 
         # With the 'cache automatic segmentation state' option, the decoder predictions of an image are
         # computed in the encoder pass of the embeddings and stored with them: at the given save path, or
@@ -2975,7 +3015,7 @@ class EmbeddingWidget(_WidgetBase):
         # segmentation and stored then. The predictions of a volume or a time
         # series are computed when the automatic segmentation needs them, because a slice and the full
         # volume use different predictions.
-        precompute_autoseg_state = self.cache_state and ndim == 2
+        precompute_autoseg_state = None if self.cache_state else False
 
         # The first use of a model downloads it. The download has its own progress bar.
         download = None if self.custom_weights else _download_model(self.model_type)
@@ -4625,18 +4665,20 @@ class InteractiveSegmentationWidget(_WidgetBase):
         else:
             self._segment_widget.z_range = tuple(int(v) for v in self.z_range_slider.value())
 
-    def _on_apply_to_volume_changed(self, state):
-        """Sync the shared volume mode to the segmentation engine."""
-        self.apply_to_volume = bool(state)
-        self._segment_widget.apply_to_volume = self.apply_to_volume
-
-        # Show the propagation controls only in volume mode with a loaded model. Then fit the slider to the volume.
+    def _sync_volume_controls(self):
+        """Show the propagation controls in volume mode with a loaded model, and fit the slider to the volume."""
         if self._propagation_settings is not None:
             show = self.apply_to_volume and AnnotatorState().predictor is not None
             self._propagation_settings.setVisible(show)
             if show:
                 self._update_z_range_slider()
                 self._sync_propagation_settings()
+
+    def _on_apply_to_volume_changed(self, state):
+        """Sync the shared volume mode to the segmentation engine."""
+        self.apply_to_volume = bool(state)
+        self._segment_widget.apply_to_volume = self.apply_to_volume
+        self._sync_volume_controls()
 
     def _on_batched_changed(self, state):
         """Sync the batched mode to the segmentation engine."""
@@ -4947,6 +4989,14 @@ class AutoSegmentWidget(_WidgetBase):
         )
         settings.layout().addLayout(layout)
 
+    def _add_min_object_size(self, settings, min_object_size):
+        self.min_object_size = min_object_size
+        self.min_object_size_param, layout = self._add_int_param(
+            "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
+            tooltip=get_tooltip("autosegment", "min_object_size"),
+        )
+        settings.layout().addLayout(layout)
+
     def _add_flow_integration_params(self, settings, n_iter, dt=0.5, sigma=1.0):
         self.n_iter = n_iter
         self.n_iter_param, layout = self._add_int_param(
@@ -5028,12 +5078,7 @@ class AutoSegmentWidget(_WidgetBase):
         self.density_threshold = defaults["density_threshold"]
         self._add_density_threshold(settings)
 
-        self.min_object_size = defaults["min_object_size"]
-        self.min_object_size_param, layout = self._add_int_param(
-            "min_object_size", self.min_object_size, min_val=0, max_val=int(1e4),
-            tooltip=get_tooltip("autosegment", "min_object_size"),
-        )
-        settings.layout().addLayout(layout)
+        self._add_min_object_size(settings, defaults["min_object_size"])
 
         self._add_flow_integration_params(
             settings,
@@ -5056,6 +5101,8 @@ class AutoSegmentWidget(_WidgetBase):
         self.density_threshold = defaults["density_threshold"]
         self._add_density_threshold(settings)
 
+        self._add_min_object_size(settings, defaults["min_size"])
+
         self._add_flow_integration_params(
             settings,
             n_iter=defaults["n_iter"],
@@ -5066,8 +5113,8 @@ class AutoSegmentWidget(_WidgetBase):
     def _postproc_kwargs(self):
         if self.mode == "dense":
             return dict(
-                beta=self.beta, density_threshold=self.density_threshold, n_iter=self.n_iter,
-                dt=self.dt, sigma=self.sigma, num_workers=self.n_threads,
+                beta=self.beta, density_threshold=self.density_threshold, min_size=self.min_object_size,
+                n_iter=self.n_iter, dt=self.dt, sigma=self.sigma, num_workers=self.n_threads,
             )
         return dict(
             foreground_threshold=self.foreground_threshold, density_threshold=self.density_threshold,
@@ -5228,6 +5275,7 @@ class AutoSegmentWidget(_WidgetBase):
                 # Each id is one track, so the ids must not repeat in other frames.
                 layer.data[z] = 0
                 seg[seg != 0] += int(layer.data.max())
+                AnnotatorState().auto_lineages = None
             layer.data[z] = seg
         layer.refresh()
         _select_layer(self._viewer, "auto_segmentation")
@@ -5385,6 +5433,8 @@ class AutoTrackWidget(AutoSegmentWidget):
                     traceback.print_exc()
                 return _generate_message("error", str(e))
         if _validate_layers(self._viewer, automatic_segmentation=True):
+            return None
+        if _validate_embeddings(self._viewer):
             return None
         if track and state.committed_lineages:
             return _generate_message(

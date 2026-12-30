@@ -7,6 +7,8 @@ import pandas as pd
 
 import pytest
 
+from micro_sam.v2.postprocessing import multicut_segmentation
+
 
 EVALUATION_ROOT = Path(__file__).parents[1] / "finetuning/v2/evaluation"
 sys.path.insert(0, str(EVALUATION_ROOT))
@@ -129,6 +131,53 @@ def test_cremi_metrics_ignore_label_zero():
 
     seg[:, 4:] = np.arange(2, 34).reshape(1, 4, 8)
     assert common.cremi_metrics(seg, labels) == pytest.approx(metrics)
+
+
+@pytest.mark.parametrize("boundary_weight", [0, 0.25])
+def test_dense_search_scores_the_segmentation_of_the_library(monkeypatch, boundary_weight):
+    rng = np.random.default_rng(0)
+    prediction = rng.random((5, 4, 48, 48)).astype("float32")
+    prediction[1:4] = rng.uniform(-1, 1, (3, 4, 48, 48))
+    oversegmentation = {
+        "density_threshold": 2.0, "sigma": 0.5, "n_iter": 25, "dt": 0.5, "boundary_weight": boundary_weight,
+    }
+    params_list = [
+        {**oversegmentation, "beta": beta, "min_size": min_size} for beta in (0.4, 0.6) for min_size in (0, 20, 100)
+    ]
+    # The scores are the segmentations here.
+    monkeypatch.setattr(parameter_search, "compute_metrics", lambda seg, *args: seg)
+    segmentations = parameter_search.score_image_dense_cached(prediction, None, params_list)
+    for params, seg in zip(params_list, segmentations):
+        expected = multicut_segmentation(prediction, model_type="hvit_t_cells", verbose=False, **params)
+        n_objects = len(np.unique(expected))
+        assert len(np.unique(seg)) == n_objects
+        assert len(np.unique(np.stack([seg.ravel(), expected.ravel()]), axis=1).T) == n_objects
+    assert len(np.unique(segmentations[0])) > len(np.unique(segmentations[1])) > 1
+
+
+@pytest.mark.parametrize("dataset_name, function, expected", [
+    (sorted(common.DATASETS_DENSE)[0], "multicut_segmentation", {"boundary_weight": 0}),
+    ("livecell", "flow_instance_segmentation", {"boundary_weight": 0, "boundary_mask_threshold": None}),
+])
+def test_postprocess_ais_applies_the_params_as_the_search_scored_them(monkeypatch, dataset_name, function, expected):
+    calls = []
+    monkeypatch.setattr(f"micro_sam.v2.postprocessing.{function}", lambda out, **kwargs: calls.append(kwargs))
+    for params in ({"sigma": 0.5}, {"sigma": 0.5, "boundary_weight": 0.25}, None):
+        common.postprocess_ais(None, dataset_name, "hvit_t_cells", params)
+    assert expected.items() <= calls[0].items()
+    assert calls[1]["boundary_weight"] == 0.25
+    assert "boundary_weight" not in calls[2]
+
+
+def test_min_size_combos_sweep_beta_for_dense_only():
+    winner = {"beta": 0.4, "min_size": 100}
+    combos = parameter_search.min_size_combos(winner, "dense", [winner, {"beta": 0.5, "min_size": 100}])
+    assert len(combos) == 2 * len(parameter_search.MIN_SIZE_VALUES["dense"]) - 1
+    assert winner not in combos and {"beta": 0.5, "min_size": 0} in combos
+
+    winner = {"sigma": 0.5, "min_size": 50}
+    combos = parameter_search.min_size_combos(winner, "2d", [winner])
+    assert [params["min_size"] for params in combos] == [0, 5, 10, 25, 100, 200, 500, 1000]
 
 
 def test_exclude_slivers_drops_small_cut_objects_only():

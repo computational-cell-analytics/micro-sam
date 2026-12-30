@@ -8,6 +8,11 @@ There are three ways to install `micro_sam`:
 You can find more information on the installation and how to troubleshoot it in [the FAQ section](#installation-questions).
 
 
+## From installer (coming soon)
+
+We plan to release new installers for Windows, Mac and Linux. They are not available yet. You can follow the progress in [this pull request](https://github.com/computational-cell-analytics/micro-sam/pull/1522).
+
+
 ## From pip
 
 `pip` is the default python package manager. You can install `micro_sam` via pip with the command:
@@ -118,49 +123,6 @@ pip install --no-deps -e .
 The environment already contains all dependencies. `--no-deps` stops pip from installing the PyPI `sam2` on top of conda-forge's `sam-2`.
 
 <!---
-I disabled this for now. The installers are very outdated and we shouldn't advertise this feature any more.
-## From installer
-
-**Note: The installers are not yet up-to-date with the latest version of micro-sam (v1.4.0 onwards). We recommend installing micro-sam via pip or conda instead.**
-
-We also provide installers for Linux and Windows:
-- [Linux](https://owncloud.gwdg.de/index.php/s/Fyf57WZuiX1NyXs)
-- [Windows](https://owncloud.gwdg.de/index.php/s/ZWrY68hl7xE3kGP)
-- [Mac](https://owncloud.gwdg.de/index.php/s/7YupGgACw9SHy2P)
-
-The installers will not enable you to use a GPU, so if you have one then please consider installing `micro_sam` via [pip](#from-pip) or [conda](#from-conda) instead.
-
-### Linux Installer:
-
-To use the installer:
-- Unpack the zip file you have downloaded.
-- Make the installer executable: `$ chmod +x micro_sam-1.0.0post0-Linux-x86_64.sh`
-- Run the installer: `./micro_sam-1.0.0post0-Linux-x86_64.sh` 
-    - You can select where to install `micro_sam` during the installation. By default it will be installed in `$HOME/micro_sam`.
-    - The installer will unpack all `micro_sam` files to the installation directory.
-- After the installation you can start the annotator with the command `.../micro_sam/bin/napari`.
-    - Proceed with the steps described in [Annotation Tools](#annotation-tools)
-    - To make it easier to run the annotation tool you can add `.../micro_sam/bin` to your `PATH` or set a softlink to `.../micro_sam/bin/napari`.
-
-### Windows Installer:
-
-- Unpack the zip file you have downloaded.
-- Run the installer by double clicking on it.
-- Choose installation type: `Just Me(recommended)` or `All Users(requires admin privileges)`.
-- Choose installation path. By default it will be installed in `C:\Users\<Username>\micro_sam` for `Just Me` installation or in `C:\ProgramData\micro_sam` for `All Users`.
-	- The installer will unpack all micro_sam files to the installation directory.
-- After the installation you can start the annotator by double clicking on `.\micro_sam\Scripts\micro_sam.annotator.exe` or  with the command `.\micro_sam\Scripts\napari.exe` from the Command Prompt.
-- Proceed with the steps described in [Annotation Tools](#annotation-tools) 
-
-**Mac Installer:**
-
-To use the Mac installer you will need to enable installing unsigned applications. Please follow [the instructions for 'Disabling Gatekeeper for one application only' here](https://disable-gatekeeper.github.io/).
-
-Alternative link on how to disable gatekeeper.
-https://www.makeuseof.com/how-to-disable-gatekeeper-mac/
-
-TODO detailed instruction
-
 ### Easybuild installation
 
 There is also an easy-build recipe for `micro_sam` under development. You can find more information [here](https://github.com/easybuilders/easybuild-easyconfigs/pull/20636).

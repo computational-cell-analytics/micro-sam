@@ -476,8 +476,7 @@ def promptable_segmentation_2d(
     else:
         out = masks.squeeze()
 
-    # HACK: Hard-code the expected data type for labels for napari labels layer: uint8
-    out = out.astype("uint8")
+    out = out.astype("uint32")
 
     return out
 
@@ -522,10 +521,10 @@ def _promptable_segmentation_2d_with_masks(predictor, points, labels, boxes, mas
     # Points with a single shape; the caller has already rejected more than one box.
     if have_points and have_boxes:
         seg = _predict_one(box=boxes[0], mask=masks[0], extra_points=points, extra_labels=labels)
-        return (seg > 0).astype("uint8")
+        return (seg > 0).astype("uint32")
 
     # One object per shape (each box, with its mask if it is a polygon/ellipse).
-    out = np.zeros(tuple(shape), dtype="uint8")
+    out = np.zeros(tuple(shape), dtype="uint32")
     for seg_id, (box, mask) in enumerate(zip(boxes, masks), 1):
         seg = _predict_one(box=box, mask=mask)
         out[seg > 0] = seg_id
@@ -1376,6 +1375,7 @@ class PromptableSegmentation3D:
         video_segments = {**reverse_video_segments, **forward_video_segments}
         return video_segments
 
+    @torch.no_grad()
     def _image_features_for_frame(self, frame_idx):
         """Build (image_embed, high_res_feats) for one slice from its precomputed features.
 
@@ -1392,6 +1392,7 @@ class PromptableSegmentation3D:
         ][::-1]
         return feats[-1], feats[:-1]
 
+    @torch.no_grad()
     def _image_style_predict(self, frame_idx, box=None, mask=None, points=None, labels=None):
         """Image-predictor-style single-slice prediction using this slice's precomputed features.
 
@@ -1615,6 +1616,7 @@ class _PaddedTileSegmenter:
             for frame, per_object in video_segments.items()
         }
 
+    @torch.no_grad()
     def _image_style_predict(self, frame_idx, box=None, mask=None, points=None, labels=None):
         return self._cropped(self._segmenter._image_style_predict(
             frame_idx, box=self._shift(box, "xy"), mask=self._pad(mask), points=self._shift(points, "xy"),

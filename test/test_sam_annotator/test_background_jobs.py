@@ -14,6 +14,7 @@ from qtpy import QtCore, QtWidgets
 from micro_sam import util
 from micro_sam.sam_annotator import _widgets
 from micro_sam.sam_annotator.annotator import Annotator
+from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
 from micro_sam.sam_annotator._state import AnnotatorState
 
 pytestmark = [
@@ -184,6 +185,63 @@ def test_an_image_change_waits_for_the_job(make_napari_viewer_proxy, monkeypatch
     assert annotator._last_image_layer.name == "other"
     assert len(messages) == 1
     viewer.close()
+
+
+@pytest.mark.parametrize("annotator_cls", [Annotator, AnnotatorTracking])
+def test_a_new_annotator_waits_for_the_job(make_napari_viewer_proxy, wait_for_job, tmp_path, annotator_cls):
+    """Opening an annotator resets the state, which deletes the temporary embeddings that the job reads."""
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((3, 64, 64), dtype="uint8"), name="image")
+    state = AnnotatorState()
+    folder = tmp_path / "embeddings"
+    folder.mkdir()
+    embeddings = {"features": None}
+    state.image_embeddings, state.embedding_tmpdir = embeddings, str(folder)
+    release, found = threading.Event(), []
+
+    def work():
+        release.wait(10)
+        return folder.exists()
+
+    _widgets._start_job(QtWidgets.QWidget(), work, found.append)
+    annotator = annotator_cls(viewer)
+    assert state.annotator is annotator
+    assert state.image_embeddings is embeddings
+
+    release.set()
+    wait_for_job()
+    assert found == [True]
+    assert state.image_embeddings is None
+    assert not folder.exists()
+    viewer.close()
+
+
+@pytest.mark.parametrize("name", ["annotator", "annotator_tracking", "object_classifier", "pixel_classifier"])
+def test_a_tool_does_not_start_during_a_job(wait_for_job, tmp_path, fake_embeddings, name):
+    """Starting a tool resets the state, which deletes the temporary embeddings that the job reads."""
+    module = importlib.import_module(f"micro_sam.sam_annotator.{name}")
+    image = np.zeros((3, 64, 64) if name == "annotator_tracking" else (64, 64), dtype="uint8")
+    args = (image, image.astype("uint32")) if name == "object_classifier" else (image,)
+    state = AnnotatorState()
+    folder = tmp_path / "embeddings"
+    folder.mkdir()
+    embeddings = {"features": None}
+    state.image_embeddings, state.embedding_tmpdir = embeddings, str(folder)
+    release, found = threading.Event(), []
+
+    def work():
+        release.wait(10)
+        return folder.exists()
+
+    _widgets._start_job(QtWidgets.QWidget(), work, found.append)
+    try:
+        with pytest.raises(RuntimeError, match="computation runs"):
+            getattr(module, name)(*args, return_viewer=True)
+        assert state.image_embeddings is embeddings
+    finally:
+        release.set()
+        wait_for_job()
+    assert found == [True]
 
 
 def test_download_progress_counts_megabytes():

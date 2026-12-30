@@ -17,6 +17,10 @@ from micro_sam.sam_annotator.object_classifier import ObjectClassifier
 @pytest.mark.parametrize("classifier_cls", [PixelClassifier, ObjectClassifier])
 def test_classifier_shortcuts_and_button_labels(make_napari_viewer_proxy, classifier_cls):
     viewer = make_napari_viewer_proxy()
+    toggles = [("Alt-A", "annotations"), ("Alt-P", "prediction")]
+    if classifier_cls is ObjectClassifier:
+        viewer.add_labels(np.zeros((64, 64), dtype="uint32"), name="my_cells")
+        toggles.append(("Shift-S", "my_cells"))
     annotator = classifier_cls(viewer)
 
     assert coerce_keybinding("Shift-C") in viewer.keymap
@@ -27,7 +31,7 @@ def test_classifier_shortcuts_and_button_labels(make_napari_viewer_proxy, classi
     assert "Train and Predict [Shift + T]" in button_labels
     assert "Clear Annotations [Shift + C]" in button_labels
 
-    for key, name in (("Alt-A", "annotations"), ("Alt-P", "prediction")):
+    for key, name in toggles:
         toggle = viewer.keymap[coerce_keybinding(key)]
         assert viewer.layers[name].visible
         toggle(viewer)
@@ -105,19 +109,4 @@ def test_classifier_classical_features_option(make_napari_viewer_proxy, classifi
     assert annotator._get_classical_features() is None
     annotator._set_options(False, None, "interpolation", "fixed", None)
     assert annotator._get_classical_features() is None
-    viewer.close()
-
-
-@pytest.mark.gui
-@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-def test_object_classifier_toggles_segmentation(make_napari_viewer_proxy):
-    viewer = make_napari_viewer_proxy()
-    segmentation = viewer.add_labels(np.zeros((64, 64), dtype="uint32"), name="my_cells")
-    ObjectClassifier(viewer)
-
-    toggle = viewer.keymap[coerce_keybinding("Shift-S")]
-    toggle(viewer)
-    assert not segmentation.visible
-    toggle(viewer)
-    assert segmentation.visible
     viewer.close()

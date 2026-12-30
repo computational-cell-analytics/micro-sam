@@ -43,7 +43,7 @@ class TestCLI(unittest.TestCase):
         for cmd in [
             ["annotator", "segmentation"], ["annotator", "tracking"], ["annotator", "batch"],
             ["annotator", "pixel-classification"], ["annotator", "object-classification"],
-            ["inference", "segmentation"], ["inference", "tracking"],
+            ["inference", "segmentation"], ["inference", "semantic-segmentation"], ["inference", "tracking"],
             ["inference", "pixel-classification"], ["inference", "object-classification"],
             ["precompute-embeddings"], ["train"], ["train-generalist"], ["info"],
         ]:
@@ -113,30 +113,110 @@ def test_precompute_embeddings_forwards_the_tiling(monkeypatch):
     for options, expected in [
         ([], (None, None)),  # resolved per image, like the other tools
         (["--tile_shape", "256,256", "--overlap", "32,32"], ((256, 256), (32, 32))),
+        (["--tile_shape", "256", "256", "--overlap", "32", "32"], ((256, 256), (32, 32))),
         (["--tile_shape", "none", "--overlap", "none"], ((0, 0), (0, 0))),
+        (["--tile_shape", "off"], ((0, 0), None)),
     ]:
         result = runner.invoke(cli, ["precompute-embeddings", "-i", "image.tif", "-e", "embeddings.zarr", *options])
         assert result.exit_code == 0, result.output
         assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
 
 
+def _commands(group, prefix=()):
+    for name, command in group.commands.items():
+        if hasattr(command, "commands"):
+            yield from _commands(command, prefix + (name,))
+        else:
+            yield prefix + (name,), command
+
+
+def test_commands_share_the_tiling_options():
+    """Each command with tiling must define its options with `micro_sam._cli._tiling_options`."""
+    from micro_sam._cli import _Command, _ShapeType
+
+    tiled = set()
+    for name, command in _commands(cli):
+        params = {param.name: param for param in command.params}
+        if name[0] == "v1" or "tile_shape" not in params:  # The v1 commands forward their arguments unchanged.
+            continue
+        assert isinstance(command, _Command), name
+        assert isinstance(params["tile_shape"].type, _ShapeType), name
+        assert isinstance(params["halo"].type, _ShapeType), name
+        tiled.add(name)
+    assert {("annotator", "segmentation"), ("inference", "segmentation"), ("precompute-embeddings",)} <= tiled
+
+
 @pytest.mark.parametrize(
-    "command, module, function",
+    "options, expected",
     [
-        (["precompute-embeddings", "-e", "out.zarr"], "micro_sam.precompute_state", "precompute_state"),
-        (["annotator", "segmentation", "-d", "cpu"], "micro_sam.sam_annotator.annotator", "annotator"),
-        (["v1", "automatic_segmentation", "-o", "out.tif", "-d", "cpu"], "micro_sam.v1.automatic_segmentation", "main"),
+        (["--tile_shape", "384,384", "--overlap", "64,64"], ((384, 384), (64, 64))),
+        (["--tile_shape", "384", "384", "--overlap", "64", "64"], ((384, 384), (64, 64))),
+        (["--tile_shape", "none"], ((0, 0), None)),
+        (["--tile_shape", "384"], None),
+        (["--tile_shape", "abc"], None),
     ],
 )
-@pytest.mark.parametrize("cpu_warning", ["runs on the CPU", None])
-def test_commands_warn_on_cpu(monkeypatch, tmp_path, command, module, function, cpu_warning):
+def test_annotator_tiling_options(monkeypatch, tmp_path, options, expected):
+    annotator_module = importlib.import_module("micro_sam.sam_annotator.annotator")
+
     image_path = str(tmp_path / "image.tif")
     imageio.imwrite(image_path, np.zeros((8, 8), dtype="uint8"))
+    calls = []
+    monkeypatch.setattr(annotator_module, "annotator", lambda *args, **kwargs: calls.append(kwargs))
+    result = CliRunner().invoke(cli, ["annotator", "segmentation", "-d", "cpu", *options, "-i", image_path])
+    if expected is None:  # An invalid shape is a usage error.
+        assert result.exit_code == 2, result.output
+        assert "--tile_shape" in result.output and not calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert (calls[-1]["tile_shape"], calls[-1]["halo"]) == expected
+
+
+def test_inference_tiling_options_accept_3d_shapes():
+    options = ["--tile_shape", "4", "384", "384", "--overlap", "2", "64", "64"]
+    command = cli.commands["inference"].commands["segmentation"]
+    ctx = command.make_context("segmentation", ["-i", "volume.tif", "-o", "out.tif", *options])
+    assert (ctx.params["tile_shape"], ctx.params["halo"]) == ((4, 384, 384), (2, 64, 64))
+
+
+@pytest.mark.parametrize(
+    "command, module, function, always",
+    [
+        (
+            ["precompute-embeddings", "-e", "out.zarr", "--devices", "cpu"],
+            "micro_sam.precompute_state", "precompute_state", False
+        ),
+        (["annotator", "segmentation", "-d", "cpu"], "micro_sam.sam_annotator.annotator", "annotator", False),
+        (
+            ["v1", "automatic_segmentation", "-o", "out.tif", "-d", "cpu"],
+            "micro_sam.v1.automatic_segmentation", "main", True
+        ),
+    ],
+)
+@pytest.mark.parametrize("n_slices", [16, 17])
+def test_commands_warn_on_cpu(monkeypatch, tmp_path, command, module, function, always, n_slices):
+    image_path = str(tmp_path / "image.tif")
+    imageio.imwrite(image_path, np.zeros((n_slices, 8, 8), dtype="uint8"))
     monkeypatch.setattr(importlib.import_module(module), function, lambda *args, **kwargs: None)
-    monkeypatch.setattr(util, "get_cpu_warning", lambda device, model_type: cpu_warning)
+    monkeypatch.setattr(util, "get_gpu_setup_warning", lambda: None)
     result = CliRunner().invoke(cli, [*command, "-i", image_path])
     assert result.exit_code == 0, result.output
-    assert ("Warning: runs on the CPU" in result.output) == (cpu_warning is not None)
+    assert ("runs on the CPU" in result.output) == (always or n_slices > 16)
+
+
+def test_input_shapes(tmp_path):
+    from micro_sam._cli import _input_shapes
+    from micro_sam._test_util import write_ome_zarr
+
+    path = str(tmp_path / "image.ome.zarr")
+    write_ome_zarr(path, np.zeros((5, 2, 20, 16, 16), dtype="uint8"), axes="tczyx")
+    assert list(_input_shapes([path], None)) == [(5, 20, 16, 16)]
+    assert list(_input_shapes([path], None, {"t": 0, "z": slice(2, 6)})) == [(1, 4, 16, 16)]
+
+    # An input that cannot be read must not stop the command, because the shapes are only for the CPU warning.
+    broken_path = tmp_path / "broken.tif"
+    broken_path.touch()
+    assert list(_input_shapes([str(broken_path), str(tmp_path / "missing.tif"), path], None)) == [(5, 20, 16, 16)]
 
 
 def test_v1_automatic_segmentation_forwards_the_tiling(monkeypatch):
@@ -350,6 +430,16 @@ def test_inference_segmentation_views_a_stored_result(monkeypatch, tmp_path):
     np.testing.assert_array_equal(segmentation, stored)
 
 
+def test_apg_ndim_override_applies_to_the_selected_image(tmp_path):
+    from micro_sam._cli import _get_input_ndim
+    from micro_sam._test_util import write_ome_zarr
+
+    path = str(tmp_path / "data.ome.zarr")
+    write_ome_zarr(path, np.zeros((2, 2, 6, 16, 16), dtype="uint8"), axes="tczyx")
+    assert _get_input_ndim(path, None, 2, {"t": 0, "c": 1, "z": 2}) == 2
+    assert _get_input_ndim(path, None, 3, {"t": 0, "c": 1}) == 3
+
+
 def test_inference_segmentation_apg_reads_the_dimensionality_of_hdf5(monkeypatch, tmp_path):
     import h5py
     from click.testing import CliRunner
@@ -384,6 +474,29 @@ def test_v1_automatic_segmentation_skips_existing_outputs_before_loading_the_mod
 
     automatic_segmentation.main(["-i", image_path, "-o", output_path])
     assert "already stored" in capsys.readouterr().out
+
+
+def test_v1_automatic_segmentation_recomputes_a_partial_label_image(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from micro_sam._test_util import write_ome_zarr
+    import micro_sam.v1.automatic_segmentation as automatic
+    from micro_sam._io import resolve_selection, write_segmentation
+
+    path = str(tmp_path / "image.ome.zarr")
+    image = np.ones((32, 32), dtype="uint8")
+    write_ome_zarr(path, image)
+    crop = resolve_selection(path, selection={"y": slice(0, 16)})
+    write_segmentation(path, image[:16], "cells", selection=crop)
+
+    segmenter = SimpleNamespace(initialize=lambda **kwargs: None, generate=lambda: image.copy())
+    monkeypatch.setattr(automatic, "precompute_image_embeddings", lambda **kwargs: None)
+    monkeypatch.setattr(automatic, "get_predictor_and_segmenter", lambda **kwargs: (None, segmenter))
+    automatic.main(["-i", path, "-o", path, "--label_name", "cells", "--mode", "amg"])
+
+    # The second run must find the complete result without needing a predictor.
+    result = automatic.automatic_instance_segmentation(None, None, path, path, label_name="cells")
+    np.testing.assert_array_equal(result, image)
 
 
 def test_inference_pixel_classification_skips_existing_outputs(monkeypatch, tmp_path, container_folder):

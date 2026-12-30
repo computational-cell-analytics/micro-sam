@@ -1,10 +1,8 @@
 import os
-from multiprocessing import cpu_count
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from joblib import dump, load
-from skimage.transform import resize
 
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline
@@ -15,7 +13,10 @@ try:
 except ImportError:
     from tqdm import tqdm
 
+import torch
+
 from bioimage_cpp.utils import Blocking
+from bioimage_cpp.transformation import resample
 
 from . import util
 from .v2.util import DEFAULT_MODEL
@@ -60,9 +61,22 @@ def _resize_to_grid(embeddings: np.ndarray, target_hw: Tuple[int, int]) -> np.nd
     # slice assignment does nothing instead of resizing to or from a zero-size shape (which raises a NaN).
     if min(target_hw) == 0 or min(embeddings.shape[-2:]) == 0:
         return np.zeros((target_hw[0], target_hw[1], n_channels), dtype="float32")
-    feature_image = embeddings.transpose(1, 2, 0)
-    resize_shape = (target_hw[0], target_hw[1], feature_image.shape[-1])
-    return resize(feature_image, resize_shape, preserve_range=True).astype("float32")
+    embeddings = np.ascontiguousarray(embeddings, dtype="float32")
+    if all(t >= s for t, s in zip(target_hw, embeddings.shape[1:])):
+        # Upsampling (the usual case): torch is much faster than skimage and matches it, except at the edge.
+        # The channels last format is faster and gives the output layout without a copy.
+        resized = torch.nn.functional.interpolate(
+            torch.from_numpy(embeddings)[None].contiguous(memory_format=torch.channels_last),
+            size=tuple(target_hw), mode="bilinear", align_corners=False,
+        )
+        return np.ascontiguousarray(resized[0].permute(1, 2, 0).numpy())
+    # Downsampling (large tiled images, tiny images): bioimage-cpp matches the skimage anti-aliasing, torch does not.
+    scale = [s / t for s, t in zip(embeddings.shape[1:], target_hw)]
+    matrix = np.array([
+        [1.0, 0.0, 0.0, 0.0], [0.0, scale[0], 0.0, (scale[0] - 1) / 2], [0.0, 0.0, scale[1], (scale[1] - 1) / 2]
+    ])
+    bounding_box = (slice(0, n_channels), slice(0, target_hw[0]), slice(0, target_hw[1]))
+    return np.ascontiguousarray(resample(embeddings, matrix, bounding_box=bounding_box).transpose(1, 2, 0))
 
 
 def _block_to_grid(embeddings, block_hw, target_hw, image_region=None, upsampler=None, pbar_update=None):
@@ -379,7 +393,7 @@ def train_pixel_classifier(
     previous_labels: Optional[np.ndarray] = None,
     n_estimators: int = 200,
     max_depth: int = 10,
-    n_jobs: Optional[int] = None,
+    n_jobs: int = -1,
     n_components: Optional[int] = None,
     random_state: Optional[int] = 0,
     **rf_kwargs,
@@ -397,7 +411,8 @@ def train_pixel_classifier(
         previous_labels: Labels matching `previous_features`.
         n_estimators: The number of trees in the random forest.
         max_depth: The maximum depth of each tree.
-        n_jobs: The number of parallel jobs for training. By default uses all available cores.
+        n_jobs: The number of parallel jobs for training and prediction. By default uses all cores that are
+            available to the process, e.g. the cores allocated to a SLURM job.
         n_components: If given and smaller than the feature dimension, reduce the features to this
             many PCA components before training. If `None`, `0` or `>=` the feature dimension, all
             features are used. The fitted PCA is part of the returned model, so prediction transforms
@@ -420,8 +435,7 @@ def train_pixel_classifier(
         y = np.concatenate([previous_labels, y], axis=0)
 
     rf = RandomForestClassifier(
-        n_estimators=n_estimators, max_depth=max_depth,
-        n_jobs=cpu_count() if n_jobs is None else n_jobs, random_state=random_state, **rf_kwargs,
+        n_estimators=n_estimators, max_depth=max_depth, n_jobs=n_jobs, random_state=random_state, **rf_kwargs
     )
 
     # Optionally reduce the features to the top-n PCA components. We clamp n_components to the
@@ -450,7 +464,7 @@ def run_training_with_pixel_classifier(
     halo: Optional[Tuple[int, int]] = None,
     n_estimators: int = 200,
     max_depth: int = 10,
-    n_jobs: Optional[int] = None,
+    n_jobs: int = -1,
     n_components: Optional[int] = None,
     random_state: Optional[int] = 0,
     upsampler=None,
@@ -479,7 +493,8 @@ def run_training_with_pixel_classifier(
         halo: The in-plane overlap of the tiles. By default, the overlap of the annotation tools is used.
         n_estimators: The number of trees in the random forest.
         max_depth: The maximum depth of each tree.
-        n_jobs: The number of parallel jobs for training. By default uses all available cores.
+        n_jobs: The number of parallel jobs for training and prediction. By default uses all cores that are
+            available to the process, e.g. the cores allocated to a SLURM job.
         n_components: If given, reduce the features to this many PCA components before training.
             If `None`, `0` or `>=` the feature dimension, all embedding channels are used.
         random_state: Seed for the random forest (and PCA) so training is reproducible. Pass `None`

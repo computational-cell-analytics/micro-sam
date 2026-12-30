@@ -7,6 +7,7 @@ from segment_anything.modeling import Sam
 from micro_sam.models.peft import (  # noqa
     MLPLoRA, AdaptFormer, FacTSurgery, AttentionLoRA, BiasSurgery, ScaleShiftLayer, ClassicalSurgery,
     AttentionSurgery, SelectiveSurgery, LayerNormSurgery, quantize_linear_layers,
+    add_attention_lora, add_mask_decoder_ssf, check_peft_components, get_mask_decoder_blocks,
 )
 
 
@@ -25,19 +26,22 @@ class LoRASurgery(nn.Module):
 
     Args:
         rank: The rank of the decomposition matrices for updating weights in each attention layer.
-        block: The chosen attention blocks for implementing LoRA.
+        block: The chosen image encoder or mask decoder block for implementing LoRA.
         update_matrices: Which specific matrices to update in the attention layer. Choice of "q", "k", "v", "mlp".
     """
-    def __init__(self, rank: int, block: nn.Module, update_matrices: List[str] = ["q", "v"]):
+    def __init__(self, rank: int, block: nn.Module, update_matrices: Optional[List[str]] = None):
         super().__init__()
+        if update_matrices is None:
+            update_matrices = ["q", "v"]
         # Check whether all values for "update_matrices" are as expected.
         if set(update_matrices) - set(["q", "k", "v", "mlp"]):
             raise ValueError(f"Some of the expected keys for updating matrics in '{update_matrices}' are not expected.")
 
         self.block = block
-        block.attn.qkv = AttentionLoRA(rank=rank, block=block.attn.qkv, update_matrices=update_matrices)
+        add_attention_lora(rank=rank, block=block, update_matrices=update_matrices)
 
-        if "mlp" in update_matrices:
+        # The final attention layer of the mask decoder has no MLP.
+        if "mlp" in update_matrices and hasattr(block, "mlp"):
             # SAM stores its MLP layers in `lin1` and `lin2`.
             block.mlp = MLPLoRA(rank=rank, mlp_layer=block.mlp, get_layers=lambda m: (m.lin1, m.lin2, m.act))
 
@@ -50,7 +54,7 @@ class SSFSurgery(nn.Module):
 
     Args:
         rank: This parameter is not used in `SSFSurgery`. This is kept here for consistency.
-        block: The chosen attention blocks for implementing ssf.
+        block: The chosen image encoder or mask decoder block, or the patch embedding, for implementing ssf.
     """
     def __init__(self, rank: int, block: nn.Module):
         super().__init__()
@@ -69,21 +73,29 @@ class SSFSurgery(nn.Module):
         elif hasattr(block, "proj"):
             block.proj = ScaleShiftLayer(block.proj, block.proj.out_channels)
 
+        else:
+            add_mask_decoder_ssf(block)
+
     def forward(self, x):
         return x
 
 
 class PEFT_Sam(nn.Module):
-    """Wraps the Segment Anything model's image encoder to different parameter efficient finetuning methods.
+    """Wraps the Segment Anything model to different parameter efficient finetuning methods.
+
+    The pretrained weights of the `components` are frozen. The other parts of the model stay trainable.
 
     Args:
         model: The Segment Anything model.
         rank: The rank for low-rank adaptation.
-        peft_module: Wrapper to operate on the image encoder blocks for the PEFT method.
+        peft_module: Wrapper to operate on the model blocks for the PEFT method.
         attention_layers_to_update: Which specific layers we apply PEFT methods to.
             For reference, the total number of blocks for 'vit_b' is 12, for 'vit_l' is 24 and for 'vit_h' is 32.
             By default, applies the PEFT method to all attention layers.
         quantize: Whether to quantize the model for lower precision training. By default, does not quantize the model.
+        components: The model components to apply the PEFT method to, "image_encoder" and / or "mask_decoder".
+            By default, only the image encoder.
+            Use `freeze` in the training functions to also freeze other parts of the model.
         module_kwargs: The additional arguments for the respective PEFT modules.
     """
 
@@ -94,9 +106,12 @@ class PEFT_Sam(nn.Module):
         peft_module: nn.Module = LoRASurgery,
         attention_layers_to_update: Optional[List[int]] = None,
         quantize: bool = False,
+        components: Optional[List[str]] = None,
         **module_kwargs
     ):
         super().__init__()
+        if components is None:
+            components = ["image_encoder"]
 
         if issubclass(peft_module, Union[LoRASurgery, FacTSurgery]) and (not rank or rank <= 0):
             raise RuntimeError("The chosen PEFT method cannot run without a valid rank choice.")
@@ -104,6 +119,8 @@ class PEFT_Sam(nn.Module):
         assert issubclass(peft_module, Union[LoRASurgery, FacTSurgery, SelectiveSurgery, SSFSurgery, AdaptFormer]), (
             "Invalid PEFT module"
         )
+        check_peft_components(components, attention_layers_to_update)
+
         if attention_layers_to_update:
             self.peft_layers = attention_layers_to_update
         else:  # Applies PEFT to the image encoder by default
@@ -117,12 +134,13 @@ class PEFT_Sam(nn.Module):
         if quantize:
             quantize_linear_layers(model.image_encoder)
 
-        # Let's freeze all the pretrained image encoder layers first
-        for param in model.image_encoder.parameters():
-            param.requires_grad = False
+        # Freeze the pretrained image encoder layers first. The quantized layers cannot be trained.
+        if "image_encoder" in components or quantize:
+            for param in model.image_encoder.parameters():
+                param.requires_grad = False
 
         # Add scale and shift parameters to the patch embedding layers.
-        if issubclass(self.peft_module, SSFSurgery):
+        if issubclass(self.peft_module, SSFSurgery) and "image_encoder" in components:
             self.peft_blocks.append(self.peft_module(rank=rank, block=model.image_encoder.patch_embed))
 
         # If specified, the attention layers to update should match the available blocks.
@@ -131,12 +149,18 @@ class PEFT_Sam(nn.Module):
         ):
             raise ValueError("The chosen layer(s) to apply PEFT method is not a valid transformer block id.")
 
-        for t_layer_i, blk in enumerate(model.image_encoder.blocks):
+        blocks = []
+        if "image_encoder" in components:  # Only the chosen layers.
+            blocks.extend(blk for i, blk in enumerate(model.image_encoder.blocks) if i in self.peft_layers)
 
-            # If we only want specific layers with PEFT instead of all
-            if t_layer_i not in self.peft_layers:
-                continue
+        if "mask_decoder" in components:
+            for param in model.mask_decoder.parameters():
+                param.requires_grad = False
+            # The final attention layer has no MLP, which AdaptFormer needs.
+            with_final_attention = not issubclass(self.peft_module, AdaptFormer)
+            blocks.extend(get_mask_decoder_blocks(model.mask_decoder, with_final_attention))
 
+        for blk in blocks:
             if issubclass(self.peft_module, SelectiveSurgery):
                 self.peft_blocks.append(self.peft_module(block=blk))
             else:

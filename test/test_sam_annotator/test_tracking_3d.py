@@ -90,6 +90,25 @@ def make_widget(monkeypatch, points, shapes, track_id=1, lineage=None, current_t
     return widget, tracker, current_object, mothers, messages
 
 
+def test_tiling_can_be_turned_off_for_a_3d_timeseries(monkeypatch):
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    class Started(Exception):
+        pass
+
+    calls = []
+
+    def initialize_predictor(self, image, **kwargs):
+        calls.append(kwargs)
+        raise Started
+
+    tracking_module = import_module("micro_sam.sam_annotator.annotator_tracking")
+    monkeypatch.setattr(AnnotatorState, "initialize_predictor", initialize_predictor)
+    with pytest.raises(Started):
+        tracking_module.annotator_tracking(np.zeros(SHAPE, dtype="uint8"), tile_shape=(0, 0), halo=(0, 0))
+    assert (calls[0]["ndim"], calls[0]["tile_shape"], calls[0]["halo"]) == (4, None, None)
+
+
 def test_tracking_cli_requests_lazy_zarr_loading(monkeypatch):
     from click.testing import CliRunner
 

@@ -46,6 +46,12 @@ def commit_objects(committed, committed_lineages, current_object, lineage):
     The track ids of the lineage are offset by the largest committed id, and committed pixels are not overwritten.
     """
     id_offset = int(committed.max())
+    # The new tracks reuse the ids above the offset, e.g. of a daughter without pixels, so the old links must go.
+    committed_lineages[:] = [
+        {parent: [child for child in children if child <= id_offset]
+         for parent, children in old_lineage.items() if parent <= id_offset}
+        for old_lineage in committed_lineages
+    ]
     mask = (current_object != 0) & (committed == 0)
     committed[mask] = current_object[mask] + id_offset
     committed_lineages.append(

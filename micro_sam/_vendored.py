@@ -122,7 +122,7 @@ def mask_to_rle_pytorch(
     This does not lead to any performance deficits when running on the GPU, but it speeds the computation
     up significantly compared to running this on an MPS device.
     The RLE implementation is based on
-    https://stackoverflow.com/questions/1066758/find-length-of-sequences-of-identical-values-in-a-numpy-array-run-length-encodi
+    https://stackoverflow.com/questions/1066758/find-length-of-sequences-of-identical-values-in-a-numpy-array-run-length-encodi  # noqa
     """
     # Put in fortran order and flatten h, w
     b, h, w = tensor.shape

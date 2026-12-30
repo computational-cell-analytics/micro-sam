@@ -1,4 +1,5 @@
 import platform
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -282,9 +283,7 @@ def test_update_lineage_seeds_daughters(make_napari_viewer_proxy):
 
 @pytest.mark.gui
 @pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
-@pytest.mark.parametrize("layer_name", ["point_prompts", "prompts"])
-@pytest.mark.parametrize("track_id, track_state", [("1", "division"), ("2", "track"), ("2", "division")])
-def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy, layer_name, track_id, track_state):
+def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy):
     from micro_sam.sam_annotator._state import AnnotatorState
     from micro_sam.sam_annotator._widgets import _update_lineage
 
@@ -292,33 +291,35 @@ def test_clear_all_frames_resets_the_track_menus(make_napari_viewer_proxy, layer
     viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
     annotator = AnnotatorTracking(viewer)
     state = AnnotatorState()
-    state.lineage, state.current_track_id = {1: []}, 1
-    _update_lineage(viewer, mother=1)
     _, state_menu, track_id_menu = annotator._tracking_widget
-    state_menu.value, track_id_menu.value = track_state, track_id
+    interactive = annotator._widgets["interactive"]
+    interactive._on_apply_to_volume_changed(True)
 
-    layer = viewer.layers[layer_name]
-    viewer.layers.selection.active = layer
-
-    def add_prompt(frame):
-        if layer_name == "point_prompts":
+    def add_prompt(layer, frame):
+        if layer.name == "point_prompts":
             layer.add(np.array([[frame, 4, 4]]))
         else:
             layer.add(_box(frame), shape_type="rectangle")
 
-    # All prompts have the same properties, so the menus follow their selection.
-    add_prompt(0)
-    add_prompt(1)
-    interactive = annotator._widgets["interactive"]
-    interactive._on_apply_to_volume_changed(True)
-    interactive.clear()
+    menu_values = [("1", "division"), ("2", "track"), ("2", "division")]
+    for layer_name, (track_id, track_state) in product(["point_prompts", "prompts"], menu_values):
+        state.lineage, state.current_track_id = {1: []}, 1
+        _update_lineage(viewer, mother=1)
+        state_menu.value, track_id_menu.value = track_state, track_id
+        layer = viewer.layers[layer_name]
+        viewer.layers.selection.active = layer
 
-    assert len(layer.data) == 0
-    assert (state_menu.value, track_id_menu.value, track_id_menu.choices) == ("track", "1", ("1",))
-    assert (state.current_track_id, state.lineage) == (1, {1: []})
+        # All prompts have the same properties, so the menus follow their selection.
+        add_prompt(layer, 0)
+        add_prompt(layer, 1)
+        interactive.clear()
+        assert len(layer.data) == 0
+        assert (state_menu.value, track_id_menu.value, track_id_menu.choices) == ("track", "1", ("1",))
+        assert (state.current_track_id, state.lineage) == (1, {1: []})
 
-    add_prompt(0)
-    assert (layer.properties["state"][0], layer.properties["track_id"][0]) == ("track", "1")
+        add_prompt(layer, 0)
+        assert (layer.properties["state"][0], layer.properties["track_id"][0]) == ("track", "1")
+        interactive.clear()
     viewer.close()
 
 
@@ -383,6 +384,45 @@ def test_commit_layer_follows_last_tracking(make_napari_viewer_proxy):
 
     widget._widgets["interactive"].segment_requested.emit()
     assert commit.layer.value == "current_object"
+    viewer.close()
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+@pytest.mark.parametrize("erase_daughter", [False, True])
+def test_commit_does_not_reuse_the_id_of_a_missing_daughter(make_napari_viewer_proxy, tmp_path, erase_daughter):
+    from micro_sam.sam_annotator._state import AnnotatorState
+    from micro_sam.sam_annotator._widgets import _update_lineage, export_track
+
+    viewer = make_napari_viewer_proxy()
+    viewer.add_image(np.zeros((6, 32, 32), dtype="uint8"))
+    annotator = AnnotatorTracking(viewer, reset_state=False)
+    commit = annotator._widgets["commit"]
+    state = AnnotatorState()
+
+    # Track 1 divides, but only its first daughter is segmented, or the second one is erased after the commit.
+    _update_lineage(viewer, mother=1)
+    tracks = np.zeros((6, 32, 32), dtype="uint32")
+    tracks[:3, 4:8, 4:8] = 1
+    tracks[3:, 4:8, 4:8] = 2
+    if erase_daughter:
+        tracks[3:, 4:8, 10:14] = 3
+    viewer.layers["committed_objects"].data = np.zeros_like(tracks)
+    viewer.layers["current_object"].data = tracks
+    commit(viewer)
+    if erase_daughter:
+        committed = viewer.layers["committed_objects"].data
+        committed[committed == 3] = 0
+
+    # The next track gets the id 3. It is not a daughter of track 1.
+    viewer.layers["current_object"].data[4:, 20:24, 20:24] = 1
+    commit(viewer)
+    assert state.committed_lineages == [{1: [2], 2: []}, {3: []}]
+    assert viewer.layers["tracks"].graph == {2: [1]}
+
+    export_track()(viewer, export_format="CTC", export_folder=tmp_path)
+    exported_tracks = (tmp_path / "TRA" / "man_track.txt").read_text().splitlines()
+    assert exported_tracks == ["1 0 2 0", "2 3 5 1", "3 4 5 0"]
     viewer.close()
 
 

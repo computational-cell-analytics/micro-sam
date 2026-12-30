@@ -67,7 +67,6 @@ MICROSAM2_MODES = ["ais"]
 MODES_OF = {"2d": ["ais", "apg"], "3d": ["ais"]}
 EXTRA_TABLES = {
     "2d": [os.path.join(os.path.dirname(fig2.RESULTS_CSV), "cells_automatic_segmentation_2d_apg_results.csv")],
-    "3d": [os.path.join(os.path.dirname(fig2.RESULTS_CSV), "cells_automatic_segmentation_3d_apg_results.csv")],
 }
 # The sub-bars of micro-sam2 in the automatic plots, as '<mode>_<size>', from the top to the bottom.
 SIZE_MODES = [f"{mode}_{size}" for mode in MICROSAM2_MODES for size in SIZES]
