@@ -191,6 +191,8 @@ def test_track_menus_set_the_prompt_properties(make_napari_viewer_proxy, layer_n
     layer = viewer.layers[layer_name]
     viewer.layers.selection.active = layer
     interactive = annotator._widgets["interactive"]
+    assert interactive.segment_button.text() == "Track Object [S]"
+    assert interactive.segment_button.toolTip() == get_tooltip("annotator_tracking", "track_button")
     interactive._segment_widget = lambda viewer: None  # The test does not need the segmentation.
     layer.mode = "add" if layer_name == "point_prompts" else "add_rectangle"
 
@@ -262,14 +264,29 @@ def test_update_lineage_seeds_daughters(make_napari_viewer_proxy):
     from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
 
     viewer = make_napari_viewer_proxy()
-    AnnotatorTracking(viewer)
+    annotator = AnnotatorTracking(viewer)
     state = AnnotatorState()
     state.lineage = {1: []}
     state.current_track_id = 1
 
+    # The prompts that mark the division are still selected.
+    points, shapes = viewer.layers["point_prompts"], viewer.layers["prompts"]
+    viewer.layers.selection.active = points
+    annotator._tracking_widget[1].value = "division"
+    points.add(np.array([[0, 4, 4]]))
+    shapes.add(_box(0), shape_type="rectangle")
+    points.selected_data, shapes.selected_data = {0}, {0}
+
     _update_lineage(viewer, mother=1)
     assert state.lineage == {1: [2, 3], 2: [], 3: []}
     assert set(state.annotator._tracking_widget[2].choices) == {"1", "2", "3"}
+
+    # The division keeps its state, and the next prompts do not mark a division.
+    assert annotator._tracking_widget[1].value == "track"
+    points.add(np.array([[1, 4, 4]]))
+    shapes.add(_box(1), shape_type="rectangle")
+    for layer in (points, shapes):
+        assert list(layer.properties["state"]) == ["division", "track"]
 
     # Re-dividing the same mother is a no-op.
     _update_lineage(viewer, mother=1)

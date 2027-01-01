@@ -7,7 +7,7 @@ cannot import this module, so the tool names below are repeated as its `display_
 be updated together with this file.
 """
 
-PLUGIN_NAME = "Segment Anything for Microscopy"
+PLUGIN_NAME = "Segment Anything for Microscopy 2"
 
 tool_names = {
     "segmentation": "Segmentation Annotator",

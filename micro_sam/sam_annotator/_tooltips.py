@@ -76,6 +76,11 @@ tooltips = {
     "annotator_tracking": {
         "track_id": "The track that you annotate.",
         "track_state": "Select 'division' if the object divides in this frame.",
+        "track_button": "Track the object from the prompts. Shortcut: S.",
+        "apply_to_all_frames": (
+            "Segment the object in the current frame or track it through all frames. "
+            "A single negative point in a later frame ends the track."
+        ),
         "export_button": "Export the tracks (CTC, GEFF or TrackMate XML).",
     },
     "batch_annotator": {

@@ -1,5 +1,6 @@
 """Tests for the tracking annotator on a 3d timeseries, (T, Z, Y, X), without a model."""
 
+import platform
 from types import SimpleNamespace
 from importlib import import_module
 
@@ -305,3 +306,135 @@ def test_encoding_report_names_the_timepoint_and_resets():
         embeddings.on_compute([9, 10])
     assert descriptions == ["Track object 1: encode timepoint 2"]
     assert embeddings.on_compute is None
+
+
+@pytest.fixture
+def auto_tracking(make_napari_viewer_proxy, monkeypatch, tmp_path):
+    from micro_sam.sam_annotator import _widgets
+    from micro_sam.sam_annotator._state import AnnotatorState
+    from micro_sam.sam_annotator.annotator_tracking import AnnotatorTracking
+
+    state = AnnotatorState()
+    state.reset_state()
+    state.image_shape = SHAPE
+
+    class Embeddings(dict):
+        bounds = ("lower", "upper")
+
+    state.image_embeddings = Embeddings(input_size=1024)
+    viewer = make_napari_viewer_proxy()
+    image = np.zeros(SHAPE, dtype="uint8")
+    image += np.arange(SHAPE[0], dtype="uint8")[:, None, None, None]
+    viewer.add_image(image, name="image")
+    annotator = AnnotatorTracking(viewer, reset_state=False, ndim=4)
+    annotator._update_image()
+    widget = annotator._widgets["autosegment"]
+    widget._reset_segmentation_mode(True)
+    monkeypatch.setattr(state, "decoder", object())
+    monkeypatch.setattr(_widgets, "_validate_embeddings", lambda viewer: False)
+    monkeypatch.setattr(type(state), "decoder_prediction_path", lambda *args, **kwargs: str(tmp_path))
+
+    volume = np.zeros(SHAPE[1:], dtype="uint32")
+    volume[1:3, 2:6, 2:6] = 1
+    volume[1:3, 10:14, 10:14] = 2
+    runs = []
+
+    def get_prediction(state, raw, ndim, z, settings, **kwargs):
+        runs.append((int(raw.max()), raw.shape, ndim, z, settings["save_path"], settings["norm_bounds"]))
+
+    monkeypatch.setattr(widget, "_get_prediction", get_prediction)
+    monkeypatch.setattr(widget, "_postprocess", lambda *args, **kwargs: volume.copy())
+    yield viewer, widget, runs
+    viewer.close()
+    state.reset_state()
+
+
+def expected_run(t, tmp_path):
+    return t, SHAPE[1:], 3, None, str(tmp_path / "timepoints" / f"{t}.zarr"), ("lower", "upper")
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_tracking_segments_volumes_and_links_them_with_the_ctc_model(
+    auto_tracking, monkeypatch, wait_for_job, tmp_path
+):
+    from micro_sam.sam_annotator import _widgets
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    viewer, widget, runs = auto_tracking
+    calls = []
+
+    def track(timeseries, segmentation, **kwargs):
+        calls.append((timeseries.shape, [np.unique(seg[seg != 0]).tolist() for seg in segmentation], kwargs))
+        return np.where(segmentation > 0, (segmentation - 1) % 2 + 1, 0).astype("uint32"), [{1: []}, {2: []}]
+
+    monkeypatch.setattr(_widgets, "_require_trackastra", lambda: None)
+    monkeypatch.setattr(_widgets, "track_across_frames", track)
+    widget.apply_to_volume_checkbox.setChecked(True)
+    widget()
+    wait_for_job()
+
+    assert runs == [expected_run(t, tmp_path) for t in range(SHAPE[0])]
+    (shape, ids, kwargs), = calls
+    assert shape == SHAPE
+    assert ids == [[2 * t + 1, 2 * t + 2] for t in range(SHAPE[0])]
+    assert kwargs["tracking_model"] == "ctc"
+    assert kwargs.get("mode", "greedy") == "greedy"
+
+    # The commit shows the tracks with a z coordinate: track id, t, z, y, x.
+    _widgets.commit_track()(viewer, layer="auto_segmentation")
+    assert viewer.layers["tracks"].data.shape == (2 * SHAPE[0], 5)
+    assert AnnotatorState().committed_lineages == [{1: []}, {2: []}]
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_segmentation_of_one_timepoint(auto_tracking, wait_for_job, tmp_path):
+    viewer, widget, runs = auto_tracking
+    viewer.dims.set_point(0, 3)
+    widget()
+    wait_for_job()
+
+    assert runs == [expected_run(3, tmp_path)]
+    segmentation = viewer.layers["auto_segmentation"].data
+    assert np.unique(np.nonzero(segmentation)[0]).tolist() == [3]
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_tracking_uses_the_defaults_of_a_volume(auto_tracking):
+    _, widget, _ = auto_tracking
+    defaults = widget._sparse_default_values(is_volume=True)
+    assert defaults != widget._sparse_default_values(is_volume=False)
+    assert {name: getattr(widget, name) for name in defaults} == defaults
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(platform.system() in ("Windows",), reason="Gui test is not working on windows.")
+def test_automatic_tracking_selects_the_model_for_each_timeseries(auto_tracking, monkeypatch, wait_for_job):
+    from micro_sam.sam_annotator import _widgets
+    from micro_sam.sam_annotator._state import AnnotatorState
+
+    viewer, _, _ = auto_tracking
+    state = AnnotatorState()
+    models = []
+
+    def track(timeseries, segmentation, tracking_model, **kwargs):
+        models.append((timeseries.ndim, tracking_model))
+        return segmentation, []
+
+    monkeypatch.setattr(_widgets, "_require_trackastra", lambda: None)
+    monkeypatch.setattr(_widgets, "track_across_frames", track)
+    for shape in (SHAPE, SHAPE[1:], SHAPE):
+        viewer.layers["image"].data = np.zeros(shape, dtype="uint8")
+        state.image_shape = shape
+        state.annotator._update_image()
+        widget = state.annotator._widgets["autosegment"]
+        widget._reset_segmentation_mode(True)
+        monkeypatch.setattr(widget, "_get_prediction", lambda *args, **kwargs: dict.fromkeys(range(shape[0])))
+        monkeypatch.setattr(widget, "_postprocess", lambda *args, **kwargs: np.ones(shape[1:], dtype="uint32"))
+        widget.apply_to_volume_checkbox.setChecked(True)
+        widget()
+        wait_for_job()
+
+    assert models == [(4, "ctc"), (3, "general_2d"), (4, "ctc")]

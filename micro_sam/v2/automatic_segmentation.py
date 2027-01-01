@@ -56,6 +56,7 @@ def get_predictor_and_segmenter(
     Raises:
         NoDecoderError: If `checkpoint` has no decoder, because it was trained for interactive segmentation
             only, and `segmentation_mode` is not 'amg'.
+        TypeError: If `kwargs` has an argument that the segmentation engine does not know.
     """
     from ..util import get_device, _get_sam_model
     from .instance_segmentation import NoDecoderError, get_decoder, get_instance_segmentation_generator

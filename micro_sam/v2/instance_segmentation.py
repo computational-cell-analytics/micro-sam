@@ -23,6 +23,7 @@ Both engines share the `initialize` / `generate` / `get_state` / `set_state` int
 
 import os
 import shutil
+import inspect
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -1118,10 +1119,29 @@ def retile_instance_segmentation_generator(segmenter: AutoSegBase, is_tiled: boo
     return counterpart
 
 
+def _check_segmenter_kwargs(segmentation_mode, kwargs):
+    """Raise an error for unknown arguments of AIS and AMG. They would be ignored otherwise."""
+    names = set()  # AIS has no additional arguments.
+    if segmentation_mode == "amg":
+        from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+        for cls in (AutomaticMaskGenerationSegmenter, SAM2AutomaticMaskGenerator):
+            names |= set(inspect.signature(cls).parameters)
+        names -= {"model", "output_mode", "kwargs"}
+
+    unknown = sorted(set(kwargs) - names)
+    if unknown:
+        raise TypeError(
+            f"Unknown arguments for the segmentation mode '{segmentation_mode}': {', '.join(unknown)}. "
+            "See `get_predictor_and_segmenter` for the valid arguments, for example 'checkpoint' for a custom model."
+        )
+
+
 def _build_instance_segmentation_generator(
     model, decoder, is_tiled, segmentation_mode, device, inference_device, ndim, **kwargs
 ):
     """Build the generator for one engine and tiling; see `get_instance_segmentation_generator`."""
+    if segmentation_mode.lower() in ("amg", "ais"):
+        _check_segmenter_kwargs(segmentation_mode.lower(), kwargs)
     if segmentation_mode.lower() == "amg":
         if model is None:
             raise ValueError("The 'amg' segmentation mode requires a SAM2 'model'.")
