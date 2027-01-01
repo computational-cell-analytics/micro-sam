@@ -1,5 +1,5 @@
 name: micro_sam
-display_name: Segment Anything for Microscopy
+display_name: Segment Anything for Microscopy 2
 # see https://napari.org/stable/plugins/manifest.html for valid categories
 categories: ["Segmentation", "Annotation"]
 contributions:
@@ -13,7 +13,7 @@ contributions:
       title: Load WholeSlide sample data from micro_sam plugin
     - id: micro_sam.sample_data_livecell
       python_name: micro_sam.sample_data:sample_data_livecell
-      title: Load LiveCell sample data from micro_sam plugin
+      title: Load LIVECell sample data from micro_sam plugin
     - id: micro_sam.sample_data_hela_2d
       python_name: micro_sam.sample_data:sample_data_hela_2d
       title: Load 2D Hela sample data from micro_sam plugin
@@ -58,7 +58,7 @@ contributions:
       display_name: WholeSlide example data
       key: micro_sam-wholeslide
     - command: micro_sam.sample_data_livecell
-      display_name: LiveCell 2d example data
+      display_name: LIVECell 2d example data
       key: micro_sam-livecell
     - command: micro_sam.sample_data_hela_2d
       display_name: HeLa 2d example data

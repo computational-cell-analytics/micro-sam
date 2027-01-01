@@ -483,8 +483,8 @@ def annotator_tracking(
             By default, automatically chooses the best available device.
         volumetric: Whether the image is a 3d timeseries, (T, Z, Y, X). By default, a 4d image is a
             3d timeseries unless its last axis is a channel axis of size 2 to 4. Pass False for a 2d
-            timeseries with a channel axis in another position. Tiling and the automatic tracking
-            are not available for a 3d timeseries.
+            timeseries with a channel axis in another position. Tiling is not available for
+            a 3d timeseries.
 
     Returns:
         The napari viewer, only returned if `return_viewer=True`.

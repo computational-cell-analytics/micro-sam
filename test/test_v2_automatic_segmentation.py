@@ -692,6 +692,15 @@ def test_factory_dispatch_ais():
     assert retile_instance_segmentation_generator(segmenter, is_tiled=True) is segmenter
 
 
+@pytest.mark.parametrize("mode", ["ais", "amg"])
+def test_factory_rejects_unknown_arguments(mode):
+    # The argument for a custom model is 'checkpoint'. Another name must not load the default model silently.
+    with pytest.raises(TypeError, match=f"'{mode}': checkpoint_path"):
+        get_instance_segmentation_generator(
+            model=object(), decoder=object(), segmentation_mode=mode, checkpoint_path="best.pt"
+        )
+
+
 def test_factory_amg_dispatch(monkeypatch):
     # 'amg' (and the no-decoder default) route to get_amg_segmenter with the SAM2 model. Stub it so
     # the dispatch is tested without building a real SAM2 mask generator.

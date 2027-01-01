@@ -1592,7 +1592,8 @@ def _call_button_tooltip(widget_type, name):
         "choices": ["objects", "pixels", "none"],
         "tooltip": get_tooltip("commit", "preserve_mode"),
     },
-    commit_path={"mode": "d", "tooltip": get_tooltip("commit", "commit_path")},
+    # The field is hidden because it is not supported yet.
+    commit_path={"mode": "d", "tooltip": get_tooltip("commit", "commit_path"), "visible": False},
 )
 def commit(
     viewer: "napari.viewer.Viewer",
@@ -1663,7 +1664,8 @@ def _drop_lineage_ids_above(lineages, max_id):
         "choices": ["objects", "pixels", "none"],
         "tooltip": get_tooltip("commit", "preserve_mode"),
     },
-    commit_path={"mode": "d", "tooltip": get_tooltip("commit", "commit_path")},
+    # The field is hidden because it is not supported yet.
+    commit_path={"mode": "d", "tooltip": get_tooltip("commit", "commit_path"), "visible": False},
 )
 def commit_track(
     viewer: "napari.viewer.Viewer",
@@ -3315,12 +3317,20 @@ def _mother_division_frame(point_layer, shape_layer, lineage, track_id):
 def _update_lineage(viewer, mother=None):
     """Record a division for 'mother' by seeding two daughter track ids and refreshing the menus.
 
+    The function also sets the track state back to 'track', so that the next prompt does not mark a division.
+
     Args:
         viewer: The napari viewer.
         mother: The track id that divides. Defaults to the current track id.
     """
     state = AnnotatorState()
     tracking_widget = state.annotator._tracking_widget
+
+    # The menu also changes the selected prompts, but the division prompt must keep its state.
+    for name in ("point_prompts", "prompts"):
+        viewer.layers[name].selected_data = set()
+    # (index 1: prompt, track_state, track_id).
+    tracking_widget[1].value = "track"
 
     if mother is None:
         mother = state.current_track_id
@@ -4763,14 +4773,14 @@ class InteractiveTrackingWidget(_WidgetBase):
         # 'Apply to All Frames' toggles between segmenting the current frame and propagating the track.
         self.apply_to_volume_checkbox = self._add_boolean_param(
             "apply_to_volume", self.apply_to_volume, title="Apply to All Frames",
-            tooltip=get_tooltip("unified_segment", "apply_to_volume"),
+            tooltip=get_tooltip("annotator_tracking", "apply_to_all_frames"),
         )
         self.apply_to_volume_checkbox.stateChanged.connect(self._on_apply_to_volume_changed)
         self.layout().addWidget(self.apply_to_volume_checkbox)
 
-        # 'Segment Object' / 'Clear Annotations' side by side.
-        self.segment_button = QtWidgets.QPushButton("Segment Object [S]")
-        self.segment_button.setToolTip(get_tooltip("unified_segment", "segment_button"))
+        # 'Track Object' / 'Clear Annotations' side by side.
+        self.segment_button = QtWidgets.QPushButton("Track Object [S]")
+        self.segment_button.setToolTip(get_tooltip("annotator_tracking", "track_button"))
         self.segment_button.clicked.connect(lambda: self.segment())
         self.clear_button = QtWidgets.QPushButton("Clear Annotations [Shift + C]")
         self.clear_button.setToolTip(get_tooltip("unified_segment", "clear_button"))
@@ -4833,8 +4843,8 @@ NO_DECODER_MESSAGE = (
 class AutoSegmentWidget(_WidgetBase):
     """Automatic segmentation widget for SAM2 with the sparse and dense modes.
 
-    Subclasses set `_is_tracking = True` to hide the z-tiling controls (tracking segments per frame
-    in 2d, so z-tiling does not apply).
+    Subclasses set `_is_tracking = True` to hide the z-tiling controls (tracking segments each frame
+    on its own, so z-tiling does not apply).
 
     Both modes post-process the predictions of the segmentation decoder (AIS). The sparse mode is
     the default. Without a decoder there is no automatic segmentation: the run button is disabled
@@ -5064,7 +5074,7 @@ class AutoSegmentWidget(_WidgetBase):
         # Flow-based instance segmentation parameters (LM data).
         # The parameters of a slice run (False) and of a volume run (True).
         self._sparse_values = {False: self._sparse_default_values(is_volume=False)}
-        if self.volumetric and not self._is_tracking:
+        if self._run_ndim() == 3 or (self.volumetric and not self._is_tracking):
             self._sparse_values[True] = self._sparse_default_values(is_volume=True)
         defaults = self._sparse_values[self._run_ndim() == 3]
 
@@ -5123,9 +5133,8 @@ class AutoSegmentWidget(_WidgetBase):
         )
 
     def _run_ndim(self):
-        # The dimensionality of the next run: 3 only for a volume segmented as a whole. Tracking
-        # segments each frame in 2d, so it stays 2 there even with 'Track Timeseries' on.
-        if self.volumetric and not self._is_tracking and getattr(self, "apply_to_volume", False):
+        # The dimensionality of the next run: 3 only for a volume segmented as a whole.
+        if self.volumetric and getattr(self, "apply_to_volume", False):
             return 3
         return 2
 
@@ -5242,7 +5251,9 @@ class AutoSegmentWidget(_WidgetBase):
 
         # Get the raw image and determine the run dimensionality.
         image_name = state.get_image_name(self._viewer)
-        raw = np.asarray(self._viewer.layers[image_name].data)
+        raw = self._viewer.layers[image_name].data
+        if len(state.image_shape) < 4:  # A 3d timeseries can be larger than the memory, so it is not loaded here.
+            raw = np.asarray(raw)
 
         # A slice of a volume is segmented in 2d. Its run still gets the volume, because the prediction
         # for a slice uses the preprocessing of the volume.
@@ -5285,6 +5296,30 @@ class AutoSegmentWidget(_WidgetBase):
 class AutoTrackWidget(AutoSegmentWidget):
     _is_tracking = True
     _RUN_TOOLTIP = ("autotrack", "run_button")
+
+    @staticmethod
+    def _is_3d_timeseries():
+        shape = AnnotatorState().image_shape
+        return shape is not None and len(shape) == 4
+
+    def _run_ndim(self):
+        # Each frame is segmented on its own: as an image, or as a volume for a 3d timeseries.
+        return 3 if self._is_3d_timeseries() else 2
+
+    def _run_settings(self):
+        settings = super()._run_settings()
+        if self._is_3d_timeseries():
+            settings["norm_bounds"] = AnnotatorState().image_embeddings.bounds
+        return settings
+
+    def _run_ais(self, state, raw, ndim, z, settings, pbar_init=None, pbar_update=None):
+        if self._is_3d_timeseries():
+            # The predictions of a volume have no index, so each timepoint has its own Zarr.
+            folder = os.path.join(settings["save_path"], "timepoints")
+            os.makedirs(folder, exist_ok=True)
+            settings = {**settings, "save_path": os.path.join(folder, f"{z}.zarr")}
+            raw, ndim, z = np.asarray(raw[z]), 3, None
+        return super()._run_ais(state, raw, ndim, z, settings, pbar_init=pbar_init, pbar_update=pbar_update)
 
     def _create_widget(self):
         # The mode dropdown, then the 'Track timeseries' switch in its own row.
@@ -5356,6 +5391,7 @@ class AutoTrackWidget(AutoSegmentWidget):
         segmentation = np.zeros_like(self._viewer.layers["auto_segmentation"].data)
         settings = self._run_settings()
         mode = settings["mode"]
+        is_3d_timeseries = self._is_3d_timeseries()
         pbar, pbar_signals = _create_pbar_for_threadworker(f"Automatic segmentation ({mode})")
 
         def tracking_pbar_init(total, description):
@@ -5368,7 +5404,7 @@ class AutoTrackWidget(AutoSegmentWidget):
                 pbar_signals.pbar_reset.emit()
                 tracking_pbar_init(total, description)
 
-            try:
+            def segment_images():
                 # One pass predicts all frames that have no stored prediction.
                 predictions = self._get_prediction(
                     state, raw, 2, range(len(raw)), settings, pbar_init=stage_pbar_init,
@@ -5376,13 +5412,27 @@ class AutoTrackWidget(AutoSegmentWidget):
                 )
                 # The post-processing advances once per frame.
                 stage_pbar_init(len(raw), f"Automatic segmentation ({mode})")
-                offset = 0
                 for frame_id in range(len(raw)):
                     pbar_signals.pbar_description.emit(
                         f"Automatic segmentation ({mode}): frame {frame_id + 1}/{len(raw)}"
                     )
                     seg = self._postprocess(state, predictions[frame_id], settings)
                     _progress_update(pbar_signals)(1)
+                    yield seg
+
+            def segment_volumes():
+                for frame_id in range(len(raw)):
+                    def volume_pbar_init(total, description, frame_id=frame_id):
+                        stage_pbar_init(total, f"Timepoint {frame_id + 1}/{len(raw)}: {description}")
+
+                    yield self._run_ais(
+                        state, raw, 3, frame_id, settings, pbar_init=volume_pbar_init,
+                        pbar_update=_progress_update(pbar_signals),
+                    )
+
+            try:
+                offset = 0
+                for frame_id, seg in enumerate(segment_volumes() if is_3d_timeseries else segment_images()):
                     seg_max = int(seg.max())
                     if seg_max != 0:
                         seg[seg != 0] += offset
@@ -5394,8 +5444,8 @@ class AutoTrackWidget(AutoSegmentWidget):
                     return segmentation, None
                 pbar_signals.pbar_reset.emit()
                 return track_across_frames(
-                    raw, segmentation, verbose=True, pbar_init=tracking_pbar_init,
-                    pbar_update=_progress_update(pbar_signals),
+                    raw, segmentation, tracking_model="ctc" if is_3d_timeseries else "general_2d", verbose=True,
+                    pbar_init=tracking_pbar_init, pbar_update=_progress_update(pbar_signals),
                 )
             finally:
                 pbar_signals.pbar_stop.emit()
@@ -5416,8 +5466,6 @@ class AutoTrackWidget(AutoSegmentWidget):
         if _job_running():
             return None
         state = AnnotatorState()
-        if state.image_shape is not None and len(state.image_shape) == 4:
-            return _generate_message("error", "Automatic tracking is not available for a 3d timeseries.")
         if not self.with_decoder or state.decoder is None:
             return _generate_message("error", NO_DECODER_MESSAGE)
         track = self.volumetric and self.apply_to_volume
@@ -5445,8 +5493,8 @@ class AutoTrackWidget(AutoSegmentWidget):
 
         image_name = state.get_image_name(self._viewer)
         image_layer = self._viewer.layers[image_name]
-        raw = np.asarray(image_layer.data)
+        raw = image_layer.data if self._is_3d_timeseries() else np.asarray(image_layer.data)
         spatial_ndim = raw.ndim - (1 if getattr(image_layer, "rgb", False) else 0)
-        if spatial_ndim != 3:
-            return _generate_message("error", "Automatic tracking expects a 2d timeseries.")
+        if spatial_ndim != len(state.image_shape):
+            return _generate_message("error", "Automatic tracking expects a 2d or a 3d timeseries.")
         return self._segment_timeseries(state, raw, track)

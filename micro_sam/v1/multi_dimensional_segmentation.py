@@ -709,6 +709,7 @@ def track_across_frames(
         mode: The trackastra linking solver. One of 'greedy_nodiv', 'greedy' or 'ilp'.
             'ilp' uses the motile solver. By default, set to 'greedy'.
         tracking_model: The pretrained trackastra model to use. By default, set to 'general_2d'.
+            It supports only (T, Y, X) data. Use 'ctc' for (T, Z, Y, X) data.
         verbose: Verbosity flag. By default, set to 'True'.
         pbar_init: Function to initialize the progress bar.
         pbar_update: Function to update the progress bar.

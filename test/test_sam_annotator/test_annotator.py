@@ -456,6 +456,16 @@ class TestNdimOverride:
 class TestCommitLayerSelection:
     """The commit layer follows the last segmentation (interactive or automatic)."""
 
+    @pytest.mark.parametrize("name", ["commit", "commit_track"])
+    def test_commit_path_is_hidden(self, qtbot, name):
+        from micro_sam.sam_annotator import _widgets
+
+        widget = getattr(_widgets, name)()
+        qtbot.addWidget(widget.native)
+        widget.show()
+        assert widget.layer.visible
+        assert not widget.commit_path.visible
+
     def test_commit_layer_follows_last_segmentation(self, make_napari_viewer_proxy, monkeypatch):
         from micro_sam.sam_annotator import _widgets
         from micro_sam.sam_annotator._state import AnnotatorState
@@ -579,6 +589,7 @@ class TestAutoSegVolumeDispatch:
             _widgets, "AnnotatorState",
             lambda: SimpleNamespace(
                 get_image_name=lambda v: "image", decoder=SimpleNamespace(), image_embeddings=None, job=None,
+                image_shape=volume.shape,
             ),
         )
         monkeypatch.setattr(_widgets, "_validate_layers", lambda *a, **k: False)
@@ -877,7 +888,7 @@ def test_tracking_progress_counts_the_frames(monkeypatch, run_jobs_inline):
         mode="sparse", _viewer=SimpleNamespace(layers={"auto_segmentation": layer}),
         _get_prediction=predict, _postprocess=segment,
         _run_settings=lambda: {"mode": "sparse"},
-        _empty_tracking_warning=lambda: None,
+        _empty_tracking_warning=lambda: None, _is_3d_timeseries=lambda: False,
     )
     _widgets.AutoTrackWidget._segment_timeseries(widget, SimpleNamespace(), raw, track=True)
     assert bar.closed
