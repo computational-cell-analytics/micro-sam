@@ -1,0 +1,15 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {% for group in api_groups() %}
+  {% call ui.row(dict(group, id="api-" ~ (group.prefix or "internal")|replace(".", "-"))) %}
+  <dl class="modlist">
+    {% for module in group.modules %}
+    <div><dt><a href="{{ module.url }}">{{ module.name }}</a></dt><dd>{{ module.summary }}</dd></div>
+    {% endfor %}
+  </dl>
+  {% endcall %}
+  {% endfor %}
+</div>
+{% endblock %}

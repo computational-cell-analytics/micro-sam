@@ -1,0 +1,41 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {% set commands = guide("install-commands") %}
+  {% call ui.row(commands) %}
+      <div class="grid57">
+        <form class="panel" id="cfg" onsubmit="return false">
+          <fieldset>
+            <legend>1. Your system</legend>
+            <div class="seg">
+              <label><input type="radio" name="hw" id="hw-linux" value="linux" checked><span>Linux</span></label>
+              <label><input type="radio" name="hw" id="hw-win" value="win"><span>Windows</span></label>
+              <label><input type="radio" name="hw" id="hw-mac" value="mac"><span>macOS</span></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>2. Method</legend>
+            <div class="seg">
+              <label><input type="radio" name="how" id="how-micromamba" value="micromamba" checked><span>micromamba</span></label>
+              <label><input type="radio" name="how" id="how-pip" value="pip"><span>pip</span></label>
+              <label><input type="radio" name="how" id="how-src" value="src"><span>From source</span></label>
+            </div>
+          </fieldset>
+          <p id="cfg-note"></p>
+        </form>
+        <div class="stack">
+          <div class="term">
+            <div class="term-top"><span id="term-title">Terminal</span><button type="button" data-copy>Copy commands</button></div>
+<pre id="cmd" tabindex="0" aria-label="Install commands"></pre>
+          </div>
+          <div class="note-p">{{ commands.body }}</div>
+        </div>
+      </div>
+  {% endcall %}
+  {{ ui.rows([guide("install-what")]) }}
+  {{ ui.rows([guide("install-check")]) }}
+  {{ ui.rows(rest()) }}
+  {{ ui.rows([guide("install-trouble")]) }}
+</div>
+{% endblock %}

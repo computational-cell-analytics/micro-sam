@@ -63,7 +63,7 @@ def read_start_weights(model_type: str, checkpoint_path: Union[str, os.PathLike]
     """Read the SAM2 weights to start a training from.
 
     The function accepts all checkpoints that `micro_sam.v2.util.get_sam2_model` accepts: the SAM2 and registry
-    files, the checkpoints of a micro-sam2 training (also from DDP or a compiled model), and a decoder file,
+    files, the checkpoints of a μSAM2 training (also from DDP or a compiled model), and a decoder file,
     whose image encoder is used.
 
     Args:

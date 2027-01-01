@@ -47,7 +47,7 @@ def upload_livecell(conn, args):
     image = conn.createImageFromNumpySeq(
         (im for im in images),
         dataset=dataset,
-        imageName="LiveCell Data",
+        imageName="LIVECell Data",
         description="Cells imaged in phase-contrast microscopy",
     )
 
@@ -62,7 +62,7 @@ def omero_credential_parser():
     parser.add_argument("-d", "--dataset_id", default=25780, type=int)
     # This is the ID of the Lucchi data in omero.
     # parser.add_argument("--image_id", default=108133, type=int)
-    # This is the ID of the Livecell data in omero.
+    # This is the ID of the LIVECell data in omero.
     parser.add_argument("--image_id", default=108177, type=int)
     return parser
 

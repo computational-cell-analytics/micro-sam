@@ -1,0 +1,52 @@
+{% import "macros.html" as ui %}
+<section class="hero" id="{{ chapter.id }}" data-nav="{{ chapter.nav }}">
+  <div class="wrap">
+    <div class="hero-top">
+      <div>
+        <h1>{{ chapter.title }}</h1>
+        <p class="lede">µSAM2 segments, tracks and classifies objects in microscopy images. Use it in napari, from the command line or in python.</p>
+        <p class="cta"><a class="btn" href="#installation">Install µSAM2</a><a class="btn ghost" href="#annotation-tools">First steps</a></p>
+      </div>
+      <figure class="herofig">
+        <svg id="hero-stage" viewBox="0 0 580 236" role="img" aria-label="A point, box or scribble prompt on a cell goes into µSAM2, which returns the mask of this cell, one object after the other">
+          <svg class="hf-in" x="4" y="22" width="156" height="176" viewBox="0 0 390 440"></svg>
+          <svg class="hf-out" x="420" y="22" width="156" height="176" viewBox="0 0 390 440"></svg>
+          <path d="M172 110H196M189 103l7 7-7 7M386 110H410M403 103l7 7-7 7" fill="none" stroke="#221D33" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <g class="hf-flight" pointer-events="none"></g>
+          <g class="hf-hippo" transform="translate(204 68) scale(.6268)">{{ hippo }}<use href="#hippo-letters"/></g>
+          <g font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#4A4559" text-anchor="middle"><text x="82" y="222">Image and prompts</text><text x="290" y="222">µSAM2</text><text x="498" y="222">One mask per object</text></g>
+        </svg>
+      </figure>
+    </div>
+    <div class="over index">
+      <section class="ix-group ix-tools" aria-label="Tools">
+        <div class="ix-label"><h2>Tools</h2></div>
+        <ul>
+          {{ ui.entry("segmentation-annotator", "Segmentation Annotator", "Segments individual objects in 2d and 3d.", [("seg-steps", "Step-by-Step"), ("seg-widget", "Widget"), ("play-seg", "Playground")], 1, "#3F3378") }}
+          {{ ui.entry("tracking-annotator", "Tracking Annotator", "Follows cells over time, including divisions.", [("trk-steps", "Step-by-Step"), ("trk-widget", "Widget"), ("play-trk", "Playground")], 2, "#237A62") }}
+          {{ ui.entry("classifiers", "Object Classifier", "Gives a class to each segmented object.", [("cls-steps-guide", "Step-by-Step"), ("cls-widget", "Widget"), ("play-cls", "Playground")], 3, "#8A661A", "obj") }}
+          {{ ui.entry("classifiers", "Pixel Classifier", "Gives a class to every pixel, for example a tissue type.", [("cls-steps-guide", "Step-by-Step"), ("cls-widget", "Widget"), ("play-cls", "Playground")], 4, "#8A661A", "pix") }}
+          {{ ui.entry("batch-annotator", "Batch Annotator", "Runs one task on many images.", [("batch-steps", "Step-by-Step"), ("batch-widget", "Widget"), ("play-batch", "Playground")], 5, "#B54A2E") }}
+        </ul>
+      </section>
+      <section class="ix-group ix-help" aria-label="Help and Community">
+        <div class="ix-label"><h2>Help and Community</h2></div>
+        <ul>
+          {{ ui.entry("faq", "FAQ", "Answers for frequent questions and common problems.", icon="question") }}
+          {{ ui.entry("reporting-a-problem", "Report a problem", "Where you can report a problem, suggest an idea or ask a question.", icon="message") }}
+          {{ ui.entry("contribution-guide", "Contribution guide", "Change the code, test it and open a pull request.", icon="branch") }}
+          {{ ui.entry("community-data-submissions", "Community data submissions", "Send us your annotated data to improve the models.", icon="upload") }}
+        </ul>
+      </section>
+    </div>
+  </div>
+</section>
+<section id="about" data-nav="{{ chapter.nav }}" style="--ch:{{ chapter.color }}">
+  <div class="wrap">
+    <div class="head"><p class="kicker">Overview</p><h2>About micro_sam</h2></div>
+    <div class="chap">
+      <nav class="toc" aria-label="In this chapter"></nav>
+      <div class="chap-main"><div class="sheet">{{ ui.rows(rest()) }}</div></div>
+    </div>
+  </div>
+</section>

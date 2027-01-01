@@ -1,3 +1,5 @@
+"""The base classes of the annotation tools."""
+
 import os
 from datetime import datetime
 from typing import List, Optional

@@ -12,7 +12,7 @@ You do not need to write code to help us: good bug reports and documentation imp
 
 ## Discuss your ideas first
 
-Before you start working on a larger change, please open a [new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new) to discuss your idea.
+Before you start working on a larger change, please open a [new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new/choose) to discuss your idea.
 This lets you ask questions, and lets the current developers suggest the best way to implement it before you invest time in it.
 
 ## Set up a development environment
@@ -30,7 +30,7 @@ Then create the environment, install the user and developer dependencies, and in
 $ conda env create -f environment.yaml
 $ conda activate sam2
 $ python -m pip install -r requirements-dev.txt
-$ python -m pip install -e .
+$ python -m pip install --no-deps -e .
 ```
 
 ## Make your changes

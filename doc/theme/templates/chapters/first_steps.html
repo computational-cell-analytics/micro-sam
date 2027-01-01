@@ -1,0 +1,16 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {{ ui.rows(take()) }}
+  {{ ui.rows([guide("start-steps")], True) }}
+  {{ ui.rows(take("start-the-tools")) }}
+  {{ ui.rows(take("tools-in-the-plugin-menu")) }}
+  {{ ui.rows(take("image-embeddings")) }}
+  {{ ui.rows([guide("start-embeddings")]) }}
+  {{ ui.rows([guide("start-settings")]) }}
+  {{ ui.rows(take("hardware-for-the-annotation-tools")) }}
+  {{ ui.rows([guide("shortcuts", "keys")], True) }}
+  {{ ui.rows(rest()) }}
+</div>
+{% endblock %}

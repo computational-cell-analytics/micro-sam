@@ -138,7 +138,7 @@ def get_model_cache_directory(name: Optional[str] = None) -> Path:
     """Get the directory where micro-sam stores downloaded model weights.
 
     All model downloads go to the 'models' folder of the micro-sam cache directory, so that each
-    model is stored only once. The SAM, micro-sam, SAM2 and micro-sam2 checkpoints are files
+    model is stored only once. The SAM, micro-sam, SAM2 and μSAM2 checkpoints are files
     directly in this folder. The weights of third-party models (e.g. 'anyup', 'dino/v2', 'dino/v3',
     'uni', 'sam3', 'trackastra') go to a subfolder.
 

@@ -1,0 +1,99 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="stack">
+      <div class="holo" id="play-trk" hidden>
+      <div class="lab">
+        <div class="lab-stage">
+          <svg id="trk-svg" class="stage" viewBox="0 0 560 450" role="group" aria-label="Timeseries with two cells, one of them divides, and the lineage below">
+            <g class="g-cells"></g><g class="g-prompts"></g><g class="g-preview"></g>
+            <text id="trk-frame" x="16" y="28" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="bold" fill="#221D33" pointer-events="none"></text>
+            <g id="trk-lineage" font-family="Arial, Helvetica, sans-serif" font-size="14"></g>
+          </svg>
+          <div class="trk-ctl" style="margin:0">
+            <button class="kbtn" data-act="prev" type="button">Previous frame</button>
+            <input type="range" id="frame" min="0" max="7" step="1" value="0" aria-label="Frame">
+            <button class="kbtn" data-act="next" type="button">Next frame</button>
+          </div>
+          <div class="layers" aria-label="What the colors mean">
+            <span><i class="sw" style="background:var(--teal-500)"></i>point_prompts</span>
+            <span><i class="sw" style="background:#C2409B"></i>division</span>
+            <span><i class="sw" style="border:2px dashed var(--ink)"></i>prompts</span>
+          </div>
+          <div class="trybox">
+            <span class="ctl-label">Track a dividing cell. The highlighted step is the next one. Click a step to go to its frame.</span>
+            <ol class="dsteps" id="dsteps">
+              <li><button type="button" data-f="0"><span><b>Track the mother cell</b>In t0, click the upper cell. Keep Track State on track and Apply to All Frames ticked, then press S.</span></button></li>
+              <li><button type="button" data-f="3"><span><b>Mark the division</b>Go to t3, the last frame before the division. Click the cell, set Track State to division and press S.</span></button></li>
+              <li><button type="button" data-f="4"><span><b>Track the first daughter</b>Go to t4 and set Track ID to 2. Then click one daughter and press S.</span></button></li>
+              <li><button type="button" data-f="4"><span><b>Track the second daughter</b>In t4, set Track ID to 3. Then click the other daughter and press S.</span></button></li>
+              <li><button type="button" data-f="7"><span><b>Commit</b>Check the lineage below the image, then press C.</span></button></li>
+            </ol>
+          </div>
+          <div class="trybox">
+            <span class="ctl-label">More to try</span>
+            <ul class="tasks" aria-label="More to try">
+              <li data-flag="second"><span>After the commit, go to t0 and track the lower cell.</span></li>
+              <li data-flag="stop"><span>End a track early: after the first prompt, place a single negative point in a later frame and press S.</span></li>
+              <li data-flag="auto"><span>Press Reset, run Automatic Tracking and commit.</span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="lab-side">
+          <h3>Playground: track cells</h3>
+          <p>Place a prompt, set <b>Track State</b> and <b>Track ID</b> as in napari, then segment. The lines below the image are the lineage: one line for each Track ID, and the fork is the division.</p>
+          <div class="toolpick">
+            <span class="ctl-label" id="trk-tool-lbl">Prompt tool</span>
+            <div class="seg" role="radiogroup" aria-labelledby="trk-tool-lbl">
+              <label><input type="radio" name="trk-tool" value="point" checked><span>Points</span></label>
+              <label><input type="radio" name="trk-tool" value="box"><span>Box</span></label>
+              <label><input type="radio" name="trk-tool" value="scribble"><span>Scribble</span></label>
+            </div>
+          </div>
+          <div class="trk-set">
+            <div>
+              <span class="ctl-label" id="ts-lbl">Track State</span>
+              <div class="seg" id="trk-state" role="radiogroup" aria-labelledby="ts-lbl">
+                <label><input type="radio" name="trk-state" value="track" checked><span>track</span></label>
+                <label><input type="radio" name="trk-state" value="division"><span>division</span></label>
+              </div>
+            </div>
+            <div>
+              <span class="ctl-label" id="ti-lbl">Track ID</span>
+              <div class="seg" id="trk-ids" role="radiogroup" aria-labelledby="ti-lbl"></div>
+            </div>
+          </div>
+          <label class="check1"><input type="checkbox" class="apply" checked> Apply to All Frames</label>
+          <p class="hint" aria-live="polite"></p>
+          <div class="bar">
+            <button class="kbtn main" data-act="seg" type="button">Track Object <kbd>S</kbd></button>
+            <button class="kbtn main" data-act="commit" type="button">Commit <kbd>C</kbd></button>
+            <button class="kbtn" data-act="toggle" type="button"><span class="mode-label">Prompt: positive</span> <kbd>T</kbd></button>
+            <button class="kbtn" data-act="clear" type="button">Clear <kbd>Shift</kbd> <kbd>C</kbd></button>
+            <button class="linkbtn" data-act="reset" type="button">Reset</button>
+          </div>
+          <div class="bar">
+            <button class="kbtn" data-act="auto" type="button">Automatic Tracking</button>
+            <label class="check1"><input type="checkbox" id="trk-track" checked> Track Timeseries</label>
+            <label class="check1"><input type="checkbox" id="trk-frames"> All Frames</label>
+          </div>
+          <p class="lab-note">A simplified simulation with the real key bindings. In napari, µSAM2 predicts the masks from your images.</p>
+        </div>
+      </div>
+      </div>
+  <div id="guide-trk">
+    <div class="sheet">
+      {{ ui.rows([guide("trk-start")]) }}
+      {{ ui.rows(take("start-the-tracking-annotator")) }}
+      {% set steps = guide("trk-steps", "steps") %}
+      {% call ui.row(steps) %}{{ steps.body }}{% endcall %}
+      {{ ui.widget(guide("trk-widget", "bsteps"), "tracking-widget", "The widget of the Tracking Annotator", (970, 1610), [4.6, 8.6, 12.7, 16.8, 25.1, 29.1, 33.0, 36.8, 40.5, (40.5, "r"), 48.8, 52.5, (52.5, "r"), 56.4, 60.5, 68.8, 72.8, 76.5, 80.2, 88.6, 92.5, 96.5]) }}
+      {{ ui.rows(take("track-a-cell-that-divides")) }}
+      {{ ui.rows([guide("trk-automatic")]) }}
+      {{ ui.rows([guide("trk-export", "chips")]) }}
+      {{ ui.rows(rest()) }}
+      {{ ui.rows([guide("trk-keys")]) }}
+    </div>
+  </div>
+</div>
+{% endblock %}

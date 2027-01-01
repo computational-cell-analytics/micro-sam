@@ -1,4 +1,4 @@
-"""Export micro-sam2 models to the BioImage.IO model format.
+"""Export μSAM2 models to the BioImage.IO model format.
 
 An exported model does interactive segmentation with box, point or mask prompts. If the weights hold
 a segmentation decoder, it also does automatic instance segmentation (AIS) when you give no prompts.
@@ -344,7 +344,7 @@ def export_sam2_model(
     decoder_path: Optional[Union[str, os.PathLike]] = None,
     **kwargs,
 ) -> None:
-    """Export a micro-sam2 model to the BioImage.IO model format.
+    """Export a μSAM2 model to the BioImage.IO model format.
 
     The exported model does interactive segmentation with box, point and mask prompts. If the weights
     hold a segmentation decoder, it also does automatic instance segmentation (AIS) when you give only the image.
@@ -355,7 +355,7 @@ def export_sam2_model(
         image: The test image, 2d or channel-last with 1 or 3 channels.
         label_image: The segmentation of the test image. The function derives the test prompts from it.
             For weights with a decoder, the AIS result of the model is used by default.
-        model_type: The name of a finetuned micro-sam2 model, e.g. 'hvit_t_cells'. With `checkpoint_path`,
+        model_type: The name of a finetuned μSAM2 model, e.g. 'hvit_t_cells'. With `checkpoint_path`,
             the name of your model.
         name: The name of the exported model.
         output_path: The path of the exported package, a zip file.

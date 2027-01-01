@@ -1,0 +1,69 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+    <dl class="facts">
+      <div><dt>It answers</dt><dd id="cf-q"></dd></div>
+      <div><dt>You need</dt><dd id="cf-need"></dd></div>
+      <div><dt>You get</dt><dd id="cf-get"></dd></div>
+    </dl>
+    <div class="stack">
+      <div class="clsrow">
+        <span class="ctl-label" id="clssw-lbl">Classifier</span>
+        <div class="switch" role="group" aria-label="Choose classifier">
+        <button type="button" id="sw-obj" aria-pressed="true">Object Classifier</button>
+        <button type="button" id="sw-pix" aria-pressed="false">Pixel Classifier</button>
+            </div>
+      </div>
+      <div id="play-cls" hidden>
+      <div class="holo">
+      <div class="lab" id="demo-cls">
+        <div class="lab-stage">
+          <canvas class="paint" width="1120" height="760" role="img" aria-label="Demo image to paint class examples on"></canvas>
+          <p class="tkey" id="cls-key"></p>
+          <div class="toolpick">
+            <span class="ctl-label" id="clspick-lbl">Class to paint</span>
+            <div class="seg clspick" role="radiogroup" aria-labelledby="clspick-lbl"></div>
+          </div>
+          <p class="hint" aria-live="polite" style="min-height:3.4em"></p>
+          <div class="bar">
+            <button class="kbtn main" data-act="train" type="button">Train and Predict <kbd>Shift</kbd> <kbd>T</kbd></button>
+            <button class="kbtn" data-act="clear" type="button">Clear Annotations <kbd>Shift</kbd> <kbd>C</kbd></button>
+            <button class="kbtn" data-act="toggle" type="button">Hide prediction</button>
+            <button class="linkbtn" data-act="example" type="button">Paint two examples for me</button>
+          </div>
+        </div>
+        <div class="lab-side">
+          <h3 id="cls-title"></h3>
+          <p id="cls-intro"></p>
+          <ol class="flow">
+            <li><b>1. Paint examples</b>Pick a class and draw a short stroke on it. Do this for at least two classes.</li>
+            <li><b>2. Train and Predict <kbd>Shift</kbd> <kbd>T</kbd></b>A random forest learns from your strokes and labels everything else.</li>
+            <li><b>3. Correct and repeat</b>Paint a stroke where the result is wrong and train again.</li>
+          </ol>
+          <p class="lab-note">A simplified simulation with a schematic image. In napari you paint in the <code>annotations</code> layer and the result appears in the <code>prediction</code> layer.</p>
+        </div>
+      </div>
+      </div>
+      </div>
+      <div class="stack" id="guide-cls">
+        <div class="sheet">
+          {% set obj = guide("obj-steps", "steps") %}
+          {% set pix = guide("pix-steps", "steps") %}
+          {% call ui.row({"id": "cls-steps-guide", "title": obj.title, "note": obj.note}) %}
+          <div data-classifier="obj">{{ obj.body }}</div>
+          <div data-classifier="pix" hidden>{{ pix.body }}</div>
+          {% endcall %}
+          {% set obj = guide("obj-widget", "bsteps") %}
+          {% set pix = guide("pix-widget", "bsteps") %}
+          {% call ui.row({"id": "cls-widget", "title": obj.title, "note": obj.note}) %}
+          <div data-classifier="obj">{{ ui.fieldmap(obj, "object-widget", "The widget of the Object Classifier", (996, 842), [8.8, 16.4, 24.2, 32.1, 48.0, 55.8, 63.7, (63.7, "r"), 78.9, 93.3]) }}</div>
+          <div data-classifier="pix" hidden>{{ ui.fieldmap(pix, "pixel-widget", "The widget of the Pixel Classifier", (996, 778), [9.5, 17.7, 26.2, 34.7, 52.2, 60.7, (60.7, "r"), 77.1, 92.8]) }}</div>
+          {% endcall %}
+          {{ ui.rows(rest()) }}
+          {{ ui.rows([guide("cls-improve")]) }}
+          {{ ui.rows([guide("cls-reuse")]) }}
+          {{ ui.rows([guide("cls-keys")]) }}
+        </div>
+      </div>
+    </div>
+{% endblock %}

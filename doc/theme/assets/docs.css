@@ -1,0 +1,196 @@
+/* Additions to guide.css for the full documentation: the wider navigation, the markdown content, the FAQ, the search
+   and the API reference. */
+
+.nav .wrap{max-width:1400px; gap:18px}
+.nav nav{margin-left:auto}
+.nav ul{gap:1px}
+.nav a.link{padding:8px 9px}
+.brand{flex:none}
+.searchbtn{flex:none; display:grid; place-items:center; width:44px; height:44px; border:0; border-radius:var(--r-ctl); background:transparent; color:var(--ink); cursor:pointer}
+.searchbtn:hover{background:var(--n100)}
+@media (max-width: 1360px){
+  .nav .wrap{gap:12px}
+  .nav ul{gap:0}
+  .nav a.link{padding:8px 7px; font-size:.875rem}
+  .nav .sep{margin:0 5px}
+  .nav .dot{margin-right:5px}
+}
+@media (max-width: 1180px){
+  .menubtn{display:block; margin-left:0}
+  .searchbtn{margin-left:auto}
+  .nav nav{position:absolute; left:0; right:0; top:66px; margin:0; background:var(--page); border-bottom:1px solid var(--line); display:none; max-height:calc(100vh - 66px); overflow:auto}
+  .nav.open nav{display:block}
+  .nav ul{display:block; padding:8px 16px 16px; overflow:visible}
+  .nav a.link{padding:12px; font-size:1.0625rem}
+  .nav .sep{width:auto; height:1px; margin:8px 0; background:var(--line)}
+}
+
+/* The scroll offset is for rows below the band of the chapter. A chapter itself starts below the navigation. */
+main > section{scroll-margin-top:-80px}
+@media (max-width: 940px){
+  main > section{scroll-margin-top:-66px}
+}
+
+.cta{max-width:none}
+.head h2 code,.head h1 code{background:none; padding:0; font-size:.94em}
+.body{overflow-wrap:break-word}
+.body.doc > p + .term,.body.doc > dl + p{margin-top:12px}
+.body p,.body li,.body dd{max-width:none}
+
+/* markdown content in the style of the donelist and num components */
+.doc ul,.answer ul,.docstring ul{list-style:none; display:grid; gap:8px; color:var(--text-2)}
+.doc li > ul,.doc li > ol,.docstring li > ul{margin-top:8px}
+.doc ul > li,.docstring ul > li{position:relative; padding-left:24px; min-width:0}
+.doc ul > li::before,.docstring ul > li::before{content:""; position:absolute; left:2px; top:.58em; width:9px; height:9px; border-radius:50%; background:var(--teal-500)}
+.doc ul ul > li::before,.docstring ul ul > li::before{width:7px; height:7px; background:var(--purple-300)}
+.doc ol{list-style:none; display:grid; gap:14px; color:var(--text-2)}
+.doc ol > li{position:relative; padding-left:42px; min-height:28px; min-width:0}
+.doc ol > li::before{content:counter(list-item); position:absolute; left:0; top:-1px; width:28px; height:28px; border-radius:50%; background:var(--purple-100); color:var(--purple-900); font-weight:700; font-size:.9375rem; display:grid; place-items:center}
+.doc li > p{color:var(--text-2)}
+.doc li > * + p,.doc li > p + *{margin-top:10px}
+.doc strong,.docstring strong{color:var(--ink)}
+.doc h4{font-size:1.25rem; letter-spacing:-.01em; margin-top:34px !important; padding-top:2px}
+.doc h5{font-size:1.0625rem; letter-spacing:0; margin:26px 0 0 !important}
+.doc h4 + *,.doc h5 + *{margin-top:10px !important}
+.doc h4[id],.doc h5[id]{scroll-margin-top:6px}
+.doc hr{border:0; border-top:1px solid var(--line)}
+.layerlist dt code{font-size:.8125rem; font-weight:700}
+.layerlist.stacked div{display:block; padding:13px 0}
+.layerlist.stacked dt{margin-bottom:5px}
+.layerlist.stacked dt code{background:var(--purple-100); color:var(--purple-900)}
+.layerlist div:first-child{padding-top:2px}
+.layerlist dd > .layerlist{margin:12px 0 0; padding-left:16px; border-left:2px solid var(--line)}
+.widget{align-self:start}
+.callout + .callout{margin-top:10px}
+.callout p{color:inherit; font-size:inherit}
+.ui{overflow-wrap:anywhere}
+
+.term.shell .c1,.term.shell .c{color:var(--purple-300); font-style:normal}
+.term pre code{background:none; padding:0; font-size:inherit; color:inherit}
+.term pre a{color:inherit; text-decoration-color:rgba(251,242,233,.35)}
+.term .c1,.term .sd{color:var(--purple-300)}
+.python .k,.python .kn,.python .kc,.source .k,.source .kn,.source .kc,.source .ow{color:#F2A285}
+.python .s1,.python .s2,.source .s1,.source .s2,.source .sa,.source .si{color:#8FCCB4}
+.python .mi,.python .mf,.source .mi,.source .mf,.source .kc,.source .nd{color:#E9C46A}
+.doc .term pre{margin:0}
+
+.figure,.gallery{margin-top:18px}
+.gallery{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px}
+.zoomable{display:block; padding:0; border:1px solid var(--line); border-radius:var(--r-ctl); overflow:hidden; background:var(--tile); cursor:zoom-in; max-width:100%}
+.gallery .zoomable img{width:100%; aspect-ratio:1; object-fit:cover}
+li > .zoomable,p > .zoomable{margin-top:12px}
+video{display:block; width:100%; border-radius:var(--r-ctl); background:var(--ink); margin-bottom:8px}
+#zoom img{max-height:calc(100vh - 130px); object-fit:contain}
+
+/* the questions of the FAQ */
+.question{border-top:1px solid var(--line)}
+.doc > .question{margin-top:0}
+.doc > .question:last-child{border-bottom:1px solid var(--line)}
+.question summary{display:grid; grid-template-columns:30px minmax(0,1fr) 14px; gap:12px; align-items:center; min-height:52px; padding:11px 8px 11px 4px; cursor:pointer; list-style:none; border-radius:var(--r-key)}
+.question summary::-webkit-details-marker{display:none}
+.question summary::after{content:""; width:8px; height:8px; border-right:2px solid var(--text-2); border-bottom:2px solid var(--text-2); transform:translateY(-3px) rotate(45deg); transition:transform .2s}
+.question[open] summary::after{transform:translateY(2px) rotate(225deg)}
+.question summary:hover{background:var(--card)}
+.question .n{width:28px; height:28px; border-radius:50%; background:var(--purple-100); color:var(--purple-900); font-weight:700; font-size:.9375rem; display:grid; place-items:center}
+.question[open] .n{background:var(--purple-700); color:#fff}
+.question summary h4{margin:0 !important; padding:0; font-size:1.0625rem; letter-spacing:0; line-height:1.4; text-wrap:pretty}
+.question .answer{padding:4px 8px 26px 46px}
+.answer > * + *{margin-top:14px}
+.answer > p{color:var(--text-2)}
+.openall{margin-top:-2px}
+
+/* search */
+#search{width:min(760px,94vw); max-height:82vh; margin-top:9vh; padding:20px; background:var(--page); color:var(--ink); overflow:auto}
+#search input{width:100%; min-height:52px; padding:8px 16px; font:400 1.125rem var(--font); color:var(--ink); background:var(--card); border:2px solid var(--purple-700); border-radius:var(--r-ctl)}
+#search-info{margin:12px 4px 4px; font-size:.9375rem; color:var(--text-2)}
+#search-results{list-style:none; display:grid; gap:0}
+#search-results a{display:block; padding:12px; border-top:1px solid var(--line); color:var(--text-2); text-decoration:none; font-size:.9375rem; border-radius:var(--r-key)}
+#search-results a:hover,#search-results a:focus-visible{background:var(--card); outline-offset:-3px}
+#search-results b{display:block; color:var(--ink); font-size:1.0625rem; overflow-wrap:anywhere}
+#search-results small{display:block; font-size:.8125rem; font-weight:700; color:var(--purple-500)}
+#search-results span{display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
+
+/* API reference */
+.modlist div{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.35fr); gap:6px 24px; padding:11px 4px; align-items:baseline; border-top:1px solid var(--line)}
+.modlist div:first-child{border-top:0}
+.modlist dt{font:700 .875rem var(--mono); overflow-wrap:anywhere}
+.modlist dd{margin:0; font-size:.9375rem; color:var(--text-2); overflow-wrap:anywhere}
+.api .chap{grid-template-columns:250px minmax(0,1fr)}
+.api .modulename{font-size:1.5rem; line-height:1.2; letter-spacing:-.01em; overflow-wrap:anywhere}
+.api .modulename a{color:#fff; text-decoration-color:rgba(255,255,255,.45)}
+.api .toc ul{list-style:none}
+.api .toc ul ul a{padding-left:24px; font-size:.875rem}
+.api .toc a{overflow-wrap:anywhere}
+.api .toc .toc-h{padding-top:14px}
+.api .toc .up{border-left-color:transparent; font-weight:700; color:var(--purple-700)}
+.api .toc .up::before{content:""; display:inline-block; width:7px; height:7px; margin-right:9px; border-left:2px solid; border-bottom:2px solid; transform:rotate(45deg)}
+.api .chap-main section{position:relative; padding:28px 0 30px; border-top:1px solid var(--line)}
+.api .classattr{position:relative; margin:22px 0 0 24px; padding-left:18px; border-left:2px solid var(--line)}
+.api .attr{position:relative; font:400 .875rem/1.6 var(--mono); padding:13px 128px 13px 18px; background:var(--card); border:1px solid var(--line); border-left:5px solid var(--n300); border-radius:var(--r-ctl); overflow-wrap:anywhere}
+.api .attr.class{border-left-color:var(--purple-500)}
+.api .attr.function{border-left-color:var(--teal-500)}
+.api .attr .name{font-weight:700; color:var(--ink)}
+.api .attr .def{color:var(--purple-500); font-weight:700}
+.api .attr .annotation,.api .attr .default_value{color:var(--text-2)}
+.api .attr .decorator{color:var(--coral-700)}
+.api .signature.multiline .param{display:block; padding-left:2em; white-space:pre-wrap; tab-size:0}
+.api .signature .n{color:var(--ink)}
+.api .signature .o,.api .signature .p{color:var(--text-2)}
+.api .signature .kc,.api .signature .nb,.api .signature .bp{color:var(--purple-700)}
+.api .signature .s1,.api .signature .s2{color:var(--teal-700)}
+.api .signature .mi,.api .signature .mf{color:var(--coral-700)}
+.api .signature a{color:var(--purple-700)}
+.api .headerlink{position:absolute; top:28px; left:-26px; width:22px; text-align:center; text-decoration:none; font-weight:700; opacity:0}
+.api .classattr > .headerlink{top:0; left:-30px}
+.api .headerlink::before{content:"#"; line-height:46px}
+.api section:hover > .headerlink,.api .classattr:hover > .headerlink,.api .headerlink:focus-visible{opacity:1}
+.api :target > .attr{background:var(--purple-100); border-color:var(--purple-500)}
+.api .docstring{margin-top:14px; max-width:78ch; color:var(--text-2)}
+.api .docstring > * + *{margin-top:12px}
+.api .docstring h1,.api .docstring h2,.api .docstring h3{font-size:1.25rem; color:var(--ink); margin-top:26px}
+.api .docstring h6{margin:18px 0 0; font-size:.8125rem; font-weight:700; color:var(--ch,var(--purple-700)); line-height:1.3}
+.api .docstring blockquote{margin:8px 0 0}
+.api .docstring ul{gap:6px; margin-top:8px}
+.api .docstring li,.api .docstring p{font-size:.9375rem; max-width:none}
+.api .inherited{margin:20px 0 0 24px; font-size:.9375rem}
+.api .inherited h5{margin:0 0 6px; font-size:.8125rem}
+.api .inherited div + div{margin-top:8px}
+.api .inherited dt{font-weight:700}
+.api .inherited dd{display:inline-block; margin:0 14px 0 0; font-family:var(--mono); font-size:.8125rem}
+.view-source-toggle-state,.view-value-toggle-state{position:absolute; opacity:0; pointer-events:none}
+.view-source-toggle-state ~ .pdoc-code,.view-value-toggle-state ~ .default_value{display:none}
+.view-source-toggle-state:checked ~ .pdoc-code{display:block}
+.view-value-toggle-state:checked ~ .default_value{display:inline}
+.view-value-button::before{content:"Show value"; font:700 .75rem var(--font); color:var(--purple-700); text-decoration:underline; cursor:pointer}
+.view-value-toggle-state:checked + .view-value-button::before{content:"Hide value"}
+.view-source-button{display:inline-block; font:700 .8125rem var(--font); color:var(--purple-700); text-decoration:underline; text-underline-offset:3px; cursor:pointer}
+.attr .view-source-button{position:absolute; top:14px; right:16px}
+.module-info{padding-bottom:22px}
+.module-info .view-source-button{margin-top:14px}
+.api .codehilite{margin-top:14px; background:var(--purple-900); color:var(--ivory); border-radius:var(--r-card); overflow:hidden}
+.api .codehilite pre{margin:0; padding:16px 18px; overflow:auto; max-height:640px; font-size:.8125rem; line-height:1.6}
+.api .codehilite code{background:none; padding:0; font-size:inherit; overflow-wrap:normal}
+.api .codehilite a{color:inherit; text-decoration:none}
+.api .codehilite .linenos{color:var(--purple-300); opacity:.75; padding-right:18px; user-select:none}
+.api .codehilite .c1,.api .codehilite .sd{color:var(--purple-300)}
+.api .codehilite .k,.api .codehilite .kn,.api .codehilite .ow{color:#F2A285}
+.api .codehilite .s1,.api .codehilite .s2,.api .codehilite .sa{color:#8FCCB4}
+.api .codehilite .mi,.api .codehilite .mf,.api .codehilite .kc,.api .codehilite .nd{color:#E9C46A}
+.api .codehilite span:target{background:rgba(157,146,204,.35)}
+
+@media (max-width: 940px){
+  .api .chap{grid-template-columns:minmax(0,1fr)}
+  .api .toc{display:block; max-height:42vh; overflow:auto; border:1px solid var(--line); border-radius:var(--r-card); padding:10px; background:var(--card)}
+  .api .toc a{display:block; min-height:0; border:0; border-radius:0; padding:6px 10px}
+  .api .modulename{font-size:1.0625rem}
+  .api .attr{padding-right:18px}
+  .attr .view-source-button{position:static; display:block; margin-top:6px}
+  .api .classattr,.api .inherited{margin-left:0; padding-left:12px}
+  .modlist div{grid-template-columns:minmax(0,1fr)}
+  .gallery{grid-template-columns:minmax(0,1fr)}
+  .question .answer{padding-left:4px}
+}
+@media print{
+  .nav,.head{position:static}
+  .toc{display:none}
+}

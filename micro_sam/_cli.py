@@ -541,7 +541,7 @@ def annotator_batch(
     segmentation_key, embedding_path, model_type, checkpoint_path, device, tile_shape, halo,
     precompute_autoseg_state, prefer_decoder, skip_segmented, precompute_all,
 ):
-    """Annotate multiples images within a folder.
+    """Annotate multiple images within a folder.
 
     Choose the annotation tool via '--task'.
     The tools 'segmentation' 'tracking' 'pixel-classification', and 'object-classification'

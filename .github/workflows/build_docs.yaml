@@ -13,6 +13,11 @@ on:
     paths:
       - "micro_sam/**/*.py"   # Trigger on any changes in python files.
       - "doc/**/*.md"  # And any changes in the doc files.
+      - "doc/gifs/**"  # And any changes in the GIFs.
+      - "doc/theme/**"  # And any changes in the theme of the documentation.
+      - "scripts/web_app/previews/hippo.svg"  # The documentation shows the hippo of the web app.
+      - "build_doc.py"
+      - ".github/workflows/build_docs.yaml"
   workflow_dispatch:
 
 # security: restrict permissions for CI jobs.
@@ -53,11 +58,12 @@ jobs:
         shell: bash -l {0}
         run: pip install --no-deps -e .
 
-      # pdoc is only needed to build the documentation, so we install it here
-      # instead of adding it to the standard environment.yaml.
+      # These packages are only needed to build the documentation, so we install them here
+      # instead of adding them to the standard environment.yaml.
+      # The theme extends the templates of pdoc, so we fix the major version.
       - name: Install pdoc
         shell: bash -l {0}
-        run: pip install pdoc
+        run: pip install "pdoc>=16,<17" beautifulsoup4
 
       # We use a custom build script for pdoc itself, ideally you just run
       # `pdoc -o docs/ ...` here. Run under a headless display so the napari
@@ -73,11 +79,13 @@ jobs:
       - name: Verify documentation was built
         shell: bash -l {0}
         run: |
-          if [ ! -s tmp/index.html ]; then
-            echo "::error::pdoc did not produce tmp/index.html - documentation build failed."
-            ls -la tmp/ 2>/dev/null || echo "tmp/ does not exist"
-            exit 1
-          fi
+          for file in index.html micro_sam.html search.js assets/guide.css assets/docs.css assets/site.js; do
+            if [ ! -s "tmp/$file" ]; then
+              echo "::error::The build did not produce tmp/$file - documentation build failed."
+              ls -la tmp/ 2>/dev/null || echo "tmp/ does not exist"
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-pages-artifact@v5
         with:

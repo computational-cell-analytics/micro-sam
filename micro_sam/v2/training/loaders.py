@@ -1,4 +1,4 @@
-"""Data loaders for training micro-sam2 models on your own data.
+"""Data loaders for training μSAM2 models on your own data.
 
 The images and labels can be regular image files (e.g. tif or png), given as a list of files or as a folder
 with a glob pattern, or container files (e.g. h5, zarr, ome-zarr or n5), given with the internal keys of the
@@ -184,7 +184,7 @@ def default_sam2_dataset(
     with_channels: Optional[bool] = None,
     **kwargs,
 ) -> Dataset:
-    """Create a dataset for training a micro-sam2 model on images and their labels.
+    """Create a dataset for training a μSAM2 model on images and their labels.
 
     The images are normalized to [0, 1] with `micro_sam.v2.normalization.normalize_raw`, each channel on its own.
     The channels are mapped to three channels as in the inference: grayscale images are copied to three channels,
@@ -321,7 +321,7 @@ def default_sam2_loader(
     shuffle: Optional[bool] = None,
     **dataset_kwargs,
 ) -> DataLoader:
-    """Create a data loader for training a micro-sam2 model on images and their labels.
+    """Create a data loader for training a μSAM2 model on images and their labels.
 
     Pass the loader to the trainer of the training mode: `train_sam2` ('interactive'), `train_automatic`
     ('automatic'), `train_joint_sam2` ('joint') or `train_semantic` ('semantic'), all in `micro_sam.v2.training`.

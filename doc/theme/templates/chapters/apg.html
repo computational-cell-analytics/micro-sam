@@ -1,0 +1,8 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {{ ui.rows(rest()) }}
+  {{ ui.rows([guide("apg-examples")]) }}
+</div>
+{% endblock %}

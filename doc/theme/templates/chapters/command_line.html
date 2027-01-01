@@ -1,0 +1,9 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {{ ui.rows(take()) }}
+  {{ ui.rows([guide("cli-overview")]) }}
+  {{ ui.rows(rest()) }}
+</div>
+{% endblock %}
