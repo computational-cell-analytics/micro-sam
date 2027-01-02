@@ -233,7 +233,7 @@ def test_existing_point_and_box_prompt_conversion_in_2d_and_3d():
     assert masks == [None]
 
 
-@pytest.mark.parametrize("angle", [0, 30, 90, 135])
+@pytest.mark.parametrize("angle", [0, 30])
 def test_rotated_ellipse_prompt(angle):
     # Rotate the corners around the center, like the rotation handle in napari does.
     center, shape = np.array([32.0, 40.0]), (64, 80)

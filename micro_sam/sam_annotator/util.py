@@ -980,7 +980,7 @@ def shape_layer_to_prompts(
                 masks.append(None)
 
             elif type_ == "ellipse":
-                # Napari stores the corners of the box around the ellipse, which is not axis-aligned if it was rotated.
+                # The corners from napari form a tilted box if the ellipse was rotated.
                 center = np.mean(data, axis=0)
                 axis_r, axis_c = (data[2] - data[1]) / 2, (data[1] - data[0]) / 2
                 extent = np.sqrt(axis_r ** 2 + axis_c ** 2)
