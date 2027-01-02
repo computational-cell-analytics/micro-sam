@@ -251,8 +251,7 @@ def _insert_missing_objects(seg, below, above, closed):
     if not added.any():
         return seg
 
-    # The closing only adds pixels between two objects. An object is missing if the added pixels cover most of it
-    # both below and above. Otherwise the shape of an object changes, or one object ends and another one starts.
+    # An object is missing if the added pixels cover most of it both below and above.
     missing = np.where(added, below, 0)
     for objects in (below, above):
         table = segmentation_overlap(objects, missing).overlap_table(normalize_by="a")
@@ -295,9 +294,7 @@ def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
             return seg_z, offset
 
         # Insert the missing objects first. Otherwise a missing object is merged with the objects that touch it.
-        seg_z = _insert_missing_objects(
-            seg_z, closest_object(z, -1), closest_object(z, 1), closed_segmentation[z]
-        )
+        seg_z = _insert_missing_objects(seg_z, closest_object(z, -1), closest_object(z, 1), closed_segmentation[z])
 
         # Apply connected components to the closed segmentation.
         closed_z = label(closed_segmentation[z])
