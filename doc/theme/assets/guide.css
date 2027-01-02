@@ -261,7 +261,7 @@ legend{font-weight:700; padding:0; margin-bottom:10px}
 .shot{margin:0}
 .stepper .shot{position:sticky; top:160px}
 .shotbtn{font:inherit; display:block; width:100%; padding:0; border:1px solid var(--line); border-radius:var(--r-ctl); overflow:hidden; background:#1c1d26; cursor:zoom-in}
-.shotbtn img{width:100%; aspect-ratio:1500/942; object-fit:contain}
+.shotbtn img{width:100%; aspect-ratio:2048/1286; object-fit:contain}
 .shot figcaption{display:flex; justify-content:space-between; gap:16px; font-size:.9375rem; color:var(--text-2); margin-top:10px}
 .shot figcaption span:last-child{white-space:nowrap; color:var(--purple-700); font-weight:700}
 .stepnav{display:flex; gap:8px; margin-top:14px}

@@ -381,7 +381,7 @@ def style_guide_steps(steps):
     """Convert a numbered list in the guide to steps with one screenshot for each step.
 
     Each item starts with the title of the step in bold and ends with its screenshot. The alternative text of the
-    screenshot describes it, and its title is the caption. '<name>-full.webp' is the large version of '<name>.webp'.
+    screenshot describes it, and its title is the caption.
     """
     items = steps.find_all("li", recursive=False)
     for i, item in enumerate(items):
@@ -401,7 +401,7 @@ def style_guide_steps(steps):
     steps.wrap(new_tag("div"))
     panel.append(new_tag("figure", (
         f'<button type="button" class="shotbtn" aria-label="Enlarge screenshot"><img src="{first["src"]}" '
-        f'alt="{first["alt"]}" width="1500" height="942"></button>'
+        f'alt="{first["alt"]}" width="2048" height="1286"></button>'
         f'<figcaption><span class="cap">Step 1 of {len(items)}. {first["title"]}</span>'
         "<span>Click to enlarge</span></figcaption>"
         '<div class="stepnav"><button class="kbtn" data-step="-1" type="button" disabled>Previous step</button>'

@@ -1146,7 +1146,7 @@
     }
     Array.prototype.forEach.call(buttons,function(b,i){b.addEventListener('click',function(){show(i);});});
     Array.prototype.forEach.call(nav,function(b){b.addEventListener('click',function(){show(step+(+b.dataset.step));});});
-    shot.addEventListener('click',function(){$('zoom-img').src=image.getAttribute('src').replace('.webp','-full.webp');$('zoom-img').alt=image.alt;dlg.showModal();});
+    shot.addEventListener('click',function(){$('zoom-img').src=image.getAttribute('src');$('zoom-img').alt=image.alt;dlg.showModal();});
   });
 
   /* Highlight a field in the screenshot of the widget */
