@@ -980,11 +980,15 @@ def shape_layer_to_prompts(
                 masks.append(None)
 
             elif type_ == "ellipse":
-                boxes.append(data)
+                # The corners from napari form a tilted box if the ellipse was rotated.
                 center = np.mean(data, axis=0)
-                radius_r = ((data[2] - data[1]) / 2)[0]
-                radius_c = ((data[1] - data[0]) / 2)[1]
-                rr, cc = draw.ellipse(center[0], center[1], radius_r, radius_c, shape=shape)
+                axis_r, axis_c = (data[2] - data[1]) / 2, (data[1] - data[0]) / 2
+                extent = np.sqrt(axis_r ** 2 + axis_c ** 2)
+                boxes.append(np.stack([center - extent, center + extent]))
+                rr, cc = draw.ellipse(
+                    center[0], center[1], np.linalg.norm(axis_r), np.linalg.norm(axis_c),
+                    shape=shape, rotation=np.arctan2(-axis_c[0], axis_c[1]),
+                )
                 mask = np.zeros(shape, dtype=bool)
                 mask[rr, cc] = 1
                 masks.append(mask)

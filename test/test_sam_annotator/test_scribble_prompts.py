@@ -233,6 +233,24 @@ def test_existing_point_and_box_prompt_conversion_in_2d_and_3d():
     assert masks == [None]
 
 
+@pytest.mark.parametrize("angle", [0, 30])
+def test_rotated_ellipse_prompt(angle):
+    # Rotate the corners around the center, like the rotation handle in napari does.
+    center, shape = np.array([32.0, 40.0]), (64, 80)
+    cos, sin = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+    corners = np.array([[-10.0, -25.0], [-10.0, 25.0], [10.0, 25.0], [10.0, -25.0]])
+    corners = corners @ np.array([[cos, -sin], [sin, cos]]) + center
+
+    layer = Shapes(data=[corners], shape_type=["ellipse"])
+    (box,), (mask,) = annotator_util.shape_layer_to_prompts(layer, shape=shape)
+
+    # The mask matches the ellipse that napari shows and the box encloses it tightly.
+    expected = layer.to_masks(mask_shape=shape)[0].astype(bool)
+    assert np.logical_and(mask, expected).sum() / np.logical_or(mask, expected).sum() > 0.95
+    coords = np.argwhere(mask)
+    np.testing.assert_allclose(box, [*coords.min(axis=0), *coords.max(axis=0)], atol=1.5)
+
+
 def test_clear_slice_keeps_shape_properties_aligned():
     point_layer = Points(
         data=np.array([[1.0, 3.0, 4.0], [2.0, 5.0, 6.0]]),
