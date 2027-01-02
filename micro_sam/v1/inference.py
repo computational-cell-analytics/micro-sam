@@ -495,7 +495,6 @@ def batched_tiled_inference(
 
     # Run batched inference for each tile.
     masks = []
-    # Additional variables needed for optimized memory mode.
     id_offset = 0
     for tile_id in tqdm(tile_ids, desc="Run batched inference"):
         # Get the prompts for this tile.
@@ -529,11 +528,16 @@ def batched_tiled_inference(
             masks.append(segmentation)
         else:
             # Add the offset for the current tile to the bounding box.
+            # The ids start at one in each tile, so they also need an offset to stay unique across tiles.
             tile = tiling.get_block_with_halo(tile_id, list(halo)).outer_block
             offset = np.array(tile.begin[::-1] + [0, 0])
             this_masks = [
-                {**mask, "global_bbox": (np.array(mask["bbox"]) + offset).tolist()} for mask in this_masks
+                {
+                    **mask, "seg_id": mask["seg_id"] + id_offset,
+                    "global_bbox": (np.array(mask["bbox"]) + offset).tolist(),
+                } for mask in this_masks
             ]
+            id_offset += len(this_masks)
             masks.extend(this_masks)
 
         # Try to keep the memory clean.
