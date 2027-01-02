@@ -85,6 +85,38 @@ class TestMultiDimensionalSegmentation(unittest.TestCase):
         for z in range(1, n_slices):
             self.assertTrue(np.array_equal(ids0, np.unique(merged_seg[z])))
 
+    def test_merge_instance_segmentation_3d_with_closing_keeps_touching_objects(self):
+        from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
+
+        # Two objects touch each other. The closing must fill their gaps without merging them.
+        n_slices = 8
+        expected = np.zeros((n_slices, 32, 32), dtype="uint32")
+        expected[:, 4:20, 2:14] = 1
+        expected[:, 4:20, 14:26] = 2
+
+        for name, missing in (
+            ("one object", {2: [4]}),
+            ("one object in two slices", {2: [3, 4]}),
+            ("both objects in the same slice", {1: [4], 2: [4]}),
+            ("both objects in different slices", {1: [3], 2: [4]}),
+        ):
+            for gap_closing in (1, 2):
+                with self.subTest(missing=name, gap_closing=gap_closing):
+                    seg = np.zeros_like(expected)
+                    seg_id = 1
+                    for z in range(n_slices):
+                        for object_id in (1, 2):
+                            if z not in missing.get(object_id, []):
+                                seg[z][expected[z] == object_id] = seg_id
+                                seg_id += 1
+
+                    merged_seg = merge_instance_segmentation_3d(seg, gap_closing=gap_closing, verbose=False)
+
+                    ids = [np.unique(merged_seg[expected == object_id]).tolist() for object_id in (0, 1, 2)]
+                    self.assertEqual(ids[0], [0])
+                    self.assertEqual([len(object_ids) for object_ids in ids], [1, 1, 1])
+                    self.assertEqual(len(np.unique(merged_seg)), 3)
+
     def test_merge_instance_segmentation_3d_with_closing_and_empty_outer_slice(self):
         from micro_sam.v1.multi_dimensional_segmentation import merge_instance_segmentation_3d
 

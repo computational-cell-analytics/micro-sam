@@ -235,6 +235,33 @@ def segment_mask_in_volume(
     return segmentation, (z_min, z_max)
 
 
+def _insert_missing_objects(seg, below, above, closed):
+    """Insert the objects that are missing in a slice and that the closing adds.
+
+    Args:
+        seg: The segmentation of the slice.
+        below: The id of the closest object in the slices below, for each pixel.
+        above: The id of the closest object in the slices above, for each pixel.
+        closed: The mask of the closed segmentation in the slice.
+
+    Returns:
+        The segmentation of the slice with the missing objects.
+    """
+    added = closed & (seg == 0)
+    if not added.any():
+        return seg
+
+    # The closing only adds pixels between two objects. An object is missing if the added pixels cover most of it
+    # both below and above. Otherwise the shape of an object changes, or one object ends and another one starts.
+    missing = np.where(added, below, 0)
+    for objects in (below, above):
+        table = segmentation_overlap(objects, missing).overlap_table(normalize_by="a")
+        missing_ids = table["label_b"][(table["label_a"] != 0) & (table["label_b"] != 0) & (table["fraction"] > 0.5)]
+        missing = np.where(np.isin(missing, missing_ids), missing, 0)
+    # The ids are unique across the slices, so the ids from below are not used in this slice.
+    return np.where(missing != 0, missing, seg)
+
+
 def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
     binarized = slice_segmentation > 0
     # Use a structuring element that only closes elements in z, to avoid merging objects in-plane.
@@ -244,6 +271,17 @@ def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
 
     new_segmentation = np.zeros_like(slice_segmentation)
     n_slices = new_segmentation.shape[0]
+
+    def closest_object(z, direction):
+        """Get the id of the closest object below or above a slice, for each pixel."""
+        # The closing fills gaps of up to 2 * gap_closing slices.
+        objects = np.zeros_like(slice_segmentation[z])
+        for distance in range(2 * gap_closing, 0, -1):
+            other_z = z + direction * distance
+            if 0 <= other_z < n_slices:
+                other = slice_segmentation[other_z]
+                objects = np.where(other != 0, other, objects)
+        return objects
 
     def process_slice(z, offset):
         seg_z = slice_segmentation[z]
@@ -255,6 +293,11 @@ def _preprocess_closing(slice_segmentation, gap_closing, pbar_update):
             if max_z > 0:
                 offset = int(max_z) + 1
             return seg_z, offset
+
+        # Insert the missing objects first. Otherwise a missing object is merged with the objects that touch it.
+        seg_z = _insert_missing_objects(
+            seg_z, closest_object(z, -1), closest_object(z, 1), closed_segmentation[z]
+        )
 
         # Apply connected components to the closed segmentation.
         closed_z = label(closed_segmentation[z])
