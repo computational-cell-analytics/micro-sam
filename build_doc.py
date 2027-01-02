@@ -646,6 +646,9 @@ def configure_theme():
 class ThemeHandler(pdoc.web.DocHandler):
     """Serve the static folders in addition to the pages of pdoc."""
 
+    # The server handles one connection at a time, so an idle connection of the browser must not block it.
+    timeout = 1
+
     def do_GET(self):
         name = self.path.split("?", 1)[0].lstrip("/")
         folder = next((folder for folder in STATIC_FOLDERS if name.startswith(f"{folder.name}/")), None)
