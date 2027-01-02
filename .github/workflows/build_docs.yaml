@@ -14,6 +14,7 @@ on:
       - "micro_sam/**/*.py"   # Trigger on any changes in python files.
       - "doc/**/*.md"  # And any changes in the doc files.
       - "doc/gifs/**"  # And any changes in the GIFs.
+      - "doc/logo/v2/**"  # And any changes in the logos.
       - "doc/theme/**"  # And any changes in the theme of the documentation.
       - "scripts/web_app/previews/hippo.svg"  # The documentation shows the hippo of the web app.
       - "build_doc.py"

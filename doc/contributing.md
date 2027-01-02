@@ -153,7 +153,7 @@ The directory `doc/guide` contains the short texts of the guide pages, for examp
 
 The directory `doc/theme` contains the design of the documentation:
 * `templates`: the page layout, and one template for each chapter with additional content, for example the playgrounds.
-* `assets`: the style sheets, the scripts, the logos and the images.
+* `assets`: the style sheets, the scripts and the images. The logos are in `doc/logo/v2`.
 
 The documentation is built and deployed to [GitHub Pages](https://computational-cell-analytics.github.io/micro-sam/) automatically by the [`build_documentation` GitHub Action](https://github.com/computational-cell-analytics/micro-sam/blob/main/.github/workflows/build_docs.yaml); there is no need to build and deploy it manually. This workflow runs on pushes to `main` that change the Python files, the markdown files or the theme of the documentation, and on manual dispatch from the Actions tab.
 

@@ -42,7 +42,7 @@ kbd{display:inline-block; min-width:1.9em; text-align:center; font-size:.8125rem
 /* nav */
 .nav{position:sticky; top:0; z-index:20; background:rgba(247,244,240,.95); backdrop-filter:blur(8px); border-bottom:1px solid var(--line)}
 .nav .wrap{display:flex; align-items:center; gap:28px; height:66px}
-.nav img{height:44px; width:auto}
+.nav img{height:37px; width:auto}
 .nav nav{min-width:0; margin-left:auto}
 .nav ul{display:flex; gap:4px; list-style:none; overflow-x:auto; scrollbar-width:none}
 .nav ul::-webkit-scrollbar{display:none}
@@ -305,7 +305,7 @@ tbody tr + tr td{border-top:1px solid var(--line)}
 .links span{display:block; font-size:.9375rem; color:var(--text-2)}
 footer{padding:32px 0 52px; border-top:1px solid var(--line); font-size:.9375rem; color:var(--text-2)}
 footer .wrap{display:flex; flex-wrap:wrap; gap:16px 32px; align-items:center; justify-content:space-between}
-footer img{height:36px; width:auto}
+footer img{height:30px; width:auto}
 
 @media (prefers-reduced-motion: reduce){ html{scroll-behavior:auto} *{transition:none !important} }
 
@@ -402,7 +402,7 @@ footer img{height:36px; width:auto}
   .start{grid-template-columns:minmax(0,1fr)}
   .trk-ctl{grid-template-columns:1fr 1fr}
   .trk-ctl input{grid-column:1 / -1; grid-row:1}
-  .nav img{height:36px}
+  .nav img{height:30px}
 
   .modes div{grid-template-columns:minmax(0,1fr); gap:4px}
 }

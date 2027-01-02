@@ -7,16 +7,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="generator" content="pdoc {{ __version__ }}">
 <title>{% if is_start %}Segment Anything for Microscopy 2{% else %}{% block title %}{% endblock %}{% endif %}</title>
-<link rel="icon" type="image/svg+xml" href="{{ root }}assets/logo/favicon.svg">
-<link rel="icon" type="image/png" sizes="64x64" href="{{ root }}assets/logo/favicon-64.png">
-<link rel="apple-touch-icon" href="{{ root }}assets/logo/apple-touch-icon.png">
+<link rel="icon" type="image/svg+xml" href="{{ root }}v2/logo.svg">
+<link rel="icon" type="image/x-icon" sizes="64x64" href="{{ root }}v2/logo.ico">
 <link rel="stylesheet" href="{{ root }}assets/guide.css">
 <link rel="stylesheet" href="{{ root }}assets/docs.css">
 </head>
 <body data-root="{{ root }}">
 <header class="nav">
   <div class="wrap">
-    <a class="brand" href="{{ root }}micro_sam.html" aria-label="µSAM2 documentation, start page"><img src="{{ root }}assets/logo/musam2-horizontal.svg" alt="µSAM2" width="94" height="44"></a>
+    <a class="brand" href="{{ root }}micro_sam.html" aria-label="µSAM2 documentation, start page"><img src="{{ root }}v2/logo_and_text.svg" alt="µSAM2" width="88" height="37"></a>
     <nav id="chapters" aria-label="Chapters">
       <ul id="navlist">
         {% for item in navigation %}
@@ -37,7 +36,7 @@
 {% block content %}{% endblock %}
 <footer>
   <div class="wrap">
-    <img src="{{ root }}assets/logo/musam2-horizontal.svg" alt="µSAM2" width="77" height="36">
+    <img src="{{ root }}v2/logo_and_text.svg" alt="µSAM2" width="71" height="30">
     <span>micro_sam {{ version }}, <a href="https://github.com/computational-cell-analytics">Computational Cell Analytics group</a></span>
   </div>
 </footer>

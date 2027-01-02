@@ -17,11 +17,11 @@ from markupsafe import Markup, escape
 THEME = Path(__file__).parent / "doc" / "theme"
 GUIDE = THEME.parent / "guide"
 HIPPO = THEME.parents[1] / "scripts" / "web_app" / "previews" / "hippo.svg"
-STATIC_FOLDERS = [THEME / "assets", THEME.parent / "gifs"]
+STATIC_FOLDERS = [THEME / "assets", THEME.parent / "gifs", THEME.parent / "logo" / "v2"]
 DOC_URL = "https://computational-cell-analytics.github.io/micro-sam/micro_sam.html"
 CONTENT_TYPES = {
     ".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml",
-    ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
+    ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".ico": "image/x-icon",
 }
 
 INK, PURPLE, TEAL, OCHRE, CORAL = "#221D33", "#3F3378", "#237A62", "#8A661A", "#B54A2E"
