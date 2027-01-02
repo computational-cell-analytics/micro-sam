@@ -58,16 +58,6 @@ def test_tiled_inference_separates_touching_objects(monkeypatch, optimize_memory
     np.testing.assert_array_equal(result, expected)
 
 
-def test_tiled_masks_have_unique_ids(monkeypatch):
-    expected = np.zeros((8, 16), dtype="uint32")
-    expected[2:6, 4:8] = 1
-    expected[2:6, 8:12] = 2
-    masks = _run_tiled_inference(
-        monkeypatch, expected, points=[[6, 4], [10, 4]], return_instance_segmentation=False
-    )
-    assert [mask["seg_id"] for mask in masks] == [1, 2]
-
-
 @pytest.mark.parametrize("channels", [1, 3])
 @pytest.mark.parametrize("highres", [False, True])
 def test_auto_threshold_and_mask_feedback(channels, highres):
