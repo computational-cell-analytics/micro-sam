@@ -103,7 +103,7 @@ def evaluation_for_unetr(inputs, save_dir, csv_path):
         sa50_list.append(sa_acc[0])
 
     res_dict = {
-        "LiveCELL": "Metrics",
+        "LIVECell": "Metrics",
         "mSA": np.mean(msa_list),
         "SA50": np.mean(sa50_list)
     }

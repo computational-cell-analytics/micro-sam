@@ -39,7 +39,7 @@ def main():
     name = args.name
 
     gt_dir = os.path.join(DATA_ROOT, "annotations", "livecell_test_images")
-    assert os.path.exists(gt_dir), "The LiveCELL Dataset is incomplete"
+    assert os.path.exists(gt_dir), "The LIVECell Dataset is incomplete"
 
     experiment_folder = get_experiment_folder(name)
 

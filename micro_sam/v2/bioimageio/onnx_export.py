@@ -1,4 +1,4 @@
-"""Export the automatic instance segmentation (AIS) of micro-sam2 models to ONNX.
+"""Export the automatic instance segmentation (AIS) of μSAM2 models to ONNX.
 
 The ONNX model holds the image encoder and the segmentation decoder. ONNX has no operators for the
 post-processing (flow following and seeded watershed, or multicut). It runs on the output of the ONNX model.
@@ -20,7 +20,7 @@ DECODER_STRIDE = 32
 
 
 class AISOnnxModel(torch.nn.Module):
-    """The image encoder and the segmentation decoder of a micro-sam2 model.
+    """The image encoder and the segmentation decoder of a μSAM2 model.
 
     The model for 2D processes one image. The model for 3D processes one Z block of a volume.
     The module gives the same prediction as `micro_sam.v2.instance_segmentation.InstanceSegmentationWithDecoder`.
@@ -87,7 +87,7 @@ def export_ais_to_onnx(
     opset: int = 17,
     ndim: int = 2,
 ) -> None:
-    """Export the image encoder and the segmentation decoder of a micro-sam2 model to one ONNX file.
+    """Export the image encoder and the segmentation decoder of a μSAM2 model to one ONNX file.
 
     The ONNX model has the inputs 'image' and 'original_size' and the output 'prediction', see `AISOnnxModel`.
     With `ndim=2` it processes one image or tile per call. With `ndim=3` it processes one Z block per call.

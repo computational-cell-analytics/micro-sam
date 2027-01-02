@@ -223,5 +223,7 @@ mito_nuc_figures/
 # Generated paper figures and results tables (kept locally).
 scripts/plotting/v2/for_paper/figures/
 
-AGENTS.md
 misc/
+
+# The images of the documentation theme are part of the repository.
+!doc/theme/assets/**

@@ -13,7 +13,7 @@ To run the evaluation experiments for the Segment Anything Models on LIVECell fo
 - Preparation:
     - Go to the `evaluation` directory.
     - Adapt the path to the models, the data folder and the experiment folder in `util.py`
-    - Make sure you have the LiveCELL data downloaded in the data folder. If not you can run `python util.py` and it will automatically downloaded.
+    - Make sure you have the LIVECell data downloaded in the data folder. If not you can run `python util.py` and it will automatically downloaded.
     - Adapt the settings in `util/precompute_embeddings.sh` and `util/precompute_prompts.sh` to your slurm set-up.
 - Precompute the embeddings by running `sbatch precompute_embeddings.sbatch <MODEL_NAME>` for all the models you want to evaluate.
     - This will submit a slurm job that needs access to a GPU.

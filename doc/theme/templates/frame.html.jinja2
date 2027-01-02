@@ -1,0 +1,56 @@
+{% set root = "../" * module.modulename.count(".") if module else "" %}
+{% set is_start = module and module.modulename == "micro_sam" %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="pdoc {{ __version__ }}">
+<title>{% if is_start %}Segment Anything for Microscopy 2{% else %}{% block title %}{% endblock %}{% endif %}</title>
+<link rel="icon" type="image/svg+xml" href="{{ root }}v2/logo.svg">
+<link rel="icon" type="image/x-icon" sizes="64x64" href="{{ root }}v2/logo.ico">
+<link rel="stylesheet" href="{{ root }}assets/guide.css">
+<link rel="stylesheet" href="{{ root }}assets/docs.css">
+</head>
+<body data-root="{{ root }}">
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="{{ root }}micro_sam.html" aria-label="µSAM2 documentation, start page"><img src="{{ root }}v2/logo_and_text.svg" alt="µSAM2" width="88" height="37"></a>
+    <nav id="chapters" aria-label="Chapters">
+      <ul id="navlist">
+        {% for item in navigation %}
+        {% if item %}
+        <li><a class="link" data-nav="{{ item[1] }}" style="--ch:{{ item[2] }}" href="{% if not is_start %}{{ root }}micro_sam.html{% endif %}#{{ item[1] }}">{% if item[2] != "#221D33" %}<i class="dot" style="background:{{ item[2] }}"></i>{% endif %}{{ item[0] }}</a></li>
+        {% else %}
+        <li class="sep" aria-hidden="true"></li>
+        {% endif %}
+        {% endfor %}
+      </ul>
+    </nav>
+    <button type="button" class="searchbtn" id="searchbtn" aria-label="Search the documentation"><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M13 13l4.5 4.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>
+    <button type="button" class="menubtn" id="menubtn" aria-expanded="false" aria-controls="navlist">Menu</button>
+  </div>
+  {% include "hippo.html" %}
+</header>
+{% include "symbols.html" %}
+{% block content %}{% endblock %}
+<footer>
+  <div class="wrap">
+    <img src="{{ root }}v2/logo_and_text.svg" alt="µSAM2" width="71" height="30">
+    <span>micro_sam {{ version }}, <a href="https://github.com/computational-cell-analytics">Computational Cell Analytics group</a></span>
+  </div>
+</footer>
+<dialog id="zoom" aria-label="Enlarged image">
+  <img id="zoom-img" src="" alt="">
+  <button type="button" id="zoom-close">Close</button>
+</dialog>
+<dialog id="search" aria-label="Search">
+  <input type="search" id="search-input" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off">
+  <p id="search-info" aria-live="polite">Search the guide, the FAQ and the API reference.</p>
+  <ol id="search-results"></ol>
+</dialog>
+<script src="{{ root }}assets/site.js"></script>
+{% if is_start %}<script src="{{ root }}assets/playground.js"></script>{% endif %}
+{% if mtime %}{% include "livereload.html.jinja2" %}{% endif %}
+</body>
+</html>

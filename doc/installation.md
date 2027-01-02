@@ -1,16 +1,16 @@
 # Installation
 
 There are three ways to install `micro_sam`:
-- [From pip](#from-pip) to use all functionality and install via pip.
-- [From conda](#from-conda) to use all functionality and install in an encapsulated environment.
-- [From source](#from-source) for setting up a development environment to use the latest version and to change and contribute to our software.
+- [From pip](#from-pip): install all functionality with pip.
+- [From conda](#from-conda): install all functionality in a separate environment.
+- [From source](#from-source): set up a development environment. Use this to get the latest version, or to change our software and contribute to it.
 
-You can find more information on the installation and how to troubleshoot it in [the FAQ section](#installation-questions).
+You can find more information on the installation and solutions for common problems in [the FAQ section](#installation-questions).
 
 
 ## From installer (coming soon)
 
-We plan to release new installers for Windows, Mac and Linux. They are not available yet. You can follow the progress in [this pull request](https://github.com/computational-cell-analytics/micro-sam/pull/1522).
+We plan to release new installers for Windows, macOS and Linux. They are not available yet. You can follow the progress in [this pull request](https://github.com/computational-cell-analytics/micro-sam/pull/1522).
 
 
 ## From pip
@@ -27,68 +27,77 @@ pip install micro_sam
 ```
 The headless installation contains the command line interface and the python library for promptable and automatic segmentation, tracking, classification, training and model export. It does not contain the annotation tools.
 
-Note: when using pip you have to manage your python environments yourself. For example, you could create a conda environment and install `micro_sam` via pip in there, or use `venv` for this.
-[uv](https://docs.astral.sh/uv/) is a faster alternative to pip that also creates the environment for you:
+You can install `micro_sam` with any tool that manages python environments. You need Python 3.12, 3.13 or 3.14. These are the commands for some common tools:
+- [venv](https://docs.python.org/3/library/venv.html) is part of Python. It uses the Python version on your computer:
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install "micro_sam[all]"
+```
+- [uv](https://docs.astral.sh/uv/) is a faster alternative to pip. It also installs Python for you:
 ```bash
 uv venv --python 3.12
+source .venv/bin/activate
 uv pip install "micro_sam[all]"
 ```
+- [Pixi](https://pixi.prefix.dev/latest/) manages the packages of a project. It installs `micro_sam` from conda-forge and not from PyPI:
+```bash
+pixi init sam2
+cd sam2
+pixi add "micro_sam>=2"
+```
+
+On Windows, activate the environment of `venv` or `uv` with `.venv\Scripts\activate`.
+Then start napari with the command `napari`. With Pixi, use `pixi run napari`.
 
 Check these points for your system before you install via pip:
-- Windows with an NVIDIA GPU: the PyTorch packages on PyPI only support the CPU on Windows. Install PyTorch for your GPU from [pytorch.org](https://pytorch.org/get-started/locally/) first, e.g. `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126`, and then install `micro_sam`.
-- Older NVIDIA GPUs (e.g. V100): the default PyTorch packages on PyPI do not support them any more. Install PyTorch from the `cu126` index as described above.
+- Windows with an NVIDIA GPU: the PyTorch packages on PyPI only support the CPU on Windows. Install PyTorch for your GPU from [pytorch.org](https://pytorch.org/get-started/locally/) first, e.g. `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130`, and then install `micro_sam`. This command needs an NVIDIA driver that supports CUDA 13.
+- Older NVIDIA GPUs (e.g. V100): the default PyTorch packages on PyPI do not support them any more. Install PyTorch with `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126` first, and then install `micro_sam`.
 - Mac with an Intel CPU: PyPI has no recent PyTorch packages for these computers. Install `micro_sam` [from conda](#from-conda) instead.
 
-The `Sharp` upsampling option of the classification tools and of `Show Features` needs [AnyUp](https://github.com/wimmerth/anyup). It is not available on PyPI or conda-forge, so it has to be installed from GitHub:
+See [optional packages](#optional-packages) for the packages that some functions need.
+
+## From conda
+
+We recommend the package manager [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) to install `micro_sam` from the `conda-forge` channel. If you have not used a package manager before, [this FAQ entry](#0-i-am-not-familiar-with-conda-mamba-micromamba-and-would-like-to-get-started-with-a-python-package-manager) explains how to install it.
+You can also use `mamba` or `conda`. Write `mamba` or `conda` instead of `micromamba` in the commands below. `conda` needs much more time and memory, see [this FAQ entry](#11-the-installation-hangs-at-solving-environment).
+
+**IMPORTANT**: Do not install `micro_sam` in the base conda environment. Create a new environment for it, as described below. Do not use the `defaults` channel of Anaconda or Miniconda, only `conda-forge`.
+
+Create a new environment with `micro_sam` (here called `sam2`). The command is the same for all systems, with or without an NVIDIA GPU:
+```bash
+micromamba create -n sam2 -c conda-forge "micro_sam>=2"
+```
+and then activate it via
+```bash
+micromamba activate sam2
+```
+
+Check that `micro_sam` uses your GPU with `micro_sam info`. If it does not, see [the FAQ](#12-i-have-an-nvidia-gpu-but-micro_sam-runs-on-the-cpu).
+
+`"micro_sam>=2"` makes sure that you get version 2 or newer. Without it, you can get an old version without a warning.
+
+See [optional packages](#optional-packages) for the packages that some functions need.
+
+## Optional packages
+
+Some functions need packages that are not available on PyPI or conda-forge. Install them from GitHub in your environment. This needs `git`. An installation from source already contains them.
+
+- The `Sharp` upsampling option of the classification tools and of `Show Features` needs [AnyUp](https://github.com/wimmerth/anyup):
 ```bash
 pip install git+https://github.com/wimmerth/anyup
 ```
-To use the SAM1 `vit_t` (MobileSAM) model of the previous version (`micro_sam.v1`), you have to additionally install [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) in the environment where `micro_sam` was installed via pip. It is not available on PyPI, so it has to be installed from GitHub:
+- The SAM1 `vit_t` (MobileSAM) models of the previous version (`micro_sam.v1`) need [MobileSAM](https://github.com/ChaoningZhang/MobileSAM):
 ```bash
 pip install git+https://github.com/ChaoningZhang/MobileSAM.git
 ```
 
-## From conda
-
-`conda` is a python package manager. We recommend to install it via [Miniforge](https://conda-forge.org/download/), which also provides `mamba`, a faster drop-in replacement for `conda`. You can also look into our [installation FAQs](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#faq) to set it up on your system.
-We recommend to use `mamba` from a recent Miniforge (version 25.3.1 or newer) or `micromamba` to install `micro_sam`. `conda` needs a lot more time and memory to install `micro_sam` (see [the installation FAQ](#installation-questions)). If you use `conda`, replace `mamba` by `conda` in the commands below.
-
-**IMPORTANT**: Do not install `micro_sam` in the base conda environment. Create a new environment for it, as described below. Do not use the `defaults` channel of Anaconda or Miniconda, only `conda-forge`.
-
-Create a new environment with `micro_sam` (here called `micro-sam`) with the command for your system:
-- Computers without an NVIDIA GPU (including Macs):
-```bash
-mamba create -n micro-sam -c conda-forge "micro_sam>=2" python=3.12
-```
-- Linux with an NVIDIA GPU:
-```bash
-mamba create -n micro-sam -c conda-forge "micro_sam>=2" python=3.12 "pytorch=*=cuda*" "cuda-version=12"
-```
-- Windows with an NVIDIA GPU:
-```bash
-mamba create -n micro-sam -c conda-forge "micro_sam>=2" python=3.12 "pytorch=*=cuda*"
-```
-and then activate it via
-```bash
-mamba activate micro-sam
-```
-
-The NVIDIA GPU commands make sure that a GPU version of PyTorch is installed. Without `"pytorch=*=cuda*"`, conda / mamba can install a PyTorch version that only supports the CPU, even on a computer with a GPU. `"cuda-version=12"` selects a PyTorch version that supports all NVIDIA drivers for CUDA 12 or newer and older GPUs such as the V100.
-You can check that `micro_sam` uses the GPU with `micro_sam info`.
-
-`"micro_sam>=2"` makes sure that you get the current version: if the current version cannot be installed together with other packages, e.g. in an existing environment, you get an error instead of an old version.
-
-The `Sharp` upsampling option of the classification tools and of `Show Features` needs [AnyUp](https://github.com/wimmerth/anyup). Install it with pip in the conda environment, since it is not available on PyPI or conda-forge:
-```bash
-pip install git+https://github.com/wimmerth/anyup
-```
-
 ## From source
 
-To install `micro_sam` from source, we recommend to first set up an environment with the necessary requirements:
-- [environment.yaml](https://github.com/computational-cell-analytics/micro-sam/blob/main/environment.yaml): to set up an environment on Windows, Linux or Mac OS.
+To install `micro_sam` from source, first set up an environment with the requirements:
+- [environment.yaml](https://github.com/computational-cell-analytics/micro-sam/blob/main/environment.yaml): the environment for Windows, Linux and macOS.
 
-To create one of these environments and install `micro_sam` into it follow these steps
+Follow these steps to create the environment and to install `micro_sam` into it:
 
 1. Clone the repository:
 
@@ -102,16 +111,18 @@ git clone https://github.com/computational-cell-analytics/micro-sam
 cd micro-sam
 ```
 
-3. Create the respective environment:
+3. Create the environment:
 
 ```bash
-conda env create -f environment.yaml
+micromamba env create -f environment.yaml
 ```
+
+If you already have an environment with the name `sam2`, choose another name: e.g. `micromamba env create -n sam2-dev -f environment.yaml`. Then use this name in step 4.
 
 4. Activate the environment:
 
 ```bash
-conda activate sam2
+micromamba activate sam2
 ```
 
 5. Install `micro_sam`:
@@ -121,9 +132,3 @@ pip install --no-deps -e .
 ```
 
 The environment already contains all dependencies. `--no-deps` stops pip from installing the PyPI `sam2` on top of conda-forge's `sam-2`.
-
-<!---
-### Easybuild installation
-
-There is also an easy-build recipe for `micro_sam` under development. You can find more information [here](https://github.com/easybuilders/easybuild-easyconfigs/pull/20636).
--->

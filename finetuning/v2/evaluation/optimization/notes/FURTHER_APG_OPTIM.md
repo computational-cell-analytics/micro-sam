@@ -98,7 +98,7 @@ Better opportunities are:
 ### APG2d
 
 The existing measurements identify prompt processing and mask decoding as the main costs. The current
-240-image baseline has macro mSA 0.269577 and total runtime 204.797 seconds. On the recorded LiveCELL
+240-image baseline has macro mSA 0.269577 and total runtime 204.797 seconds. On the recorded LIVECell
 profile, the approximate per-image stage times are:
 
 | Stage | Time |

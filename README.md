@@ -19,12 +19,12 @@ Segment, track and classify objects in microscopy images interactively with a fe
 
 We implement a napari plugin for:
 - interactive and automatic segmentation of 2d images and 3d volumes
-- interactive and automatic tracking of cells in 2d timeseries
+- interactive and automatic tracking of cells in 2d and 3d timeseries
 - classification of segmented objects, for example into cell types
 - pixel classification, for example for tissue or region segmentation
 - batch annotation of all images in a folder with any of these tools
 
-This functionality is powered by the `micro-sam2` models, which are trained on microscopy data, and the `micro_sam` python library which enables application to large datasets and finetuning on your data.
+This functionality is powered by the μSAM2 models, which are trained on microscopy data, and the `micro_sam` python library which enables application to large datasets and finetuning on your data.
 
 The functionality of the previous version, based on the original [Segment Anything](https://segment-anything.com/) (SAM1), is still available in the `micro_sam.v1` subpackage and in the `micro_sam v1` command line tools.
 
@@ -61,7 +61,7 @@ it will be much faster there soon!
 We always welcome new contributions!
 
 If you just want to suggest a documentation edit, [you can do this directly here, on GitHub][edit-files-on-github].
-For more complex changes, see [CONTRIBUTING.md][contributing] or the [contributing guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#contribution-guide) in our documentation for details. The first step is to [discuss your idea in a new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new) with the current developers.
+For more complex changes, see [CONTRIBUTING.md][contributing] or the [contributing guide](https://computational-cell-analytics.github.io/micro-sam/micro_sam.html#contribution-guide) in our documentation for details. The first step is to [discuss your idea in a new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new/choose) with the current developers.
 
 Everyone participating in this project is expected to follow our [Code of Conduct][code-of-conduct].
 
@@ -77,7 +77,7 @@ Other publications relevant for specific aspects:
 - The [SAM](https://arxiv.org/abs/2304.02643) and [SAM2](https://arxiv.org/abs/2408.00714) publications that describe the models we build on for μSAM1 / μSAM2.
 - Our publication on the [Automatic Prompt Generation (APG)](https://openreview.net/forum?id=xFO3DFZN45) segmentation mode.
 - Our publication on interactive object and pixel classification: [μClass](https://arxiv.org/abs/2603.19802)
-- Our previous special-purpose models for [histopathology](https://arxiv.org/abs/2502.00408) and [medical imaging](https://ieeexplore.ieee.org/abstract/document/11303368).
+- Our previous special-purpose models for [histopathology](https://proceedings.mlr.press/v301/griebel26a.html) and [medical imaging](https://ieeexplore.ieee.org/abstract/document/11303368).
 
 
 ## Related Projects

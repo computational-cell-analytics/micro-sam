@@ -1,0 +1,7 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="sheet">
+  {{ ui.rows([guide("help-where"), guide("help-more")]) }}
+</div>
+{% endblock %}

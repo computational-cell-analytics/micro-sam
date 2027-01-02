@@ -37,7 +37,7 @@ validation samples:
 
 | dataset | samples | role in the coverage |
 |---|---:|---|
-| LiveCELL | 80 | diverse phase-contrast cell types |
+| LIVECell | 80 | diverse phase-contrast cell types |
 | TissueNet | 40 | multichannel tissue microscopy |
 | DynamicNuclearNet | 40 | fluorescent nuclei |
 | DeepBacs | 30 | bacterial morphology; all available validation images |
@@ -79,7 +79,7 @@ refinement, and evaluate 64 prompts per interactive-model forward pass.
 
 | dataset | mSA | median seconds |
 |---|---:|---:|
-| LiveCELL | 0.343095 | 103.490 |
+| LIVECell | 0.343095 | 103.490 |
 | TissueNet | 0.273352 | 27.706 |
 | DynamicNuclearNet | 0.457223 | 21.590 |
 | DeepBacs | 0.247616 | 13.157 |
@@ -117,7 +117,7 @@ conversion remained XY for SAM2, ties were deterministic, and empty input kept t
 
 Per-dataset relative mSA changes:
 
-| point rule | LiveCELL | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
+| point rule | LIVECell | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
 |---|---:|---:|---:|---:|---:|
 | density | +1.302% | +0.828% | +0.271% | -0.894% | +1.397% |
 | distance | +1.293% | +0.762% | -0.646% | -1.954% | +3.656% |
@@ -125,7 +125,7 @@ Per-dataset relative mSA changes:
 
 The density maximum is the best of these rules, but its +0.454% macro improvement is an order of magnitude
 below the acceptance threshold. The results also show that there is no point rule that consistently helps
-all modalities: distance-based placement trades gains on LiveCELL, TissueNet, and DIC for regressions on
+all modalities: distance-based placement trades gains on LIVECell, TissueNet, and DIC for regressions on
 DynamicNuclearNet and DeepBacs. Apparent runtime gains are too small to interpret as an algorithmic effect,
 because the number of model prompts is unchanged and point derivation is a negligible part of the pipeline.
 
@@ -157,7 +157,7 @@ threshold monotonicity, and accounting of refined versus eligible instances.
 
 Per-dataset relative mSA changes:
 
-| maximum score refined | LiveCELL | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
+| maximum score refined | LIVECell | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
 |---:|---:|---:|---:|---:|---:|
 | 0.70 | +0.022% | +0.579% | +0.087% | +0.731% | +3.794% |
 | 0.75 | -0.032% | +0.961% | +0.497% | +0.939% | +1.526% |
@@ -195,7 +195,7 @@ floating-point batching effects.
 
 Per-dataset runtime changes, where negative is faster:
 
-| batch size | LiveCELL | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
+| batch size | LIVECell | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
 |---:|---:|---:|---:|---:|---:|
 | 96 | +0.19% | -0.54% | -0.43% | -0.31% | -0.73% |
 | 128 | -0.42% | -0.82% | -0.29% | -0.18% | -0.91% |
@@ -432,9 +432,9 @@ negatives do almost nothing:
 | p3-n16 | 0.256764 | -4.75% |
 
 The negative-count response peaks at 6-8 and collapses beyond 12. The macro peak is misleading,
-though: per-dataset, `p3-n8` is a lopsided trade (DynamicNuclearNet +13.1%, but LiveCELL -4.5%,
+though: per-dataset, `p3-n8` is a lopsided trade (DynamicNuclearNet +13.1%, but LIVECell -4.5%,
 DIC -4.2%, DeepBacs -1.0%), while `p3-n4` and `p3-n6` gain on three datasets and only regress
-LiveCELL (-2.3% / -3.0%) and TissueNet (-1.4% / -0.3%). The shortlist therefore carries `n4` and
+LIVECell (-2.3% / -3.0%) and TissueNet (-1.4% / -0.3%). The shortlist therefore carries `n4` and
 `n6`, not the macro-optimal `n8`.
 
 ### Canonical runs
@@ -460,7 +460,7 @@ with the earlier box-refinement measurement. Peak CUDA memory is unchanged at 1.
 
 Per-dataset relative mSA changes:
 
-| configuration | LiveCELL | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
+| configuration | LIVECell | TissueNet | DynamicNuclearNet | DeepBacs | DIC HepG2 |
 |---|---:|---:|---:|---:|---:|
 | points+boxes p3-n6 replace | -3.04% | -0.33% | +9.62% | +2.37% | +2.76% |
 | points+boxes p3-n4 replace | -2.34% | -1.36% | +6.20% | +4.79% | +6.22% |
@@ -469,8 +469,8 @@ Per-dataset relative mSA changes:
 | points p2-n0 replace | -0.33% | +2.20% | +4.98% | -4.61% | +3.13% |
 
 The grouped prompts are what moves the needle in both directions: relative to box-only refinement
-they buy DynamicNuclearNet, DeepBacs and DIC while costing LiveCELL and TissueNet. Box-only is the
-lone variant that improves LiveCELL. As with the earlier point-placement experiment, no single
+they buy DynamicNuclearNet, DeepBacs and DIC while costing LIVECell and TissueNet. Box-only is the
+lone variant that improves LIVECell. As with the earlier point-placement experiment, no single
 setting helps every modality.
 
 ### Attribution
@@ -482,18 +482,18 @@ The stratification the previous sweep asked for, from the recorded per-sample st
 |---|---:|---:|---:|---:|
 | DIC HepG2 | 142 | 1,814 | 12.8 | +6.22% |
 | TissueNet | 2,794 | 1,681 | 0.60 | -1.36% |
-| LiveCELL | 9,369 | 6,017 | 0.64 | -2.34% |
+| LIVECell | 9,369 | 6,017 | 0.64 | -2.34% |
 | DynamicNuclearNet | 2,673 | 716 | 0.27 | +6.20% |
 | DeepBacs | 630 | 305 | 0.48 | +4.79% |
 
 The suppressed-duplicate supply explains DIC (each instance has a dozen grouped prompts to draw on)
 but not DynamicNuclearNet, whose gain arrives with the fewest duplicates per instance — there the
 negatives, not the extra positives, carry the improvement (consistent with the `points+boxes`
-response surface, where `p1-n0` already beats every `n0` setting with more positives). LiveCELL and
+response surface, where `p1-n0` already beats every `n0` setting with more positives). LIVECell and
 TissueNet sit in the middle of the supply range and regress: densely packed, similarly sized cells
 are exactly where a neighbouring prompt used as a negative most plausibly touches the instance's own
 extent. Under `keep-if-better` the model's own score arbitrates and 100% of instances still adopt
-the second-round mask when a box is present, so the score does not recognise the LiveCELL
+the second-round mask when a box is present, so the score does not recognise the LIVECell
 regressions — the predicted IoU of a box-anchored re-prompt is systematically higher than the
 point-prompt score it competes against.
 
@@ -596,7 +596,7 @@ p3-n6 at +2.91% macro mSA (+38.5% runtime), with four follow-up directions left 
 
 1. **Geometry-based acceptance** — the keep-if-better score gate never fires for box-anchored
    re-prompts (predicted IoU is systematically higher than the point-prompt score it competes
-   against), so the LiveCELL/TissueNet regressions pass unchecked. Consistency and containment gates
+   against), so the LIVECell/TissueNet regressions pass unchecked. Consistency and containment gates
    arbitrate on geometry instead.
 2. **Per-instance adaptivity** — the grouped-duplicate supply varies by two orders of magnitude
    between datasets (DIC 12.8 per instance, DynamicNuclearNet 0.27) and correlates with where the
@@ -622,7 +622,7 @@ primary image:
 
 | dataset | holdout samples | image-disjoint from primary? | pool after exclusion |
 |---|---:|---|---:|
-| LiveCELL | 80 (10 per cell type) | yes | 489 (>=41 per type) |
+| LIVECell | 80 (10 per cell type) | yes | 489 (>=41 per type) |
 | TissueNet | 40 | yes | 3078 |
 | DynamicNuclearNet | 40 | yes | 1377 |
 | DeepBacs | 30 | **no — reused verbatim** (all 30 validation images are primary) | 0 |
@@ -670,10 +670,10 @@ Every macro gain is at least as large on the holdout as on the tuned set, and th
 response (screening, `points+boxes` p3, replace) rises monotonically: n0 +0.57%, n2 +1.80%,
 n4 +2.74%, n6 +3.36%, n8 +3.60% — no collapse through n8.
 
-Per-dataset, the picture sharpens rather than reverses (baseline per dataset: LiveCELL 0.339412,
+Per-dataset, the picture sharpens rather than reverses (baseline per dataset: LIVECell 0.339412,
 TissueNet 0.282117, DynamicNuclearNet 0.433541, DeepBacs 0.247616*, DIC 0.018904):
 
-| configuration | LiveCELL | TissueNet | DynNuclearNet | DeepBacs* | DIC HepG2 |
+| configuration | LIVECell | TissueNet | DynNuclearNet | DeepBacs* | DIC HepG2 |
 |---|---:|---:|---:|---:|---:|
 | points+boxes p3-n6 replace | -2.44% | -0.66% | +11.45% | +2.37% | -5.26% |
 | points+boxes p3-n4 replace | -1.74% | -0.76% | +7.66% | +4.79% | -3.91% |
@@ -682,7 +682,7 @@ TissueNet 0.282117, DynamicNuclearNet 0.433541, DeepBacs 0.247616*, DIC 0.018904
 
 \* DeepBacs is the reused (not held-out) dataset; its values are identical to set A by construction.
 
-The DynamicNuclearNet gain is robust and larger on the holdout; the LiveCELL/TissueNet regressions
+The DynamicNuclearNet gain is robust and larger on the holdout; the LIVECell/TissueNet regressions
 replicate at smaller size. The one campaign-1 result that does **not** generalize is the DIC gain
 (+6.2%/+10.4% on set A, -3.9%/-5.3% here): DIC's absolute baseline is tiny (0.019-0.027) with 43-50
 samples, so its relative changes carry the largest noise of the five datasets. This strengthens the
@@ -736,8 +736,8 @@ Epoch-2 controls: three trials per subset, all reproducing epoch-1 quality exact
 
 The same ordering holds on pb-n4 (mc0.7 best at 0.275990). The consistency gate at 0.7 is the
 optimum: 0.85 over-gates (it vetoes genuine boundary fixes), 0.5 barely fires. Per-dataset, mc0.7
-softens the LiveCELL regression (-3.04% to -2.65%) and lifts DIC (+2.76% to +5.00%) without losing
-DynamicNuclearNet. The gates do not fully repair LiveCELL on their own.
+softens the LIVECell regression (-3.04% to -2.65%) and lifts DIC (+2.76% to +5.00%) without losing
+DynamicNuclearNet. The gates do not fully repair LIVECell on their own.
 
 #### S2: negative quality
 
@@ -752,13 +752,13 @@ DynamicNuclearNet. The gates do not fully repair LiveCELL on their own.
 | prompts (base) | 0.277424 | +2.91% |
 
 Interior negatives win and cost nothing (the EDT-based distance filter adds ~18% select time for no
-further quality). Per-dataset, interior softens LiveCELL to -2.57% and turns TissueNet positive
+further quality). Per-dataset, interior softens LIVECell to -2.57% and turns TissueNet positive
 (+0.18%). Every negative-quality variant beats the raw-prompt base, confirming the "negatives touch
-the instance's own extent" hypothesis — but like the gates, none fully repairs LiveCELL alone.
+the instance's own extent" hypothesis — but like the gates, none fully repairs LIVECell alone.
 
 #### S3: composition
 
-| configuration (on pb-n6, replace) | macro mSA | macro change | LiveCELL |
+| configuration (on pb-n6, replace) | macro mSA | macro change | LIVECell |
 |---|---:|---:|---:|
 | mc0.7 + fo0.15 | 0.278290 | **+3.23%** | -2.65% |
 | interior + fo0.15 | 0.278156 | +3.18% | -2.55% |
@@ -766,9 +766,9 @@ the instance's own extent" hypothesis — but like the gates, none fully repairs
 | interior + mc0.7 | 0.277773 | +3.04% | -2.26% |
 
 The gates compose (mc0.7 + fo0.15 beats either alone), and adding interior negatives on top trades
-a little macro for the friendliest LiveCELL/TissueNet profile (interior + mc0.7 + fo0.15:
-LiveCELL -2.24%, TissueNet -0.09%, DIC +6.09%). Both the macro winner and the balanced variant are
-carried into S4/S5 and the shortlist. Even composed, no setting turns LiveCELL positive: what the
+a little macro for the friendliest LIVECell/TissueNet profile (interior + mc0.7 + fo0.15:
+LIVECell -2.24%, TissueNet -0.09%, DIC +6.09%). Both the macro winner and the balanced variant are
+carried into S4/S5 and the shortlist. Even composed, no setting turns LIVECell positive: what the
 grouped points gain elsewhere they structurally cost on confluent phase-contrast data.
 
 #### S4: recovery — neutral
@@ -801,7 +801,7 @@ The holdout confirmation screening carried one ablation the primary sweeps had n
 the holdout by a wide margin (+4.89% vs +3.66% for the p3 winner), so it was measured back on the
 primary subset, where the ordering replicates:
 
-| configuration (all with mc0.7 + fo0.15, replace) | macro mSA | macro change | LiveCELL | DynNuclearNet |
+| configuration (all with mc0.7 + fo0.15, replace) | macro mSA | macro change | LIVECell | DynNuclearNet |
 |---|---:|---:|---:|---:|
 | p1-n8 | 0.282051 | **+4.63%** | -3.97% | +16.28% |
 | p1-n6 | 0.280874 | +4.19% | -2.61% | +12.41% |
@@ -836,7 +836,7 @@ record.
 
 All five fail the +5% quality bar — by 0.1-0.8 points now, not by 3 as in campaign 1 — and all
 break the 10% runtime cap by a wide margin, so nothing becomes a pipeline default. No configuration
-regresses any dataset by more than 5% on either subset (worst: p1-n8's LiveCELL -3.97% on the
+regresses any dataset by more than 5% on either subset (worst: p1-n8's LIVECell -3.97% on the
 primary subset). Peak CUDA memory is unchanged at 1.98 GiB.
 
 **Recommendation** (per the rule fixed before the sweep — best holdout macro among configurations
@@ -850,8 +850,8 @@ segmenter.generate(refinement="points+boxes")
 ```
 
 The pipeline default stays `refinement=None`. Users preferring the gentlest per-dataset profile over
-peak macro can pass `refinement_kwargs={"negative_source": "interior"}` (LiveCELL -1.91%,
-TissueNet +1.09%); `n_negatives=8` buys DynamicNuclearNet (+16.3%) at LiveCELL's expense (-3.97%).
+peak macro can pass `refinement_kwargs={"negative_source": "interior"}` (LIVECell -1.91%,
+TissueNet +1.09%); `n_negatives=8` buys DynamicNuclearNet (+16.3%) at LIVECell's expense (-3.97%).
 
 ### Conclusions
 
@@ -862,9 +862,9 @@ TissueNet +1.09%); `n_negatives=8` buys DynamicNuclearNet (+16.3%) at LiveCELL's
    p2 > p3 on both subsets. The suppressed prompts matter only as the neighbours' negative pool.
 3. **Geometry gates work where scores cannot** (direction 1 confirmed): `min_consistency=0.7`
    composes with `max_foreign_overlap=0.15` for +0.3 points and softer regressions; 0.85
-   over-gates. They contain, but do not eliminate, the LiveCELL cost of the negatives.
+   over-gates. They contain, but do not eliminate, the LIVECell cost of the negatives.
 4. **Negative quality matters at the margins** (direction 4 partially confirmed): interior-point
-   negatives are the best source and trade ~0.1 macro points for visibly gentler LiveCELL/TissueNet
+   negatives are the best source and trade ~0.1 macro points for visibly gentler LIVECell/TissueNet
    behaviour; the EDT distance filter costs runtime for nothing.
 5. **Recovery is neutral** (direction 3 refuted): +0.006 points on top of the best config, slightly
    negative standalone. The recall axis does not respond to re-prompting dropped records, matching
@@ -1095,7 +1095,7 @@ Every dataset improves over the accepted first pass, but most gains are small ou
 | DeepBacs | 0.271977 | 0.285267 | +4.89% | +12.97% |
 | DIC-HeLa | 0.043984 | 0.044304 | +0.73% | +4.45% |
 | DynamicNuclearNet | 0.523938 | 0.536082 | +2.32% | +34.62% |
-| LiveCELL | 0.347593 | 0.349098 | +0.43% | +31.64% |
+| LIVECell | 0.347593 | 0.349098 | +0.43% | +31.64% |
 | TissueNet | 0.290801 | 0.292524 | +0.59% | +22.90% |
 | **dataset-balanced / total** | **0.295659** | **0.301455** | **+1.96%** | **+25.32%** |
 
@@ -1222,7 +1222,7 @@ The frozen per-dataset holdout and canonical runtime comparison is:
 | DeepBacs | 0.335103 | 0.341084 | +1.785% | 13.233 | 12.353 | -6.646% |
 | DIC HepG2 | 0.039948 | 0.040979 | +2.582% | 30.472 | 27.296 | -10.421% |
 | DynamicNuclearNet | 0.545306 | 0.553082 | +1.426% | 21.765 | 21.757 | -0.038% |
-| LiveCELL | 0.356211 | 0.355869 | -0.096% | 92.185 | 98.762 | +7.134% |
+| LIVECell | 0.356211 | 0.355869 | -0.096% | 92.185 | 98.762 | +7.134% |
 | TissueNet | 0.301595 | 0.301734 | +0.046% | 28.467 | 28.167 | -1.053% |
 | **dataset-balanced / total** | **0.315633** | **0.318550** | **+0.924%** | **186.12** | **188.33** | **+1.189%** |
 
@@ -2280,7 +2280,7 @@ Relative mSA vs `none` (%), eleven datasets; v4 `none` = 0.3871, v2 `none` = 0.3
 Sensitivity rows (touch_radius 1 / 4 on pb-touch-protect): v4 −0.4 / −0.5%, v2 +0.8 / +0.5%; the radius does not
 change the reading. Readings:
 
-- **Neighbour protection does nothing.** It clips 82k pixels over 397 images (v4; 55k of them on LiveCELL) and moves
+- **Neighbour protection does nothing.** It clips 82k pixels over 397 images (v4; 55k of them on LIVECell) and moves
   no dataset by more than 0.1 points; puma keeps its −4.5% / −11.7%. The second round does not lose on dense data
   by stealing neighbours' pixels: the loss happens inside the instance's own extent.
 - **Puma is not a crowding problem.** At radius 2, 91% (v4) / 73% (v2) of puma's instances are isolated, as are
@@ -2293,7 +2293,7 @@ change the reading. Readings:
 - **The isolated gate is a cost story, not a quality one.** `pb-isolated` re-prompts 39% / 37% of the instances
   for 87% / 84% of `pb`'s gain (second-pass select time 55 s vs 125 s on v4, 41 s vs 94 s on v2, over 397 images);
   the box fallback for the touching instances brings the quality back to `pb`'s and slightly above (+1.6% / +1.8%,
-  tissuenet, LiveCELL and yeaz up) at `pb`'s full cost. Neither passes the rule: 8 (v4) / 7 (v2) datasets up, puma
+  tissuenet, LIVECell and yeaz up) at `pb`'s full cost. Neither passes the rule: 8 (v4) / 7 (v2) datasets up, puma
   below the line on both checkpoints, balanced below +2% on v4.
 - The geometric gates still fire on ≤ 1% of the instances (replaced fraction 0.98-1.00 everywhere).
 
@@ -2317,10 +2317,10 @@ per-dataset numbers exactly on both checkpoints. Balanced relative change vs the
 | … + `protect_neighbours` | +1.63% | +4.50% | +1.85% | +4.68% | 100% | not timed (screen: +3% select time) |
 
 Per dataset the gate loses at most 0.9 points against `pb` (deepbacs, neurips), keeps dynamicnuclearnet (+8.7% /
-+11.7%) and softens LiveCELL (−0.5% instead of −1.4%); the box fallback lifts tissuenet (+2.4% / +2.1%), yeaz
-(+1.9% / +2.0%) and LiveCELL (−0.2% / +0.0%) above `pb` while keeping its gains elsewhere. The first timing trial ran
++11.7%) and softens LIVECell (−0.5% instead of −1.4%); the box fallback lifts tissuenet (+2.4% / +2.1%), yeaz
+(+1.9% / +2.0%) and LIVECell (−0.2% / +0.0%) above `pb` while keeping its gains elsewhere. The first timing trial ran
 on a slower node (brackets 146 / 154 s against 138 / 139 s in trials 2 and 3, a 5% bracket drift) and is discounted
-in the totals above, which are per-dataset medians over the three trials; LiveCELL carries the saving (89 s against
+in the totals above, which are per-dataset medians over the three trials; LIVECell carries the saving (89 s against
 126 s per 80 images), dic_hepg2 and dynamicnuclearnet (94% isolated) cost the same as `pb`.
 
 ### Verdict (23:05)
@@ -2343,7 +2343,7 @@ is unchanged. What the campaign established, for the record:
 3. The crowding gate is a genuine cost result: re-prompting only instances without a touching neighbour keeps
    87% (v4 dev) / 92% (v4 holdout) of the opt-in refinement's gain at 31% of its added runtime (+15% over the
    defaults instead of +49%). With the box fallback for the touching instances the quality is slightly above `pb`
-   (+0.2 points on both checkpoints, LiveCELL no longer negative) at `pb`'s cost.
+   (+0.2 points on both checkpoints, LIVECell no longer negative) at `pb`'s cost.
 
 Both gate variants ship as opt-in kwargs (`refinement="points+boxes", refinement_kwargs={"gate": "isolated"}`,
 optionally `"isolated_fallback": "boxes"`), documented in `DEFAULT_REFINEMENT`. Whether the recommended opt-in values
@@ -2391,7 +2391,7 @@ Per-image direction of the refinement (v4, `pb` against the registry defaults):
   image scale. The first-round masks already cover 1.3-1.4 times the annotated area on those images (annotations
   drawn tight to the chromatin), the refinement takes the ratio from 1.35 to 1.42, and 124 of 154 objects drop in
   IoU. On the puma image that gains 7% the annotations are larger and the same rim helps. The same holds, with
-  smaller amplitude, on LiveCELL (63 of 80 images down by a median 1.5%).
+  smaller amplitude, on LIVECell (63 of 80 images down by a median 1.5%).
 - **mSA is therefore not measuring what we care about here.** mSA averages the matching accuracy over IoU
   thresholds 0.5 to 0.95, so on small objects a one-pixel boundary shift moves many of them across several
   thresholds at once; a change no annotator would notice moves the score by ±20% on a dataset. The per-dataset

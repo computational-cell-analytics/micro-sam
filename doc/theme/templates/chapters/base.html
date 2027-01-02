@@ -1,0 +1,26 @@
+{% import "macros.html" as ui %}
+<section id="{{ chapter.id }}" data-nav="{{ chapter.nav }}" style="--ch:{{ chapter.color }}">
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker">{{ chapter.kicker }}</p>
+      <h2>{{ chapter.title }}</h2>
+      {% if chapter.view %}
+      <div class="holosw" data-view-for="{{ chapter.view }}">
+        <button type="button" class="hs-label" data-view="guide" aria-pressed="true">Guide</button>
+        <button type="button" class="hs-switch" role="switch" aria-checked="false" aria-label="Playground"><span class="hs-knob"></span></button>
+        <button type="button" class="hs-label" data-view="play" aria-pressed="false">Playground</button>
+      </div>
+      {% endif %}
+    </div>
+    {% if chapter.lede %}<div class="chap-lede">{{ chapter.lede }}</div>{% endif %}
+    <div class="chap">
+      <nav class="toc" aria-label="In this chapter"></nav>
+      <div class="chap-main">
+        {{ chapter.facts }}
+        {% block main %}
+        <div class="sheet">{{ ui.rows(rest()) }}</div>
+        {% endblock %}
+      </div>
+    </div>
+  </div>
+</section>

@@ -1,8 +1,9 @@
+beautifulsoup4
 build
 coverage
 flake8
 line-profiler
-pdoc
+pdoc>=16,<17
 pytest
 pytest-cov
 pytest-qt

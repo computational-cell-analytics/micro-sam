@@ -1,4 +1,4 @@
-"""The micro-sam2 model for the BioImage.IO model format.
+"""The μSAM2 model for the BioImage.IO model format.
 
 BioImage.IO tools build this module, load the exported weights into it and call it.
 """
@@ -12,7 +12,7 @@ from torch import nn
 
 
 class SAM2PredictorAdaptor(nn.Module):
-    """A micro-sam2 model that does interactive and automatic instance segmentation.
+    """A μSAM2 model that does interactive and automatic instance segmentation.
 
     The module segments one object per prompt when you give box, point or mask prompts.
     It does automatic instance segmentation (AIS) when you give no prompts and the weights hold

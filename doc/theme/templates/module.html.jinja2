@@ -1,0 +1,43 @@
+{% extends "default/module.html.jinja2" %}
+{% block title %}{{ module.modulename }} - µSAM2 documentation{% endblock %}
+{% block content %}
+{% if module.modulename == "micro_sam" %}
+<main id="top">
+{{ module.docstring | to_markdown | to_html | linkify(namespace="", shorten=False) | guide(all_modules) }}
+</main>
+{% else %}
+{% set contents = module.docstring | to_markdown | to_html | attr("toc_html") %}
+{% set submodules = module.submodules | selectattr("fullname", "in", all_modules) | list %}
+{% set parent = module.modulename.rpartition(".")[0] %}
+<main id="top" class="api">
+<section data-nav="api-reference">
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker">API reference</p>
+      {{ module_name() }}
+    </div>
+    <div class="chap">
+      <nav class="toc" aria-label="In this module">
+        <a class="up" href="{% if parent == "micro_sam" %}{{ root }}micro_sam.html#api-reference{% else %}../{{ parent.split(".")[-1] }}.html{% endif %}">{% if parent == "micro_sam" %}All modules{% else %}{{ parent }}{% endif %}</a>
+        {% if contents %}<span class="toc-h">Contents</span>{{ contents | safe }}{% endif %}
+        {% if submodules %}
+        <span class="toc-h">Submodules</span>
+        <ul>{% for submodule in submodules %}<li><a href="{{ module.modulename.split(".")[-1] }}/{{ submodule.name }}.html">{{ submodule.name }}</a></li>{% endfor %}</ul>
+        {% endif %}
+        {% if module.members %}<span class="toc-h">In this module</span>{{ nav_members(module.members.values()) }}{% endif %}
+      </nav>
+      <div class="chap-main">
+        <div class="module-info">
+          {{ docstring(module) }}
+          {{ view_source_state(module) }}
+          {{ view_source_button(module) }}
+          {{ view_source_code(module) }}
+        </div>
+        {{ self.module_contents() }}
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+{% endif %}
+{% endblock %}

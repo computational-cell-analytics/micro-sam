@@ -9,7 +9,6 @@
 .. include:: ../doc/data_submission.md
 .. include:: ../doc/faq.md
 .. include:: ../doc/contributing.md
-.. include:: ../doc/band.md
 """
 
 import os

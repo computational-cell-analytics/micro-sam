@@ -1,0 +1,158 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="stack">
+      <div class="stack" id="play-seg" hidden>
+      <div class="holo">
+      <div class="lab" id="demo-lab">
+        <div class="lab-stage">
+          <svg class="stage" viewBox="0 0 560 380" role="group" aria-label="Playground with nine cells for point, box and scribble prompts">
+            <g class="g-cells"></g><g class="g-prompts"></g><g class="g-preview"></g>
+          </svg>
+          <div class="layers" aria-label="Layers as in napari">
+            <span><i class="sw" style="background:var(--teal-500)"></i>point_prompts</span>
+            <span><i class="sw" style="border:2px dashed var(--ink)"></i>prompts</span>
+            <span><i class="sw" style="background:rgba(90,75,153,.5); border:2px solid var(--purple-700)"></i>current_object</span>
+            <span><i class="sw" style="background:var(--n100); border:2px dashed var(--ink)"></i>auto_segmentation</span>
+            <span><i class="sw3"><i style="background:#5A4B99"></i><i style="background:#4A9E80"></i><i style="background:#E97A59"></i></i>committed_objects, one color per object</span>
+          </div>
+          <div class="trybox">
+            <span class="ctl-label">Things to try, in this order</span>
+            <ul class="tasks" aria-label="Things to try">
+              <li data-flag="basic"><span>Click a cell, press S, then C.</span></li>
+              <li data-flag="neg"><span>Click one of the two touching cells in the middle and fix the mask with a negative point. Then commit.</span></li>
+              <li data-flag="box"><span>Draw a box around a cell, segment it and commit.</span></li>
+              <li data-flag="scribble"><span>Scribble across a cell, segment it and commit.</span></li>
+              <li data-flag="batched"><span>Select Points, tick Batched, click three cells, then segment all at once.</span></li>
+              <li data-flag="auto"><span>Run Automatic Segmentation, commit, then add the cells it missed.</span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="lab-side">
+          <h3>Playground: prompt, segment, commit</h3>
+          <p>The grey shapes stand for cells in a microscope image. You mark a cell, the model draws its outline, you keep the result. Use the mouse and the keys shown, or the buttons.</p>
+          <ol class="flow">
+            <li><b>1. Prompt</b>Click a cell. With the other tools, drag a box around it or scribble across it.</li>
+            <li><b>2. Segment <kbd>S</kbd></b>The model predicts a mask for that object.</li>
+            <li><b>3. Commit <kbd>C</kbd></b>Accept the mask. The object is stored in its own color.</li>
+          </ol>
+          <div class="toolpick">
+            <span class="ctl-label" id="tool-lbl">Prompt tool</span>
+            <div class="seg" role="radiogroup" aria-labelledby="tool-lbl">
+              <label><input type="radio" name="demo-lab-tool" id="lt-point" value="point" checked><span>Points</span></label>
+              <label><input type="radio" name="demo-lab-tool" id="lt-box" value="box"><span>Box</span></label>
+              <label><input type="radio" name="demo-lab-tool" id="lt-scribble" value="scribble"><span>Scribble</span></label>
+            </div>
+          </div>
+          <label class="check1" for="lab-batched"><input type="checkbox" id="lab-batched" class="batched"> Batched: one object per box or positive point</label>
+          <p class="hint" aria-live="polite"></p>
+          <div class="bar">
+            <button class="kbtn main" data-act="seg" type="button">Segment Object <kbd>S</kbd></button>
+            <button class="kbtn main" data-act="commit" type="button">Commit <kbd>C</kbd></button>
+            <button class="kbtn" data-act="toggle" type="button"><span class="mode-label">Prompt: positive</span> <kbd>T</kbd></button>
+            <button class="kbtn" data-act="clear" type="button">Clear <kbd>Shift</kbd> <kbd>C</kbd></button>
+            <button class="kbtn" data-act="auto" type="button">Automatic Segmentation</button>
+            <button class="linkbtn" data-act="reset" type="button">Reset</button>
+          </div>
+          <div class="fix">
+            <div><span><kbd>T</kbd></span><span><b>Is the mask too large?</b> Place a prompt on the wrong area and press <kbd>T</kbd> to make it negative. A negative prompt marks an area that does not belong to the object.</span></div>
+            <div><span><kbd>Shift</kbd> <kbd>C</kbd></span><span><b>Start the object over.</b> Removes your prompts and the current mask. Committed objects stay.</span></div>
+          </div>
+          <p class="lab-note">A simplified simulation with the real key bindings. In napari, µSAM2 predicts the mask from your image.</p>
+        </div>
+      </div>
+      </div>
+      <div class="subhead" id="volume">
+        <h3>Working in 3d</h3>
+        <p>A volume is a stack of slices, and an object runs through several of them. You prompt a cell in one slice. With <span class="ui">Apply to Volume</span>, <kbd>S</kbd> segments exactly this cell in every slice it appears in. Without it, only the slice you are looking at is segmented.</p>
+      </div>
+      <div class="holo">
+      <div class="lab" id="demo-3d">
+        <div class="lab-stage">
+          <svg class="stage" viewBox="0 0 560 380" role="group" aria-label="Current slice of a simplified 3d volume with four cells">
+            <g class="g-cells"></g><g class="g-prompts"></g><g class="g-preview"></g>
+            <text class="zlabel" x="16" y="30" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="bold" fill="#221D33"></text>
+          </svg>
+          <div class="trk-ctl" style="margin:0">
+            <button class="kbtn" data-act="down" type="button">Slice down</button>
+            <input type="range" id="z-range" min="0" max="31" step="1" value="15" aria-label="Slice">
+            <button class="kbtn" data-act="up" type="button">Slice up</button>
+          </div>
+          <div class="volview">
+            <span class="ctl-label">The whole volume. Click a slice to jump there.</span>
+            <svg class="vol" viewBox="0 0 560 322" role="group" aria-label="All 32 slices stacked"></svg>
+          </div>
+          <div class="layers" aria-label="What the colors mean">
+            <span><i class="sw" style="background:var(--n300)"></i>not segmented</span>
+            <span><i class="sw" style="background:var(--teal-500)"></i>point_prompts</span>
+            <span><i class="sw" style="border:2px dashed var(--ink)"></i>prompts</span>
+            <span><i class="sw" style="background:rgba(90,75,153,.5); border:2px solid var(--purple-700)"></i>current_object</span>
+            <span><i class="sw" style="background:var(--n100); border:2px dashed var(--ink)"></i>auto_segmentation</span>
+            <span><i class="sw3"><i style="background:#5A4B99"></i><i style="background:#4A9E80"></i><i style="background:#E97A59"></i></i>committed_objects</span>
+          </div>
+          <div class="trybox">
+            <span class="ctl-label">Things to try, in this order</span>
+            <ul class="tasks" aria-label="Things to try in 3d">
+              <li data-flag="basic"><span>Click a cell on the right, press S, move through the slices, then press C.</span></li>
+              <li data-flag="neg"><span>Click one of the two touching cells and fix the mask with a negative point. Then commit.</span></li>
+              <li data-flag="box"><span>Draw a box around a cell, segment it and commit.</span></li>
+              <li data-flag="scribble"><span>Scribble across a cell, segment it and commit.</span></li>
+              <li data-flag="batched"><span>Press Reset, select Points, tick Batched, click the two cells on the right, then segment both at once.</span></li>
+              <li data-flag="auto"><span>Press Reset, run Automatic Segmentation, commit, then add the cell it missed.</span></li>
+              <li data-flag="slice"><span>Press Reset, untick Apply to Volume below Batched, click a cell and press S. Only the current slice is segmented.</span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="lab-side">
+          <h3>Playground: a 3d volume</h3>
+          <p>The image shows one slice. The slider moves through the volume, like the slider below the image in napari. Cells grow and shrink from slice to slice.</p>
+          <ol class="flow">
+            <li><b>1. Prompt</b>Click a cell in the current slice. With the other tools, drag a box around it or scribble across it.</li>
+            <li><b>2. Segment the volume <kbd>S</kbd></b>With Apply to Volume, the cell is segmented in every slice it appears in.</li>
+            <li><b>3. Check, then commit <kbd>C</kbd></b>Move through the slices to look at the mask. Commit stores the cell in all its slices.</li>
+          </ol>
+          <div class="toolpick">
+            <span class="ctl-label" id="vol-tool-lbl">Prompt tool</span>
+            <div class="seg" role="radiogroup" aria-labelledby="vol-tool-lbl">
+              <label><input type="radio" name="demo-3d-tool" id="vt-point" value="point" checked><span>Points</span></label>
+              <label><input type="radio" name="demo-3d-tool" id="vt-box" value="box"><span>Box</span></label>
+              <label><input type="radio" name="demo-3d-tool" id="vt-scribble" value="scribble"><span>Scribble</span></label>
+            </div>
+          </div>
+          <label class="check1" for="vol-batched"><input type="checkbox" id="vol-batched" class="batched"> Batched: one object per box or positive point</label>
+          <label class="check1" for="vol-apply"><input type="checkbox" id="vol-apply" class="apply" checked> Apply to Volume</label>
+          <p class="hint" aria-live="polite"></p>
+          <div class="bar">
+            <button class="kbtn main" data-act="seg" type="button">Segment Object <kbd>S</kbd></button>
+            <button class="kbtn main" data-act="commit" type="button">Commit <kbd>C</kbd></button>
+            <button class="kbtn" data-act="toggle" type="button"><span class="mode-label">Prompt: positive</span> <kbd>T</kbd></button>
+            <button class="kbtn" data-act="clear" type="button">Clear <kbd>Shift</kbd> <kbd>C</kbd></button>
+            <button class="linkbtn" data-act="reset" type="button">Reset</button>
+          </div>
+          <div class="bar">
+            <button class="kbtn" data-act="auto" type="button">Automatic Segmentation</button>
+            <label class="check1" for="vol-auto-apply"><input type="checkbox" id="vol-auto-apply" class="auto-apply" checked> Apply to Volume</label>
+          </div>
+          <p class="lab-note">A simplified simulation. If the mask is off in some slice in napari, add a prompt in that slice and segment again. The same checkbox makes Clear Annotations act on the whole volume. Automatic Segmentation has its own checkbox for this.</p>
+        </div>
+      </div>
+      </div>
+      </div>
+  <div id="guide-seg">
+    <div class="sheet">
+      {{ ui.rows(take("start-the-segmentation-annotator")) }}
+      {% set steps = guide("seg-steps", "steps") %}
+      {% call ui.row(steps) %}{{ steps.body }}{% endcall %}
+      {{ ui.widget(guide("seg-widget", "bsteps"), "segmentation-widget", "The widget of the Segmentation Annotator for 3d data", (996, 1220), [6.1, 11.3, 16.7, 22.1, 33.1, 38.0, (38.0, "r"), 43.0, (43.0, "r"), 53.9, 58.9, 63.9, 69.3, 80.3, 85.6, 90.5, 95.4]) }}
+      {{ ui.rows([guide("seg-interactive")]) }}
+      {{ ui.rows([guide("seg-automatic")]) }}
+      {{ ui.rows([guide("seg-session")]) }}
+      {{ ui.rows(take("combine-prompts-and-methods")) }}
+      {{ ui.rows([guide("seg-save")]) }}
+      {{ ui.rows([guide("seg-3d")]) }}
+      {{ ui.rows(rest()) }}
+      {{ ui.rows([guide("seg-keys")]) }}
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -21,8 +21,8 @@ Everyone who takes part in this project must follow our [Code of Conduct](https:
 
 ## Discuss your ideas
 
-We welcome new contributions! First, discuss your idea by opening a [new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new) in micro-sam.
-This allows you to ask questions, and have the current developers make suggestions about the best way to implement your ideas.
+We welcome new contributions. First, open a [new issue](https://github.com/computational-cell-analytics/micro-sam/issues/new/choose) in micro-sam to discuss your idea.
+There you can ask questions, and the developers can suggest the best way to implement your idea.
 
 ## Clone the repository
 
@@ -37,12 +37,12 @@ $ git checkout dev
 
 ## Create your development environment
 
-We use [conda](https://docs.conda.io/en/latest/) to [manage our environments](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html). If you don't have this already, install [miniforge](https://conda-forge.org/download/) to get started. You can also use [mamba](https://mamba.readthedocs.io/en/latest/) or micromamba instead of conda in the commands below.
+We use [micromamba](https://mamba.readthedocs.io/en/latest/user_guide/micromamba.html) to manage our environments. If you do not have it, [install it](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) to get started. You can also use [mamba](https://mamba.readthedocs.io/en/latest/) or [conda](https://docs.conda.io/en/latest/) instead of micromamba in the commands below.
 
 Create the environment, install the developer dependencies, and install micro-sam as an editable installation:
 ```bash
-$ conda env create -f environment.yaml
-$ conda activate sam2
+$ micromamba env create -f environment.yaml
+$ micromamba activate sam2
 $ python -m pip install -r requirements-dev.txt
 $ python -m pip install --no-deps -e .
 ```
@@ -58,7 +58,7 @@ $ git checkout -b my-new-feature
 
 We use [google style python docstrings](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) to create documentation for all new code.
 
-You may also find it helpful to look at the [Python library documentation](#using-the-python-library), which explains the organization of the micro-sam code.
+The [Python library documentation](#using-the-python-library) explains the organization of the micro-sam code.
 The SAM2 code is in `micro_sam/v2`, the SAM1 code of the previous version is in `micro_sam/v1` and the napari tools are in `micro_sam/sam_annotator`.
 
 ## Check the code style
@@ -94,35 +94,35 @@ The continuous integration runs `pytest -m "v1"` and `pytest -m "not v1"` for ev
 
 ### Writing your own tests
 
-If you have written new code, you will need to write tests to go with it.
+Write tests for your new code.
 
 #### Unit tests
 
-Unit tests are the preferred style of tests for user contributions. Unit tests check small, isolated parts of the code for correctness. If your code is too complicated to write unit tests easily, you may need to consider breaking it up into smaller functions that are easier to test.
+We prefer unit tests for user contributions. A unit test checks a small, isolated part of the code. If it is difficult to write unit tests for your code, divide the code into smaller functions.
 
 #### Tests involving napari
 
-In cases where tests *must* use the napari viewer, [these tips might be helpful](https://napari.org/stable/plugins/test_deploy.html#tips-for-testing-napari-plugins) (in particular, the `make_napari_viewer_proxy` fixture). Mark these tests with `@pytest.mark.gui`.
+If a test *must* use the napari viewer, see [these tips](https://napari.org/stable/plugins/testing_and_publishing/test.html#plugin-testing-tips), in particular the `make_napari_viewer_proxy` fixture. Mark these tests with `@pytest.mark.gui`.
 
-These kinds of tests should be used only in limited circumstances. Developers are [advised to prefer smaller unit tests, and avoid integration tests](https://napari.org/stable/plugins/test_deploy.html#prefer-smaller-unit-tests-when-possible) wherever possible.
+Use these tests only if a unit test is not possible. [Prefer smaller unit tests, and avoid integration tests](https://napari.org/stable/plugins/testing_and_publishing/test.html#plugin-testing-prefer-unit-test).
 
 #### Code coverage
 
-Pytest uses the [pytest-cov](https://pytest-cov.readthedocs.io/en/latest/) plugin to automatically determine which lines of code are covered by tests.
+Pytest uses the [pytest-cov](https://pytest-cov.readthedocs.io/en/latest/) plugin to find the lines of code that the tests cover.
 
-A short summary report is printed to the terminal output whenever you run pytest. The full results are also automatically written to a file named `coverage.xml`.
+Pytest prints a short summary to the terminal after each run. It also writes the full results to the file `coverage.xml`.
 
-The [Coverage Gutters VSCode extension](https://marketplace.visualstudio.com/items?itemName=ryanluker.vscode-coverage-gutters) is useful for visualizing which parts of the code need better test coverage. PyCharm professional [has a similar feature](https://www.jetbrains.com/pycharm/guide/tips/spot-coverage-in-gutter/), and you may be able to find similar tools for your preferred editor.
+The [Coverage Gutters VSCode extension](https://marketplace.visualstudio.com/items?itemName=ryanluker.vscode-coverage-gutters) shows which parts of the code need better test coverage. PyCharm professional [has a similar feature](https://www.jetbrains.com/pycharm/guide/tips/spot-coverage-in-gutter/), and other editors have similar tools.
 
 We also use [codecov.io](https://app.codecov.io/gh/computational-cell-analytics/micro-sam) to display the code coverage results from our GitHub Actions continuous integration.
 
 ## Open a pull request
 
-Once you've made changes to the code and written some tests to go with it, you are ready to [open a pull request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests). You can [mark your pull request as a draft](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests#draft-pull-requests) if you are still working on it, and still get the benefit of discussing the best approach with maintainers.
+After you change the code and write tests for it, [open a pull request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests). You can [mark your pull request as a draft](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests#draft-pull-requests) while you work on it. The maintainers can then discuss the best approach with you.
 
 Open your pull request against the `dev` branch, not `main`.
 Describe what your pull request changes and why, and link the issue it addresses.
-The continuous integration runs the tests for your pull request. A maintainer will review it and may ask for changes before merging.
+The continuous integration runs the tests for your pull request. A maintainer reviews it and can ask for changes before the merge.
 
 ## Optional: Build the documentation
 
@@ -133,26 +133,33 @@ To build the documentation locally, run this command:
 $ python build_doc.py
 ```
 
-This will start a local server and display the HTML documentation. Any changes you make to the documentation will be updated in real time (you may need to refresh your browser to see the changes).
+This command starts a local server and opens the HTML documentation in your browser. The page reloads when you save a change to the markdown files, to the docstrings or to the theme.
 
-If you want to save the HTML files, append `--out` to the command, like this:
+To save the HTML files, add `--out` to the command:
 ```bash
 $ python build_doc.py --out
 ```
 
-This will save the HTML files into a new directory named `tmp`.
+This command saves the HTML files in the new directory `tmp`. To use a different directory, give its path after `--out`.
 
 You can add content to the documentation in two ways:
 1. By adding or updating [google style python docstrings](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) in the micro-sam code.
-    * [pdoc](https://pdoc.dev/docs/pdoc.html) will automatically find and include docstrings in the documentation.
+    * [pdoc](https://pdoc.dev/docs/pdoc.html) finds the docstrings and includes them in the documentation.
 2. By adding or editing markdown files in the micro-sam `doc` directory.
-    * If you add a new markdown file to the documentation, you must tell [pdoc](https://pdoc.dev/docs/pdoc.html) that it exists by adding a line to the `micro_sam/__init__.py` module docstring (eg: `.. include:: ../doc/my_amazing_new_docs_page.md`). Otherwise it will not be included in the final documentation build!
+    * If you add a new markdown file to the documentation, you must tell [pdoc](https://pdoc.dev/docs/pdoc.html) that it exists by adding a line to the `micro_sam/__init__.py` module docstring (eg: `.. include:: ../doc/my_amazing_new_docs_page.md`). Otherwise the documentation does not contain it.
+    * Each file becomes a chapter. Add an entry for the chapter to `CHAPTERS` in `build_doc.py` to set its position and its place in the navigation. Its introduction is in `doc/guide/introductions.md`.
 
-The documentation is built and deployed to [GitHub Pages](https://computational-cell-analytics.github.io/micro-sam/) automatically by the [`build_documentation` GitHub Action](https://github.com/computational-cell-analytics/micro-sam/blob/main/.github/workflows/build_docs.yaml); there is no need to build and deploy it manually. This workflow runs whenever a new release is created, on pushes to `main` that touch the Python or markdown documentation files, and on manual dispatch from the Actions tab.
+The directory `doc/guide` contains the short texts of the guide pages, for example the steps in napari.
+
+The directory `doc/theme` contains the design of the documentation:
+* `templates`: the page layout, and one template for each chapter with additional content, for example the playgrounds.
+* `assets`: the style sheets, the scripts and the images. The logos are in `doc/logo/v2`.
+
+The documentation is built and deployed to [GitHub Pages](https://computational-cell-analytics.github.io/micro-sam/) automatically by the [`build_documentation` GitHub Action](https://github.com/computational-cell-analytics/micro-sam/blob/main/.github/workflows/build_docs.yaml); there is no need to build and deploy it manually. This workflow runs on pushes to `main` that change the Python files, the markdown files or the theme of the documentation, and on manual dispatch from the Actions tab.
 
 ## Optional: Benchmark performance
 
-There are a number of options you can use to benchmark performance, and identify problems like slow run times or high memory use in micro-sam.
+You can use these tools to measure the performance of micro-sam, and to find problems such as slow run times or high memory use.
 
 * [Run the benchmark script](#run-the-benchmark-script)
 * [Line profiling](#line-profiling)
@@ -175,7 +182,7 @@ $ python development/benchmark.py --help
 
 ### Line profiling
 
-For more detailed line by line performance results, we can use [line-profiler](https://github.com/pyutils/line_profiler). It is part of the developer dependencies in `requirements-dev.txt`.
+For performance results for each line, use [line-profiler](https://github.com/pyutils/line_profiler). It is part of the developer dependencies in `requirements-dev.txt`.
 
 > [line_profiler](https://github.com/pyutils/line_profiler) is a module for doing line-by-line profiling of functions. kernprof is a convenient script for running either `line_profiler` or the Python standard library's cProfile or profile modules, depending on what is available.
 
@@ -198,7 +205,7 @@ For more details about how to use snakeviz, see [the documentation](https://jiff
 
 ### Memory profiling with memray
 
-If you need to investigate memory use specifically, we use [memray](https://github.com/bloomberg/memray). Install it with `python -m pip install memray`.
+To examine the memory use, use [memray](https://github.com/bloomberg/memray). Install it with `python -m pip install memray`.
 
 > Memray is a memory profiler for Python. It can track memory allocations in Python code, in native extension modules, and in the Python interpreter itself. It can generate several different types of reports to help you analyze the captured memory usage data. While commonly used as a CLI tool, it can also be used as a library to perform more fine-grained profiling tasks.
 

@@ -1,0 +1,80 @@
+{% extends "chapters/base.html" %}
+{% import "macros.html" as ui %}
+{% block main %}
+<div class="stack">
+  <div class="holo" id="play-batch" hidden>
+  <div class="lab">
+    <div class="lab-stage">
+      <svg class="stage" viewBox="0 0 560 380" role="group" aria-label="The current image of the batch, with cells to segment">
+        <g class="g-cells"></g><g class="g-prompts"></g><g class="g-preview"></g>
+        <g class="cover"><rect width="560" height="380" fill="#221D33"></rect><text x="280" y="196" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="18" fill="#FBF2E9">Click Annotate Images to open the first image</text></g>
+      </svg>
+      <div>
+        <span class="ctl-label">Your images and their results in the output folder</span>
+        <ol class="files" aria-live="polite"></ol>
+      </div>
+      <div class="layers" aria-label="Layers as in napari">
+        <span><i class="sw" style="background:var(--teal-500)"></i>point_prompts</span>
+        <span><i class="sw" style="background:rgba(90,75,153,.5); border:2px solid var(--purple-700)"></i>current_object</span>
+        <span><i class="sw" style="background:var(--n100); border:2px dashed var(--ink)"></i>auto_segmentation</span>
+        <span><i class="sw3"><i style="background:#5A4B99"></i><i style="background:#4A9E80"></i><i style="background:#E97A59"></i></i>committed_objects</span>
+      </div>
+      <div class="trybox">
+        <span class="ctl-label">Things to try, in this order</span>
+        <ul class="tasks" aria-label="Things to try">
+          <li data-flag="save"><span>Click Annotate Images. Run Automatic Segmentation, press C, then press N.</span></li>
+          <li data-flag="back"><span>Press Shift + N to look at the saved result of the first image.</span></li>
+          <li data-flag="empty"><span>Go to an image without a result and press N before you commit.</span></li>
+          <li data-flag="resume"><span>Close napari before the last image, then click Annotate Images again. The tool continues where you stopped.</span></li>
+          <li data-flag="all"><span>Annotate all images.</span></li>
+          <li data-flag="review"><span>Untick Continue Annotation and start again to review the results.</span></li>
+        </ul>
+      </div>
+    </div>
+    <div class="lab-side">
+      <h3>Playground: annotate a folder</h3>
+      <p>The folder has four images, and the task is segmentation. You annotate one image after the other. The tool saves a result for each image and remembers which images are done.</p>
+      <div class="bar">
+        <button class="kbtn main" data-act="start" type="button">Annotate Images</button>
+        <label class="check1"><input type="checkbox" class="continue" checked> Continue Annotation</label>
+      </div>
+      <div>
+        <span class="ctl-label batch-title">Batch Navigation</span>
+        <div class="bar">
+          <button class="kbtn" data-act="previous" type="button">Previous Image <kbd>Shift</kbd> <kbd>N</kbd></button>
+          <button class="kbtn main" data-act="next" type="button">Next Image <kbd>N</kbd></button>
+        </div>
+      </div>
+      <div class="hint" aria-live="polite"></div>
+      <div class="toolpick">
+        <span class="ctl-label" id="batch-tool-lbl">Prompt tool</span>
+        <div class="seg" role="radiogroup" aria-labelledby="batch-tool-lbl">
+          <label><input type="radio" name="batch-tool" value="point" checked><span>Points</span></label>
+          <label><input type="radio" name="batch-tool" value="box"><span>Box</span></label>
+          <label><input type="radio" name="batch-tool" value="scribble"><span>Scribble</span></label>
+        </div>
+      </div>
+      <div class="bar">
+        <button class="kbtn" data-act="auto" type="button">Automatic Segmentation</button>
+        <button class="kbtn" data-act="seg" type="button">Segment Object <kbd>S</kbd></button>
+        <button class="kbtn main" data-act="commit" type="button">Commit <kbd>C</kbd></button>
+        <button class="kbtn" data-act="toggle" type="button"><span class="mode-label">Prompt: positive</span> <kbd>T</kbd></button>
+        <button class="kbtn" data-act="clear" type="button">Clear <kbd>Shift</kbd> <kbd>C</kbd></button>
+      </div>
+      <div class="bar">
+        <button class="kbtn" data-act="close" type="button">Close napari</button>
+        <button class="linkbtn" data-act="reset" type="button">Reset</button>
+      </div>
+      <p class="lab-note">A simplified simulation with the real key bindings. In napari, µSAM2 predicts the masks from your images.</p>
+    </div>
+  </div>
+  </div>
+<div class="sheet" id="guide-batch">
+  {{ ui.rows(take("start-the-batch-annotator")) }}
+  {% set steps = guide("batch-steps", "steps") %}
+      {% call ui.row(steps) %}{{ steps.body }}{% endcall %}
+  {{ ui.widget(guide("batch-widget", "bsteps"), "batch-widget", "The Batch Annotator widget with its input, output, model, task and embedding options and the button Annotate Images", (956, 880), [7.5, 15.7, 23.0, 30.2, 38.4, 45.7, 53.9, 61.6, 69.3, 77.5, 85.9, 94.3]) }}
+  {{ ui.rows(rest()) }}
+</div>
+</div>
+{% endblock %}
